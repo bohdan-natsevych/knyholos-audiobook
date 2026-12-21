@@ -702,6 +702,32 @@ def test_get_chunks_not_modified():
         post("/api/chunks/0", json={"pause_after": original_pause})
 
 
+def test_get_chunks_changes_since():
+    """CLAUDE CODE: since=<X-Chunks-Version> gets only the rows that changed; an unknown
+    version gets the whole list."""
+    if not shared.get("has_chunks"):
+        raise TestFailure("SKIP: no chunks available")
+    r = get("/api/chunks")
+    assert_status(r, 200)
+    version = r.headers.get("X-Chunks-Version")
+    if not version:
+        raise TestFailure("GET /api/chunks sent no X-Chunks-Version")
+    first = r.json()[0]
+    if not isinstance(get("/api/chunks", params={"since": "unknown"}).json(), list):
+        raise TestFailure("An unknown since= did not get the whole list")
+
+    assert_status(post("/api/chunks/0", json={"pause_after": 4321}), 200)
+    try:
+        changes = get("/api/chunks", params={"since": version}).json()
+        if not isinstance(changes, dict) or changes.get("since") != version or changes.get("order") is not None:
+            raise TestFailure(f"since= did not get the changes of an unchanged order: {str(changes)[:200]}")
+        row = next((c for c in changes["rows"] if c.get("uid") == first.get("uid")), None)
+        if not row or row.get("pause_after") != 4321:
+            raise TestFailure("The changed line is not among the rows sent")
+    finally:
+        post("/api/chunks/0", json={"pause_after": first.get("pause_after")})
+
+
 def test_update_chunk_pause_after():
     """Setting pause_after on a chunk persists and does not reset status."""
     if not shared.get("has_chunks"):
@@ -1548,6 +1574,7 @@ def run_all_tests():
     run_test("get_chunks", test_get_chunks)
     run_test("update_chunk", test_update_chunk)
     run_test("get_chunks_not_modified", test_get_chunks_not_modified)
+    run_test("get_chunks_changes_since", test_get_chunks_changes_since)
     run_test("update_chunk_pause_after", test_update_chunk_pause_after)
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)

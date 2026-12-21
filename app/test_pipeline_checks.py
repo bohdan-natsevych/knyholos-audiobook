@@ -2292,6 +2292,33 @@ class ProjectTests(unittest.TestCase):
             tags.append(self.pm.chunks_tag())
         self.assertEqual(len(set(tags)), len(tags))
 
+    def test_chunk_list_changes_hold_only_the_rows_that_changed(self):
+        def apply(old, changes):
+            rows = {c["uid"]: c for c in old}
+            rows.update({c["uid"]: c for c in changes["rows"]})
+            return [rows[uid] for uid in changes["order"] or [c["uid"] for c in old]]
+
+        sent = self.pm.refresh_stale()
+        version, changes = self.pm.chunk_list_changes(sent)
+        self.assertIsNone(changes)
+        self.assertEqual(self.pm.chunk_list_changes(self.pm.refresh_stale(), version),
+                         (version, {"order": None, "rows": []}))
+
+        self.pm.update_chunk(1, {"text": "Changed."})
+        current = self.pm.refresh_stale()
+        new_version, changes = self.pm.chunk_list_changes(current, version)
+        self.assertNotEqual(new_version, version)
+        self.assertEqual(changes, {"order": None, "rows": [current[1]]})
+
+        # An inserted line moves the rows after it (their ids change), so they are sent too.
+        self.pm.insert_chunk(0)
+        inserted = self.pm.refresh_stale()
+        _, changes = self.pm.chunk_list_changes(inserted, new_version)
+        self.assertEqual(changes["order"], [c["uid"] for c in inserted])
+        self.assertEqual(changes["rows"], inserted[1:])
+        self.assertEqual(apply(current, changes), inserted)
+        self.assertIsNone(self.pm.chunk_list_changes(inserted, "unknown")[1])
+
     def test_single_speaker_script_gets_no_speaker_checks(self):
         book = os.path.join(self.root, "book.txt")
         with open(book, "w", encoding="utf-8") as f:

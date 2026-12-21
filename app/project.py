@@ -196,6 +196,9 @@ class ExportBlocked(Exception):
 _PROCESS_TAG = uuid.uuid4().hex
 # CLAUDE CODE: Longest time a clip check result waits in memory for a chunks.json write.
 CHECK_RESULT_SAVE_SECONDS = 60
+# CLAUDE CODE: How many recently sent chunk lists chunk_list_changes can diff against
+# (one per Editor tab is enough; a tab further behind gets the whole list).
+CHUNK_LISTS_KEPT = 8
 
 
 class ProjectManager:
@@ -223,6 +226,10 @@ class ProjectManager:
         self._unsaved_checks = {}
         self._unsaved_checks_version = 0   # part of chunks_tag
         self._check_save_timer = None
+        # CLAUDE CODE: {version: (uids in order, {uid: row digest})} of the chunk lists
+        # chunk_list_changes saw last, oldest first.
+        self._sent_chunk_lists = {}
+        self._sent_chunk_lists_lock = threading.Lock()
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
@@ -871,6 +878,30 @@ class ProjectManager:
         stats += [stat(p) for p in (self.chunks_path, self.config_path, ru_stress.PRONUNCIATIONS_PATH)]
         payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def chunk_list_changes(self, chunks, since=None):
+        """CLAUDE CODE: (version, changes) for a chunk list as refresh_stale returns it.
+        version names exactly this content. changes is None unless since is the version of
+        a list seen here recently; then it is {"order": the uids in order, or None when
+        they are since's, "rows": the rows that differ from since's, in list order}.
+        Rows are matched by uid, so a list whose uids are missing or repeated gets None."""
+        uids = [c.get("uid") for c in chunks]
+        digests = [hashlib.blake2b(json.dumps(c, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                                   digest_size=8).digest() for c in chunks]
+        version = hashlib.sha256(json.dumps(uids).encode("utf-8") + b"".join(digests)).hexdigest()[:16]
+        if None in uids or len(set(uids)) != len(uids):
+            return version, None
+        with self._sent_chunk_lists_lock:
+            old = self._sent_chunk_lists.get(since) if since else None
+            self._sent_chunk_lists.pop(version, None)
+            self._sent_chunk_lists[version] = (uids, dict(zip(uids, digests)))
+            while len(self._sent_chunk_lists) > CHUNK_LISTS_KEPT:
+                del self._sent_chunk_lists[next(iter(self._sent_chunk_lists))]
+        if old is None:
+            return version, None
+        old_uids, old_digests = old
+        rows = [c for c, uid, d in zip(chunks, uids, digests) if old_digests.get(uid) != d]
+        return version, {"order": None if uids == old_uids else uids, "rows": rows}
 
     def _store_clip(self, temp_path, uid, speaker):
         """Move a rendered WAV into voicelines/ under the chunk's uid; returns its relative path.

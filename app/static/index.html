@@ -2331,9 +2331,22 @@
         // CLAUDE CODE: ETag of the list in cachedChunks; a poll sends it and gets 304
         // while no line, voice or setting changed.
         let chunksEtag = null;
+        // CLAUDE CODE: X-Chunks-Version of the list in cachedChunks; a poll sends it as
+        // since= and gets only the rows that changed (applyChunkChanges).
+        let chunksVersion = null;
         function scheduleChunkPoll() {
             if (chunkPollTimer) return;
             chunkPollTimer = setTimeout(() => { chunkPollTimer = null; loadChunks(false); }, 2000);
+        }
+
+        // CLAUDE CODE: The list a since= reply describes: the cached rows, with the rows it
+        // sent replacing theirs by uid, in its order (null when the order is unchanged).
+        // Returns null when the reply names a row the cache does not have.
+        function applyChunkChanges(prev, changes) {
+            const byUid = new Map(prev.map(c => [c.uid, c]));
+            changes.rows.forEach(row => byUid.set(row.uid, row));
+            const chunks = (changes.order || prev.map(c => c.uid)).map(uid => byUid.get(uid));
+            return chunks.every(Boolean) ? chunks : null;
         }
 
         async function loadChunks(forceFullRedraw = false) {
@@ -2346,7 +2359,11 @@
             }
 
             try {
-                const res = await fetch('/api/chunks', {
+                // The rows a since= reply leaves out are those of the list it was asked
+                // against, which another loadChunks may replace while this one waits.
+                const since = !forceFullRedraw && chunksVersion ? chunksVersion : null;
+                const sinceChunks = cachedChunks;
+                const res = await fetch(since ? `/api/chunks?since=${encodeURIComponent(since)}` : '/api/chunks', {
                     cache: 'no-store',
                     headers: !forceFullRedraw && chunksEtag ? { 'If-None-Match': chunksEtag } : {},
                 });
@@ -2355,13 +2372,19 @@
                     return;
                 }
                 await API._handleError(res);
-                const chunks = await res.json();
+                const data = await res.json();
                 const etag = res.headers.get('ETag');
+                const version = res.headers.get('X-Chunks-Version');
                 chunksEtag = null;
+                chunksVersion = null;
+                const chunks = Array.isArray(data) ? data
+                    : data.since === since ? applyChunkChanges(sinceChunks, data) : null;
+                if (!chunks) return loadChunks(forceFullRedraw);  // asks for the whole list
                 if (chunks.length === 0) {
                     tbody.innerHTML = '<tr><td colspan="6" class="text-center">No chunks found. Please generate script first.</td></tr>';
                     cachedChunks = [];
                     chunksEtag = etag;
+                    chunksVersion = version;
                     reviewNavRefresh();
                     return;
                 }
@@ -2383,6 +2406,7 @@
                     chunks.forEach(chunk => updateChunkRow(chunk, prevByUid.get(chunk.uid)));
                     cachedChunks = chunks;
                     chunksEtag = etag;
+                    chunksVersion = version;
                     refreshRegenSpeakerOptions(chunks);
                     reviewNavRefresh();
 
@@ -2450,6 +2474,7 @@
 
                 cachedChunks = chunks;
                 chunksEtag = etag;
+                chunksVersion = version;
                 refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
                 if (redrawn) loadSpeakerChecks();

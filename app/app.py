@@ -1170,14 +1170,22 @@ async def get_audiobook():
 # --- Chunk Management Endpoints ---
 
 @app.get("/api/chunks")
-async def get_chunks(request: Request):
+async def get_chunks(request: Request, since: Optional[str] = None):
     # Lines whose clip no longer matches their text, voice or engine show as pending.
     # CLAUDE CODE: The Editor polls this every 2 s during a render; a request whose
     # If-None-Match is the current tag gets 304 without reading or sending the list.
+    # X-Chunks-Version names the list sent; a request with since=<that version> gets
+    # {"since", "order", "rows"} with only the rows that changed (ProjectManager.chunk_list_changes),
+    # or the whole list when that version is no longer known.
     etag = f'"{project_manager.chunks_tag()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
-    return JSONResponse(project_manager.refresh_stale(), headers={"ETag": etag, "Cache-Control": "no-cache"})
+    chunks = project_manager.refresh_stale()
+    version, changes = project_manager.chunk_list_changes(chunks, since)
+    headers = {"ETag": etag, "Cache-Control": "no-cache", "X-Chunks-Version": version}
+    if changes is None:
+        return JSONResponse(chunks, headers=headers)
+    return JSONResponse({"since": since, **changes}, headers=headers)
 
 class ChunkRestoreRequest(BaseModel):
     chunk: dict
