@@ -594,6 +594,12 @@ async def read_favicon():
         return FileResponse(favicon_path, media_type="image/png")
     raise HTTPException(status_code=404, detail="Favicon not found")
 
+@app.get("/api/instance")
+async def get_instance():
+    """The data root and config file this server works on."""
+    return {"data_dir": DATA_DIR, "config_path": CONFIG_PATH,
+            "test_instance": os.path.exists(os.path.join(DATA_DIR, paths.TEST_MARKER))}
+
 @app.get("/api/config")
 async def get_config():
     default_config = {

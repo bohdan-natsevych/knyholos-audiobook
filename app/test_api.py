@@ -1,42 +1,43 @@
 #!/usr/bin/env python3
 """Automated API test script for Alexandria audiobook generator.
 
-Usage:
-    python test_api.py                    # Quick tests only
-    python test_api.py --full             # Include TTS/LLM-dependent tests
-    python test_api.py --url http://host:port
+Usage (from app/):
+    python test_api.py                              # Quick tests only
+    python test_api.py --full --config config.json  # Include TTS/LLM-dependent tests
+    python test_api.py --url http://host:port       # Run against a server that is already up
+
+By default the script starts its own app.py on a temporary data root and a free port,
+and removes both when it ends. A fresh root has no config.json, so the app's defaults
+apply; --config copies one in (--full needs the LLM and TTS settings).
+--url attaches only to a test instance: a server whose data root has the file
+.alexandria-test-data. Any other server is refused with exit code 2, since the tests
+change and delete what they find.
 """
 
 import argparse
 import io
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
 import requests
 
-from utils import atomic_json_write
+import paths
 
 # ── Global state ─────────────────────────────────────────────
 
 BASE_URL = ""
 FULL_MODE = False
 TEST_PREFIX = "_test_"
-
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(APP_DIR)
-# CLAUDE CODE: Files the tests change that no API puts back: an upload makes the test
-# file the current book (state.json), and POST /api/config writes every field it gets, including
-# copies of the prompt files that then override them. cleanup() restores them byte for
-# byte when the server works on this checkout's files (shared["server_is_local"]).
-RESTORED_FILES = [os.path.join(ROOT_DIR, "state.json"),
-                  os.environ.get("ALEXANDRIA_CONFIG_PATH") or os.path.join(APP_DIR, "config.json")]
+SERVER_START_SECONDS = 180
 
 results = {"passed": 0, "failed": 0, "skipped": 0}
 failures = []
 shared = {}  # state shared between dependent tests
-snapshots = {}  # path -> bytes before the tests (None: the file did not exist)
 
 
 # ── Helpers ──────────────────────────────────────────────────
@@ -114,6 +115,83 @@ def delete(path, **kwargs):
     return requests.delete(f"{BASE_URL}{path}", timeout=30, **kwargs)
 
 
+# ── Test server ─────────────────────────────────────────────
+
+def start_test_server(config_src):
+    """Start app.py on a new temporary data root and a free port.
+
+    config_src, if given, is copied to the root's config.json.
+    Returns (process, base URL, data root)."""
+    data_dir = tempfile.mkdtemp(prefix="alexandria-api-test-")
+    process = None
+    try:
+        open(os.path.join(data_dir, paths.TEST_MARKER), "w").close()
+        config_path = os.path.join(data_dir, "config.json")
+        if config_src:
+            shutil.copyfile(config_src, config_path)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir, paths.CONFIG_PATH_ENV: config_path,
+               "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port), "PYTHONUTF8": "1"}
+        log_path = os.path.join(data_dir, "server.log")
+        with open(log_path, "wb") as log:
+            process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, env=env,
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        base_url = f"http://127.0.0.1:{port}"
+        deadline = time.time() + SERVER_START_SECONDS
+        while time.time() < deadline and process.poll() is None:
+            try:
+                r = requests.get(f"{base_url}/api/instance", timeout=5)
+                # Another program may have taken the port: only our root's server counts.
+                if r.status_code == 200 and r.json().get("data_dir") == data_dir:
+                    return process, base_url, data_dir
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(0.2)
+        with open(log_path, encoding="utf-8", errors="replace") as log:
+            print("".join(log.readlines()[-40:]))
+        raise RuntimeError("The test server exited while starting" if process.poll() is not None
+                           else f"The test server did not answer within {SERVER_START_SECONDS} s")
+    except BaseException:
+        stop_test_server(process, data_dir)
+        raise
+
+
+def stop_test_server(process, data_dir):
+    """Stop the server of start_test_server and remove its data root."""
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    # Windows keeps a stopped process's files locked for a moment.
+    for _ in range(3):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        if not os.path.exists(data_dir):
+            return
+        time.sleep(1)
+    print(f"  Could not remove the test data root: {data_dir}")
+
+
+def require_test_instance(base_url):
+    """/api/instance of a test instance; exits with code 2 for any other server."""
+    try:
+        r = requests.get(f"{base_url}/api/instance", timeout=30)
+        r.raise_for_status()
+        info = r.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"Refusing to run: cannot tell which data root {base_url} works on ({e}).")
+        sys.exit(2)
+    if not info.get("test_instance"):
+        print(f"Refusing to run: {base_url} works on {info.get('data_dir')}, "
+              f"which is not a test data root (no {paths.TEST_MARKER}).")
+        sys.exit(2)
+    return info
+
+
 # ── Section 1: Server ───────────────────────────────────────
 
 def test_server_reachable():
@@ -121,6 +199,16 @@ def test_server_reachable():
     assert_status(r, 200)
     if "text/html" not in r.headers.get("content-type", ""):
         raise TestFailure(f"Expected HTML, got {r.headers.get('content-type')}")
+
+
+def test_instance():
+    r = get("/api/instance")
+    assert_status(r, 200)
+    data = r.json()
+    for key in ("data_dir", "config_path", "test_instance"):
+        assert_key(data, key)
+    if data["test_instance"] is not True:
+        raise TestFailure(f"Expected a test instance, got {data}")
 
 
 # ── Section 2: Config ───────────────────────────────────────
@@ -131,8 +219,6 @@ def test_get_config():
     data = r.json()
     assert_key(data, "llm")
     assert_key(data, "tts")
-    # current_file should always be present (may be null)
-    assert_key(data, "current_file")
 
 
 def test_save_config_roundtrip():
@@ -472,11 +558,8 @@ def test_upload_file():
     assert_key(data, "path")
     if data["filename"] != f"{TEST_PREFIX}upload.txt":
         raise TestFailure(f"Unexpected filename: {data['filename']}")
-    # The server saves uploads in its data root: a saved file inside this checkout
-    # means the server works on this checkout's files.
-    path = os.path.normcase(os.path.abspath(data["path"]))
-    shared["server_is_local"] = (path.startswith(os.path.normcase(ROOT_DIR) + os.sep)
-                                 and os.path.exists(data["path"]))
+    if shared["local"] and os.path.commonpath([data["path"], shared["data_dir"]]) != shared["data_dir"]:
+        raise TestFailure(f"Upload saved outside the data root: {data['path']}")
 
 
 def test_upload_txt_drops_markup():
@@ -491,6 +574,44 @@ def test_upload_txt_drops_markup():
         saved = f.read()
     if saved != "<Дом,>произнёс голос.\n\nКонец.":
         raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
+
+
+# ── Section: Project setup ──────────────────────────────────
+
+def test_upload_book():
+    content = b"Chapter One\n\nIt was a dark and stormy night.\n\nThe rain fell.\n\n***\n\nThe end."
+    files = {"file": (f"{TEST_PREFIX}book.txt", io.BytesIO(content), "text/plain")}
+    assert_status(post("/api/upload", files=files), 200)
+    current = get("/api/config").json().get("current_file")
+    if current != f"{TEST_PREFIX}book.txt":
+        raise TestFailure(f"Expected the uploaded book as current_file, got {current!r}")
+
+
+def test_generate_script_single_speaker():
+    r = post("/api/generate_script", json={
+        "single_speaker": True,
+        "speaker_name": "Narrator",
+        "instruct": "Neutral narration."
+    })
+    assert_status(r, 200)
+    data = r.json()
+    if data.get("status") != "started":
+        raise TestFailure(f"Expected status=started, got {data}")
+    # CLAUDE CODE: The task starts after the response is sent: until then it reads as not running.
+    for _ in range(100):
+        status = get("/api/status/script").json()
+        if status["running"] or status["logs"]:
+            break
+        time.sleep(0.1)
+    if not wait_for_task("script", 120):
+        raise TestFailure("generate_script did not complete within 120s")
+    logs = get("/api/status/script").json()["logs"]
+    if not logs or logs[-1] != "Task script completed successfully.":
+        raise TestFailure(f"Script generation failed: {logs[-10:]}")
+    r = get("/api/chunks")
+    assert_status(r, 200)
+    if not r.json():
+        raise TestFailure("No chunks after script generation")
 
 
 # ── Section 4: Annotated Script ─────────────────────────────
@@ -1386,20 +1507,6 @@ def test_generate_script():
         raise TestFailure(f"Expected status=started, got {data}")
 
 
-def test_generate_script_single_speaker():
-    r = post("/api/generate_script", json={
-        "single_speaker": True,
-        "speaker_name": "Narrator",
-        "instruct": "Neutral narration."
-    })
-    if r.status_code == 400:
-        raise TestFailure("SKIP: prerequisite not met (no uploaded file or already running)")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "started":
-        raise TestFailure(f"Expected status=started, got {data}")
-
-
 def test_review_script():
     if not shared.get("has_script"):
         raise TestFailure("SKIP: no annotated script loaded")
@@ -1529,6 +1636,7 @@ def test_dataset_builder_generate_sample():
 def run_all_tests():
     section("Server")
     run_test("server_reachable", test_server_reachable)
+    run_test("instance", test_instance)
 
     section("Config")
     run_test("get_config", test_get_config)
@@ -1548,6 +1656,10 @@ def run_all_tests():
     section("Upload")
     run_test("upload_file", test_upload_file)
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
+
+    section("Project setup")
+    run_test("upload_book", test_upload_book)
+    run_test("generate_script_single_speaker", test_generate_script_single_speaker)
 
     section("Annotated Script")
     run_test("get_annotated_script", test_get_annotated_script)
@@ -1653,7 +1765,6 @@ def run_all_tests():
 
     section("Generation (TTS/LLM)")
     run_test("generate_script", test_generate_script, requires_full=True)
-    run_test("generate_script_single_speaker", test_generate_script_single_speaker, requires_full=True)
     run_test("review_script", test_review_script, requires_full=True)
     run_test("generate_chunk", test_generate_chunk, requires_full=True)
     run_test("generate_batch", test_generate_batch, requires_full=True)
@@ -1709,64 +1820,10 @@ def cleanup():
     except Exception:
         pass
 
-    if shared.get("server_is_local"):
-        items += restore_local_files()
-    else:
-        print(f"  The server's files are not this checkout's (or the upload test did not run): "
-              f"state.json, config.json, the {TEST_PREFIX}voice voice and {TEST_PREFIX}* uploads are left as they are")
-
     if items:
         print(f"  Cleaned: {', '.join(items)}")
     else:
         print(f"  Nothing to clean")
-
-
-def _read_bytes(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except FileNotFoundError:
-        return None
-
-
-def snapshot_files():
-    for path in RESTORED_FILES:
-        snapshots[path] = _read_bytes(path)
-
-
-def restore_local_files():
-    """Put back the files in RESTORED_FILES and remove the test voices and uploads
-    (no API deletes a voice or an upload). Returns what was cleaned."""
-    items = []
-    for path, content in snapshots.items():
-        if _read_bytes(path) == content:
-            continue
-        if content is None:
-            os.remove(path)
-        else:
-            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=os.path.dirname(path))
-            with os.fdopen(fd, "wb") as f:
-                f.write(content)
-            os.replace(tmp_path, path)
-        items.append(os.path.basename(path))
-
-    voice_path = os.path.join(ROOT_DIR, "voice_config.json")
-    try:
-        with open(voice_path, encoding="utf-8") as f:
-            voices = json.load(f)
-    except (OSError, ValueError):
-        voices = {}
-    test_voices = [name for name in voices if name.startswith(TEST_PREFIX)]
-    if test_voices:
-        atomic_json_write({k: v for k, v in voices.items() if k not in test_voices}, voice_path)
-        items += [f"voice {name}" for name in test_voices]
-
-    uploads = os.path.join(APP_DIR, "uploads")
-    for name in sorted(os.listdir(uploads)) if os.path.isdir(uploads) else []:
-        if name.startswith(TEST_PREFIX):
-            os.remove(os.path.join(uploads, name))
-            items.append(f"upload {name}")
-    return items
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -1775,24 +1832,38 @@ def main():
     global BASE_URL, FULL_MODE
 
     parser = argparse.ArgumentParser(description="Alexandria API test suite")
-    parser.add_argument("--url", default="http://127.0.0.1:4200",
-                        help="Server URL (default: http://127.0.0.1:4200)")
+    parser.add_argument("--url",
+                        help="Run against this test instance instead of starting a server")
+    parser.add_argument("--config",
+                        help="config.json to copy into the started server's data root")
     parser.add_argument("--full", action="store_true",
                         help="Include TTS/LLM-dependent tests")
     args = parser.parse_args()
+    if args.url and args.config:
+        parser.error("--config applies only to the server this script starts, not with --url")
 
-    BASE_URL = args.url.rstrip("/")
     FULL_MODE = args.full
-
     print(f"Alexandria API Tests")
-    print(f"Server: {BASE_URL}")
     print(f"Mode:   {'FULL (includes TTS/LLM tests)' if FULL_MODE else 'QUICK (no TTS/LLM)'}")
 
-    snapshot_files()
+    process = data_dir = None
+    if args.url:
+        BASE_URL = args.url.rstrip("/")
+    else:
+        process, BASE_URL, data_dir = start_test_server(args.config)
     try:
-        run_all_tests()
+        instance = require_test_instance(BASE_URL)
+        shared["data_dir"] = instance["data_dir"]
+        shared["local"] = os.path.isdir(instance["data_dir"])
+        print(f"Server: {BASE_URL}")
+        print(f"Data:   {shared['data_dir']}")
+        try:
+            run_all_tests()
+        finally:
+            cleanup()
     finally:
-        cleanup()
+        if process is not None:
+            stop_test_server(process, data_dir)
 
     # Summary
     total = results["passed"] + results["failed"] + results["skipped"]

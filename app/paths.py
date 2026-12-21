@@ -10,6 +10,8 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(APP_DIR)
 DATA_DIR_ENV = "ALEXANDRIA_DATA_DIR"
 CONFIG_PATH_ENV = "ALEXANDRIA_CONFIG_PATH"
+# CLAUDE CODE: A data root with this file is a test root: test_api.py runs only against a server on one.
+TEST_MARKER = ".alexandria-test-data"
 
 
 def data_dir() -> str:

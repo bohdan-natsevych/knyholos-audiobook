@@ -981,7 +981,7 @@ Alexandria/
 │   ├── parse_voices.py        # Voice extraction
 │   ├── config.json            # Runtime configuration (gitignored)
 │   ├── static/index.html      # Web UI
-│   ├── test_api.py            # API tests (against a running server)
+│   ├── test_api.py            # API tests (on their own temporary server)
 │   ├── test_pipeline_checks.py # Unit tests (no server or models)
 │   └── requirements.txt       # Python dependencies
 ├── builtin_lora/              # Pre-trained LoRA voice presets
