@@ -923,16 +923,14 @@ async def upload_file(file: UploadFile = File(...)):
     name = os.path.basename(file.filename)
     if name in ("", ".", ".."):
         raise HTTPException(status_code=400, detail="The uploaded file has no name.")
-    ext = os.path.splitext(name)[1]
-    if name.lower().endswith('.epub'):
-        stored_name = name[:-len('.epub')] + '.txt'
-    else:
-        stored_name = name
+    # CLAUDE CODE: Not splitext for these two: a name such as ".epub" has no extension to it.
+    ext = next((e for e in (".epub", ".txt") if name.lower().endswith(e)), os.path.splitext(name)[1])
+    stored_name = name[:-len(ext)] + ".txt" if ext == ".epub" else name
 
     incoming_dir = os.path.join(UPLOADS_DIR, ".incoming")
     os.makedirs(incoming_dir, exist_ok=True)
-    upload_path = os.path.join(incoming_dir, uuid.uuid4().hex + ext)
-    converted_path = upload_path
+    upload_stem = os.path.join(incoming_dir, uuid.uuid4().hex)
+    upload_path = upload_stem + ext
     try:
         async with aiofiles.open(upload_path, 'wb') as out_file:
             await out_file.write(await file.read())
@@ -945,7 +943,8 @@ async def upload_file(file: UploadFile = File(...)):
         file_path = os.path.join(book_dir, stored_name)
         os.replace(converted_path, file_path)
     finally:
-        for path in (upload_path, converted_path):
+        # The .txt is what _convert_upload writes for an EPUB, also when it fails part way.
+        for path in (upload_path, upload_stem + ".txt"):
             if os.path.exists(path):
                 os.remove(path)
 

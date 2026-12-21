@@ -6,7 +6,9 @@ Run from app/: python -m unittest test_pipeline_checks
 """
 import test_support  # noqa: F401  (first: points the data root at a temp folder)
 
+import asyncio
 import contextlib
+import errno
 import http.server
 import io
 import json
@@ -21,6 +23,7 @@ import threading
 import time
 import types
 import unittest
+import zipfile
 from unittest import mock
 
 import httpx
@@ -140,6 +143,51 @@ class DataRootTests(unittest.TestCase):
                 self.assertRaises(SystemExit):
             generate_personas.main()
         self.assertEqual(seen, [os.path.abspath(self.tmp)])
+
+
+def _epub_bytes(body):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("META-INF/container.xml",
+                   '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="c.opf"/></rootfiles></container>')
+        z.writestr("c.opf", '<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/>'
+                            '</manifest><spine><itemref idref="a"/></spine></package>')
+        z.writestr("a.html", f"<html><body><p>{body}</p></body></html>")
+    return buffer.getvalue()
+
+
+class UploadTests(unittest.TestCase):
+    def upload(self, name, content):
+        import app as app_module
+        return asyncio.run(app_module.upload_file(app_module.UploadFile(io.BytesIO(content), filename=name)))
+
+    def stored_text(self, result):
+        with open(result["path"], encoding="utf-8") as f:
+            return f.read()
+
+    def test_failed_text_write_leaves_no_temp_file(self):
+        import app as app_module
+
+        def open_on_full_disk(path, mode="r", *args, **kwargs):
+            f = open(path, mode, *args, **kwargs)
+            if mode == "w" and str(path).endswith(".txt"):
+                write = f.write
+
+                def fail_halfway(text):
+                    write(text[:len(text) // 2])
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                f.write = fail_halfway
+            return f
+
+        with mock.patch.object(app_module, "open", open_on_full_disk, create=True):
+            with self.assertRaises(OSError):
+                self.upload("book.epub", _epub_bytes("Some text."))
+        self.assertEqual(os.listdir(os.path.join(app_module.UPLOADS_DIR, ".incoming")), [])
+
+    def test_name_that_is_only_an_extension_is_still_converted(self):
+        self.assertEqual(self.stored_text(self.upload(".epub", _epub_bytes("Some text."))), "Some text.")
+        self.assertEqual(self.stored_text(self.upload(".TXT", b"Some &amp; text.")), "Some & text.")
 
 
 class SourceIdTests(unittest.TestCase):
