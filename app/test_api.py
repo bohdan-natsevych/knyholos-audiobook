@@ -546,6 +546,30 @@ def test_system_stats():
         raise TestFailure(f"disk.low_space should be bool, got {type(disk['low_space']).__name__}")
 
 
+# ── Section: Fresh instance ─────────────────────────────────
+
+def skip_if_instance_has_book():
+    """CLAUDE CODE: An instance attached with --url may hold a book; the started server never does."""
+    if not shared["own_server"] and get("/api/config").json().get("current_file"):
+        raise TestFailure("SKIP: the instance already has a book")
+
+
+def test_fresh_config_has_no_current_file():
+    skip_if_instance_has_book()
+    r = get("/api/config")
+    assert_status(r, 200)
+    data = r.json()
+    if "current_file" not in data or data["current_file"] is not None:
+        raise TestFailure(f"Expected current_file null, got {data.get('current_file', '<missing>')!r}")
+
+
+def test_check_clips_without_lines_409():
+    skip_if_instance_has_book()
+    assert_status(post("/api/check_clips", json={}), 409)
+    if get("/api/status/audio").json()["running"] is not False:
+        raise TestFailure("A refused clip check must not start a task")
+
+
 # ── Section 3: Upload ───────────────────────────────────────
 
 def test_upload_file():
@@ -1653,6 +1677,10 @@ def run_all_tests():
     section("System Stats")
     run_test("system_stats", test_system_stats)
 
+    section("Fresh instance")
+    run_test("fresh_config_has_no_current_file", test_fresh_config_has_no_current_file)
+    run_test("check_clips_without_lines_409", test_check_clips_without_lines_409)
+
     section("Upload")
     run_test("upload_file", test_upload_file)
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
@@ -1853,6 +1881,7 @@ def main():
         process, BASE_URL, data_dir = start_test_server(args.config)
     try:
         instance = require_test_instance(BASE_URL)
+        shared["own_server"] = process is not None
         shared["data_dir"] = instance["data_dir"]
         shared["local"] = os.path.isdir(instance["data_dir"])
         print(f"Server: {BASE_URL}")

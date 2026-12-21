@@ -621,6 +621,9 @@ curl -X POST http://127.0.0.1:4200/api/merge
 curl -X POST http://127.0.0.1:4200/api/merge \
   -H "Content-Type: application/json" \
   -d '{"allow_partial": true}'
+
+# Check rendered clips that were never checked (409 when the project has no lines)
+curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
 ### Saved Scripts

@@ -2178,6 +2178,12 @@ class ProjectTests(unittest.TestCase):
         self.pm = project.ProjectManager(self.root)
         self.pm.engine = _Engine()
 
+    def test_check_without_lines_reads_nothing(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        self.assertEqual(project.ProjectManager(root).check_existing_clips([]), {"checked": 0, "failed": []})
+        self.assertFalse(os.path.exists(os.path.join(root, "chunks.json")))
+
     def test_insert_does_not_share_audio_files(self):
         self.pm.load_chunks()
         self.pm.update_chunk(1, {"speaker": "A"})

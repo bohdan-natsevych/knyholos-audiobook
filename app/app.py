@@ -719,6 +719,7 @@ async def get_config():
                 pass
 
     # Include current input file info if available
+    config["current_file"] = None
     state_path = os.path.join(DATA_DIR, "state.json")
     if os.path.exists(state_path):
         try:
@@ -727,7 +728,7 @@ async def get_config():
             input_path = state.get("input_file_path", "")
             if input_path and os.path.exists(input_path):
                 config["current_file"] = os.path.basename(input_path)
-        except (json.JSONDecodeError, ValueError):
+        except (OSError, ValueError):
             pass
 
     return config
@@ -1534,6 +1535,8 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
     or request.indices). Lines that fail the check become "error"; Render Pending re-renders them."""
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
+    if not project_manager.load_chunks():
+        raise HTTPException(status_code=409, detail="No lines to check: generate a script or open a project first.")
 
     def cancel_check():
         return process_state["audio"]["cancel"]

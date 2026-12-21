@@ -503,7 +503,8 @@ class ProjectManager:
         Lines that fail the check become "error"; Render Pending re-renders
         them. Returns {"checked": count, "failed": [row ids]}.
         """
-        self.refresh_stale()
+        if not self.refresh_stale():
+            return {"checked": 0, "failed": []}
         wanted = None if indices is None else set(indices)
         jobs = []
         with self._chunks_lock:
