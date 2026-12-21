@@ -1,7 +1,6 @@
 import os
 import json
 import random
-import shutil
 import subprocess
 import threading
 import zipfile
@@ -17,7 +16,7 @@ import clip_check
 import drama3_tts
 import paths
 import ref_check
-from utils import atomic_json_write, read_json_list
+from utils import atomic_json_write, read_json_list, replace_with_retries
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
@@ -397,6 +396,20 @@ class ProjectManager:
                 atomic_json_write(chunks, self.chunks_path)
         self._submit_checks(jobs)
         return len(jobs)
+
+    def reset_after_open(self):
+        """Forget what is in memory about the project that was open: call it after
+        project_store.open_revision, while nothing renders and no clip is being checked."""
+        with self._chunks_lock:
+            if self._check_save_timer is not None:
+                self._check_save_timer.cancel()
+                self._check_save_timer = None
+            self._unsaved_clips.clear()
+            self._unsaved_checks.clear()
+            self._unsaved_checks_version += 1
+        with self._sent_chunk_lists_lock:
+            self._sent_chunk_lists.clear()
+        self.engine = None  # the opened project has its own config.json
 
     def _wait_for_checks(self, cancel_check):
         """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
@@ -898,19 +911,13 @@ class ProjectManager:
     def _store_clip(self, temp_path, uid, speaker):
         """Move a rendered WAV into voicelines/ under the chunk's uid; returns its relative path.
 
-        Clips stay WAV (lossless) and are encoded once, when the book is merged."""
+        Clips stay WAV (lossless) and are encoded once, when the book is merged.
+        CLAUDE CODE: A clip is only ever replaced: saved projects hard-link it
+        (project_store.py), so writing into it would change them too."""
         filename = f"voiceline_{uid}_{sanitize_filename(speaker)}.wav"
         dest = os.path.join(self.voicelines_dir, filename)
-        for attempt in range(3):
-            try:
-                os.replace(temp_path, dest)
-                break
-            except OSError:
-                # May be briefly locked on Windows; fall back to a copy on the last try.
-                if attempt == 2:
-                    shutil.copy(temp_path, dest)
-                else:
-                    time.sleep(0.1 * (attempt + 1))
+        # CLAUDE CODE: 8 tries wait up to 6 s for a player or a clip check to let go of the old clip.
+        replace_with_retries(temp_path, dest, max_retries=8)
         return f"voicelines/{filename}"
 
     def generate_chunk_audio(self, index):
@@ -1142,11 +1149,13 @@ class ProjectManager:
                     label = f"[{chunk['speaker']}] {chunk.get('text', '')[:80]}"
                     label_lines.append(f"{start_ms / 1000.0:.6f}\t{end_ms / 1000.0:.6f}\t{label}")
 
-                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                tmp_zip = os.path.join(tmp, "book.zip")
+                with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                     zf.writestr("project.lof", lof_content)
                     zf.writestr("labels.txt", "\n".join(label_lines) + "\n")
                     for speaker in speakers_ordered:
                         zf.write(track_files[speaker], f"{sanitize_filename(speaker)}.wav")
+                os.replace(tmp_zip, zip_path)
         except ExportBlocked as e:
             return False, str(e)
         return True, zip_path + self._partial_note(problems, total)

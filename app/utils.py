@@ -73,7 +73,7 @@ def atomic_json_write(data, target_path, max_retries=5):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-        _replace_with_retries(tmp_path, target_path, max_retries)
+        replace_with_retries(tmp_path, target_path, max_retries)
     finally:
         _remove_quietly(tmp_path)
 
@@ -86,20 +86,22 @@ def atomic_copy(src_path, target_path, max_retries=5):
     os.close(fd)
     try:
         shutil.copy2(src_path, tmp_path)
-        _replace_with_retries(tmp_path, target_path, max_retries)
+        replace_with_retries(tmp_path, target_path, max_retries)
     finally:
         _remove_quietly(tmp_path)
 
 
-def _replace_with_retries(tmp_path, target_path, max_retries):
+def replace_with_retries(tmp_path, target_path, max_retries):
     """os.replace with exponential backoff for Windows file locks (Access is denied / file in use)."""
     for attempt in range(max_retries):
         try:
             os.replace(tmp_path, target_path)
             return
         except OSError as e:
+            # CLAUDE CODE: The message is in the language of Windows; the codes are not.
             if attempt < max_retries - 1 and (
                 e.errno == 5
+                or getattr(e, "winerror", None) in (5, 32)
                 or "Access is denied" in str(e)
                 or "being used by another process" in str(e)
             ):

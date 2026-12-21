@@ -39,6 +39,7 @@ import generate_personas
 import generate_script
 import paths
 import project
+import project_store
 import ref_check
 import review_script
 import ru_stress
@@ -2498,6 +2499,537 @@ class ProjectTests(unittest.TestCase):
         self.pm.load_chunks()
         self.assertIsNone(self.pm.speaker_checks())
 
+    def test_store_clip_never_writes_in_place(self):
+        dest = os.path.join(self.pm.voicelines_dir, "voiceline_u_a.wav")
+        temp = os.path.join(self.root, "temp_chunk_u.wav")
+        for path, data in ((dest, b"OLD"), (temp, b"NEW")):
+            with open(path, "wb") as f:
+                f.write(data)
+        with mock.patch.object(utils.os, "replace", side_effect=OSError(5, "Access is denied")), \
+                mock.patch.object(utils.time, "sleep"), self.assertRaises(OSError):
+            self.pm._store_clip(temp, "u", "A")
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"OLD")
+
+    def test_audacity_export_replaces_its_zip(self):
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        self.assertTrue(self.pm.export_audacity()[0])
+        first, kept = os.path.join(self.root, "audacity_export.zip"), os.path.join(self.root, "keep.zip")
+        with open(first, "rb") as f:
+            before = f.read()
+        os.link(first, kept)
+        self.pm.update_chunk(0, {"pause_after": 3000})
+        self.assertTrue(self.pm.export_audacity()[0])
+        with open(kept, "rb") as f:
+            self.assertEqual(f.read(), before)
+        with open(first, "rb") as f:
+            self.assertNotEqual(f.read(), before)
+
+    def test_reset_after_open_forgets_the_previous_project(self):
+        self.pm.load_chunks()
+        with mock.patch.object(self.pm, "_checks_enabled", lambda: True), \
+                mock.patch.object(clip_check, "needs_check", lambda text: True):
+            fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig")
+        uid = self.pm.load_chunks()[0]["uid"]
+        self.pm._update_chunks_by_uid({uid: fields})
+        job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
+        self.pm._apply_check_result(job, True, "one", None)
+        self.pm._unsaved_clips["other"] = {"status": "done"}
+        version, _ = self.pm.chunk_list_changes(self.pm.load_chunks())
+        timer, tag = self.pm._check_save_timer, self.pm.chunks_tag()
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
+
+        self.pm.reset_after_open()
+        self.assertEqual((self.pm._unsaved_clips, self.pm._unsaved_checks, self.pm._check_save_timer, self.pm.engine),
+                         ({}, {}, None, None))
+        self.assertTrue(timer.finished.is_set())
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "checking")
+        self.assertNotEqual(self.pm.chunks_tag(), tag)
+        self.assertIsNone(self.pm.chunk_list_changes(self.pm.load_chunks(), version)[1])
+
+
+class ProjectRevisionTests(unittest.TestCase):
+    CLIP = "voicelines/voiceline_u1_ВАЛЬДОР.wav"
+
+    def setUp(self):
+        self.root = self._temp_dir()
+        self.config = os.path.join(self._temp_dir(), "config.json")
+        self._write_json(self.config, {"tts": {"language": "Russian"}})
+        incoming = os.path.join(self.root, "book")
+        with open(incoming, "w", encoding="utf-8") as f:
+            f.write("– Пора, – сказал Вальдор.\n")
+        self.book = self._path(f"uploads/{utils.source_id(incoming)}/Книга.txt")
+        os.makedirs(os.path.dirname(self.book))
+        os.replace(incoming, self.book)
+        self._write_json("state.json", {"input_file_path": self.book, "other": 1})
+        self._write_json("annotated_script.json", [{"speaker": "ВАЛЬДОР", "text": "– Пора,", "instruct": ""},
+                                                   {"speaker": "NARRATOR", "text": "– сказал Вальдор.", "instruct": ""}])
+        self._write_json("chunks.json", [
+            {"uid": "u1", "id": 0, "speaker": "ВАЛЬДОР", "text": "– Пора,", "instruct": "", "status": "done",
+             "audio_path": self.CLIP, "pause_after": 0},
+            {"uid": "u2", "id": 1, "speaker": "NARRATOR", "text": "– сказал Вальдор.", "instruct": "",
+             "status": "pending", "audio_path": None}])
+        self._write_json("voice_config.json", {"ВАЛЬДОР": {"type": "clone", "ref_audio": "clone_voices\\a.wav"},
+                                               "ALIAS": {"type": "clone", "ref_audio": "clone_voices/a.wav"}})
+        self._write_json("persona_refs/a.json", {"facts": ["a"]})
+        self._write_json("script_progress.json", {"done": 1})
+        self._write("cloned_audiobook.mp3", b"merged")
+        self._write_wav(self.CLIP, 1000)
+        self._write_wav("clone_voices/a.wav", 500)
+
+    def _temp_dir(self):
+        path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, path)
+        return path
+
+    def _path(self, rel):
+        return os.path.join(self.root, *rel.split("/"))
+
+    def _write(self, rel, data):
+        """Replace a working file, as the app's writers do."""
+        path = self._path(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "wb") as f:
+            f.write(data)
+        os.replace(path + ".new", path)
+
+    def _write_wav(self, rel, level):
+        buffer = io.BytesIO()
+        sf.write(buffer, np.full(2400, level, dtype=np.int16), 24000, format="WAV")
+        self._write(rel, buffer.getvalue())
+
+    def _write_json(self, path, data):
+        path = path if os.path.isabs(path) else self._path(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        utils.atomic_json_write(data, path)
+
+    def _read(self, path):
+        with open(path if os.path.isabs(path) else self._path(path), "rb") as f:
+            return f.read()
+
+    def _snapshot(self):
+        """{path: bytes} of every working file and the config."""
+        files = {"config": self._read(self.config)}
+        for folder, dirs, names in os.walk(self.root):
+            if folder == self.root and project_store.REVISIONS_DIR in dirs:
+                dirs.remove(project_store.REVISIONS_DIR)
+            for name in names:
+                path = os.path.join(folder, name)
+                files[os.path.relpath(path, self.root).replace(os.sep, "/")] = self._read(path)
+        return files
+
+    def _saved(self, name, rel):
+        return os.path.join(self.root, "projects", name, "files", *rel.split("/"))
+
+    def _save(self, name="a", **kwargs):
+        return project_store.save_revision(self.root, self.config, name, **kwargs)
+
+    def _open(self, name="a", **kwargs):
+        return project_store.open_revision(self.root, self.config, name, **kwargs)
+
+    def _change_everything(self):
+        chunks = json.loads(self._read("chunks.json"))
+        chunks[0]["text"] = "Другой текст"
+        self._write_json("chunks.json", chunks)
+        self._write_json("voice_config.json", {})
+        self._write_json(self.config, {"tts": {"language": "English"}})
+        self._write("uploads/zzz/other.txt", b"other")
+        self._write_json("state.json", {"input_file_path": self._path("uploads/zzz/other.txt")})
+        self._write_wav(self.CLIP, 2000)
+        self._write_wav("voicelines/voiceline_n_B.wav", 3000)
+        os.remove(self._path("script_progress.json"))
+        self._write_json("review_progress.json", {"done": 2})
+        self._write_json("persona_refs/b.json", {})
+        self._write("cloned_audiobook.mp3", b"merged again")
+        self._write("audiobook.m4b", b"new output")
+
+    def _project(self):
+        """_snapshot without the other book, which Open leaves in uploads/."""
+        return {rel: data for rel, data in self._snapshot().items() if not rel.startswith("uploads/zzz/")}
+
+    def test_open_restores_every_project_file(self):
+        before = self._snapshot()
+        ref_mtime = os.stat(self._path("clone_voices/a.wav")).st_mtime_ns
+        self._save()
+        self._change_everything()
+        self._write_wav("clone_voices/a.wav", 700)
+        manifest = self._open()
+        self.assertEqual(self._project(), before)
+        self.assertEqual(os.stat(self._path("clone_voices/a.wav")).st_mtime_ns, ref_mtime)
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual([rel for rel in manifest["files"] if rel.endswith("a.wav")], ["clone_voices/a.wav"])
+        self.assertEqual(manifest["left_files"], [])
+        self.assertEqual(self._read("uploads/zzz/other.txt"), b"other")
+
+    def test_manifest_describes_the_project(self):
+        self._write_json("chunks.json", json.loads(self._read("chunks.json")) + [
+            {"uid": "u3", "id": 2, "speaker": "A", "text": "x", "audio_path": "voicelines/gone.wav"}])
+        manifest = self._save("Моя Книга", reason="why")
+        rel = os.path.relpath(self.book, self.root).replace(os.sep, "/")
+        self.assertEqual({k: v for k, v in manifest.items() if k not in ("files", "saved_at")}, {
+            "format": 1, "name": "моя_книга", "kind": "manual", "reason": "why",
+            "state": {"input_file_path": rel, "other": 1},
+            "source": {"name": "Книга.txt", "source_id": utils.source_id(self.book), "path": rel},
+            "lines": 3, "clips": 1, "missing_clips": ["voicelines/gone.wav"], "damaged": [], "config": True})
+        self.assertEqual(manifest["files"][self.CLIP], {"size": os.path.getsize(self._path(self.CLIP)), "link": True})
+        self.assertEqual(manifest["files"]["chunks.json"], {
+            "size": os.path.getsize(self._path("chunks.json")), "link": False,
+            "sha256": utils.file_sha256(self._path("chunks.json"))})
+        self.assertEqual(project_store.validate_revision(self.root, "моя_книга"), manifest)
+        self.assertEqual(project_store.list_revisions(self.root), [
+            {"name": "моя_книга", "kind": "manual", "reason": "why", "saved_at": manifest["saved_at"],
+             "source_name": "Книга.txt", "lines": 3, "clips": 1}])
+
+    def test_open_without_a_saved_file_removes_the_working_one(self):
+        for rel in ("state.json", "chunks.json", "cloned_audiobook.mp3"):
+            os.remove(self._path(rel))
+        before = self._snapshot()
+        self._save()
+        self._write_json("state.json", {"input_file_path": self.book})
+        self._write_json("chunks.json", [])
+        self._write("cloned_audiobook.mp3", b"other")
+        self._open()
+        # No line names the clip, so it was not saved.
+        del before[self.CLIP]
+        self.assertEqual(self._snapshot(), before)
+
+    def test_saved_clips_are_links_that_survive_a_re_render(self):
+        self._save()
+        old = self._read(self.CLIP)
+        self.assertTrue(os.path.samefile(self._saved("a", self.CLIP), self._path(self.CLIP)))
+        self._write_wav(self.CLIP, 2000)
+        self.assertEqual(self._read(self._saved("a", self.CLIP)), old)
+
+    def test_only_clips_and_outputs_are_links(self):
+        # Reference clips can be rewritten in place, so a line's audio or a voice's clip
+        # that is one of them is a copy.
+        chunks = json.loads(self._read("chunks.json"))
+        chunks[1]["audio_path"] = "designed_voices/x.wav"
+        self._write_json("chunks.json", chunks)
+        self._write_wav("designed_voices/x.wav", 10)
+        self._write_wav("voicelines/ref.wav", 20)
+        self._write_json("voice_config.json", {"A": {"ref_audio": "voicelines/ref.wav"}})
+        files = self._save()["files"]
+        self.assertEqual({rel for rel, entry in files.items() if entry["link"]}, {self.CLIP, "cloned_audiobook.mp3"})
+        self.assertFalse(files["designed_voices/x.wav"]["link"] or files["voicelines/ref.wav"]["link"])
+        before = self._snapshot()
+        self._write_wav("voicelines/ref.wav", 30)
+        self._open()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_clip_named_in_another_case_is_kept(self):
+        other_case = self.CLIP.replace("voiceline_u1_ВАЛЬДОР", "VOICELINE_u1_вальдор")
+        if not os.path.exists(self._path(other_case)):
+            self.skipTest("the file system tells upper and lower case apart")
+        chunks = json.loads(self._read("chunks.json"))
+        chunks[0]["audio_path"] = other_case
+        self._write_json("chunks.json", chunks)
+        before = self._snapshot()
+        self.assertEqual(self._save()["clips"], 1)
+        self.assertEqual(self._open()["left_files"], [])
+        self.assertEqual(self._snapshot(), before)
+
+    def test_text_check_takes_are_saved(self):
+        self._write_wav("designed_voices/v.wav", 10)
+        self._write_wav("designed_voices/takes/v_take1.wav", 20)
+        self._write_json("voice_config.json", {"A": {"ref_audio": "designed_voices/v.wav", "ref_check": {
+            "ref_audio": "designed_voices/v.wav",
+            "takes": [{"audio": "designed_voices/takes/v_take1.wav"}, {"audio": "designed_voices/takes/gone.wav"}]}}})
+        before = self._snapshot()
+        self._save()
+        shutil.rmtree(self._path("designed_voices"))
+        self._open()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_damaged_revision_changes_nothing(self):
+        self._save()
+        with open(self._saved("a", "chunks.json"), "wb") as f:
+            f.write(b"[")
+        os.remove(self._saved("a", self.CLIP))
+        self._change_everything()
+        before = self._snapshot()
+        with self.assertRaises(project_store.RevisionError) as caught:
+            self._open()
+        self.assertEqual(sorted(caught.exception.problems), ["chunks.json: size differs", f"{self.CLIP}: missing"])
+        self.assertEqual(self._snapshot(), before)
+        self.assertIsNone(project_store.interrupted_open(self.root))
+
+    def test_every_kind_of_damage_is_named(self):
+        self._save()
+        manifest_path = os.path.join(self.root, "projects", "a", "manifest.json")
+        saved = json.loads(self._read(manifest_path))
+        text = self._read(self._saved("a", "voice_config.json"))
+        with open(self._saved("a", "voice_config.json"), "wb") as f:
+            f.write(b"x" * len(text))
+        os.remove(os.path.join(self.root, "projects", "a", "config.json"))
+        with self.assertRaises(project_store.RevisionError) as caught:
+            project_store.validate_revision(self.root, "a")
+        self.assertEqual(sorted(caught.exception.problems),
+                         ["config.json: missing", "voice_config.json: content differs"])
+        # A file that matches its manifest entry must still be usable.
+        with open(self._saved("a", "voice_config.json"), "wb") as f:
+            f.write(b"[]")
+        saved["files"]["voice_config.json"].update(
+            size=2, sha256=utils.file_sha256(self._saved("a", "voice_config.json")))
+        self._write_json(manifest_path, saved)
+        with self.assertRaises(project_store.RevisionError) as caught:
+            project_store.validate_revision(self.root, "a")
+        self.assertIn("voice_config.json: not valid JSON", caught.exception.problems)
+
+    def test_interrupted_open_is_reported_and_open_again_succeeds(self):
+        self._save()
+        saved_chunks = self._read("chunks.json")
+        chunks = json.loads(saved_chunks)
+        chunks[0]["text"] = "Другой текст"
+        self._write_json("chunks.json", chunks)
+        self._write_wav(self.CLIP, 2000)
+        with mock.patch.object(project_store, "_link_into_place", side_effect=PermissionError(13, "in use")), \
+                self.assertRaises(PermissionError):
+            self._open(backup="auto-x")
+        journal = project_store.interrupted_open(self.root)
+        self.assertEqual((journal["revision"], journal["backup"]), ("a", "auto-x"))
+        self._open()
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual(self._read("chunks.json"), saved_chunks)
+
+    def test_open_interrupted_at_any_step_can_be_repeated(self):
+        """Fails the first, second, ... change an open makes, then opens again."""
+        before = self._snapshot()
+        self._save()
+        steps = [(utils, "atomic_copy"), (utils, "atomic_json_write"), (project_store, "_link_into_place"),
+                 (os, "remove")]
+        remove = os.remove
+        for failing in range(100):
+            self._change_everything()
+            count = 0
+
+            def step(real):
+                def call(*args, **kwargs):
+                    nonlocal count
+                    if real is remove and not os.path.exists(args[0]):
+                        return real(*args, **kwargs)  # changes nothing
+                    count += 1
+                    if count == failing + 1:
+                        raise PermissionError(13, "in use")
+                    return real(*args, **kwargs)
+                return call
+
+            with contextlib.ExitStack() as patches:
+                for owner, name in steps:
+                    patches.enter_context(mock.patch.object(owner, name, step(getattr(owner, name))))
+                try:
+                    left = self._open(backup="auto-x")["left_files"]
+                    interrupted = False
+                except PermissionError:
+                    interrupted = True
+            with self.subTest(failing=failing):
+                # Only the first change, writing the journal, may fail without leaving one.
+                self.assertEqual(project_store.interrupted_open(self.root) is not None, interrupted and failing > 0)
+                if count > failing and not interrupted:
+                    self.assertEqual(len(left), 1)
+                self.assertEqual(self._open()["left_files"], [])
+                self.assertEqual(self._project(), before)
+                self.assertIsNone(project_store.interrupted_open(self.root))
+            if count <= failing:
+                break
+        self.assertGreater(failing, 15)
+
+    def test_repeated_open_keeps_the_backup_of_the_complete_project(self):
+        self._save()
+        self._save("b")
+        backup = project_store.save_auto_revision(self.root, self.config, "before opening a")
+        self._write_wav(self.CLIP, 2000)
+        for name in ("a", "b"):
+            with mock.patch.object(project_store, "_link_into_place", side_effect=PermissionError(13, "in use")), \
+                    self.assertRaises(PermissionError):
+                self._open(name, backup=backup if name == "a" else "auto-of-a-half-opened-project")
+            journal = project_store.interrupted_open(self.root)
+            self.assertEqual((journal["revision"], journal["backup"]), (name, backup))
+        for _ in range(project_store.AUTO_KEPT + 2):
+            project_store.save_auto_revision(self.root, self.config, "x")
+        self.assertIn(backup, [r["name"] for r in project_store.list_revisions(self.root)])
+
+    def test_unreadable_journal_is_an_interrupted_open(self):
+        self._write(project_store.OPEN_JOURNAL, b"{")
+        self.assertEqual(project_store.interrupted_open(self.root),
+                         {"revision": None, "backup": None, "started_at": None})
+
+    def test_file_in_use_that_the_revision_lacks_is_left_and_listed(self):
+        self._save()
+        extra = "voicelines/voiceline_n_B.wav"
+        self._write_wav(extra, 3000)
+        real = os.remove
+
+        def remove(path, *args, **kwargs):
+            if os.path.basename(path) == os.path.basename(extra):
+                raise PermissionError(13, "in use")
+            real(path, *args, **kwargs)
+
+        with mock.patch.object(project_store.os, "remove", remove):
+            self.assertEqual(self._open()["left_files"], [extra])
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertTrue(os.path.exists(self._path(extra)))
+
+    def test_failed_save_leaves_no_revision(self):
+        with mock.patch.object(project_store.os, "link", side_effect=OSError(1, "not supported")), \
+                self.assertRaises(project_store.RevisionError):
+            self._save()
+        folder = self._path("projects")
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])
+
+    def test_existing_name_needs_overwrite(self):
+        self._save()
+        with self.assertRaises(FileExistsError):
+            self._save()
+        self._write_json("chunks.json", json.loads(self._read("chunks.json"))[:1])
+        self._save(overwrite=True)
+        project_store.validate_revision(self.root, "a")
+        self.assertEqual(self._read(self._saved("a", "chunks.json")), self._read("chunks.json"))
+        self.assertEqual(os.listdir(self._path("projects")), ["a"])
+
+    def test_failed_overwrite_keeps_the_saved_revision(self):
+        self._save()
+        saved = self._read("chunks.json")
+        self._write_json("chunks.json", [])
+        real = utils.replace_with_retries
+
+        def replace(src, dest, max_retries):
+            if os.path.basename(src).startswith(".tmp-"):
+                raise PermissionError(13, "in use")
+            real(src, dest, max_retries)
+
+        with mock.patch.object(utils, "replace_with_retries", replace), self.assertRaises(PermissionError):
+            self._save(overwrite=True)
+        project_store.validate_revision(self.root, "a")
+        self.assertEqual(self._read(self._saved("a", "chunks.json")), saved)
+        self.assertEqual(os.listdir(self._path("projects")), ["a"])
+
+    def test_auto_revisions_keep_the_newest(self):
+        self._save("keep")
+        os.makedirs(self._path("projects/auto-renamed by hand"))
+        names = [project_store.save_auto_revision(self.root, self.config, "x") for _ in range(12)]
+        self.assertEqual(sorted(set(names)), names)
+        listed = project_store.list_revisions(self.root)
+        self.assertEqual([r["name"] for r in listed], names[:1:-1] + ["keep", "auto-renamed by hand"])
+        self.assertEqual({r.get("kind") for r in listed[:10]}, {"auto"})
+
+    def test_new_auto_revision_is_kept_when_the_clock_went_back(self):
+        for n in range(10):
+            os.makedirs(self._path(f"projects/auto-29991231-00000{n}-000000"))
+        name = project_store.save_auto_revision(self.root, self.config, "x")
+        project_store.validate_revision(self.root, name)
+
+    def test_manual_name_rules(self):
+        self.assertEqual(project_store.sanitize_name("Повелитель Человечества"), "повелитель_человечества")
+        self.assertEqual(project_store.sanitize_name("../x"), "x")
+        for name in ("auto-x", "!!"):
+            with self.subTest(name=name), self.assertRaises(project_store.RevisionError):
+                self._save(name)
+
+    def test_empty_data_root_has_nothing_to_save(self):
+        root = self._temp_dir()
+        self.assertFalse(project_store.has_work(root))
+        self.assertTrue(project_store.has_work(self.root))
+        with self.assertRaises(project_store.RevisionError):
+            project_store.save_revision(root, self.config, "a")
+        self.assertEqual(os.listdir(root), [])
+        self.assertEqual(project_store.list_revisions(root), [])
+
+    def test_reference_outside_the_data_root_is_refused(self):
+        outside = os.path.join(self._temp_dir(), "other.wav")
+        with open(outside, "wb") as f:
+            f.write(b"x")
+        voices = self._read("voice_config.json")
+        for path in (outside, "../other.wav", "clone_voices/../../other.wav"):
+            with self.subTest(voice=path):
+                self._write_json("voice_config.json", {"СТРАЖ": {"ref_audio": path}})
+                with self.assertRaisesRegex(project_store.RevisionError, "СТРАЖ"):
+                    self._save()
+        self._write("voice_config.json", voices)
+        with self.subTest("book"):
+            self._write_json("state.json", {"input_file_path": outside})
+            with self.assertRaisesRegex(project_store.RevisionError, "other.wav"):
+                self._save()
+        self.assertEqual(os.listdir(self._path("projects")), [])
+
+    def test_backup_of_a_damaged_project_keeps_its_bytes(self):
+        self._write("chunks.json", b"{broken")
+        with self.assertRaisesRegex(project_store.RevisionError, "chunks.json"):
+            self._save()
+        name = project_store.save_auto_revision(self.root, self.config, "x")
+        self.assertEqual(self._read(self._saved(name, "chunks.json")), b"{broken")
+        self.assertTrue(os.path.samefile(self._saved(name, self.CLIP), self._path(self.CLIP)))
+        with self.assertRaises(project_store.RevisionError) as caught:
+            project_store.validate_revision(self.root, name)
+        self.assertEqual(caught.exception.problems, ["chunks.json: saved damaged"])
+
+    def test_damaged_state_is_kept_as_it_is(self):
+        self._write("state.json", b"{broken")
+        manifest = self._save("a", allow_damaged=True)
+        self.assertEqual((manifest["state"], manifest["source"], manifest["damaged"]), (None, None, ["state.json"]))
+        self.assertEqual(self._read(self._saved("a", "state.json")), b"{broken")
+
+    def test_damaged_revision_is_listed(self):
+        self._write("projects/x/manifest.json", b"{")
+        self._write("projects/y/manifest.json", b'{"format": 1, "saved_at": 5}')
+        self._write("projects/.tmp-1/manifest.json", b"{")
+        self._save()
+        listed = project_store.list_revisions(self.root)
+        self.assertEqual(listed[0]["name"], "a")
+        self.assertEqual([(r["name"], sorted(r)) for r in listed[1:]],
+                         [("y", ["damaged", "name"]), ("x", ["damaged", "name"])])
+        with self.assertRaises(project_store.RevisionError):
+            self._open("x")
+
+    def test_names_cannot_leave_the_projects_folder(self):
+        self._save()
+        before = self._snapshot()
+        for name in ("", ".", "..", "../uploads", "a/..", "a/../../uploads", "a\\..\\..\\uploads", "a/files", "a ", "a.",
+                     self._path("uploads"), ".tmp-1", "unknown"):
+            for action in (self._open, lambda n: project_store.delete_revision(self.root, n),
+                           lambda n: project_store.validate_revision(self.root, n)):
+                with self.subTest(name=name), self.assertRaises(FileNotFoundError):
+                    action(name)
+        self.assertEqual(self._snapshot(), before)
+        project_store.validate_revision(self.root, "a")
+
+    def test_manifest_paths_cannot_leave_the_data_root(self):
+        self._save("b")
+        self._save()
+        manifest_path = os.path.join(self.root, "projects", "a", "manifest.json")
+        good = json.loads(self._read(manifest_path))
+        outside = os.path.join(self._temp_dir(), "victim.txt")
+        with open(outside, "wb") as f:
+            f.write(b"x")
+        entry = good["files"]["voice_config.json"]
+        cases = [{"files": {**good["files"], rel: entry}} for rel in (
+            "../victim.txt", "voicelines/../../victim.txt", outside, outside.replace("\\", "/"), "/victim.txt", "",
+            ".", "persona_refs/..", "persona_refs\\x.json", "projects/b/manifest.json", project_store.OPEN_JOURNAL)]
+        cases.append({"state": {"input_file_path": "../victim.txt"}})
+        cases.append({"files": {**good["files"], "voice_config.json": {**entry, "link": True}}})
+        self._change_everything()
+        before = self._snapshot()
+        for case in cases:
+            with self.subTest(case=str(case)[-80:]):
+                self._write_json(manifest_path, {**good, **case})
+                with self.assertRaises(project_store.RevisionError) as caught:
+                    self._open()
+                self.assertEqual(len(caught.exception.problems), 1)
+                self.assertEqual(self._snapshot(), before)
+        project_store.validate_revision(self.root, "b")
+
+    def test_delete_removes_only_the_revision(self):
+        self._save()
+        self._save("b")
+        before = self._snapshot()
+        project_store.delete_revision(self.root, "a")
+        self.assertEqual(os.listdir(self._path("projects")), ["b"])
+        self.assertEqual(self._snapshot(), before)
+        project_store.validate_revision(self.root, "b")
+        with self.assertRaises(FileNotFoundError):
+            project_store.delete_revision(self.root, "a")
+
 
 class _RecordingEngine(_Engine):
     """_Engine that records the texts and seed of every batch call."""
@@ -2591,10 +3123,12 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+            self.assertEqual(self.pm.clip_checker.pending(), 3)
             tag = self.pm.chunks_tag()
             with mock.patch.object(project, "atomic_json_write", wraps=project.atomic_json_write) as write:
                 release.set()
                 self.pm.clip_checker.wait()
+            self.assertEqual(self.pm.clip_checker.pending(), 0)
             self.assertEqual(write.call_count, 0)
             # Not in the file yet, but in every read and in the Editor's tag.
             with open(self.pm.chunks_path, encoding="utf-8") as f:

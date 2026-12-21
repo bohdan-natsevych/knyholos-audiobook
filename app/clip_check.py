@@ -335,6 +335,11 @@ class ClipChecker:
                     self._pending -= 1
                     self._cond.notify_all()
 
+    def pending(self) -> int:
+        """How many submitted clips have no result yet, the one being heard included."""
+        with self._cond:
+            return self._pending
+
     def wait(self, cancel_check=None):
         """Wait until every submitted clip is checked; False when cancel_check() fires first."""
         with self._cond:
