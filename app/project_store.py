@@ -40,7 +40,7 @@ CONFIG_COPY = "config.json"
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict}
 _MANIFEST_FIELDS = {"kind": str, "reason": str, "saved_at": str, "state": (dict, type(None)),
                     "source": (dict, type(None)), "lines": int, "clips": int, "missing_clips": list,
-                    "damaged": list, "files": dict, "config": bool}
+                    "outside": list, "damaged": list, "files": dict, "config": bool}
 
 _AUTO_FORMAT = AUTO_PREFIX + "%Y%m%d-%H%M%S-%f"
 _AUTO_NAME = re.compile(re.escape(AUTO_PREFIX) + r"\d{8}-\d{6}-\d{6}")
@@ -176,13 +176,17 @@ def _voice_files(voice):
 def _save_files(data_dir, config_file, folder, allow_damaged):
     """Fill `folder` with the working project; returns the manifest fields that describe it."""
     writer = _Writer(data_dir, folder)
-    parsed, damaged = {}, []
+    parsed, damaged, outside = {}, [], []
 
     def project_rel(path, what):
+        """`path` relative to the data root, or None for a file a backup leaves out."""
         rel = _project_rel(data_dir, path)
         if rel is None:
-            raise RevisionError(f"{what} is {path}, which cannot be saved with the project: "
-                                f"it must be in the data folder ({data_dir}), outside {REVISIONS_DIR}/.")
+            if not allow_damaged:
+                raise RevisionError(f"{what} is {path}, which cannot be saved with the project: "
+                                    f"it must be in the data folder ({data_dir}), outside {REVISIONS_DIR}/.")
+            if path not in outside:
+                outside.append(path)
         return rel
 
     for rel in _PARSED:
@@ -216,15 +220,15 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
     for speaker, voice in parsed.get("voice_config.json", {}).items():
         for path in _voice_files(voice):
             rel = project_rel(path, f'The reference clip of voice "{speaker}"')
-            if os.path.isfile(_path(data_dir, rel)):
+            if rel and os.path.isfile(_path(data_dir, rel)):
                 writer.add(rel)
 
     state, source = parsed.get(STATE_FILE), None
     book = (state or {}).get("input_file_path")
     if book:
         rel = project_rel(str(book), "The book")
-        state = {**state, "input_file_path": rel}
-        if os.path.isfile(_path(data_dir, rel)):
+        state = {**state, "input_file_path": rel or str(book)}
+        if rel and os.path.isfile(_path(data_dir, rel)):
             writer.add(rel)
             source = {"name": os.path.basename(rel), "source_id": utils.source_id(_path(writer.folder, rel)),
                       "path": rel}
@@ -236,7 +240,7 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
     else:
         clips = [project_rel(str(chunk["audio_path"]), f"The clip of line #{n}")
                  for n, chunk in enumerate(chunks, 1) if isinstance(chunk, dict) and chunk.get("audio_path")]
-    clips = list(dict.fromkeys(clips))
+    clips = list(dict.fromkeys(rel for rel in clips if rel))
     missing = []
     for rel in clips:
         if os.path.isfile(_path(data_dir, rel)):
@@ -257,7 +261,7 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
     return {"state": state, "source": source,
             "lines": len(chunks or parsed.get("annotated_script.json", [])),
             "clips": len(clips) - len(missing), "missing_clips": missing,
-            "damaged": damaged, "files": writer.files, "config": has_config}
+            "outside": outside, "damaged": damaged, "files": writer.files, "config": has_config}
 
 
 def _files_under(data_dir, name):
@@ -271,9 +275,11 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     """Save the working project as projects/<sanitized name>/ and return its manifest.
 
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
-    when the project cannot be saved completely. `allow_damaged` keeps a project file that
-    does not parse as it is and lists it in the manifest's "damaged". The revision appears
-    only when it is complete; after an error there is no new one and the old one is intact."""
+    when the project cannot be saved completely. `allow_damaged` saves what there is: a
+    project file that does not parse is kept as it is and listed in the manifest's
+    "damaged", and a book, reference or clip outside the data root is left out and its path
+    listed in "outside". The revision appears only when it is finished; after an error
+    there is no new one and the old one is intact."""
     safe_name = sanitize_name(name)
     if not safe_name:
         raise RevisionError("Give the project a name with letters or digits.")
@@ -318,9 +324,10 @@ def _put_in_place(folder, target, overwrite):
         shutil.rmtree(old, ignore_errors=True)
 
 
-def save_auto_revision(data_dir: str, config_file: str, reason: str) -> str:
+def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: str | None = None) -> str:
     """Save the working project, damaged or not, as an automatic backup; returns its name.
-    Older automatic backups than the AUTO_KEPT newest are deleted."""
+    Older automatic backups than the AUTO_KEPT newest are deleted, except `protect`: the
+    revision that is about to be opened."""
     now = datetime.now()
     while os.path.lexists(os.path.join(data_dir, REVISIONS_DIR, now.strftime(_AUTO_FORMAT))):
         now += timedelta(microseconds=1)  # two within one tick of the clock
@@ -328,7 +335,7 @@ def save_auto_revision(data_dir: str, config_file: str, reason: str) -> str:
     save_revision(data_dir, config_file, name, kind="auto", reason=reason, allow_damaged=True)
     # CLAUDE CODE: The new backup is protected by name: after the clock went back it is not
     # among the newest.
-    _prune(data_dir, AUTO_KEPT, {name})
+    _prune(data_dir, AUTO_KEPT, {name, protect})
     return name
 
 
@@ -416,7 +423,8 @@ def validate_revision(data_dir: str, name: str) -> dict:
         if problem:
             problems.append(f"{rel}: {problem}")
     book = (manifest["state"] or {}).get("input_file_path")
-    if book and (not isinstance(book, str) or _project_rel(data_dir, book) != book):
+    if book and (not isinstance(book, str)
+                 or (_project_rel(data_dir, book) != book and book not in manifest["outside"])):
         problems.append(f"{STATE_FILE}: {book} is not a path in the data folder")
     if manifest["config"] and not os.path.isfile(os.path.join(folder, CONFIG_COPY)):
         problems.append(f"{CONFIG_COPY}: missing")
@@ -508,8 +516,10 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
 
     if manifest["state"] is not None:
         state = dict(manifest["state"])
-        if state.get("input_file_path"):
-            state["input_file_path"] = os.path.abspath(_path(data_dir, state["input_file_path"]))
+        book = state.get("input_file_path")
+        # CLAUDE CODE: A book outside the data root (manifest "outside") keeps the path it had.
+        if book and _project_rel(data_dir, book) == book:
+            state["input_file_path"] = os.path.abspath(_path(data_dir, book))
         utils.atomic_json_write(state, os.path.join(data_dir, STATE_FILE))
     if manifest["config"]:
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)

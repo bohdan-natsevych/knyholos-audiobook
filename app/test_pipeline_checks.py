@@ -2671,7 +2671,8 @@ class ProjectRevisionTests(unittest.TestCase):
             "format": 1, "name": "моя_книга", "kind": "manual", "reason": "why",
             "state": {"input_file_path": rel, "other": 1},
             "source": {"name": "Книга.txt", "source_id": utils.source_id(self.book), "path": rel},
-            "lines": 3, "clips": 1, "missing_clips": ["voicelines/gone.wav"], "damaged": [], "config": True})
+            "lines": 3, "clips": 1, "missing_clips": ["voicelines/gone.wav"], "outside": [],
+            "damaged": [], "config": True})
         self.assertEqual(manifest["files"][self.CLIP], {"size": os.path.getsize(self._path(self.CLIP)), "link": True})
         self.assertEqual(manifest["files"]["chunks.json"], {
             "size": os.path.getsize(self._path("chunks.json")), "link": False,
@@ -2914,6 +2915,19 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in listed], names[:1:-1] + ["keep", "auto-renamed by hand"])
         self.assertEqual({r.get("kind") for r in listed[:10]}, {"auto"})
 
+    def test_backup_before_opening_the_oldest_backup_keeps_it(self):
+        saved = self._read("chunks.json")
+        oldest = project_store.save_auto_revision(self.root, self.config, "x")
+        self._write_json("chunks.json", [])
+        for _ in range(project_store.AUTO_KEPT - 1):
+            project_store.save_auto_revision(self.root, self.config, "x")
+        backup = project_store.save_auto_revision(self.root, self.config, "before opening", protect=oldest)
+        self._open(oldest, backup=backup)
+        self.assertEqual(self._read("chunks.json"), saved)
+        # It is protected only for that call.
+        project_store.save_auto_revision(self.root, self.config, "x")
+        self.assertNotIn(oldest, [r["name"] for r in project_store.list_revisions(self.root)])
+
     def test_new_auto_revision_is_kept_when_the_clock_went_back(self):
         for n in range(10):
             os.makedirs(self._path(f"projects/auto-29991231-00000{n}-000000"))
@@ -2952,6 +2966,41 @@ class ProjectRevisionTests(unittest.TestCase):
             with self.assertRaisesRegex(project_store.RevisionError, "other.wav"):
                 self._save()
         self.assertEqual(os.listdir(self._path("projects")), [])
+
+    def test_backup_leaves_files_outside_the_data_root_alone(self):
+        folder = self._temp_dir()
+        outside = {name: os.path.join(folder, name) for name in ("ref.wav", "Книга.txt", "clip.wav")}
+        for path in outside.values():
+            with open(path, "wb") as f:
+                f.write(b"old")
+        self._write_json("voice_config.json", {"СТРАЖ": {"ref_audio": outside["ref.wav"]},
+                                               "A": {"ref_audio": outside["ref.wav"]},
+                                               "B": {"ref_audio": "../other.wav"},
+                                               "ВАЛЬДОР": {"ref_audio": "clone_voices/a.wav"}})
+        self._write_json("state.json", {"input_file_path": outside["Книга.txt"], "other": 1})
+        chunks = json.loads(self._read("chunks.json"))
+        chunks[1]["audio_path"] = outside["clip.wav"]
+        self._write_json("chunks.json", chunks)
+        before = self._snapshot()
+
+        name = project_store.save_auto_revision(self.root, self.config, "x")
+        manifest = project_store.validate_revision(self.root, name)
+        self.assertEqual(sorted(manifest["outside"]), sorted([*outside.values(), "../other.wav"]))
+        self.assertEqual((manifest["source"], manifest["damaged"], manifest["missing_clips"], manifest["clips"]),
+                         (None, [], [], 1))
+        self.assertIn("clone_voices/a.wav", manifest["files"])
+        self.assertNotIn(b"old", [self._read(os.path.join(at, file)) for at, _, files in
+                                  os.walk(self._path("projects")) for file in files])
+
+        self._change_everything()
+        for path in outside.values():
+            with open(path, "wb") as f:
+                f.write(b"new")
+        os.remove(outside["clip.wav"])
+        self._open(name)
+        self.assertEqual(self._project(), before)  # with state.json and voice_config.json as they were
+        self.assertEqual(sorted(os.listdir(folder)), ["ref.wav", "Книга.txt"])
+        self.assertEqual({self._read(os.path.join(folder, file)) for file in os.listdir(folder)}, {b"new"})
 
     def test_backup_of_a_damaged_project_keeps_its_bytes(self):
         self._write("chunks.json", b"{broken")
@@ -3006,7 +3055,7 @@ class ProjectRevisionTests(unittest.TestCase):
         cases = [{"files": {**good["files"], rel: entry}} for rel in (
             "../victim.txt", "voicelines/../../victim.txt", outside, outside.replace("\\", "/"), "/victim.txt", "",
             ".", "persona_refs/..", "persona_refs\\x.json", "projects/b/manifest.json", project_store.OPEN_JOURNAL)]
-        cases.append({"state": {"input_file_path": "../victim.txt"}})
+        cases += [{"state": {"input_file_path": path}} for path in ("../victim.txt", outside)]
         cases.append({"files": {**good["files"], "voice_config.json": {**entry, "link": True}}})
         self._change_everything()
         before = self._snapshot()
@@ -3017,6 +3066,8 @@ class ProjectRevisionTests(unittest.TestCase):
                     self._open()
                 self.assertEqual(len(caught.exception.problems), 1)
                 self.assertEqual(self._snapshot(), before)
+                with open(outside, "rb") as f:
+                    self.assertEqual(f.read(), b"x")
         project_store.validate_revision(self.root, "b")
 
     def test_delete_removes_only_the_revision(self):
