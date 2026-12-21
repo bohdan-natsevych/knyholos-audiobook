@@ -1357,7 +1357,13 @@
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
         }
 
+        // CLAUDE CODE: source_id of the book Generate Script will use; null while none is confirmed.
+        let currentSourceId = null;
+        let uploadCount = 0;
+        let uploadQueue = Promise.resolve();
+
         async function loadConfig() {
+            const uploadsBefore = uploadCount;
             document.getElementById('chunk-size').value = 3000;
             document.getElementById('max-tokens').value = 8192;
 
@@ -1502,8 +1508,9 @@
                     document.getElementById('merge-narrators').checked = !!config.generation.merge_narrators;
                 }
 
-                // Show previously loaded file
-                if (config.current_file) {
+                // Show previously loaded file, unless the user has selected one since
+                if (config.current_file && uploadCount === uploadsBefore) {
+                    currentSourceId = config.source_id;
                     document.getElementById('upload-status').innerHTML =
                         `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${config.current_file}</span>`;
                 }
@@ -1646,11 +1653,21 @@
             const statusEl = document.getElementById('upload-status');
             if (fileInput.files.length === 0) return;
 
+            const file = fileInput.files[0];
+            const upload = ++uploadCount;
+            currentSourceId = null;
             statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Loading file...</span>';
+            // CLAUDE CODE: One upload at a time, so the server's current book is the one selected last.
+            const request = uploadQueue.then(() => API.upload(file));
+            uploadQueue = request.catch(() => {});
             try {
-                const res = await API.upload(fileInput.files[0]);
+                const res = await request;
+                if (upload !== uploadCount) return;
+                currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
             } catch (e) {
+                if (upload !== uploadCount) return;
+                fileInput.value = '';  // so that selecting the same file again uploads it
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed to load file: ${escapeHtml(e.message)}</span>`;
             }
         });
@@ -1667,16 +1684,13 @@
             const fileInput = document.getElementById('file-upload');
             const statusEl = document.getElementById('upload-status');
 
-            // Check if a file has been loaded (status shows success) or if one was previously uploaded
-            const hasLoadedFile = statusEl.innerHTML.includes('text-success');
-
-            if (!hasLoadedFile && fileInput.files.length === 0) {
-                statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>Please select a text file first using the file picker above.</span>';
+            if (!currentSourceId) {
+                statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>Select a book and wait until it has loaded.</span>';
                 return;
             }
 
             const singleSpeaker = document.getElementById('single-speaker-toggle').checked;
-            const body = { single_speaker: singleSpeaker };
+            const body = { source_id: currentSourceId, single_speaker: singleSpeaker };
             if (singleSpeaker) {
                 body.speaker_name = document.getElementById('single-speaker-name').value.trim() || 'Narrator';
                 body.instruct = document.getElementById('single-speaker-instruct').value.trim() || 'Neutral narration.';
@@ -1687,6 +1701,7 @@
                 pollLogs('script', 'script-logs');
             } catch (e) {
                 const detail = e.message || 'Unknown error';
+                fileInput.value = '';  // so that selecting the same file again uploads it
                 if (detail.includes('No input file')) {
                     statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>No file loaded. Please select a text file first.</span>';
                 } else {

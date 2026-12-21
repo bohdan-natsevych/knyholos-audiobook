@@ -560,12 +560,14 @@ curl -X POST http://127.0.0.1:4200/api/config \
 
 ### Script Generation
 ```bash
-# Upload text file (supports .txt, .md, .epub)
+# Upload text file (supports .txt, .md, .epub); the reply's source_id names this book text
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
-# Generate script (returns task ID)
-curl -X POST http://127.0.0.1:4200/api/generate_script
+# Generate script (returns task ID) from that book; 409 if another one was uploaded since
+curl -X POST http://127.0.0.1:4200/api/generate_script \
+  -H "Content-Type: application/json" \
+  -d '{"source_id": "<from upload>"}'
 
 # Check status
 curl http://127.0.0.1:4200/api/status/script_generation
@@ -786,9 +788,9 @@ BASE = "http://127.0.0.1:4200"
 
 # Upload and generate script
 with open("mybook.txt", "rb") as f:
-    requests.post(f"{BASE}/api/upload", files={"file": f})
+    book = requests.post(f"{BASE}/api/upload", files={"file": f}).json()
 
-requests.post(f"{BASE}/api/generate_script")
+requests.post(f"{BASE}/api/generate_script", json={"source_id": book["source_id"]})
 
 # Poll for completion
 import time
@@ -831,10 +833,15 @@ const BASE = "http://127.0.0.1:4200";
 // Upload file
 const formData = new FormData();
 formData.append("file", fileInput.files[0]);
-await fetch(`${BASE}/api/upload`, { method: "POST", body: formData });
+const upload = await fetch(`${BASE}/api/upload`, { method: "POST", body: formData });
+const { source_id } = await upload.json();
 
 // Generate script
-await fetch(`${BASE}/api/generate_script`, { method: "POST" });
+await fetch(`${BASE}/api/generate_script`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ source_id }),
+});
 
 // Poll for completion
 async function waitForTask(taskName) {

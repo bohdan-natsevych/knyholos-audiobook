@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import shutil
@@ -23,6 +24,20 @@ def keep_unsent(saved, sent, existing):
         elif isinstance(value, dict) and isinstance(sent[key], dict) and isinstance(existing.get(key), dict):
             keep_unsent(value, sent[key], existing[key])
     return saved
+
+
+def file_sha256(path: str) -> str:
+    """Hex SHA-256 of the file's bytes."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def source_id(path: str) -> str:
+    """CLAUDE CODE: The id of a book source: equal files have equal ids, so it names a text, not a file name."""
+    return file_sha256(path)[:16]
 
 
 def atomic_json_write(data, target_path, max_retries=5):

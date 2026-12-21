@@ -18,6 +18,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -600,6 +601,60 @@ def test_upload_txt_drops_markup():
         raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
 
 
+def upload_text(name, content):
+    return post("/api/upload", files={"file": (name, io.BytesIO(content), "text/plain")})
+
+
+def current_source_id():
+    return get("/api/config").json().get("source_id")
+
+
+def test_upload_returns_source_id():
+    r = upload_text(f"{TEST_PREFIX}source.txt", b"A book with a content id.")
+    assert_status(r, 200)
+    source = r.json().get("source_id")
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{16}", source):
+        raise TestFailure(f"source_id should be 16 hex characters, got {source!r}")
+    if current_source_id() != source:
+        raise TestFailure(f"Config names source {current_source_id()!r}, the upload returned {source!r}")
+
+
+def test_upload_same_name_new_text_gets_new_source():
+    uploads = []
+    for content in (b"The first text.", b"The second text."):
+        r = upload_text(f"{TEST_PREFIX}same.txt", content)
+        assert_status(r, 200)
+        uploads.append(r.json())
+    first, second = uploads
+    if first["source_id"] == second["source_id"] or first["path"] == second["path"]:
+        raise TestFailure(f"Different texts share a source: {first} and {second}")
+    if shared["local"]:
+        with open(first["path"], "rb") as f:
+            if f.read() != b"The first text.":
+                raise TestFailure("The second upload overwrote the first book")
+
+
+def test_upload_cyrillic_name():
+    r = upload_text(f"{TEST_PREFIX}книга.txt", "Глава первая.".encode("utf-8"))
+    assert_status(r, 200)
+    if r.json()["filename"] != f"{TEST_PREFIX}книга.txt":
+        raise TestFailure(f"Unexpected filename: {r.json()['filename']}")
+
+
+def test_failed_upload_keeps_current_source():
+    before = current_source_id()
+    if not before:
+        raise TestFailure("Expected a current book")
+    assert_status(upload_text(f"{TEST_PREFIX}broken.epub", b"not a zip"), 400)
+    assert_status(upload_text(f"{TEST_PREFIX}folder/", b"No file name."), 400)
+    if current_source_id() != before:
+        raise TestFailure(f"A failed upload changed the current source: {before} -> {current_source_id()}")
+    if shared["local"]:
+        left = os.listdir(os.path.join(shared["data_dir"], "uploads", ".incoming"))
+        if left:
+            raise TestFailure(f"A failed upload left files behind: {left}")
+
+
 # ── Section: Project setup ──────────────────────────────────
 
 def test_upload_book():
@@ -613,6 +668,7 @@ def test_upload_book():
 
 def test_generate_script_single_speaker():
     r = post("/api/generate_script", json={
+        "source_id": current_source_id(),
         "single_speaker": True,
         "speaker_name": "Narrator",
         "instruct": "Neutral narration."
@@ -636,6 +692,18 @@ def test_generate_script_single_speaker():
     assert_status(r, 200)
     if not r.json():
         raise TestFailure("No chunks after script generation")
+
+
+def test_generate_script_rejects_stale_source():
+    before = get("/api/status/script").json()["logs"]
+    r = post("/api/generate_script", json={"source_id": "0" * 16, "single_speaker": True})
+    assert_status(r, 409)
+    if get("/api/status/script").json()["logs"] != before:
+        raise TestFailure("A refused generation must not start a task")
+
+
+def test_generate_script_requires_source_id():
+    assert_status(post("/api/generate_script", json={}), 422)
 
 
 # ── Section 4: Annotated Script ─────────────────────────────
@@ -1522,7 +1590,10 @@ def test_get_audacity_export():
 # ── Section 14: Full Tests — Generation ─────────────────────
 
 def test_generate_script():
-    r = post("/api/generate_script")
+    source = current_source_id()
+    if not source:
+        raise TestFailure("SKIP: no uploaded file")
+    r = post("/api/generate_script", json={"source_id": source})
     if r.status_code == 400:
         raise TestFailure("SKIP: prerequisite not met (no uploaded file or already running)")
     assert_status(r, 200)
@@ -1684,10 +1755,16 @@ def run_all_tests():
     section("Upload")
     run_test("upload_file", test_upload_file)
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
+    run_test("upload_returns_source_id", test_upload_returns_source_id)
+    run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
+    run_test("upload_cyrillic_name", test_upload_cyrillic_name)
+    run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
 
     section("Project setup")
     run_test("upload_book", test_upload_book)
     run_test("generate_script_single_speaker", test_generate_script_single_speaker)
+    run_test("generate_script_rejects_stale_source", test_generate_script_rejects_stale_source)
+    run_test("generate_script_requires_source_id", test_generate_script_requires_source_id)
 
     section("Annotated Script")
     run_test("get_annotated_script", test_get_annotated_script)

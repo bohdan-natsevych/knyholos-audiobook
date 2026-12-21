@@ -4,6 +4,7 @@ import gc
 import json
 import shutil
 import logging
+import uuid
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -17,7 +18,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines
+from utils import atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines, source_id
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import paths
@@ -600,6 +601,29 @@ async def get_instance():
     return {"data_dir": DATA_DIR, "config_path": CONFIG_PATH,
             "test_instance": os.path.exists(os.path.join(DATA_DIR, paths.TEST_MARKER))}
 
+def _read_state() -> dict:
+    """state.json of the data root; {} when it is missing or unreadable."""
+    try:
+        with open(os.path.join(DATA_DIR, "state.json"), "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _current_source() -> tuple[str, str] | None:
+    """(absolute path, source_id) of the current book; None without one (no readable
+    state.json, or the book it names is gone)."""
+    path = _read_state().get("input_file_path")
+    if not path:
+        return None
+    path = os.path.abspath(path)
+    try:
+        return path, source_id(path)
+    except OSError:
+        return None
+
+
 @app.get("/api/config")
 async def get_config():
     default_config = {
@@ -719,17 +743,9 @@ async def get_config():
                 pass
 
     # Include current input file info if available
-    config["current_file"] = None
-    state_path = os.path.join(DATA_DIR, "state.json")
-    if os.path.exists(state_path):
-        try:
-            with open(state_path, "r", encoding="utf-8") as sf:
-                state = json.load(sf)
-            input_path = state.get("input_file_path", "")
-            if input_path and os.path.exists(input_path):
-                config["current_file"] = os.path.basename(input_path)
-        except (OSError, ValueError):
-            pass
+    source = _current_source()
+    config["current_file"] = os.path.basename(source[0]) if source else None
+    config["source_id"] = source[1] if source else None
 
     return config
 
@@ -872,74 +888,89 @@ def extract_epub_text(epub_path: str) -> str:
     return '\n\n'.join(chapters)
 
 
-@app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
-    file_path = os.path.join(UPLOADS_DIR, file.filename)
-    async with aiofiles.open(file_path, 'wb') as out_file:
-        content = await file.read()
-        await out_file.write(content)
-
-    # Convert EPUB to plain text
-    if file.filename.lower().endswith('.epub'):
+def _convert_upload(upload_path: str) -> str:
+    """The file to keep for an uploaded book: an EPUB's text in a new .txt file next
+    to it, else the upload itself, a .txt with its markup stripped."""
+    stem, ext = os.path.splitext(upload_path)
+    if ext.lower() == '.epub':
         try:
-            text = extract_epub_text(file_path)
+            text = extract_epub_text(upload_path)
         except Exception as e:
-            os.remove(file_path)
             raise HTTPException(status_code=400, detail=f"Failed to process EPUB: {e}")
         if not text.strip():
-            os.remove(file_path)
             raise HTTPException(status_code=400, detail="No readable text content found in EPUB.")
-        txt_path = file_path.rsplit('.', 1)[0] + '.txt'
+        txt_path = stem + '.txt'
         with open(txt_path, 'w', encoding='utf-8') as f:
             f.write(text)
-        file_path = txt_path
-    elif file.filename.lower().endswith('.txt'):
+        return txt_path
+    if ext.lower() == '.txt':
         # CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers,
         # which TTS would read aloud; save the text without them (script_check.strip_markup).
         from script_check import strip_markup
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(upload_path, 'r', encoding='utf-8') as f:
                 text = f.read()
         except UnicodeDecodeError:
-            text = None
-        if text is not None and strip_markup(text) != text:
-            with open(file_path, 'w', encoding='utf-8', newline='') as f:
+            return upload_path
+        if strip_markup(text) != text:
+            with open(upload_path, 'w', encoding='utf-8', newline='') as f:
                 f.write(strip_markup(text))
+    return upload_path
 
-    # Save input path to state.json to be compatible with original scripts if needed
-    state_path = os.path.join(DATA_DIR, "state.json")
-    state = {}
-    if os.path.exists(state_path):
-        with open(state_path, "r", encoding="utf-8") as f:
-            try:
-                state = json.load(f)
-            except (json.JSONDecodeError, ValueError):
-                pass
 
+@app.post("/api/upload")
+async def upload_file(file: UploadFile = File(...)):
+    name = os.path.basename(file.filename)
+    if name in ("", ".", ".."):
+        raise HTTPException(status_code=400, detail="The uploaded file has no name.")
+    ext = os.path.splitext(name)[1]
+    if name.lower().endswith('.epub'):
+        stored_name = name[:-len('.epub')] + '.txt'
+    else:
+        stored_name = name
+
+    incoming_dir = os.path.join(UPLOADS_DIR, ".incoming")
+    os.makedirs(incoming_dir, exist_ok=True)
+    upload_path = os.path.join(incoming_dir, uuid.uuid4().hex + ext)
+    converted_path = upload_path
+    try:
+        async with aiofiles.open(upload_path, 'wb') as out_file:
+            await out_file.write(await file.read())
+        converted_path = _convert_upload(upload_path)
+        # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
+        # even under the same name.
+        book_id = source_id(converted_path)
+        book_dir = os.path.join(UPLOADS_DIR, book_id)
+        os.makedirs(book_dir, exist_ok=True)
+        file_path = os.path.join(book_dir, stored_name)
+        os.replace(converted_path, file_path)
+    finally:
+        for path in (upload_path, converted_path):
+            if os.path.exists(path):
+                os.remove(path)
+
+    # The book becomes current only once its text is in place.
+    state = _read_state()
     state["input_file_path"] = file_path
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
-    return {"filename": file.filename, "path": file_path}
+    return {"filename": stored_name, "path": file_path, "source_id": book_id}
 
 class GenerateScriptRequest(BaseModel):
+    source_id: str
     single_speaker: bool = False
     speaker_name: str = "Narrator"
     instruct: str = "Neutral narration."
 
 @app.post("/api/generate_script")
-async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest = GenerateScriptRequest()):
-    # Get input file from state.json
-    state_path = os.path.join(DATA_DIR, "state.json")
-    if not os.path.exists(state_path):
+async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest):
+    source = _current_source()
+    if not source:
         raise HTTPException(status_code=400, detail="No input file selected")
-
-    with open(state_path, "r", encoding="utf-8") as f:
-        state = json.load(f)
-        input_file = state.get("input_file_path")
-
-    if not input_file:
-         raise HTTPException(status_code=400, detail="No input file found in state")
+    input_file, current_id = source
+    if request.source_id != current_id:
+        raise HTTPException(status_code=409,
+                            detail="The book changed since it was selected: select it again or reload the page.")
 
     if process_state["script"]["running"]:
          raise HTTPException(status_code=400, detail="Script generation already running")

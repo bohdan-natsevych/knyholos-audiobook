@@ -142,6 +142,20 @@ class DataRootTests(unittest.TestCase):
         self.assertEqual(seen, [os.path.abspath(self.tmp)])
 
 
+class SourceIdTests(unittest.TestCase):
+    def test_source_id_is_the_content_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ids = []
+            for name, content in (("a.txt", b"same"), ("b.txt", b"same"), ("c.txt", b"different")):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as f:
+                    f.write(content)
+                ids.append(utils.source_id(path))
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], ids[2])
+        self.assertRegex(ids[0], r"^[0-9a-f]{16}$")
+
+
 class ScriptCheckTests(unittest.TestCase):
     SRC = "The first sentence is here. The second sentence is there."
 
