@@ -59,6 +59,10 @@ __pycache__/
 
 # User uploads
 app/uploads/
+/uploads/
+
+# Projects
+/projects/
 
 # Designed voices (user-generated)
 designed_voices/

@@ -18,9 +18,10 @@ import re
 
 import openai
 
+from paths import data_path
 from script_check import words
 
-GUIDE_PATH = os.path.join("..", "character_guide.json")
+GUIDE_PATH = data_path("character_guide.json")
 
 GUIDE_PROMPT = """You are preparing a character guide that will help turn a book into an audiobook script.
 Read the BOOK SECTION and return ONLY the CHANGES to the CURRENT GUIDE.

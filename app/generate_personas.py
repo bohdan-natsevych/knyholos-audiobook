@@ -17,6 +17,7 @@ import soundfile as sf
 from tts import TTSEngine, sanitize_filename
 from utils import atomic_json_write as _atomic_json_write, load_speaker_lines
 from script_check import words as _text_words
+from paths import config_path, data_dir
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
 
 PERSONA_PROGRESS_FILE = "persona_progress.json"
@@ -1551,9 +1552,9 @@ def main():
         sys.exit(1)
     stop_after = "discovery" if args.discovery_only else "compile" if args.compile_only else None
 
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = data_dir()
     voice_config_path = os.path.join(root, "voice_config.json")
-    app_config_path = os.environ.get("ALEXANDRIA_CONFIG_PATH", os.path.join(os.path.dirname(__file__), "config.json"))
+    app_config_path = config_path()
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
     script = load_speaker_lines(root)

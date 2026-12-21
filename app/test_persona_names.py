@@ -1,3 +1,5 @@
+import test_support  # noqa: F401  (first: points the data root at a temp folder)
+
 import unittest
 
 from generate_personas import _resolve_to_canonical

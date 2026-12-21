@@ -18,13 +18,13 @@ COPY default_prompts.txt review_prompts.txt persona_prompts.txt /alexandria/
 COPY builtin_lora/ /alexandria/builtin_lora/
 
 # Create directories for runtime data
-RUN mkdir -p /alexandria/scripts \
+RUN mkdir -p /alexandria/projects \
     /alexandria/designed_voices \
     /alexandria/clone_voices \
     /alexandria/lora_models \
     /alexandria/lora_datasets \
     /alexandria/dataset_builder \
-    /alexandria/app/uploads
+    /alexandria/uploads
 
 # Bind to 0.0.0.0 inside the container
 ENV ALEXANDRIA_HOST=0.0.0.0

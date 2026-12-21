@@ -20,6 +20,7 @@ import aiofiles
 from utils import atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
+import paths
 
 # Import ProjectManager
 from project import ProjectManager, throughput_text
@@ -36,23 +37,23 @@ app = FastAPI(title="Alexandria Audiobook")
 
 # Paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(BASE_DIR)
-CONFIG_PATH = os.environ.get("ALEXANDRIA_CONFIG_PATH") or os.path.join(BASE_DIR, "config.json")
-VOICE_CONFIG_PATH = os.path.join(ROOT_DIR, "voice_config.json")
-SCRIPT_PATH = os.path.join(ROOT_DIR, "annotated_script.json")
-AUDIOBOOK_PATH = os.path.join(ROOT_DIR, "cloned_audiobook.mp3")
-M4B_PATH = os.path.join(ROOT_DIR, "audiobook.m4b")
-UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
-SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
-CHUNKS_PATH = os.path.join(ROOT_DIR, "chunks.json")
-DESIGNED_VOICES_DIR = os.path.join(ROOT_DIR, "designed_voices")
-CLONE_VOICES_DIR = os.path.join(ROOT_DIR, "clone_voices")
-LORA_MODELS_DIR = os.path.join(ROOT_DIR, "lora_models")
-LORA_DATASETS_DIR = os.path.join(ROOT_DIR, "lora_datasets")
-BUILTIN_LORA_DIR = os.path.join(ROOT_DIR, "builtin_lora")
-DATASET_BUILDER_DIR = os.path.join(ROOT_DIR, "dataset_builder")
+DATA_DIR = paths.data_dir()
+CONFIG_PATH = paths.config_path()
+VOICE_CONFIG_PATH = os.path.join(DATA_DIR, "voice_config.json")
+SCRIPT_PATH = os.path.join(DATA_DIR, "annotated_script.json")
+AUDIOBOOK_PATH = os.path.join(DATA_DIR, "cloned_audiobook.mp3")
+M4B_PATH = os.path.join(DATA_DIR, "audiobook.m4b")
+UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+SCRIPTS_DIR = os.path.join(DATA_DIR, "scripts")
+CHUNKS_PATH = os.path.join(DATA_DIR, "chunks.json")
+DESIGNED_VOICES_DIR = os.path.join(DATA_DIR, "designed_voices")
+CLONE_VOICES_DIR = os.path.join(DATA_DIR, "clone_voices")
+LORA_MODELS_DIR = os.path.join(DATA_DIR, "lora_models")
+LORA_DATASETS_DIR = os.path.join(DATA_DIR, "lora_datasets")
+BUILTIN_LORA_DIR = os.path.join(DATA_DIR, "builtin_lora")
+DATASET_BUILDER_DIR = os.path.join(DATA_DIR, "dataset_builder")
 PREPARER_SCRIPT_PATH = os.path.join(BASE_DIR, "alexandria_preparer.py")
-PREPARER_OUTPUT_DIR = os.path.join(ROOT_DIR, "preparer_output")
+PREPARER_OUTPUT_DIR = os.path.join(DATA_DIR, "preparer_output")
 
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(SCRIPTS_DIR, exist_ok=True)
@@ -69,7 +70,7 @@ os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Create voicelines directory if it doesn't exist to prevent startup error
-VOICELINES_DIR = os.path.join(ROOT_DIR, "voicelines")
+VOICELINES_DIR = os.path.join(DATA_DIR, "voicelines")
 os.makedirs(VOICELINES_DIR, exist_ok=True)
 app.mount("/voicelines", StaticFiles(directory=VOICELINES_DIR), name="voicelines")
 
@@ -90,7 +91,7 @@ app.mount("/builtin_lora", StaticFiles(directory=BUILTIN_LORA_DIR), name="builti
 app.mount("/dataset_builder", StaticFiles(directory=DATASET_BUILDER_DIR), name="dataset_builder")
 
 # Initialize Project Manager
-project_manager = ProjectManager(ROOT_DIR)
+project_manager = ProjectManager(DATA_DIR)
 
 # Reset any chunks stuck in "generating" from a prior interrupted session
 _startup_chunks = project_manager.load_chunks()
@@ -231,7 +232,7 @@ async def get_system_stats():
     """Return GPU and Disk statistics."""
     gpu = get_gpu_stats()
     # Check root dir for disk space
-    has_space, free_gb = check_disk_space(ROOT_DIR, 1.0) # 1GB threshold for generic warning
+    has_space, free_gb = check_disk_space(DATA_DIR, 1.0) # 1GB threshold for generic warning
     
     return {
         "gpu": gpu,
@@ -465,7 +466,7 @@ process_state = {
     "batch_preparer": {"running": False, "logs": [], "cancel": False, "tasks": [], "current_task_idx": -1},
 }
 
-TASK_LOGS_DIR = os.path.join(ROOT_DIR, "logs")
+TASK_LOGS_DIR = os.path.join(DATA_DIR, "logs")
 
 
 def _log_line(text):
@@ -535,7 +536,7 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         encoding="utf-8",
         errors="replace",
         cwd=cwd,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env=paths.child_env(),
     )
 
     if "process" in state:
@@ -588,7 +589,7 @@ async def read_index():
 
 @app.get("/favicon.ico")
 async def read_favicon():
-    favicon_path = os.path.join(ROOT_DIR, "icon.png")
+    favicon_path = os.path.join(paths.REPO_DIR, "icon.png")
     if os.path.exists(favicon_path):
         return FileResponse(favicon_path, media_type="image/png")
     raise HTTPException(status_code=404, detail="Favicon not found")
@@ -712,7 +713,7 @@ async def get_config():
                 pass
 
     # Include current input file info if available
-    state_path = os.path.join(ROOT_DIR, "state.json")
+    state_path = os.path.join(DATA_DIR, "state.json")
     if os.path.exists(state_path):
         try:
             with open(state_path, "r", encoding="utf-8") as sf:
@@ -899,7 +900,7 @@ async def upload_file(file: UploadFile = File(...)):
                 f.write(strip_markup(text))
 
     # Save input path to state.json to be compatible with original scripts if needed
-    state_path = os.path.join(ROOT_DIR, "state.json")
+    state_path = os.path.join(DATA_DIR, "state.json")
     state = {}
     if os.path.exists(state_path):
         with open(state_path, "r", encoding="utf-8") as f:
@@ -922,7 +923,7 @@ class GenerateScriptRequest(BaseModel):
 @app.post("/api/generate_script")
 async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest = GenerateScriptRequest()):
     # Get input file from state.json
-    state_path = os.path.join(ROOT_DIR, "state.json")
+    state_path = os.path.join(DATA_DIR, "state.json")
     if not os.path.exists(state_path):
         raise HTTPException(status_code=400, detail="No input file selected")
 
@@ -1019,7 +1020,7 @@ async def get_status(task_name: str):
 async def get_voices():
     # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
     # relabelled or added there gets a voice card.
-    voices_list = sorted({line["speaker"] for line in load_speaker_lines(ROOT_DIR) if line["speaker"]})
+    voices_list = sorted({line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"]})
 
     if not voices_list:
         return []
@@ -1067,7 +1068,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
 
     # CLAUDE CODE: generate_personas.py takes the list comma-separated and
     # silently skips names that are not speakers of the script lines.
-    known = {line["speaker"] for line in load_speaker_lines(ROOT_DIR)}
+    known = {line["speaker"] for line in load_speaker_lines(DATA_DIR)}
     unknown = [s for s in request.speakers if s not in known or "," in s]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
@@ -1154,7 +1155,7 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
     if speaker not in voice_config:
         raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
     try:
-        resolve_ref_check(ROOT_DIR, voice_config, speaker, choice.take, choice.use)
+        resolve_ref_check(DATA_DIR, voice_config, speaker, choice.take, choice.use)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     atomic_json_write(voice_config, VOICE_CONFIG_PATH)
@@ -1307,7 +1308,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
 
 @app.get("/api/export_audacity")
 async def get_audacity_export():
-    zip_path = os.path.join(ROOT_DIR, "audacity_export.zip")
+    zip_path = os.path.join(DATA_DIR, "audacity_export.zip")
     if not os.path.exists(zip_path):
         raise HTTPException(status_code=404, detail="Audacity export not found. Generate it first.")
     return FileResponse(zip_path, filename="audacity_export.zip", media_type="application/zip")
@@ -1336,7 +1337,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
                 "narrator": request.narrator,
                 "year": request.year,
                 "description": request.description,
-                "cover_path": os.path.join(ROOT_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(ROOT_DIR, "m4b_cover.jpg")) else "",
+                "cover_path": os.path.join(DATA_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(DATA_DIR, "m4b_cover.jpg")) else "",
             }
             success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
                                                      allow_partial=request.allow_partial)
@@ -1363,7 +1364,7 @@ async def upload_m4b_cover(file: UploadFile = File(...)):
     """Upload a cover image for M4B export."""
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File must be an image")
-    cover_path = os.path.join(ROOT_DIR, "m4b_cover.jpg")
+    cover_path = os.path.join(DATA_DIR, "m4b_cover.jpg")
     content = await file.read()
     with open(cover_path, "wb") as f:
         f.write(content)
@@ -1372,7 +1373,7 @@ async def upload_m4b_cover(file: UploadFile = File(...)):
 @app.delete("/api/m4b_cover")
 async def delete_m4b_cover():
     """Remove the uploaded cover image."""
-    cover_path = os.path.join(ROOT_DIR, "m4b_cover.jpg")
+    cover_path = os.path.join(DATA_DIR, "m4b_cover.jpg")
     if os.path.exists(cover_path):
         os.remove(cover_path)
     return {"status": "removed"}
@@ -2751,7 +2752,7 @@ async def preparer_start(
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Invalid config: {e}")
 
-    has_space, free_gb = check_disk_space(ROOT_DIR, 2.0)
+    has_space, free_gb = check_disk_space(DATA_DIR, 2.0)
     if not has_space:
         raise HTTPException(status_code=400, detail=f"Insufficient disk space ({free_gb} GB free, 2 GB required).")
 
@@ -2852,7 +2853,7 @@ async def preparer_batch_start(request: BatchPreparerRequest, background_tasks: 
     if process_state["batch_preparer"]["running"]:
         raise HTTPException(status_code=400, detail="Batch preparer is already running.")
 
-    has_space, free_gb = check_disk_space(ROOT_DIR, 5.0)
+    has_space, free_gb = check_disk_space(DATA_DIR, 5.0)
     if not has_space:
         raise HTTPException(status_code=400, detail=f"Insufficient disk space ({free_gb} GB free, 5 GB recommended).")
 

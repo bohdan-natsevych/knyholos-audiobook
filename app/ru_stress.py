@@ -24,12 +24,13 @@ import os
 import re
 import threading
 
+from paths import data_path
+
 ACUTE = "́"
 VOWELS = set("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
 # Bump when the preparation changes, so rendered clips are marked out of date.
 PREP_VERSION = "ru-stress-v1"
-PRONUNCIATIONS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                   "pronunciations.json")
+PRONUNCIATIONS_PATH = data_path("pronunciations.json")
 
 _WORD = re.compile(r"[А-Яа-яЁё][А-Яа-яЁё́]*")
 _RUACCENT_WORD = re.compile(r"[+А-Яа-яЁё]+")

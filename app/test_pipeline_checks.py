@@ -4,6 +4,8 @@ bookkeeping and export blocking.
 
 Run from app/: python -m unittest test_pipeline_checks
 """
+import test_support  # noqa: F401  (first: points the data root at a temp folder)
+
 import contextlib
 import http.server
 import io
@@ -12,6 +14,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +34,7 @@ import audiocpp_design
 import drama3_tts
 import generate_personas
 import generate_script
+import paths
 import project
 import ref_check
 import review_script
@@ -66,13 +70,76 @@ def _source(messages):
     return messages[1]["content"].split("SOURCE TEXT:", 1)[1].strip()
 
 
-def _log_next_to(test, module):
-    """Point `module`'s raw reply log (../logs next to its file) into a temp dir."""
+def _fresh_data_dir(test) -> str:
+    """Point the data root at a new temp folder for this test and return it."""
     tmp = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, tmp)
-    patcher = mock.patch.object(module, "__file__", os.path.join(tmp, "app", os.path.basename(module.__file__)))
+    patcher = mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": tmp})
     patcher.start()
     test.addCleanup(patcher.stop)
+    return tmp
+
+
+class DataRootTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        env = mock.patch.dict(os.environ)  # restores the variables a test changes
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_data_dir_comes_from_the_environment(self):
+        os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
+        self.assertEqual(paths.data_dir(), os.path.abspath(self.tmp))
+        self.assertEqual(paths.data_path("chunks.json"), os.path.join(os.path.abspath(self.tmp), "chunks.json"))
+
+    def test_default_data_dir_is_the_repository(self):
+        os.environ.pop("ALEXANDRIA_DATA_DIR", None)
+        os.environ.pop("ALEXANDRIA_CONFIG_PATH", None)
+        self.assertEqual(paths.data_dir(), paths.REPO_DIR)
+        self.assertEqual(paths.config_path(), os.path.join(paths.APP_DIR, "config.json"))
+
+    def test_missing_data_dir_is_an_error(self):
+        os.environ["ALEXANDRIA_DATA_DIR"] = os.path.join(self.tmp, "missing")
+        with self.assertRaises(RuntimeError):
+            paths.data_dir()
+
+    def test_children_get_the_resolved_paths(self):
+        os.environ.pop("ALEXANDRIA_DATA_DIR", None)
+        os.environ.pop("ALEXANDRIA_CONFIG_PATH", None)
+        env = paths.child_env()
+        self.assertEqual(env["ALEXANDRIA_DATA_DIR"], paths.REPO_DIR)
+        self.assertEqual(env["ALEXANDRIA_CONFIG_PATH"], os.path.join(paths.APP_DIR, "config.json"))
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+
+    def test_script_cli_writes_only_into_the_data_dir(self):
+        data, cwd = os.path.join(self.tmp, "project"), os.path.join(self.tmp, "cwd")
+        os.makedirs(os.path.join(data, "uploads", "x"))
+        os.makedirs(cwd)
+        book = os.path.join(data, "uploads", "x", "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("Глава 1\n\nОн шёл.\n\n***\n\nКонец.")
+        run = subprocess.run(
+            [sys.executable, "-u", os.path.join(paths.APP_DIR, "generate_script.py"), book, "--single-speaker"],
+            cwd=cwd, capture_output=True, timeout=120,
+            env={**paths.child_env(), "ALEXANDRIA_DATA_DIR": data,
+                 "ALEXANDRIA_CONFIG_PATH": os.path.join(data, "config.json")})
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
+        with open(os.path.join(data, "annotated_script.json"), encoding="utf-8") as f:
+            self.assertIn("Он шёл.", [entry["text"] for entry in json.load(f)])
+        self.assertEqual(os.listdir(cwd), [])
+        self.assertEqual(sorted(os.listdir(data)), ["annotated_script.json", "uploads"])
+
+    def test_personas_read_lines_from_the_data_dir(self):
+        os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
+        seen = []
+        with mock.patch.object(generate_personas, "load_speaker_lines",
+                               side_effect=lambda root: seen.append(root) or []), \
+                mock.patch.object(sys, "argv", ["generate_personas.py"]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            generate_personas.main()
+        self.assertEqual(seen, [os.path.abspath(self.tmp)])
 
 
 class ScriptCheckTests(unittest.TestCase):
@@ -367,7 +434,7 @@ class BookStructureTests(unittest.TestCase):
 
 class ScriptGenerationTests(unittest.TestCase):
     def setUp(self):
-        _log_next_to(self, generate_script)
+        _fresh_data_dir(self)
 
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
@@ -679,21 +746,24 @@ class ReviewTests(unittest.TestCase):
                 finish_reason="stop", message=types.SimpleNamespace(content=json.dumps(reply)))])
 
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
-        paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
+        state_paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
                  for name in ("REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH", "SCRIPT_SOURCES_PATH", "GUIDE_PATH")}
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere)
         with contextlib.ExitStack() as stack:
-            for name, value in paths.items():
+            for name, value in state_paths.items():
                 stack.enter_context(mock.patch.object(review_script, name, value))
-            stack.enter_context(mock.patch.object(review_script, "__file__", os.path.join(root, "app", "x.py")))
+            stack.enter_context(mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": root}))
             stack.enter_context(mock.patch.object(review_script, "OpenAI", return_value=client))
             stack.enter_context(mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config_path}))
             stack.enter_context(mock.patch.object(sys, "argv", ["review_script.py", "--context-window", "1"]))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.chdir(elsewhere))
             review_script.main()
         with open(script_path, encoding="utf-8") as f:
             self.assertEqual([e["speaker"] for e in json.load(f)], ["S1", "S1", "S2", "S2", "S3", "S3"])
         self.assertEqual(in_flight[1], 2)
-        self.assertFalse(os.path.exists(paths["REVIEW_PROGRESS_PATH"]))
+        self.assertFalse(os.path.exists(state_paths["REVIEW_PROGRESS_PATH"]))
 
     def test_review_evidence_has_passage_preceding_text_and_cast(self):
         sources = ["Old chunk text.", "Earlier words here. – Привал! – "
@@ -757,7 +827,7 @@ class ReviewTests(unittest.TestCase):
                        {"speaker": "NARRATOR", "text": "and smiled.", "instruct": "n"}]), [])
 
     def test_retry_gets_the_rejected_reply_and_its_problems(self):
-        _log_next_to(self, review_script)
+        _fresh_data_dir(self)
         batch = _entries("Люди отвечали: «Ничего, кроме падающих с неба коз».")
         repeated = batch + [{"speaker": "КЕННЕТ", "text": "Ничего, кроме падающих с неба коз.", "instruct": "n"}]
         seen = []
@@ -773,7 +843,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("repeated, moved or invented", seen[1][3]["content"])
 
     def test_retry_after_an_api_error_sends_the_plain_prompt(self):
-        _log_next_to(self, review_script)
+        _fresh_data_dir(self)
         batch = _entries("Люди отвечали: «Ничего, кроме падающих с неба коз».")
         repeated = batch + [{"speaker": "КЕННЕТ", "text": "Ничего, кроме падающих с неба коз.", "instruct": "n"}]
         sizes = []

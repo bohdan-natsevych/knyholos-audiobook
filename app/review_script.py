@@ -16,13 +16,14 @@ from script_check import (attempt_messages, carry_field, coverage_problems, entr
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
 from speaker_checks import check_lines, load_inputs, single_voice
+from paths import config_path, data_dir, data_path
 
-REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
+REVIEW_PROGRESS_PATH = data_path("review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
-REVIEW_FAILED_PATH = os.path.join(os.path.dirname(__file__), "..", "review_failed.json")
+REVIEW_FAILED_PATH = data_path("review_failed.json")
 REVIEW_FORMAT_VERSION = "review-v5"
-SCRIPT_SOURCES_PATH = os.path.join(os.path.dirname(__file__), "..", "script_sources.json")
-GUIDE_PATH = os.path.join(os.path.dirname(__file__), "..", "character_guide.json")
+SCRIPT_SOURCES_PATH = data_path("script_sources.json")
+GUIDE_PATH = data_path("character_guide.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
@@ -176,7 +177,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
         usage = getattr(response, 'usage', None)
 
         # Log raw response
-        log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
+        log_dir = data_path("logs")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "review_responses.log")
         tokens = (f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} "
@@ -439,7 +440,7 @@ def main():
     args = parser.parse_args()
 
     # Locate annotated_script.json
-    script_path = os.path.join(os.path.dirname(__file__), "..", "annotated_script.json")
+    script_path = data_path("annotated_script.json")
     if not os.path.exists(script_path):
         print("Error: annotated_script.json not found. Generate a script first.")
         sys.exit(1)
@@ -450,11 +451,11 @@ def main():
     print(f"Loaded {len(entries)} script entries for review")
 
     # Load config
-    config_path = os.environ.get("ALEXANDRIA_CONFIG_PATH", os.path.join(os.path.dirname(__file__), "config.json"))
+    app_config_path = config_path()
     config = {}
-    if os.path.exists(config_path):
+    if os.path.exists(app_config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
+            with open(app_config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
         except Exception as e:
             print(f"Warning: Failed to load config.json: {e}")
@@ -533,7 +534,7 @@ def main():
         print("No saved source passages (script_sources.json); reviewing from the script entries alone")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
-    book_text, _, aliases = load_inputs(os.path.join(os.path.dirname(__file__), ".."))
+    book_text, _, aliases = load_inputs(data_dir())
     flags = speaker_flags(entries, book_text, guide, aliases)
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
@@ -695,7 +696,7 @@ def main():
         os.remove(REVIEW_PROGRESS_PATH)
 
     # Delete chunks.json so editor regenerates
-    chunks_path = os.path.join(os.path.dirname(__file__), "..", "chunks.json")
+    chunks_path = data_path("chunks.json")
     if os.path.exists(chunks_path):
         os.remove(chunks_path)
         print("Cleared old chunks.json")

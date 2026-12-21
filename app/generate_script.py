@@ -8,6 +8,7 @@ from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
 from character_guide import guide_label_fixes
+from paths import config_path, data_path
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -256,7 +257,7 @@ SCRIPT_FORMAT_VERSION = "script-v5"
 # CLAUDE CODE: Source text before a chunk that the LLM sees as context, so a
 # dialogue that crosses the chunk boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
-SCRIPT_SOURCES_PATH = os.path.join("..", "script_sources.json")
+SCRIPT_SOURCES_PATH = data_path("script_sources.json")
 
 
 def _source_tail(text, max_chars=PREVIOUS_SOURCE_CHARS):
@@ -381,7 +382,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         usage = getattr(response, 'usage', None)
 
         # Log raw response for debugging
-        log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
+        log_dir = data_path("logs")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "llm_responses.log")
         with open(log_path, "a", encoding="utf-8") as lf:
@@ -482,7 +483,7 @@ def book_items(book_content, chunk_size):
     return items
 
 
-SCRIPT_PROGRESS_PATH = os.path.join("..", "script_progress.json")
+SCRIPT_PROGRESS_PATH = data_path("script_progress.json")
 
 
 def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, user_prompt_template,
@@ -521,14 +522,14 @@ def _load_script_progress(fingerprint):
 def _write_script_output(all_entries, source_chunks=None):
     """Write annotated_script.json (and the source chunks its entries' "src"
     refers to, for the review) and clear stale chunks.json."""
-    output_path = os.path.join("..", "annotated_script.json")
+    output_path = data_path("annotated_script.json")
     if source_chunks:
         atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
     elif os.path.exists(SCRIPT_SOURCES_PATH):
         os.remove(SCRIPT_SOURCES_PATH)
     atomic_json_write(all_entries, output_path)
 
-    chunks_path = os.path.join("..", "chunks.json")
+    chunks_path = data_path("chunks.json")
     if os.path.exists(chunks_path):
         os.remove(chunks_path)
         print("Cleared old chunks.json")
@@ -702,11 +703,11 @@ def main():
         return
 
     # Load LLM config
-    config_path = os.environ.get("ALEXANDRIA_CONFIG_PATH", os.path.join(os.path.dirname(__file__), "config.json"))
+    app_config_path = config_path()
     config = {}
-    if os.path.exists(config_path):
+    if os.path.exists(app_config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
+            with open(app_config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
         except Exception as e:
             print(f"Warning: Failed to load config.json: {e}")

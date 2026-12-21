@@ -472,7 +472,7 @@ def test_upload_file():
     assert_key(data, "path")
     if data["filename"] != f"{TEST_PREFIX}upload.txt":
         raise TestFailure(f"Unexpected filename: {data['filename']}")
-    # The server saves uploads in its app/uploads: a saved file inside this checkout
+    # The server saves uploads in its data root: a saved file inside this checkout
     # means the server works on this checkout's files.
     path = os.path.normcase(os.path.abspath(data["path"]))
     shared["server_is_local"] = (path.startswith(os.path.normcase(ROOT_DIR) + os.sep)

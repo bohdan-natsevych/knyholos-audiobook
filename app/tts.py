@@ -8,6 +8,7 @@ import soundfile as sf
 
 import audiocpp_design
 import drama3_tts
+from paths import data_dir, data_path
 
 DEFAULT_PAUSE_MS = 500  # Pause between different speakers
 SAME_SPEAKER_PAUSE_MS = 250  # Shorter pause for same speaker continuing
@@ -226,7 +227,7 @@ class TTSEngine:
         if not ref_audio_path or not ref_text:
             raise ValueError(f"Clone voice for '{speaker}' missing ref_audio or ref_text")
         if not os.path.isabs(ref_audio_path):
-            root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            root_dir = data_dir()
             ref_audio_path = os.path.join(root_dir, ref_audio_path)
         if not os.path.exists(ref_audio_path):
             raise FileNotFoundError(f"Reference audio not found for '{speaker}': {ref_audio_path}")
@@ -1023,7 +1024,7 @@ class TTSEngine:
         print(f"VoiceDesign: generating preview for description='{description[:80]}...'"
               f"{f', seed={seed}' if seed >= 0 else ''}")
 
-        previews_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "designed_voices", "previews")
+        previews_dir = data_path("designed_voices", "previews")
         os.makedirs(previews_dir, exist_ok=True)
         wav_path = os.path.join(previews_dir, f"preview_{int(time.time() * 1000)}.wav")
 
@@ -1100,9 +1101,9 @@ class TTSEngine:
                 print(f"Error: No adapter_path in voice_data")
                 return False
 
-            # Resolve relative paths against project root
+            # Resolve relative paths against the data root
             if not os.path.isabs(adapter_path):
-                root_dir = os.path.dirname(os.path.dirname(__file__))
+                root_dir = data_dir()
                 adapter_path = os.path.join(root_dir, adapter_path)
 
             if not os.path.isdir(adapter_path):
@@ -1795,7 +1796,7 @@ class TTSEngine:
         import time
 
         results = {"completed": [], "failed": []}
-        root_dir = os.path.dirname(os.path.dirname(__file__))
+        root_dir = data_dir()
 
         # CLAUDE CODE: Group chunks by (adapter_path, seed). Several speakers can share
         # one adapter; they batch together unless their seeds differ, because the seed
@@ -2009,9 +2010,9 @@ class TTSEngine:
                 print(f"Warning: Clone voice for '{speaker}' missing ref_audio or ref_text. Skipping.")
                 return False
 
-            # Resolve relative paths against project root
+            # Resolve relative paths against the data root
             if not os.path.isabs(ref_audio):
-                root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                root_dir = data_dir()
                 ref_audio = os.path.join(root_dir, ref_audio)
 
             if not os.path.exists(ref_audio):
