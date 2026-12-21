@@ -15,7 +15,7 @@ from openai import OpenAI
 import soundfile as sf
 
 from tts import TTSEngine, sanitize_filename
-from utils import atomic_json_write as _atomic_json_write, load_speaker_lines
+from utils import ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines
 from script_check import words as _text_words
 from paths import config_path, data_dir
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
@@ -1557,7 +1557,11 @@ def main():
     app_config_path = config_path()
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
-    script = load_speaker_lines(root)
+    try:
+        script = load_speaker_lines(root)
+    except ProjectFileError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
     if not script:
         print("Error: no script lines in chunks.json or annotated_script.json. Generate script first.")
         sys.exit(1)

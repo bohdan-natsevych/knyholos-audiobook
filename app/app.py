@@ -18,7 +18,8 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines, source_id
+from utils import (ProjectFileError, atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines,
+                   source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import paths
@@ -94,9 +95,14 @@ app.mount("/dataset_builder", StaticFiles(directory=DATASET_BUILDER_DIR), name="
 # Initialize Project Manager
 project_manager = ProjectManager(DATA_DIR)
 
-# Reset any chunks stuck in "generating" from a prior interrupted session
-_startup_chunks = project_manager.load_chunks()
-if _startup_chunks:
+@app.exception_handler(ProjectFileError)
+async def project_file_error(request: Request, e: ProjectFileError):
+    return JSONResponse({"detail": str(e), "file": os.path.basename(e.path)}, status_code=409)
+
+# CLAUDE CODE: An unreadable project file must not stop the app: it is where the user recovers.
+try:
+    # Reset any chunks stuck in "generating" from a prior interrupted session
+    _startup_chunks = project_manager.load_chunks()
     _reset_count = 0
     for chunk in _startup_chunks:
         if chunk.get("status") == "generating":
@@ -106,11 +112,13 @@ if _startup_chunks:
         project_manager.save_chunks(_startup_chunks)
         print(f"Startup: reset {_reset_count} stuck 'generating' chunk(s) to 'pending'")
     del _startup_chunks, _reset_count
-# CLAUDE CODE: The clip check queue of the previous session ended with it.
-_resumed_checks = project_manager.resume_interrupted_checks()
-if _resumed_checks:
-    print(f"Startup: checking {_resumed_checks} clip(s) again that the previous session left unchecked")
-del _resumed_checks
+    # CLAUDE CODE: The clip check queue of the previous session ended with it.
+    _resumed_checks = project_manager.resume_interrupted_checks()
+    if _resumed_checks:
+        print(f"Startup: checking {_resumed_checks} clip(s) again that the previous session left unchecked")
+    del _resumed_checks
+except ProjectFileError as e:
+    print(f"Startup: {e}")
 
 # CORS for development
 app.add_middleware(

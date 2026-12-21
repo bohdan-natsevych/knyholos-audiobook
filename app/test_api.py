@@ -941,6 +941,27 @@ def test_get_chunks_changes_since():
         post("/api/chunks/0", json={"pause_after": first.get("pause_after")})
 
 
+def test_unreadable_chunks_gives_409():
+    """CLAUDE CODE: A damaged chunks.json is reported, not rebuilt from the script."""
+    if not shared["local"]:
+        raise TestFailure("SKIP: the server's files are not on this machine")
+    path = os.path.join(shared["data_dir"], "chunks.json")
+    if not os.path.exists(path):
+        raise TestFailure("SKIP: no chunks available")
+    with open(path, "rb") as f:
+        original = f.read()
+    try:
+        with open(path, "wb") as f:
+            f.write(b"{broken")
+        r = get("/api/chunks")
+        assert_status(r, 409)
+        if r.json().get("file") != "chunks.json":
+            raise TestFailure(f"The error does not name chunks.json: {r.text}")
+    finally:
+        with open(path, "wb") as f:
+            f.write(original)
+
+
 def test_update_chunk_pause_after():
     """Setting pause_after on a chunk persists and does not reset status."""
     if not shared.get("has_chunks"):
@@ -1792,6 +1813,7 @@ def run_all_tests():
     run_test("update_chunk", test_update_chunk)
     run_test("get_chunks_not_modified", test_get_chunks_not_modified)
     run_test("get_chunks_changes_since", test_get_chunks_changes_since)
+    run_test("unreadable_chunks_gives_409", test_unreadable_chunks_gives_409)
     run_test("update_chunk_pause_after", test_update_chunk_pause_after)
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)

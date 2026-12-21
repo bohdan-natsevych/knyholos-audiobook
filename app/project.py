@@ -17,7 +17,7 @@ import clip_check
 import drama3_tts
 import paths
 import ref_check
-from utils import atomic_json_write
+from utils import atomic_json_write, read_json_list
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
@@ -537,8 +537,7 @@ class ProjectManager:
         return {}
 
     def _read_chunks(self):
-        with open(self.chunks_path, "r", encoding="utf-8") as f:
-            chunks = json.load(f)
+        chunks = read_json_list(self.chunks_path)
         # CLAUDE CODE: "uid" is a chunk's permanent identity (audio file names,
         # render results); "id" is only its current row position. Chunks that
         # arrive without a unique uid (restored or older files) get one here.
@@ -555,23 +554,14 @@ class ProjectManager:
         return chunks
 
     def load_chunks(self):
+        """The lines of chunks.json, built from annotated_script.json when there is none yet;
+        [] without either. Raises ProjectFileError for a file that cannot be used."""
         if os.path.exists(self.chunks_path):
-            try:
-                with self._chunks_lock:
-                    return self._read_chunks()
-            except (json.JSONDecodeError, ValueError) as e:
-                print(f"WARNING: chunks.json is corrupted ({e}). Regenerating from script...")
-                os.remove(self.chunks_path)
+            with self._chunks_lock:
+                return self._read_chunks()
 
-        # If no chunks (or corrupted), generate from script
         if os.path.exists(self.script_path):
-            try:
-                with open(self.script_path, "r", encoding="utf-8") as f:
-                    script = json.load(f)
-            except (json.JSONDecodeError, ValueError) as e:
-                print(f"WARNING: annotated_script.json is also corrupted ({e}). Starting with empty chunks.")
-                return []
-
+            script = read_json_list(self.script_path)
             tts_cfg = self._load_tts_config()
             max_chars = int(tts_cfg.get("max_chunk_chars", MAX_CHUNK_CHARS))
             chunks = group_into_chunks(script, max_chars=max(MIN_CHUNK_CHARS, max_chars),

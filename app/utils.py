@@ -40,6 +40,28 @@ def source_id(path: str) -> str:
     return file_sha256(path)[:16]
 
 
+class ProjectFileError(Exception):
+    """A project file exists but its content cannot be used."""
+
+    def __init__(self, path: str, reason: str):
+        super().__init__(f"{os.path.basename(path)} is unreadable ({reason}). It was left as it is: "
+                         "open a saved project, or fix or delete the file.")
+        self.path = path
+
+
+def read_json_list(path):
+    """The list a project file holds. Raises ProjectFileError when the file does not parse
+    or holds something else, and OSError (missing, locked) as open() does."""
+    with open(path, encoding="utf-8") as f:
+        try:
+            data = json.load(f)
+        except ValueError as e:
+            raise ProjectFileError(path, str(e)) from e
+    if not isinstance(data, list):
+        raise ProjectFileError(path, "not a list")
+    return data
+
+
 def atomic_json_write(data, target_path, max_retries=5):
     """Atomically write JSON data using a temp file and os.replace.
 
@@ -162,7 +184,8 @@ def fix_mixed_script_speakers(entries, extra_known_labels=()):
 def load_speaker_lines(root_dir):
     """[{"speaker", "text"}] of every script line: from chunks.json (the Editor's
     lines, with its relabels and edits) when it has lines, else from
-    annotated_script.json; [] when neither does.
+    annotated_script.json; [] when neither does. Raises as read_json_list does for
+    a file that is there but cannot be read.
 
     Script generation, review and script loading delete chunks.json, so it is
     never older than annotated_script.json. Only speaker and text are returned,
@@ -170,11 +193,10 @@ def load_speaker_lines(root_dir):
     """
     for name in ("chunks.json", "annotated_script.json"):
         try:
-            with open(os.path.join(root_dir, name), encoding="utf-8") as f:
-                entries = json.load(f)
-        except (OSError, ValueError):
+            entries = read_json_list(os.path.join(root_dir, name))
+        except FileNotFoundError:
             continue
-        if isinstance(entries, list) and entries:
+        if entries:
             return [{"speaker": str(e.get("speaker") or e.get("type") or "").strip(),
                      "text": str(e.get("text") or "")}
                     for e in entries if isinstance(e, dict)]

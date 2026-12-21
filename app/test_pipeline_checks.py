@@ -943,7 +943,7 @@ class SpeakerLinesTests(unittest.TestCase):
 
     def test_generated_script_is_used_until_the_editor_has_lines(self):
         self._write("annotated_script.json", [{"type": "NARRATOR", "text": "Он сказал.", "structure": "heading"}])
-        for chunks in (None, "[]", "{broken"):
+        for chunks in (None, "[]"):
             with self.subTest(chunks=chunks):
                 path = os.path.join(self.root, "chunks.json")
                 if os.path.exists(path):
@@ -951,6 +951,14 @@ class SpeakerLinesTests(unittest.TestCase):
                 if chunks is not None:
                     self._write("chunks.json", chunks)
                 self.assertEqual(utils.load_speaker_lines(self.root), [{"speaker": "NARRATOR", "text": "Он сказал."}])
+
+    def test_unreadable_editor_lines_are_an_error(self):
+        self._write("annotated_script.json", [{"speaker": "NARRATOR", "text": "Он сказал."}])
+        for chunks in ("{broken", "{}"):
+            with self.subTest(chunks=chunks):
+                self._write("chunks.json", chunks)
+                with self.assertRaises(utils.ProjectFileError):
+                    utils.load_speaker_lines(self.root)
 
     def test_no_script_gives_no_lines(self):
         self.assertEqual(utils.load_speaker_lines(self.root), [])
@@ -2245,6 +2253,22 @@ class ProjectTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root)
         self.assertEqual(project.ProjectManager(root).check_existing_clips([]), {"checked": 0, "failed": []})
         self.assertFalse(os.path.exists(os.path.join(root, "chunks.json")))
+
+    def test_unreadable_chunks_file_is_kept_and_reported(self):
+        with open(self.pm.chunks_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        with self.assertRaises(utils.ProjectFileError) as caught:
+            self.pm.load_chunks()
+        self.assertEqual(caught.exception.path, self.pm.chunks_path)
+        with open(self.pm.chunks_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{broken")
+
+    def test_unreadable_script_is_reported(self):
+        with open(self.pm.script_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        with self.assertRaises(utils.ProjectFileError):
+            self.pm.load_chunks()
+        self.assertFalse(os.path.exists(self.pm.chunks_path))
 
     def test_insert_does_not_share_audio_files(self):
         self.pm.load_chunks()
