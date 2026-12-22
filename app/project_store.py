@@ -186,8 +186,27 @@ def _voice_files(voice):
             if path and isinstance(path, str)]
 
 
-def _save_files(data_dir, config_file, folder, allow_damaged):
-    """Fill `folder` with the working project; returns the manifest fields that describe it."""
+def _replaced_by_open(data_dir, name, saved):
+    """The working files, except those in `saved`, that opening the revision `name` would
+    replace with other content; none when that revision cannot be opened."""
+    try:
+        files = _validate(data_dir, name)[0]["files"]
+        folder = os.path.join(_revision_folder(data_dir, name), "files")
+    except (RevisionError, OSError):
+        return []
+
+    def differs(rel):
+        try:
+            return utils.file_sha256(_path(data_dir, rel)) != utils.file_sha256(_path(folder, rel))
+        except OSError:
+            return True
+
+    return [rel for rel in files if rel not in saved and os.path.isfile(_path(data_dir, rel)) and differs(rel)]
+
+
+def _save_files(data_dir, config_file, folder, allow_damaged, opening):
+    """Fill `folder` with the working project, and with the files that opening the revision
+    `opening` would replace; returns the manifest fields that describe it."""
     writer = _Writer(data_dir, folder)
     parsed, damaged, outside = {}, [], []
 
@@ -263,6 +282,10 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
         if os.path.isfile(os.path.join(data_dir, rel)):
             writer.add(rel, link=True)
 
+    if opening:
+        for rel in _replaced_by_open(data_dir, opening, writer.files):
+            writer.add(rel, link=_is_linked(rel))
+
     has_config = os.path.isfile(config_file)
     if has_config:
         try:
@@ -293,6 +316,11 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     listed in "outside", and every WAV in voicelines/ is saved, also one no line names
     ("clips" counts only those the lines name). The revision appears only when it is
     finished; after an error there is no new one and the old one is intact."""
+    return _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_damaged)
+
+
+def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_damaged, opening=None):
+    """save_revision; `opening` is the revision that is opened next (see _save_files)."""
     safe_name = sanitize_name(name)
     if not safe_name:
         raise RevisionError("Give the project a name with letters or digits.")
@@ -313,7 +341,7 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
         os.makedirs(folder)
         manifest = {"format": FORMAT, "name": safe_name, "kind": kind, "reason": reason,
                     "saved_at": datetime.now().isoformat(timespec="microseconds"),
-                    **_save_files(data_dir, config_file, folder, allow_damaged)}
+                    **_save_files(data_dir, config_file, folder, allow_damaged, opening)}
         utils.atomic_json_write(manifest, os.path.join(folder, MANIFEST))
         _put_in_place(folder, target, overwrite)
     finally:
@@ -391,14 +419,18 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
 
 def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: str | None = None) -> str:
     """Save the working project, damaged or not, as an automatic backup; returns its name.
-    Older automatic backups than the AUTO_KEPT newest are deleted, except `protect`: the
-    revision that is about to be opened."""
+    Older automatic backups than the AUTO_KEPT newest are deleted.
+
+    `protect` is the revision that is about to be opened: it is not deleted, and the backup
+    also holds the working files it would replace that the project does not name, such as
+    another clip under the name of one of its references. So the backup has everything that
+    opening `protect` deletes or overwrites."""
     now = datetime.now()
     # CLAUDE CODE: Two backups can be made within one tick of the clock.
     while os.path.lexists(os.path.join(data_dir, REVISIONS_DIR, now.strftime(_AUTO_FORMAT))):
         now += timedelta(microseconds=1)
     name = now.strftime(_AUTO_FORMAT)
-    save_revision(data_dir, config_file, name, kind="auto", reason=reason, allow_damaged=True)
+    _save_revision(data_dir, config_file, name, "auto", reason, overwrite=False, allow_damaged=True, opening=protect)
     # CLAUDE CODE: The new backup is protected by name: after the clock went back it is not
     # among the newest.
     _prune(data_dir, AUTO_KEPT, {name, protect})

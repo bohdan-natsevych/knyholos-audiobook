@@ -2906,50 +2906,89 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
         self.assertTrue(os.path.isdir(self._path("projects/auto-20000101-000000-000000")))
 
-    def test_backup_holds_every_file_open_can_delete(self):
+    def _open_after_a_backup(self, name):
+        """Open `name` as the app does; returns (the backup's name, the files that Open
+        deleted, those it overwrote) after checking that the backup holds them all."""
+        before = self._snapshot()
+        backup = project_store.save_auto_revision(self.root, self.config, "x", protect=name)
+        self._open(name, backup=backup)
+        after = self._snapshot()
+        deleted = set(before) - set(after)
+        overwritten = {rel for rel in set(before) & set(after) if after[rel] != before[rel]}
+        # The manifest holds state.json, and config.json is beside it.
+        for rel in (deleted | overwritten) - {"state.json", "config"}:
+            self.assertEqual(self._read(self._saved(backup, rel)), before[rel], rel)
+        return backup, deleted, overwritten
+
+    def test_backup_holds_every_file_open_can_delete_or_overwrite(self):
         complete = {rel: self._read(rel) for rel in ("chunks.json", "voice_config.json", "state.json")}
+        # Another book's project. The working project has files of these names too, which it does not name.
+        shared = ["clone_voices/lib.wav", "designed_voices/line.wav", "voicelines/intro.mp3", "uploads/old/book.txt"]
+        for rel in shared + ["clone_voices/same.wav"]:
+            self._write(rel, b"theirs")
+        self._write_json("voice_config.json", {"A": {"ref_audio": "clone_voices/lib.wav"},
+                                               "B": {"ref_audio": "clone_voices/same.wav"}})
+        self._write_json("state.json", {"input_file_path": self._path("uploads/old/book.txt")})
+        self._write_json("chunks.json", [{"uid": str(n), "text": "x", "audio_path": rel}
+                                         for n, rel in enumerate(shared[1:3])])
+        self._save("other book")
         for rel in [*project_store.COPIED_FILES, "persona_refs/a.json", "cloned_audiobook.mp3", self.CLIP]:
             if rel != "annotated_script.json" and os.path.exists(self._path(rel)):
                 os.remove(self._path(rel))
         os.remove(self._path("state.json"))
         self._save("almost empty")
+
         named = json.loads(complete["chunks.json"])
         other = [dict(named[0], audio_path="voicelines/other.wav"), named[1]]
         dotted = [dict(named[0], audio_path="voicelines/../" + self.CLIP), named[1]]
         for case, chunks, clips in (("intact", complete["chunks.json"], 1), ("absent", None, 0),
                                     ("damaged", b"{broken", 0), ("other clips", json.dumps(other).encode(), 0),
                                     ("dotted path", json.dumps(dotted).encode(), 0)):
-            with self.subTest(case):
-                for rel in project_store.COPIED_FILES:
-                    if not rel.endswith(".json"):
-                        self._write(rel, b"cover")
-                    elif rel != "annotated_script.json":
-                        self._write_json(rel, {})
-                for rel, data in complete.items():
-                    self._write(rel, data)
-                for rel in project_store.LINKED_OUTPUTS:
-                    self._write(rel, rel.encode())
-                self._write_json("persona_refs/a.json", {})
-                self._write_wav(self.CLIP, 1000)
-                self._write_wav("voicelines/voiceline_n_B.WAV", 2000)
-                if chunks is None:
-                    os.remove(self._path("chunks.json"))
-                else:
-                    self._write("chunks.json", chunks)
-                before = self._snapshot()
+            for name in ("almost_empty", "other_book"):
+                with self.subTest(case, opened=name):
+                    for rel in project_store.COPIED_FILES:
+                        if not rel.endswith(".json"):
+                            self._write(rel, b"cover")
+                        elif rel != "annotated_script.json":
+                            self._write_json(rel, {})
+                    for rel, data in complete.items():
+                        self._write(rel, data)
+                    for rel in project_store.LINKED_OUTPUTS:
+                        self._write(rel, rel.encode())
+                    for rel in shared:
+                        self._write(rel, b"mine")
+                    self._write_json("persona_refs/a.json", {})
+                    self._write_wav(self.CLIP, 1000)
+                    self._write_wav("voicelines/voiceline_n_B.WAV", 2000)
+                    if chunks is None:
+                        os.remove(self._path("chunks.json"))
+                    else:
+                        self._write("chunks.json", chunks)
+                    before = self._snapshot()
 
-                backup = project_store.save_auto_revision(self.root, self.config, "x")
-                self._open("almost_empty", backup=backup)
-                deleted = set(before) - set(self._snapshot())
-                self.assertGreaterEqual(len(deleted), len(project_store.COPIED_FILES) + 4)
-                for rel in deleted - {"state.json"}:
-                    self.assertEqual(self._read(self._saved(backup, rel)), before[rel], rel)
-                with open(self._path(f"projects/{backup}/manifest.json"), encoding="utf-8") as f:
-                    self.assertEqual(json.load(f)["clips"], clips)
-                if case == "damaged":
-                    continue  # its bytes are kept, but it cannot be opened
-                self._open(backup)
-                self.assertEqual(self._snapshot(), before)
+                    backup, deleted, overwritten = self._open_after_a_backup(name)
+                    if name == "almost_empty":
+                        self.assertGreaterEqual(len(deleted), len(project_store.COPIED_FILES) + 4)
+                    else:
+                        self.assertLessEqual(set(shared), overwritten)
+                    with open(self._path(f"projects/{backup}/manifest.json"), encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    self.assertEqual(manifest["clips"], clips)
+                    self.assertNotIn("clone_voices/same.wav", manifest["files"])
+                    if case == "damaged":
+                        continue  # its bytes are kept, but it cannot be opened
+                    self._open(backup)
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_backup_does_not_need_a_usable_revision_to_protect(self):
+        self._save()
+        self._write("projects/x/manifest.json", b"{")
+        os.remove(self._saved("a", "clone_voices/a.wav"))
+        self._write_json("voice_config.json", {})
+        for name in ("a", "x", "unknown", "../uploads"):
+            with self.subTest(name=name):
+                backup = project_store.save_auto_revision(self.root, self.config, "x", protect=name)
+                self.assertNotIn("clone_voices/a.wav", project_store.validate_revision(self.root, backup)["files"])
 
     def test_changed_or_missing_output_does_not_refuse_the_revision(self):
         self._write("audiobook.m4b", b"m4b")
