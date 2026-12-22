@@ -183,7 +183,8 @@ def spell_numbers(text, language):
     def spell_or_keep(match):
         try:
             return spell(match)
-        except (KeyError, OverflowError):   # num2words: too many digits for the language
+        # Too many digits: for num2words in this language, or for int().
+        except (KeyError, OverflowError, NotImplementedError, ValueError):
             return match.group(0)
 
     text = DIGIT_GROUPS.sub(lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), str(text or ""))

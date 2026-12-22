@@ -9,7 +9,6 @@ made from before it is accepted.
 import bisect
 import difflib
 import html
-import itertools
 import re
 
 from ref_check import DIGIT_GROUPS, spell_numbers
@@ -256,12 +255,17 @@ def restore_missing_text(source_text, entries, narrator="NARRATOR", source_entri
     a run goes back with the speaker and instruct of the entry it came from, cut where
     that entry ends: the review drops whole short entries too, not only narration.
     """
-    src, spans = words(source_text), word_spans(source_text)
-    src_owner = None
-    if source_entries is not None:
-        # By position: digits at the end of one entry and the start of the next can be one word.
-        starts = list(itertools.accumulate((len(e.get("text", "")) + 1 for e in source_entries), initial=0))
-        src_owner = [bisect.bisect_right(starts, a) - 1 for a, _ in spans]
+    if source_entries is None:
+        src, spans, src_owner = words(source_text), word_spans(source_text), None
+    else:
+        # Entry by entry: digits at the end of one and the start of the next would be one word.
+        src, spans, src_owner, offset = [], [], [], 0
+        for k, e in enumerate(source_entries):
+            text = e.get("text", "")
+            src += words(text)
+            spans += [(offset + start, offset + end) for start, end in word_spans(text)]
+            src_owner += [k] * (len(src) - len(src_owner))
+            offset += len(text) + 1
     lists = [words(e.get("text", "")) for e in entries]
     out = [w for ws in lists for w in ws]
     owner = [k for k, ws in enumerate(lists) for _ in ws]
@@ -340,7 +344,8 @@ def word_differences(source_words, out_words, language):
     half-open word index ranges.
 
     Not differences: the same letters split into words differently (never joining or
-    splitting digits), and a number in digits on one side read on the other as
+    splitting digits), the same digit groups split into numbers differently ("40 000" as
+    "40", "000"), and a number in digits on one side read on the other as
     ref_check.spell_numbers writes it in `language` (the TTS language setting).
     """
     shortest = min(len(source_words), len(out_words))
@@ -439,6 +444,24 @@ def _same_letters_end(a, b, x, y):
     return None
 
 
+def _same_groups_end(a, b, x, y):
+    """(i, j) of the shortest runs of numbers a[x:i] and b[y:j] that have the same digit
+    groups, or None."""
+    if not (_is_number(a[x]) and _is_number(b[y])):
+        return None
+    i, j, left, right = x + 1, y + 1, a[x].split(), b[y].split()
+    while left != right:
+        if right[:len(left)] == left and i < len(a) and _is_number(a[i]):
+            left += a[i].split()
+            i += 1
+        elif left[:len(right)] == right and j < len(b) and _is_number(b[j]):
+            right += b[j].split()
+            j += 1
+        else:
+            return None
+    return i, j
+
+
 def _differing_ranges(a, b, language):
     """[(i1, i2, j1, j2)]: the parts of word lists a and b that stay different when they are
     aligned with the fewest words of either list left different."""
@@ -460,9 +483,9 @@ def _differing_ranges(a, b, language):
             if x < n and y < m:
                 if a[x] == b[y]:
                     step(x, y, x + 1, y + 1, False)
-                end = _same_letters_end(a, b, x, y)
-                if end:
-                    step(x, y, *end, False)
+                for end in (_same_letters_end(a, b, x, y), _same_groups_end(a, b, x, y)):
+                    if end:
+                        step(x, y, *end, False)
             spoken = a_readings.get(x)
             if spoken and b[y:y + len(spoken)] == spoken:
                 step(x, y, x + 1, y + len(spoken), False)

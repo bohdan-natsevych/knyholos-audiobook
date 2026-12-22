@@ -291,6 +291,22 @@ class ScriptCheckTests(unittest.TestCase):
             with self.subTest(source=source, reply=reply):
                 self.assertEqual(self.differences(source, reply, language="Russian"), [])
 
+    def test_digit_groups_equal_the_same_groups_as_separate_words(self):
+        for one, other in (("40\n000", "40 000"), ("40\u2009000", "40 000"), ("40  000", "40 000"),
+                           ("...40 000", "…40 000"), ("5, 100, 200", "5 100 200"), ("5–100", "5 100"),
+                           ("5, 100 200", "5 100, 200")):
+            for source, reply in ((one, other), (other, one)):
+                with self.subTest(source=source, reply=reply):
+                    self.assertEqual(self.differences(f"Их {source} тут.", f"Их {reply} тут.", language="Russian"), [])
+        for source, reply in (("5 100", "5 200"), ("5 100", "100, 5"), ("5, 100, 200", "5 100"), ("40,000", "40 0 00")):
+            with self.subTest(source=source, reply=reply):
+                self.assertTrue(self.differences(source, reply, language="Russian"))
+
+    def test_a_number_split_between_two_entries_is_no_difference(self):
+        entries = _entries("Их 5", "100 тысяч.")
+        self.assertEqual(script_check.text_problems("Их 5 100 тысяч.", entries, "Russian"), [])
+        self.assertEqual(self.differences("Их 5\n100 тысяч.", "Их 5 100 тысяч.", language="Russian"), [])
+
     def test_a_long_run_of_numbers_is_compared(self):
         numbers = [str(n) for n in range(1001, 1201)]
         read = ref_check.spell_numbers(", ".join(numbers), "russian")
@@ -303,6 +319,11 @@ class ScriptCheckTests(unittest.TestCase):
                 for long in ("1" * 36, number):
                     self.assertEqual(self.differences(f"Код {long}.", f"Код {long}.", language=language), [])
                     self.assertTrue(self.differences(f"Код {long}.", "Код один.", language=language))
+        # Beyond int()'s digit limit, and beyond num2words' Italian numbers.
+        for language, long in (("Russian", "1" * 4301), ("English", "1" * 4301), ("Italian", "1" * 67)):
+            with self.subTest(language=language, digits=len(long)):
+                self.assertEqual(ref_check.spell_numbers(long, language.lower()).strip(), long)
+                self.assertTrue(self.differences(f"Код {long}.", "Код один.", language=language))
 
     def test_restored_entry_after_a_number_split_between_entries(self):
         source = [{"speaker": "A", "text": "Их было 5", "instruct": "a"},
@@ -312,6 +333,15 @@ class ScriptCheckTests(unittest.TestCase):
             " ".join(e["text"] for e in source), source[:2], source_entries=source)
         self.assertEqual(restored, ["Да ну!"])
         self.assertEqual(entries[-1], source[2])
+
+    def test_lost_entry_is_restored_when_a_number_joins_it_to_its_neighbour(self):
+        source = [{"speaker": "A", "text": "Их 5", "instruct": "a"}, {"speaker": "B", "text": "100 тысяч", "instruct": "b"}]
+        joined = " ".join(e["text"] for e in source)
+        for kept, lost in ((0, 1), (1, 0)):
+            with self.subTest(lost=lost):
+                entries, restored = script_check.restore_missing_text(joined, [source[kept]], source_entries=source)
+                self.assertEqual(restored, [source[lost]["text"]])
+                self.assertEqual(entries, source)
 
     def test_a_letter_that_lowers_to_two_characters(self):
         text = "Он видел İstanbul вчера."
