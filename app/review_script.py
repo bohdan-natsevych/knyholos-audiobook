@@ -11,9 +11,9 @@ from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
-from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, attempt_messages, carry_field, count_restored_runs,
-                          entry_problems, is_towards, locate_passage, quoted_differences, restore_missing_text,
-                          text_problems, words)
+from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, attempt_messages, carry_field, corrected_places,
+                          count_restored_runs, entry_problems, locate_passage, matched_words, quoted_differences,
+                          restore_missing_text, strip_markup, text_problems, word_spans, words)
 from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
                    read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
@@ -141,10 +141,10 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
 
     Returns the corrected entries, or None when every reply was cut off,
     unreadable, missing a field, left out too much of the batch (see
-    left_out_problems) or changed its words other than towards `book_passage`
-    (see review_problems). Raises LLMUnavailableError when the API
-    keeps failing. `stats` (new_stats) counts the replies; `language` is the TTS
-    language setting.
+    left_out_problems) or changed its words to others than those of
+    `book_passage` (see review_problems). Raises LLMUnavailableError when the
+    API keeps failing. `stats` (new_stats) counts the replies; `language` is the
+    TTS language setting.
     """
     stats = new_stats() if stats is None else stats
     sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
@@ -295,8 +295,18 @@ def batch_book_passage(batch_entries, source_chunks, before=(), after=(), langua
     ids = [e.get("src") for e in batch_entries]
     if not all(isinstance(i, int) and 0 <= i < len(source_chunks) for i in ids):
         return None
-    # CLAUDE CODE: An entry made from two chunks has the src of one of them.
-    first, last = max(0, min(ids) - 1), max(ids) + 1
+
+    def reach(edge, chunk, step):
+        """The farthest chunk that text of the entry `edge` of `chunk` can come from: an entry
+        made from several chunks has the src of one of them."""
+        room = len(words(edge.get("text", "")))
+        while 0 <= chunk + step < len(source_chunks):
+            chunk += step
+            room -= len(words(source_chunks[chunk]))
+            if room <= 0:
+                break
+        return chunk
+    first, last = reach(batch_entries[0], min(ids), -1), reach(batch_entries[-1], max(ids), 1)
 
     def near(entries):
         return [e for e in entries if first <= e.get("src", -1) <= last]
@@ -409,11 +419,12 @@ def left_out_problems(batch_entries, restored):
 
 def review_problems(original_entries, corrected_entries, book_passage, language):
     """(problems, corrections): why a review reply cannot replace `original_entries` (no
-    problem = accept), and how many places of them it corrected towards the book.
+    problem = accept), and at how many places it corrected them.
 
-    The reply may move, split and merge text and change speakers and instructs. Its words may
-    differ from the original ones only where that takes them towards `book_passage`, the
-    book's text of the original entries; without it (None) not at all.
+    The reply may move, split and merge text and change speakers and instructs. Its words are
+    the original ones, or at a place where these differ from `book_passage`, the book's text
+    of the original entries, the book's (script_check.corrected_places); without the passage
+    (None) always the original ones.
     """
     source = "\n".join(e.get("text", "") for e in original_entries)
     if book_passage is None:
@@ -421,6 +432,8 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
     book = words(book_passage)
     original, reply = words(source), [w for e in corrected_entries for w in words(e.get("text", ""))]
     changes = list(quoted_differences(source, corrected_entries, language))
+    if not changes:
+        return [], 0
 
     def with_changes(accepted):
         """The original words with those of `changes`."""
@@ -430,18 +443,35 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
             end = difference["src"][1]
         return text + original[end:]
 
-    if is_towards(book, original, with_changes(d for d, _ in changes), language):
-        return [], len(changes)
-    # One by one, each after the good ones before it, to name the bad ones.
-    good, problems = [], []
-    for difference, message in changes:
-        if is_towards(book, with_changes(good), with_changes(good + [difference]), language):
-            good.append(difference)
-        else:
-            problems.append(f"adds a difference from the book: {message}")
-            if len(problems) == MAX_FEEDBACK_PROBLEMS:
-                break
-    return problems, len(good)
+    corrections, miscounted = corrected_places(book, original, with_changes(d for d, _ in changes), language)
+    if corrections is not None and not miscounted:
+        return [], corrections
+    if corrections is None:
+        # One by one, each after the good ones before it, to name the bad ones.
+        good, bad = [], []
+        for change in changes:
+            if corrected_places(book, original, with_changes([*good, change[0]]), language)[0] is not None:
+                good.append(change[0])
+            else:
+                bad.append(change)
+                if len(bad) == MAX_FEEDBACK_PROBLEMS:
+                    break
+    else:
+        good = []
+        bad = [(d, message) for d, message in changes
+               if not miscounted.isdisjoint(original[slice(*d["src"])] + reply[slice(*d["out"])])] or changes
+
+    matched, spans = matched_words(book, original, language), word_spans(book_passage)
+
+    def book_there(difference):
+        """The book's words at the difference and the three on each side of them."""
+        first, end = difference["src"]
+        start = max((matched[k][1] for k in matched if k < first), default=0)
+        end = min((matched[k][0] for k in matched if k >= end), default=len(book))
+        text = book_passage[spans[max(0, start - 3)][0]:spans[min(len(book), end + 3) - 1][1]]
+        return " ".join(strip_markup(text).split())[:120]
+    return [f"adds a difference from the book: {message}; the book has here: '{book_there(d)}'"
+            for d, message in bad[:MAX_FEEDBACK_PROBLEMS]], len(good)
 
 
 def diff_entries(original, corrected):
@@ -505,9 +535,10 @@ def _load_json(path):
         return None
 
 
-def _stop_for_unavailable_llm(batch_num, total_batches, error, saved):
+def _stop_for_unavailable_llm(batch_num, total_batches, error, next_batch):
+    """`next_batch`: the batch the next run starts with, or None when nothing was saved."""
     print(f"\nError: LLM API unavailable at batch {batch_num}/{total_batches}: {error}")
-    print("Progress is saved; run the review again to resume from this batch." if saved else
+    print(f"Progress is saved; run the review again to resume from batch {next_batch}." if next_batch else
           "Nothing was saved; the checkpoint of an earlier review is kept.")
     sys.exit(1)
 
@@ -748,7 +779,7 @@ def main():
             saved = save_progress()
     if failure:
         print(f"Validation stats: {json.dumps(stats)}")
-        _stop_for_unavailable_llm(failure[0], total_batches, failure[1], saved)
+        _stop_for_unavailable_llm(failure[0], total_batches, failure[1], len(results) + 1 if saved else None)
 
     # Splice reviewed batches into the script; a failed batch keeps its
     # original entries, marked so its range can be recorded for a retry.

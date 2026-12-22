@@ -11,6 +11,7 @@ import difflib
 import html
 import itertools
 import re
+from collections import Counter
 
 from ref_check import DIGIT_GROUPS, spell_numbers
 
@@ -274,23 +275,51 @@ def _word_paragraphs(source_text, marks):
     return paragraphs
 
 
-def _run_between_entries(src, out, owner, i1, i2, j):
+def _joined_runs(src, out, runs):
+    """The missing runs [(i1, i2, j)] of src, with two of them as one where the first, or the second,
+    can also be found missing beside the other: of "Император" and "Император Человечества" a
+    reply with only the first can lack "Император" and, behind the next word, "Человечества"."""
+    joined = []
+    for i1, i2, j in runs:
+        if joined:
+            first, end, k = joined[-1]
+            gap = i1 - end
+            if gap == j - k and src[end:i1] == out[k:j]:
+                if src[first:first + gap] == src[end:i1]:
+                    joined[-1] = first + gap, i2, j
+                    continue
+                if src[i2 - gap:i2] == src[end:i1]:
+                    joined[-1] = first, i2 - gap, k
+                    continue
+        joined.append((i1, i2, j))
+    return joined
+
+
+def _run_between_entries(src, src_owner, source_entries, out, owner, entries, i1, i2, j):
     """(i1, i2, j) of the missing run src[i1:i2] moved to where word j of the reply starts or
-    ends an entry (`owner` = the entry of each reply word), or None when it lies inside one.
-    A run that begins or ends like the text beside it fits at several places: of "Он молчал."
-    and "Он встал." a reply with only the second lacks "Он молчал" or "молчал. Он"."""
-    for step in (1, -1):
-        a, b, k = i1, i2, j
-        while 0 < k < len(out) and owner[k - 1] == owner[k]:
-            if step == 1 and b < len(src) and src[a] == src[b] == out[k]:
-                a, b, k = a + 1, b + 1, k + 1
-            elif step == -1 and a > 0 and src[a - 1] == src[b - 1] == out[k - 1]:
-                a, b, k = a - 1, b - 1, k - 1
-            else:
-                break
-        else:
-            return a, b, k
-    return None
+    ends an entry, or None when it lies inside one. `src_owner` and `owner` are the entries
+    of the words of src and out.
+
+    A run that begins or ends like the text beside it fits at several places: of "Да." and
+    "Да." a reply with one of them lacks the first or the second. The place taken is the
+    first where the run is whole entries and the reply's lines beside it have the speakers of
+    their own entries, else the first with whole entries, with the speakers, or at all."""
+    while i1 and j and src[i1 - 1] == src[i2 - 1] == out[j - 1]:
+        i1, i2, j = i1 - 1, i2 - 1, j - 1
+    places = [(i1, i2, j)]
+    while i2 < len(src) and j < len(out) and src[i1] == src[i2] == out[j]:
+        i1, i2, j = i1 + 1, i2 + 1, j + 1
+        places.append((i1, i2, j))
+
+    def fit(place):
+        a, b, k = place
+        whole = (a == 0 or src_owner[a - 1] != src_owner[a]) and (b == len(src) or src_owner[b - 1] != src_owner[b])
+        # The reply's words between the first and the last place are the ones that can be of two entries.
+        own = all(entries[owner[x]].get("speaker")
+                  == source_entries[src_owner[x + (a if x < k else b) - k]].get("speaker")
+                  for x in range(places[0][2], places[-1][2]))
+        return whole and own, whole, own
+    return max((p for p in places if p[2] in (0, len(out)) or owner[p[2] - 1] != owner[p[2]]), key=fit, default=None)
 
 
 def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None, marks=None,
@@ -308,10 +337,11 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     alone.
 
     With `source_entries` (the review, whose source_text is their texts joined by spaces)
-    a run goes back with the speaker and instruct of the entry it came from, cut where
-    that entry ends: the review drops whole short entries too, not only narration. With
-    `book_passage`, the book's text of source_entries, each part goes back only when that
-    takes the reply closer to it: a passage the source has twice and the book once does not.
+    a run goes back with the speaker and instruct of the entry it came from
+    (_run_between_entries), cut where that entry ends: the review drops whole short entries
+    too, not only narration. With `book_passage`, the book's text of source_entries, a part
+    stays out when leaving it out corrects the source (corrected_places): a passage the
+    source has twice and the book once.
     """
     if source_entries is None:
         src, spans, src_owner = words(source_text), word_spans(source_text), None
@@ -337,27 +367,23 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
     before = {}
     book = None if book_passage is None else words(book_passage)
-    restored_out, added_words = out, 0
-    for difference in differences:
-        (i1, i2), j = difference["src"], difference["out"][0]
-        if difference["op"] != "missing":
-            continue
-        if src_owner is not None and (moved := _run_between_entries(src, out, owner, i1, i2, j)):
+    runs = [(*d["src"], d["out"][0]) for d in differences if d["op"] == "missing"]
+    for i1, i2, j in runs if src_owner is None else _joined_runs(src, out, runs):
+        if src_owner is not None and (moved := _run_between_entries(src, src_owner, source_entries, out, owner,
+                                                                    entries, i1, i2, j)):
             i1, i2, j = moved
         if 0 < j < len(out) and owner[j - 1] == owner[j]:
             continue
         if f" {' '.join(src[i1:i2])} " in added or (src_owner is None and None in paragraphs[i1:i2]):
             continue
-        position = owner[j] if j < len(out) else len(entries)
+        next_entry = owner[j] if j < len(out) else len(entries)
         parts = paragraphs if src_owner is None else src_owner
         cuts = [i1] + [i for i in range(i1 + 1, i2) if parts[i] != parts[i - 1]] + [i2]
         for a, b in zip(cuts, cuts[1:]):
             if book is not None:
-                at = j + added_words
-                longer = restored_out[:at] + src[a:b] + restored_out[at:]
-                if word_distance(book, longer, language) >= word_distance(book, restored_out, language):
+                places, miscounted = corrected_places(book, src, src[:a] + src[b:], language)
+                if places is not None and not miscounted:
                     continue
-                restored_out, added_words = longer, added_words + b - a
             end = spans[b - 1][1]
             while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:
                 end += 1
@@ -365,7 +391,13 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
             if src_owner:
                 original = source_entries[src_owner[a]]
                 speaker, instruct = original.get("speaker", narrator), original.get("instruct", NARRATOR_INSTRUCT)
+                if src_owner.count(src_owner[a]) == b - a:
+                    text = original["text"]
+                # Behind the entries without words that it follows ("[Картинка: _1.jpg]").
+                wordless = set(range(src_owner[i1 - 1] + 1 if i1 else 0, src_owner[a])) - set(src_owner)
+                position = min((owner[j - 1] + 1 if j else 0) + len(wordless), next_entry)
             else:
+                position = next_entry
                 nearest = min(narrators, key=lambda k: (abs(k - position + 0.5), k), default=None)
                 speaker = narrator
                 instruct = entries[nearest].get("instruct") if nearest is not None else NARRATOR_INSTRUCT
@@ -473,39 +505,138 @@ def matched_words(source_words, out_words, language):
     return matched
 
 
-def word_distance(source_words, out_words, language):
-    """How many words of the two lists word_differences leaves different."""
-    return sum(d[side][1] - d[side][0] for d in word_differences(source_words, out_words, language)
-               for side in ("src", "out"))
+def _in_common_words(lists, language):
+    """The word lists with every part that two of them only write differently (word_differences)
+    in the same words: letters are cut wherever one of the two cuts them, digits in groups,
+    or as they read when the other list has them read."""
+    def common(a, b):
+        parts = _unequal_parts(a, b, language)
+        for i1, i2, j1, j2, differs in reversed(parts):
+            if differs:
+                continue
+            sides = a[i1:i2], b[j1:j2]
+            numbers = [any(map(_is_number, side)) for side in sides]
+            if all(numbers):
+                same = [group for word in sides[0] for group in word.split()]
+            elif any(numbers):
+                same = sides[numbers.index(False)]
+            else:
+                letters = "".join(sides[0])
+                cuts = sorted({end for side in sides for end in itertools.accumulate(map(len, side))})
+                same = [letters[start:end] for start, end in zip([0, *cuts], cuts)]
+            a, b = a[:i1] + same + a[i2:], b[:j1] + same + b[j2:]
+        return a, b
+
+    lists, before = list(lists), None
+    while lists != before:
+        before = list(lists)
+        for x, y in itertools.combinations(range(len(lists)), 2):
+            lists[x], lists[y] = common(lists[x], lists[y])
+    return lists
 
 
-def _in_finest_words(a, b, language):
-    """Word lists a and b, with each part that is only written differently in the words of the
-    side that has more of them ("людьми", "лекарствами" for a glued "людьмилекарствами")."""
-    finest_a, finest_b, i, j = [], [], 0, 0
-    for i1, i2, j1, j2, differs in _unequal_parts(a, b, language):
-        part_a, part_b = a[i1:i2], b[j1:j2]
-        if not differs:
-            part_a = part_b = max(part_a, part_b, key=len)
-        finest_a += a[i:i1] + part_a
-        finest_b += b[j:j1] + part_b
-        i, j = i2, j2
-    return finest_a + a[i:], finest_b + b[j:]
+def _word_counts(lists, language):
+    """A Counter of the words of each word list, with numbers as they read in `language`, and a word
+    made of words that another of the lists has ("противнас") as these."""
+    lists = [Counter(part for word in side
+                     for part in (words(spell_numbers(word, language)) if _is_number(word) else [word]))
+             for side in lists]
+    counts = []
+    for k, side in enumerate(lists):
+        known = set().union(*lists[:k], *lists[k + 1:])
+        counts.append(Counter())
+        for word, count in side.items():
+            cut = {0: []}   # the words up to each place where the word can be cut
+            for end in range(1, len(word) + 1):
+                start = next((start for start in cut if word[start:end] in known), None)
+                if start is not None:
+                    cut[end] = [*cut[start], word[start:end]]
+            for part in cut.get(len(word), [word]):
+                counts[k][part] += count
+    return counts
 
 
-def is_towards(source_words, before, after, language):
-    """True when the change of word list `before` into `after` only takes it towards
-    `source_words`: it takes away differences from the source and adds none.
+def corrected_places(book, original, reply, language):
+    """(places, miscounted words): whether word list `reply` only corrects word list `original`
+    by `book`. It does when `places` is a number and no word is miscounted.
 
-    CLAUDE CODE: word_distance is a distance, so this is so when `after` lies on a shortest way
-    from `before` to the source. Comparing where two alignments with the source differ would
-    not tell: one difference can be aligned at several places ("да, да" for "да, да, да").
-    The distances add up only when all three lists split their words the same way."""
-    source_words, after = _in_finest_words(source_words, after, language)
-    source_words, before = _in_finest_words(source_words, before, language)
-    source_words, after = _in_finest_words(source_words, after, language)
-    return (word_distance(before, after, language) + word_distance(source_words, after, language)
-            <= word_distance(source_words, before, language))
+    `places`: in how many of the places where the two differ the reply has the book's words;
+    None when it is not made of the two, which is at each place all words of the one or all
+    words of the other, and between the places their common ones.
+
+    CLAUDE CODE: Words that stand in the wrong place are two places, one without them and one
+    with, so a reply could lose or double them there. Hence it must also have every word as
+    often as one of the two or a number between; the others are the miscounted words.
+
+    The passage of the book starts and ends at words the original has: what the book has
+    instead of the original's words beyond them is not known, and the reply must keep these."""
+    book, original, reply = _in_common_words((book, original, reply), language)
+    matched = matched_words(book, original, language)
+    if matched:
+        first, last = min(matched), max(matched)
+        if original[-1] != book[-1] and matched[last][1] == len(book):
+            book = book + original[last + 1:]
+        if original[0] != book[0] and matched[first][0] == 0:
+            book = original[:first] + book
+    in_book, in_original, in_reply = _word_counts((book, original, reply), language)
+    miscounted = {w for w in {*in_book, *in_original, *in_reply}
+                  if not min(in_book[w], in_original[w]) <= in_reply[w] <= max(in_book[w], in_original[w])}
+    return _places_from_book(book, original, reply, language), miscounted
+
+
+def _places_from_book(book, original, reply, language):
+    """The `places` of corrected_places, for lists in common words.
+
+    CLAUDE CODE: One difference can often be aligned at several places ("да, да" for "да, да,
+    да"), and only at some of them it is apart from the next one. So the reply may fit any
+    alignment of the two lists that leaves the fewest words different."""
+    n, m = len(original), len(book)
+    cost = sum(i2 - i1 + j2 - j1 for i1, i2, j1, j2, _ in _unequal_parts(original, book, language))
+    # An alignment that costs no more stays this close to the diagonals through both ends.
+    spare = (cost - abs(m - n)) // 2
+    low, high = min(0, m - n) - spare, max(0, m - n) + spare
+    # left[i][j - i - low + 1]: the fewest different words of original[i:] and book[j:].
+    never = n + m + 1
+    left = [[never] * (high - low + 3) for _ in range(n + 2)]
+    for i in range(n, -1, -1):
+        for j in range(min(m, i + high), max(0, i + low) - 1, -1):
+            d = j - i - low + 1
+            if i == n and j == m:
+                left[i][d] = 0
+            else:
+                equal = i < n and j < m and original[i] == book[j]
+                left[i][d] = min(left[i + 1][d - 1] + 1, left[i][d + 1] + 1, left[i + 1][d] if equal else never)
+
+    # reached[j]: {(how many words of the reply are used, whose words it has at the place that
+    # is open): fewest places with the book's words}, where the alignment is at original[i], book[j].
+    reached = {0: {(0, None): 0}}
+    for i in range(n + 1):
+        below = {}
+        for j in range(max(0, i + low), min(m, i + high) + 1):
+            if j not in reached:
+                continue
+            d, steps = j - i - low + 1, []
+            if i < n and j < m and original[i] == book[j] and left[i + 1][d] == left[i][d]:
+                steps.append((below, j + 1, original[i], None))
+            if i < n and left[i + 1][d - 1] + 1 == left[i][d]:
+                steps.append((below, j, original[i], "original"))
+            if j < m and left[i][d + 1] + 1 == left[i][d]:
+                steps.append((reached, j + 1, book[j], "book"))
+            for (used, open_side), places in reached[j].items():
+                for row, to, word, side in steps:
+                    for taken in (None,) if side is None else (open_side,) if open_side else ("original", "book"):
+                        if side != taken:
+                            state = used, taken
+                        elif used < len(reply) and reply[used] == word:
+                            state = used + 1, taken
+                        else:
+                            continue
+                        count = places + (open_side is None and taken == "book")
+                        cell = row.setdefault(to, {})
+                        cell[state] = min(count, cell.get(state, count))
+        if i < n:
+            reached = below
+    return min((places for (used, _), places in reached.get(m, {}).items() if used == len(reply)), default=None)
 
 
 def _anchors(a, b):

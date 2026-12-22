@@ -7,8 +7,10 @@ Run from app/: python -m unittest test_pipeline_checks
 import test_support  # noqa: F401  (first: points the data root at a temp folder)
 
 import asyncio
+import collections
 import contextlib
 import errno
+import functools
 import hashlib
 import http.server
 import io
@@ -1469,8 +1471,8 @@ class ReviewTests(unittest.TestCase):
             entries = review_script.review_batch(
                 FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", batch, 1, 1)
         self.assertEqual([(e["speaker"], e["text"], e["instruct"]) for e in entries], [
-            ("ВАЛЬДОР", "Где Ясарик?", "Urgent."), ("NARRATOR", reply[0]["text"], "Somber."),
-            ("ЗЕФОН", "Погиб.", "Grim.")])
+            ("ВАЛЬДОР", "– Где Ясарик?", "Urgent."), ("NARRATOR", reply[0]["text"], "Somber."),
+            ("ЗЕФОН", "– Погиб.", "Grim.")])
         self.assertIn("restored 2 passage(s)", out.getvalue())
         # A run that spans two entries is cut where the first one ends.
         source = [{"speaker": "А", "text": "Да.", "instruct": "a"}, {"speaker": "Б", "text": "Нет.", "instruct": "b"},
@@ -1606,14 +1608,68 @@ class ReviewTests(unittest.TestCase):
 
     def test_review_change_away_from_the_book_is_rejected(self):
         changed = self.BOOK.replace("captain", "sailor")
-        self.assertEqual(self.judge(self.BOOK, changed),
-                         (["adds a difference from the book: changed words: 'captain' -> 'sailor'"], 0))
+        self.assertEqual(self.judge(self.BOOK, changed), ([
+            "adds a difference from the book: changed words: 'captain' -> 'sailor'; the book has here: "
+            "'to answer. The captain waited beside him'"], 0))
         # One wrong word for another is no correction, and a correction does not make up for a new error.
         problems, corrections = self.judge(changed, self.BOOK.replace("captain", "soldier"))
         self.assertEqual((len(problems), corrections), (1, 0))
         problems, corrections = self.judge(self.BOOK.replace("not know what to", "a b c d e to"),
                                            self.BOOK.replace("what to", "what too"))
         self.assertEqual((len(problems), corrections), (1, 0))
+
+    def test_each_place_is_the_originals_or_the_books(self):
+        """A reply that takes neither at an old error, or both, loses or adds words of the book."""
+        not_, now = "He did not know what to say.", "He did now know what to say."
+        wants, order = "Капитан встал. Он не хотел идти в порт.", "Капитан встал. Он хотел не идти в порт."
+        forty, more = "Их было 40 человек тогда.", "Их было 45 человек тогда."
+        for book, original, reply, change, there in (
+                (not_, now, "He did know what to say.", "missing words: 'now'", "He did not know what to"),
+                (not_, now, "He did now not know what to say.", "words not in the source: 'not'", "He did not know what to"),
+                (wants, order, wants.replace("не ", ""), "missing words: 'не'",
+                 "Капитан встал. Он не хотел идти в порт"),
+                (wants, order, "Капитан встал. Он не хотел не идти в порт.", "words not in the source: 'не'",
+                 "Капитан встал. Он не хотел идти"),
+                (forty, more, "Их было человек тогда.", "missing words: '45'", "Их было 40 человек тогда"),
+                (forty, more, "Их было 45 40 человек тогда.", "words not in the source: '40'", "Их было 40 человек тогда"),
+                ("Он взял меч и щит.", "Он взял щит и меч.", "Он взял меч и меч.", "changed words: 'щит' -> 'меч'",
+                 "Он взял меч и щит")):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.judge(original, reply, book),
+                                 ([f"adds a difference from the book: {change}; the book has here: '{there}'"], 0))
+                self.assertEqual(self.judge(original, original, book), ([], 0))
+                problems, corrections = self.judge(original, book, book)
+                self.assertEqual((problems, corrections > 0), ([], True))
+
+    def test_a_misplaced_word_is_not_lost_at_a_number_or_glued_words_of_the_book(self):
+        for book, original, reply in (
+                ("Прошло пять долгих лет, 7 месяцев и день.", "Прошло пять семь долгих лет, месяцев и день.",
+                 "Прошло пять долгих лет, месяцев и день."),
+                ("Кто выступит противнас после войны?", "Кто выступит против после нас войны?",
+                 "Кто выступит против после войны?"),
+                ("Кто выступит против нас после войны?", "Кто выступитнас против после войны?",
+                 "Кто выступит против после войны?")):
+            with self.subTest(book=book):
+                entries = _entries(original)
+                self.assertTrue(review_script.review_problems(entries, _entries(reply), book, "Russian")[0])
+                problems, corrections = review_script.review_problems(entries, _entries(book), book, "Russian")
+                self.assertEqual((problems, corrections > 0), ([], True))
+
+    def test_a_correct_move_is_not_blamed_for_another_error(self):
+        book, original = "Он не хотел идти в порт. Капитан ждал.", "Он хотел не идти в порт. Капитан ждал."
+        self.assertEqual(self.judge(original, book.replace("Капитан", "Матрос"), book)[0], [
+            "adds a difference from the book: changed words: 'Капитан' -> 'Матрос'; the book has here: "
+            "'идти в порт. Капитан ждал'"])
+
+    def test_words_the_passage_does_not_reach_stay(self):
+        """The passage starts and ends at words the batch has: what the book has beyond them is not known."""
+        book, original = "не знал, что", "Она не знал, что отвечать."
+        for reply in (book, "Она " + book, book + " отвечать."):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.judge(original, reply, book)[0])
+        self.assertEqual(self.judge(original, original, book), ([], 0))
+        # A phrase that stands twice at the end is one the passage has.
+        self.assertEqual(self.judge(book + " не знал, что", book, book), ([], 1))
 
     def test_without_the_book_passage_any_change_is_rejected(self):
         wrong = self.BOOK.replace("not", "now")
@@ -1657,9 +1713,36 @@ class ReviewTests(unittest.TestCase):
                  {"speaker": "ANNA", "text": "The captain waited beside him.", "instruct": "Sad."}]
         self.assertEqual(review_script.review_problems(_entries(self.BOOK), reply, self.BOOK, "English"), ([], 0))
 
+    @staticmethod
+    def allowed_replies(original, book):
+        """The word tuples that have at each place, in some alignment of the two lists with the most
+        equal words, all words of `original` or all words of `book`."""
+        n, m = len(original), len(book)
+        equal = [[0] * (m + 1) for _ in range(n + 1)]   # longest common subsequence from (i, j) on
+        for i in reversed(range(n)):
+            for j in reversed(range(m)):
+                equal[i][j] = (1 + equal[i + 1][j + 1] if original[i] == book[j]
+                               else max(equal[i + 1][j], equal[i][j + 1]))
+
+        @functools.cache
+        def texts(i, j):
+            if not equal[i][j]:
+                return {tuple(original[i:]), tuple(book[j:])}
+            found = set()
+            for x in range(i, n):
+                if equal[x][j] < equal[i][j]:
+                    break
+                for y in range(j, m):
+                    if equal[x][y] < equal[i][j]:
+                        break
+                    if original[x] == book[y] and equal[x + 1][y + 1] == equal[i][j] - 1:
+                        found.update((*place, *tail) for tail in texts(x + 1, y + 1)
+                                     for place in (original[i:x + 1], book[j:y + 1]))
+            return found
+        return texts(0, 0)
+
     def test_random_replies_are_judged_by_what_they_change(self):
-        """Originals with random errors: a reply that only corrects some of them always passes,
-        one with a new error never does, wherever the two stand."""
+        """Originals with random errors, and replies that correct some, half-correct one or add a new one."""
         rng = random.Random(3)
         book = script_check.words(ScriptCheckTests.RU_SRC + " " + ScriptCheckTests.REPEAT_SRC)
 
@@ -1672,19 +1755,17 @@ class ReviewTests(unittest.TestCase):
             return len(a) + len(b) - 2 * row[-1]
 
         def an_error(words, position):
-            """(start, end, words put there, how many words it adds or removes)"""
-            kind, size = rng.choice(("drop", "change", "add", "repeat")), rng.randint(1, 3)
-            end = min(len(words), position + size)
-            if kind == "drop":
-                return position, end, [], end - position
-            if kind == "change":
-                return position, position + 1, ["ошибка"], 2
-            if kind == "add":
-                return position, position, ["лишнее"], 1
-            return end, end, words[position:end], end - position
+            """(start, end, words put there)"""
+            kind, size = rng.choice(("drop", "change", "add", "repeat", "move")), rng.randint(1, 3)
+            end = min(len(words) - 1, position + size)
+            after = min(len(words) - 1, end + rng.randint(1, 2))
+            return {"drop": (position, end, []), "change": (position, end, [rng.choice(["ошибка", "не", "да"])]),
+                    "add": (position, position, [rng.choice(["лишнее", "не", "да"])]),
+                    "repeat": (end, end, words[position:end]),
+                    "move": (position, after, words[end:after] + words[position:end])}[kind]
 
         def with_errors(words, errors):
-            for start, end, put, _ in sorted(errors, reverse=True):
+            for start, end, put in sorted(errors, reverse=True):
                 words = words[:start] + put + words[end:]
             return words
 
@@ -1693,37 +1774,48 @@ class ReviewTests(unittest.TestCase):
             return [{"speaker": rng.choice("АБВ"), "text": " ".join(words[a:b]), "instruct": rng.choice("xy")}
                     for a, b in zip(cuts, cuts[1:])]
 
-        judged = {"corrected": 0, "kept": 0, "new": 0, "new beside an old one": 0}
+        judged = collections.Counter()
         for _ in range(400):
-            first = rng.randrange(len(book) - 45)
-            passage = book[first:first + 45]
-            errors, free = [], 0
-            while free < len(passage) - 4:      # often side by side
+            first = rng.randrange(len(book) - 30)
+            passage = ["начало", *book[first:first + 30], "конец"]
+            errors, free = [], 1
+            while free < len(passage) - 5:
                 if rng.random() < 0.3:
                     errors.append(an_error(passage, free))
-                    free = max(errors[-1][1], free + 1)
+                    free = errors[-1][1] + 1    # a word of the book between two errors
                 else:
-                    free += rng.randint(1, 12)
+                    free += rng.randint(1, 8)
             original = with_errors(passage, errors)
-            if distance(original, passage) != sum(size for *_, size in errors):
-                continue    # the errors make up for each other in part
+            if not errors or original == passage:
+                continue
             kept = [e for e in errors if rng.random() < 0.6]
-            reply = with_errors(passage, kept)
-            problems, corrections = review_script.review_problems(
-                as_entries(original), as_entries(reply), " ".join(passage), "Russian")
-            self.assertEqual((problems, corrections > 0), ([], len(kept) < len(errors)), (original, reply))
-            judged["corrected" if corrections else "kept"] += 1
-
-            new = an_error(passage, rng.choice([rng.randrange(len(passage)), *(end for _, end, *_ in kept)]))
-            wrong = with_errors(passage, kept + [new])
-            if any(distance(wrong, side) != distance(reply, side) + new[3] for side in (passage, original)):
-                continue    # no new error, but a part of an old one
-            problems, _ = review_script.review_problems(
-                as_entries(original), as_entries(wrong), " ".join(passage), "Russian")
-            self.assertTrue(problems, (original, wrong))
-            beside = any(new[0] == end or new[1] == start for start, end, *_ in kept)
-            judged["new beside an old one" if beside else "new"] += 1
-        self.assertGreater(min(judged.values()), 20, judged)
+            corrected = with_errors(passage, kept)
+            start, end, put = half = rng.choice(errors)
+            others = [e for e in kept if e is not half]
+            replies = {"corrected": corrected,
+                       "half": with_errors(passage, others + [(start, end, rng.choice(
+                           [put[:-1], put[1:], put + passage[start:end], passage[start:end] + put]))]),
+                       "new error": with_errors(corrected, [an_error(corrected, rng.randrange(1, len(corrected) - 1))])}
+            allowed = self.allowed_replies(original, passage)
+            in_book, in_original = collections.Counter(passage), collections.Counter(original)
+            # An error that makes up for a part of another one is no place of its own.
+            apart = distance(original, passage) == sum(distance(put, passage[start:end]) for start, end, put in errors)
+            for kind, reply in replies.items():
+                counted = collections.Counter(reply)
+                counts_fit = all(min(in_book[w], in_original[w]) <= counted[w] <= max(in_book[w], in_original[w])
+                                 for w in {*counted, *in_book, *in_original})
+                right = tuple(reply) in allowed and counts_fit
+                problems, corrections = review_script.review_problems(
+                    as_entries(original), as_entries(reply), " ".join(passage), "Russian")
+                self.assertEqual(not problems, right, (kind, passage, original, reply, problems))
+                if right:
+                    self.assertEqual(corrections > 0, reply != original, (passage, original, reply))
+                if kind == "corrected" and apart and counts_fit:
+                    self.assertTrue(right, (passage, original, reply))
+                    judged["complete corrections"] += 1
+                judged[kind, right] += 1
+        self.assertGreater(min(judged[kind, right] for kind in ("half", "new error") for right in (True, False)), 3, judged)
+        self.assertGreater(judged["complete corrections"], 150, judged)
 
     def review_reply(self, batch, reply, book):
         """(entries, stats, output) of review_batch when the LLM always answers `reply`."""
@@ -1753,6 +1845,82 @@ class ReviewTests(unittest.TestCase):
         # Without the passage nobody knows that it is a duplicate.
         entries, stats, _ = self.review_reply(batch, reply, None)
         self.assertEqual(" ".join(script_check.words(" ".join(e["text"] for e in entries))).count("да да"), 2)
+
+    def test_a_dropped_line_with_other_words_in_the_book_is_not_lost(self):
+        def lines(*parts):
+            return [{"speaker": s, "text": t, "instruct": s.lower()} for s, t in parts]
+        asked, no, wrong, sea = (("А", "Ты пойдёшь?"), ("Б", "Нет."), ("Б", "Я не желаю говорить."),
+                                 ("В", "Он отвернулся и долго смотрел на море."))
+        wind, waited, smoked = ("А", "Ветер стих к утру."), ("Б", "Капитан ждал."), ("В", "Матросы курили трубки.")
+        for batch, dropped, book in (
+                (lines(asked, no, sea), 1, "Ты пойдёшь? Да. Он отвернулся и долго смотрел на море."),
+                (lines(asked, wrong, sea), 1, "Ты пойдёшь? Да. Он отвернулся и долго смотрел на море."),
+                (lines(wind, waited, smoked), 1, "Капитан ждал. Ветер стих к утру. Матросы курили трубки."),
+                (lines(waited, wind, smoked), 0, "Ветер стих к утру. Капитан ждал. Матросы курили трубки."),
+                # At the edge of the batch the passage does not reach the line.
+                (lines(asked, sea, no), 2, "Ты пойдёшь? Он отвернулся и долго смотрел на море"),
+                (lines(no, sea, asked), 0, "Он отвернулся и долго смотрел на море. Ты пойдёшь")):
+            with self.subTest(dropped=batch[dropped]["text"], book=book):
+                reply = batch[:dropped] + batch[dropped + 1:]
+                entries, restored = script_check.restore_missing_text(
+                    " ".join(e["text"] for e in batch), reply, "Russian", source_entries=batch, book_passage=book)
+                self.assertEqual((entries, restored), (batch, [batch[dropped]["text"]]))
+                self.assertEqual(review_script.review_problems(batch, entries, book, "Russian"), ([], 0))
+                self.assertTrue(review_script.review_problems(batch, reply, book, "Russian")[0])
+
+    def test_a_line_dropped_beside_an_identical_one_keeps_its_speaker(self):
+        for lines in ((("МАЛЬЧИК", "Предатели есть всегда, Ра."), ("РА ЭНДИМИОН", "Неудача."), ("МАЛЬЧИК", "Неудача,"),
+                       ("NARRATOR", "– согласился мальчик.")),
+                      (("ИМПЕРАТОР", "Вы умрёте за это."), ("КОЯ ЗУ", "Только за это?"), ("ИМПЕРАТОР", "Только за это."),
+                       ("ИМПЕРАТОР", "Остальные предательства ничего не значат.")),
+                      (("А", "Ты готов?"), ("Б", "Да."), ("В", "Да."), ("Г", "Да!"), ("NARRATOR", "Они вышли.")),
+                      (("NARRATOR", "Голова повернулась."), ("ГОЛОС", "Не вижу его."), ("ГОЛОС", "Не вижу…"),
+                       ("ГОЛОС", "Вот!")),
+                      (("А", "Где он?"), ("Б", "Не вижу его."), ("А", "Его?"), ("Б", "Не вижу его."), ("А", "Его нет."))):
+            batch = [{"speaker": s, "text": text, "instruct": f"i{k}"} for k, (s, text) in enumerate(lines)]
+            book = " ".join(e["text"] for e in batch)
+            for passage in (book, None):
+                for dropped in range(len(batch)):
+                    with self.subTest(dropped=batch[dropped], passage=passage is not None):
+                        reply = batch[:dropped] + batch[dropped + 1:]
+                        self.assertEqual(script_check.restore_missing_text(
+                            book, reply, "Russian", source_entries=batch, book_passage=passage),
+                            (batch, [batch[dropped]["text"]]))
+        # The words of one dropped entry can be found missing in two parts ("Император" and "Человечества").
+        batch = [{"speaker": s, "text": text, "instruct": "i"} for s, text in (
+            ("NARRATOR", "Кровь текла из уголка его рта."), ("ИМПЕРАТОР", "Нет,"), ("NARRATOR", "возразил Император."),
+            ("ИМПЕРАТОР", "Император Человечества."), ("NARRATOR", "Пленник отхаркнул кровь на снег."),
+            ("ВОЕНАЧАЛЬНИК", "Теперь человечества?"))]
+        reply = [e for k, e in enumerate(batch) if k not in (0, 3)]
+        self.assertEqual(script_check.restore_missing_text(
+            " ".join(e["text"] for e in batch), reply, "Russian", source_entries=batch),
+            (batch, [batch[0]["text"], batch[3]["text"]]))
+        # With another speaker on the kept line: whole entries, the first place.
+        batch = [{"speaker": s, "text": text, "instruct": "i"} for s, text in (
+            ("А", "Ты готов?"), ("Б", "Да, сир."), ("В", "Да, сир."), ("NARRATOR", "Они вышли."))]
+        reply = [batch[0], dict(batch[1], speaker="Г"), batch[3]]
+        entries, _ = script_check.restore_missing_text(" ".join(e["text"] for e in batch), reply, "Russian",
+                                                       source_entries=batch)
+        self.assertEqual(entries, [batch[0], batch[1], reply[1], batch[3]])
+
+    def test_a_restored_entry_stays_on_its_side_of_an_entry_without_words(self):
+        batch = _entries("[Картинка: _0.jpg]", "Он ушёл.", "А что завтра?", "[Картинка: _1.jpg]", "Они молчат.", "***",
+                         "[Картинка: _2.jpg]", "Глава вторая.", "[Картинка: _3.jpg]")
+        for dropped in ((1,), (2,), (4,), (7,), (1, 2), (2, 4), (4, 7), (1, 2, 4, 7)):
+            with self.subTest(dropped=dropped):
+                entries, _ = script_check.restore_missing_text(
+                    " ".join(e["text"] for e in batch), [e for k, e in enumerate(batch) if k not in dropped], "Russian",
+                    source_entries=batch)
+                self.assertEqual(entries, batch)
+
+    def test_a_restored_entry_has_its_own_text(self):
+        for text in ("Керия Касрин – вигилятор отряда «Стальные лисы»", "– Уходи, – сказал он.", "THE HORUS HERESY®",
+                     "«Дом»", "…и ушёл.", "(Тихо.)", "[вздох] Да."):
+            with self.subTest(text=text):
+                batch = _entries("Начало этой истории.", text, "Конец этой истории.")
+                self.assertEqual(script_check.restore_missing_text(
+                    " ".join(e["text"] for e in batch), [batch[0], batch[2]], "Russian", source_entries=batch),
+                    (batch, [text]))
 
     # 110 words, one entry.
     LONG = _entries(" ".join(["Ветер гнал по улицам пепел, а над крышами медленно поднимался дым."] * 10))[0]
@@ -1859,6 +2027,21 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(review_script.batch_book_passage(_entries("Он вошёл в зал."), chunks))
         self.assertIsNone(self.passage(script[:1] + [dict(script[1], text="Совсем другие слова.")] + script[2:],
                                        1, 2, chunks))
+
+    def test_passage_of_an_entry_over_several_chunks(self):
+        long = "Капитан долго смотрел на волны и молчал. Матросы курили трубки."
+        chunks = ["Он встал и вышел на палубу.", "Капитан долго", "смотрел на волны и молчал.", "Матросы курили трубки.",
+                  "Ветер стих к утру."]
+        for src in (1, 3):      # the narrator lines were merged: the entry has the src of one chunk
+            script = [dict(e, src=k) for e, k in zip(_entries("Он встал и вышел на палубу.", long, "Ветер стих к утру."),
+                                                     (0, src, 4))]
+            for start, end, words in ((1, 2, long), (0, 2, script[0]["text"] + long), (1, 3, long + script[2]["text"])):
+                with self.subTest(src=src, start=start, end=end):
+                    self.assertEqual(script_check.words(self.passage(script, start, end, chunks)),
+                                     script_check.words(words))
+            short = [dict(script[1], text="Капитан долго смотрел на волны и молчал.")]
+            self.assertTrue(review_script.review_problems(
+                script[1:2], short, self.passage(script, 1, 2, chunks), "Russian")[0])
 
     def test_words_of_the_neighbouring_batch_are_rejected(self):
         chunks = ["Он встал и вышел. Капитан долго смотрел на волны. Матросы курили."]
@@ -2045,6 +2228,29 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertEqual(self.stats(output), {**first, "replies": first["replies"] + 2, "accepted_first_try": 3})
                 self.assertFalse(os.path.exists(self.progress_path))
                 self.write("annotated_script.json", script)
+
+    def test_a_failure_names_the_batch_the_next_run_starts_with(self):
+        third_failed = threading.Event()
+
+        def reply(batch):
+            if batch == 1:
+                return self.lines(1)
+            if batch == 2:
+                third_failed.wait(5)
+                time.sleep(0.2)     # batch 3 has failed by the time batch 2 does
+            else:
+                attempts.append(batch)
+                if len(attempts) == 3:
+                    third_failed.set()
+            self.down()
+        attempts = []
+        code, output = self.review(reply, parallel=2)
+        self.assertEqual(code, 1)
+        self.assertIn("LLM API unavailable at batch 3/3", output)
+        self.assertIn("Progress is saved; run the review again to resume from batch 2.", output)
+        asked = []
+        self.review(lambda batch: asked.append(batch) or self.lines(batch))
+        self.assertEqual(asked, [2, 3])
 
     def test_a_batch_finished_while_another_fails_is_kept(self):
         second_failed = threading.Event()
