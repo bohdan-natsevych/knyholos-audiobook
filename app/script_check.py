@@ -567,6 +567,18 @@ def _word_counts(lists, language):
     return counts
 
 
+def words_beyond(book, original, language):
+    """(first, last): how many words at the start and at the end of word list `original` stand
+    beyond word list `book`, its passage of the book. The passage starts and ends at words the
+    original has, so what the book has instead of the words beyond them is not known."""
+    matched = matched_words(book, original, language)
+    if not matched:
+        return 0, 0
+    first, last = min(matched), max(matched)
+    return (first if original[0] != book[0] and matched[first][0] == 0 else 0,
+            len(original) - 1 - last if original[-1] != book[-1] and matched[last][1] == len(book) else 0)
+
+
 def corrected_places(book_passage, original, reply, language):
     """(places, miscounted words): whether word list `reply` only corrects word list `original`
     by its BookPassage. It does when `places` is a number and no word is miscounted.
@@ -581,21 +593,21 @@ def corrected_places(book_passage, original, reply, language):
     against losing a word the book's words around the passage count too. The miscounted words
     are the others: {word: (how often the reply has it, how often the book)}.
 
-    The passage starts and ends at words the original has: what the book has instead of the
-    original's words beyond them is not known, and the reply must keep these."""
-    book, original, reply = _in_common_words((words(book_passage.text), original, reply), language)
-    matched = matched_words(book, original, language)
-    if matched:
-        first, last = min(matched), max(matched)
-        if original[-1] != book[-1] and matched[last][1] == len(book):
-            book = book + original[last + 1:]
-        if original[0] != book[0] and matched[first][0] == 0:
-            book = original[:first] + book
-    in_book, in_original, in_reply, in_around = _word_counts((book, original, reply, book_passage.around), language)
-    miscounted = {w: (in_reply[w], in_book[w] + in_around[w]) for w in {*in_book, *in_original, *in_reply}
-                  if not (min(in_book[w] + in_around[w], in_original[w]) <= in_reply[w]
-                          <= max(in_book[w], in_original[w]))}
-    return _places_from_book(book, original, reply, language), miscounted
+    The reply must keep the original's words beyond the passage (words_beyond). They count
+    against losing a word, not as the book's against doubling it: their right place can lie
+    inside the passage."""
+    passage, original, reply = _in_common_words((words(book_passage.text), original, reply), language)
+    first, last = words_beyond(passage, original, language)
+    before, after = original[:first], original[len(original) - last:]
+    in_passage, in_original, in_reply, outside = _word_counts(
+        (passage, original, reply, [*before, *after, *book_passage.around]), language)
+    miscounted = {}
+    for w in {**in_original, **in_passage, **in_reply}:
+        if in_reply[w] < min(in_passage[w] + outside[w], in_original[w]):
+            miscounted[w] = in_reply[w], in_passage[w] + outside[w]
+        elif in_reply[w] > max(in_passage[w], in_original[w]):
+            miscounted[w] = in_reply[w], in_passage[w]
+    return _places_from_book(before + passage + after, original, reply, language), miscounted
 
 
 def _places_from_book(book, original, reply, language):

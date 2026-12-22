@@ -13,7 +13,8 @@ from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
                           corrected_places, count_restored_runs, entry_problems, locate_passage, matched_words,
-                          quoted_differences, restore_missing_text, strip_markup, text_problems, word_spans, words)
+                          quoted_differences, restore_missing_text, strip_markup, text_problems, word_spans, words,
+                          words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
                    read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
@@ -438,35 +439,34 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
     if not changes:
         return [], 0
 
-    def with_changes(accepted):
-        """The original words with those of `changes`."""
+    def judged(kept):
+        """corrected_places of the original with the changes at the positions `kept`."""
         text, end = [], 0
-        for difference in accepted:
+        for k in sorted(kept):
+            difference = changes[k][0]
             text += original[end:difference["src"][0]] + reply[slice(*difference["out"])]
             end = difference["src"][1]
-        return text + original[end:]
+        return corrected_places(book_passage, original, text + original[end:], language)
 
-    def judged(accepted):
-        return corrected_places(book_passage, original, with_changes(d for d, _ in accepted), language)
-
-    corrections, miscounted = judged(changes)
+    good, bad = set(range(len(changes))), []
+    corrections, miscounted = judged(good)
     if corrections is not None and not miscounted:
         return [], corrections
-    good, bad = changes, []
     if corrections is None:
         # One by one, each after the good ones before it, to name the bad ones.
-        good = []
-        for change in changes:
-            if judged([*good, change])[0] is not None:
-                good.append(change)
+        good = set()
+        for k in range(len(changes)):
+            if judged({*good, k})[0] is not None:
+                good.add(k)
             else:
-                bad.append(change)
+                bad.append(k)
                 if len(bad) == MAX_FEEDBACK_PROBLEMS:
                     break
-        _, miscounted = judged(good)
 
     book, spans = words(book_passage.text), word_spans(book_passage.text)
     matched = matched_words(book, original, language)
+    first, last = words_beyond(book, original, language)
+    beyond = {*original[:first], *original[len(original) - last:]}
 
     def book_there(difference):
         """The book's words at the difference and the three on each side of them."""
@@ -476,19 +476,28 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
         text = book_passage.text[spans[max(0, start - 3)][0]:spans[min(len(book), end + 3) - 1][1]]
         return " ".join(strip_markup(text).split())[:120]
 
-    def half_moved(names):
-        """Why the changes with these miscounted words are refused though each fits its place."""
-        counts = "; ".join("'{}' {} time(s), the book {}".format(w, *miscounted[w]) for w in names[:3])
-        return f"with this change the reply has {counts}: move the words as a whole or leave them where they were"
-
-    problems = [f"adds a difference from the book: {message}; the book has here: '{book_there(d)}'" for d, message in bad]
-    counted = [(message, [w for w in dict.fromkeys(original[slice(*d["src"])] + reply[slice(*d["out"])]) if w in miscounted])
-               for d, message in good]
-    if miscounted and not any(names for _, names in counted):
-        # The words are written differently in the reply (glued, or a number in digits).
-        counted = [(message, sorted(miscounted)) for message, _ in counted]
-    problems += [f"{message}; {half_moved(names)}" for message, names in counted if names]
-    return problems[:MAX_FEEDBACK_PROBLEMS], len(good)
+    # The words that the good changes alone lose or double. A change concerns those whose count is
+    # another one when it is left out (a good one) or added (a bad one).
+    counts = judged(good)[1]
+    problems = []
+    for k in [*bad, *sorted(good)]:
+        difference, message = changes[k]
+        others = judged(good ^ {k})[1] if counts else {}
+        concerned = [w for w in counts if others.get(w) != counts[w]]
+        wrong = [w for w in concerned if w in miscounted]
+        if concerned and not wrong:     # moved: the whole reply has them as often as it may
+            problems.append(f"{message}; these words cannot be moved like this: leave them only where they were")
+        elif k in bad:
+            problems.append(f"adds a difference from the book: {message}; the book has here: '{book_there(difference)}'")
+        elif wrong:
+            times = "; ".join("'{}' {} time(s), the book {}".format(w, *miscounted[w]) for w in wrong[:3])
+            advice = ("leave them only where they were" if beyond.intersection(wrong)
+                      else "move the words as a whole or leave them where they were")
+            problems.append(f"{message}; with this change the reply has {times}: {advice}")
+        if len(problems) == MAX_FEEDBACK_PROBLEMS:
+            break
+    # Without a problem the reply would count as accepted.
+    return problems or [message for _, message in changes[:MAX_FEEDBACK_PROBLEMS]], len(good)
 
 
 def diff_entries(original, corrected):

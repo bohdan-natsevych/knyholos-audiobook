@@ -1651,6 +1651,23 @@ class ReviewTests(unittest.TestCase):
             "changed words: 'щит' -> 'меч'; with this change the reply has 'щит' 0 time(s), the book 1; 'меч' 2 time(s), "
             "the book 1: move the words as a whole or leave them where they were"])
 
+        # A doubled word is counted against the passage, not the book's text around it too.
+        passage = BookPassage(book, ("не", "спи"))
+        self.assertEqual(review_script.review_problems(
+            _entries(original), _entries(book.replace("идти", "не идти")), passage, "Russian")[0], [
+                "words not in the source: 'не'; with this change the reply has 'не' 2 time(s), the book 1: move the words as "
+                "a whole or leave them where they were"])
+
+    def test_only_the_change_of_a_miscounted_number_is_named(self):
+        book, original = "Их было 42 человека. Капитан ждал их в порту.", "Их 42 было человека. Капитан ждал его в порту."
+        for reply, change, times in ((book.replace("42 ", ""), "missing words", 0),
+                                     (book.replace("было", "42 было"), "words not in the source", 2)):
+            with self.subTest(reply=reply):
+                self.assertEqual(review_script.review_problems(
+                    _entries(original), _entries(reply), BookPassage(book), "Russian")[0], [
+                        f"{change}: '42'; with this change the reply has 'сорок' {times} time(s), the book 1; 'два' {times} "
+                        "time(s), the book 1: move the words as a whole or leave them where they were"])
+
     def test_a_misplaced_word_is_not_lost_at_a_number_or_glued_words_of_the_book(self):
         for book, original, reply in (
                 ("Прошло пять долгих лет, 7 месяцев и день.", "Прошло пять семь долгих лет, месяцев и день.",
@@ -2066,17 +2083,42 @@ class ReviewTests(unittest.TestCase):
                     entries, stats, out = self.review_reply(batch, without, passage)
                     self.assertEqual((entries, stats["restored_runs"], stats["corrections"]), (batch, 1, 0), out)
                     # Its right place lies outside the passage: the line stays where it was.
-                    problems, _ = review_script.review_problems(batch, moved, passage, "Russian")
-                    self.assertEqual(len(problems), 2, problems)
-                    self.assertIn("words not in the source: 'Капитан ждал'", problems[0])
-                    self.assertIn("missing words: 'Капитан ждал'; with this change the reply has 'капитан' 0 time(s), the "
-                                  "book 1; 'ждал' 0 time(s), the book 1: move the words as a whole or leave them where",
-                                  problems[1])
+                    self.assertEqual(review_script.review_problems(batch, moved, passage, "Russian")[0], [
+                        f"{change}: 'Капитан ждал'; these words cannot be moved like this: leave them only where they were"
+                        for change in ("words not in the source", "missing words")])
         # A line that a neighbouring entry has is one the script has twice.
         script = [dict(e, src=0) for e in _entries(first, waited, wind, waited, smoked, last)]
         passage = self.passage(script, 2, 5, [" ".join((first, waited, wind, smoked, last))])
         entries, stats, _ = self.review_reply(script[2:5], [script[2], script[4]], passage)
         self.assertEqual(([e["text"] for e in entries], stats["restored_runs"], stats["corrections"]), ([wind, smoked], 0, 1))
+
+    def test_a_misplaced_line_at_the_edge_of_a_batch_is_not_doubled(self):
+        """The line is the last or first of its batch and its right place lies inside the passage."""
+        first, wind, waited, smoked, last = lines = _entries(
+            "Они пришли в порт рано утром и сразу легли спать.", "Ветер стих только к самому утру.", "Капитан ждал.",
+            "Матросы курили трубки и долго молчали на палубе старого корабля, потому что говорить было не о чем.",
+            "Потом все ушли.")
+        place = "Капитан ждал'; these words cannot be moved like this: leave them only where they were"
+        for batch in ([wind, smoked, waited], [waited, wind, smoked]):
+            with self.subTest(batch=[e["text"] for e in batch]):
+                _fresh_data_dir(self)
+                passage = self.passage([dict(e, src=0) for e in (first, *batch, last)], 1, 4,
+                                       [" ".join(e["text"] for e in lines)])
+                right = [wind, waited, smoked]
+                doubled = [*right, waited] if batch[-1] is waited else [waited, *right]
+                replies, seen, stats = iter((right, doubled, batch)), [], review_script.new_stats()
+
+                def reply(messages):
+                    seen.append(messages[-1]["content"])
+                    return json.dumps(next(replies), ensure_ascii=False), "stop"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2,
+                                                     book_passage=passage, language="Russian", stats=stats)
+                self.assertEqual((out, stats["replies"], stats["corrections"]), (batch, 3, 0))
+                self.assertIn(f"- missing words: '{place}\n", seen[1])
+                self.assertIn(f"- words not in the source: '{place}\n", seen[1])
+                self.assertIn("- words not in the source: 'Капитан ждал'; with this change the reply has 'капитан' 2 time(s), "
+                              "the book 1; 'ждал' 2 time(s), the book 1: leave them only where they were\n", seen[2])
 
     def test_a_misplaced_line_beyond_words_of_a_neighbour_is_not_lost(self):
         first, wind, ships, noise, smoked, last = (
