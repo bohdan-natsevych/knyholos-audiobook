@@ -5,6 +5,7 @@ import shutil
 import sys
 import time
 import tempfile
+import unicodedata
 
 
 def is_gemini_model(model_name):
@@ -56,13 +57,13 @@ _MOJIBAKE = {
 
 
 def read_book(path: str) -> str:
-    """The text of a book as the script is made from it. Whatever is compared with the book
-    must read it here."""
+    """The text of a book as the script is made from it, its letters composed ("й" is one
+    character, as the LLM writes it). Whatever is compared with the book must read it here."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
     for garbled, meant in _MOJIBAKE.items():
         text = text.replace(garbled, meant)
-    return text
+    return unicodedata.normalize("NFC", text)
 
 
 # CLAUDE CODE: What is lost with a damaged project file that the user deletes and the app makes again.

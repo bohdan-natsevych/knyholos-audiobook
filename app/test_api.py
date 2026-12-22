@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 import requests
 
 import paths
@@ -645,6 +646,27 @@ def test_upload_txt_drops_markup():
         saved = f.read()
     if saved != "<Дом,>произнёс голос.\n\nКонец.":
         raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
+
+
+def test_upload_epub_drops_markup():
+    page = "<html><body><h1>Гла\u00adва 1</h1><p>Ветер\r\nсти\u00adх.</p></body></html>"
+    epub = io.BytesIO()
+    with zipfile.ZipFile(epub, "w") as z:
+        z.writestr("META-INF/container.xml",
+                   '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="c.opf"/></rootfiles></container>')
+        z.writestr("c.opf", '<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/>'
+                            '</manifest><spine><itemref idref="a"/></spine></package>')
+        z.writestr("a.html", page)
+    r = upload_text(f"{TEST_PREFIX}markup.epub", epub.getvalue())
+    assert_status(r, 200)
+    path = r.json()["path"]
+    if not os.path.exists(path):
+        return  # server on another machine: the saved file cannot be read here
+    with open(path, encoding="utf-8") as f:
+        saved = f.read()
+    if saved != "Глава 1\nВетер\nстих.":
+        raise TestFailure(f"Markup or broken lines in the uploaded text: {saved!r}")
 
 
 def upload_text(name, content):
@@ -2391,6 +2413,7 @@ def run_all_tests():
     section("Upload")
     run_test("upload_file", test_upload_file)
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
+    run_test("upload_epub_drops_markup", test_upload_epub_drops_markup)
     run_test("upload_returns_source_id", test_upload_returns_source_id)
     run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
     run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)

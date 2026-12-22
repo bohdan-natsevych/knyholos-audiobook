@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import types
+import unicodedata
 import unittest
 import zipfile
 from unittest import mock
@@ -245,6 +246,18 @@ class UploadTests(unittest.TestCase):
     def test_name_that_is_only_an_extension_is_still_converted(self):
         self.assertEqual(self.stored_text(self.upload(".epub", _epub_bytes("Some text."))), "Some text.")
         self.assertEqual(self.stored_text(self.upload(".TXT", b"Some &amp; text.")), "Some & text.")
+
+    def test_epub_text_is_cleaned_like_a_txt(self):
+        body = ("Вступ\u00adление.</p><h1>Гла\u00adва 1</h1><p>– Прощай, – ска\u00adзала Астарта и ушла\r\nнавсегда. – "
+                "Помни\r\nменя!</p><p>[Картинка: _4.jpg]</p><p>Город &amp;lt;Ур&amp;gt; спал.")
+        path = self.upload("book.epub", _epub_bytes(body))["path"]
+        with mock.patch.object(generate_script, "_write_script_output") as written, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_script.run_single_speaker(utils.read_book(path), "Narrator", "n", "Russian")
+        entries = written.call_args.args[0]
+        self.assertEqual([(e["text"], e.get("structure")) for e in entries],
+                         [("Вступление.", None), ("Глава 1", HEADING),
+                          ("– Прощай, – сказала Астарта и ушла\nнавсегда. – Помни\nменя!\n\nГород <Ур> спал.", None)])
 
 
 class SourceIdTests(unittest.TestCase):
@@ -4967,6 +4980,14 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(utils.read_book(self.book_path), "I don\u2019t know, \"he said\u2026 \u2014 No.\"")
         self.assertEqual(pm.text_check()["discrepancies"], [])
         self.assertEqual(speaker_checks.load_inputs(self.root)[0], utils.read_book(self.book_path))
+
+    def test_book_in_decomposed_letters_is_read_in_composed_ones(self):
+        text = "Новый корабль вошёл в гавань, и каждый моряк смотрел на него."
+        decomposed = unicodedata.normalize("NFD", text)
+        self.assertNotEqual(decomposed, text)
+        pm = self.project([{"speaker": "NARRATOR", "text": text, "instruct": ""}], decomposed)
+        self.assertEqual(utils.read_book(self.book_path), text)
+        self.assertEqual(pm.text_check()["discrepancies"], [])
 
     def test_fallback_rows_are_listed_in_a_multi_voice_book(self):
         lines = [dict(line, **({"fallback": True} if k in (5, 6) else {})) for k, line in enumerate(self.LINES)]

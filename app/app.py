@@ -1090,7 +1090,8 @@ def extract_epub_text(epub_path: str) -> str:
                 html_bytes = zf.read(href)
             except KeyError:
                 continue
-            html_content = html_bytes.decode('utf-8', errors='replace')
+            # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
+            html_content = html_bytes.decode('utf-8', errors='replace').replace('\r\n', '\n')
             extractor = _HTMLTextExtractor()
             extractor.feed(html_content)
             text = extractor.get_text().strip()
@@ -1102,11 +1103,15 @@ def extract_epub_text(epub_path: str) -> str:
 
 def _convert_upload(upload_path: str) -> str:
     """The file to keep for an uploaded book: an EPUB's text in a new .txt file next
-    to it, else the upload itself, a .txt with its markup stripped."""
+    to it, else the upload itself. A .txt has its markup stripped.
+
+    CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers, which TTS
+    would read aloud, and EPUBs soft hyphens, which hide a heading (script_check.strip_markup)."""
+    from script_check import strip_markup
     stem, ext = os.path.splitext(upload_path)
     if ext.lower() == '.epub':
         try:
-            text = extract_epub_text(upload_path)
+            text = strip_markup(extract_epub_text(upload_path))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to process EPUB: {e}")
         if not text.strip():
@@ -1116,9 +1121,6 @@ def _convert_upload(upload_path: str) -> str:
             f.write(text)
         return txt_path
     if ext.lower() == '.txt':
-        # CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers,
-        # which TTS would read aloud; save the text without them (script_check.strip_markup).
-        from script_check import strip_markup
         try:
             with open(upload_path, 'r', encoding='utf-8') as f:
                 text = f.read()
