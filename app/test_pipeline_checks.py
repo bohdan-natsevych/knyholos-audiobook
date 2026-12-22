@@ -612,6 +612,8 @@ class ScriptCheckTests(unittest.TestCase):
         # The next paragraph without quotation marks can belong to it, the later ones are narration.
         self.assert_restored("Город спал.\n\n«Дорогой друг, я пишу тебе.\n\nЗдесь холодно.\n\nОн сложил лист.",
                              ["Город спал.", "Он сложил лист."], ["Здесь холодно."])
+        self.assert_restored("Он сел к столу. «Друг, я пишу тебе.\n\nГород «Терра» спал.\n\nЗдесь холодно.\n\nОн ушёл.",
+                             ["Он ушёл."], ["Он сел к столу.", "Здесь холодно."])
         self.assert_restored("«Друг, я пишу тебе.\nКорабль «Аквила» ушёл.\nЗдесь холодно.\nОн сложил лист.",
                              ["Он сложил лист."], ["Здесь холодно."])
 
