@@ -411,6 +411,22 @@ class ScriptCheckTests(unittest.TestCase):
         source = "Ветер гнал по улицам\nпепел и обрывки\nзнамён.\n" + self.ATTRIBUTION
         self.assertEqual(self.restored(source, "сразу спросил Вальдор."), [])
 
+    def test_a_wrapped_block_with_several_paragraphs_is_trusted_nowhere(self):
+        attribution = "– Стой, – сказал он и\nзамолчал."
+        part = "\n\n".join([
+            "Ветер гнал по улицам\nпепел и обрывки\nзнамён.",
+            "– Где он?\n– Уходи прочь.\n– Нет, – ответил он и\nотвернулся.",
+            "Стражи молча стояли у\nворот.\n    Никто не уйдёт отсюда.\nСолнце село.",
+            attribution,
+        ])
+        for dropped in ("– Уходи прочь.", "Никто не уйдёт отсюда."):
+            with self.subTest(dropped=dropped):
+                self.assertEqual(self.restored(part, dropped), [])
+        self.assertEqual(self.restored(part, "сказал он и\nзамолчал."), ["сказал он и замолчал."])
+        # A zero-width character does not hide the dash that starts a line.
+        hidden = part.replace("\n– Уходи", "\n\u200b– Уходи")
+        self.assertEqual(self.restored(hidden, "Уходи прочь."), [])
+
     def test_speech_after_an_unknown_dash_is_not_restored(self):
         for dash in ("-", "\u2015 ", "\u2212 "):
             with self.subTest(dash=dash):
@@ -429,6 +445,8 @@ class ScriptCheckTests(unittest.TestCase):
             ("straight single quotes", "He said, 'Go now. Do not look back. Run.'", "Do not look back."),
             ("corner brackets", "He said. 「Go now. Do not look back. Run.」", "Do not look back."),
             ("German guillemets", "Er rief. »Geh. Schau nicht zurück. Lauf.«", "Schau nicht zurück."),
+            ("backticks", "He said, `Go now. Do not look back. Run.`", "Do not look back."),
+            ("acute accents", "He said, ´Go now. Do not look back. Run.´", "Do not look back."),
             ("Spanish dashes", "—¿Dónde está? —preguntó él—. Responde ahora.", "Responde ahora."),
         )
         for name, paragraph, speech in cases:
@@ -1076,6 +1094,42 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("Validation stats", output)
         with open(self.progress_path, "rb") as f:
             self.assertEqual(f.read(), saved)
+
+    def test_structure_items_do_not_replace_the_checkpoint_of_other_settings(self):
+        items = [(HEADING, "Глава 1"), (SCENE_BREAK, None), ("text", "Alpha one."), ("text", "Beta two.")]
+        replies = [(json.dumps(_entries("Alpha one.")), "stop")]
+
+        def reply(messages):
+            if not replies:
+                raise RuntimeError("server is down")
+            return replies.pop()
+        self.script_run(FakeClient(reply), items)
+        with open(self.progress_path, "rb") as f:
+            saved = f.read()
+        entries, output = self.script_run(FakeClient(reply), items, fingerprint="mistyped model")
+        self.assertIsNone(entries)
+        self.assertNotIn("Progress is saved", output)
+        with open(self.progress_path, "rb") as f:
+            self.assertEqual(f.read(), saved)
+        client = FakeClient(lambda m: (json.dumps(_entries("Beta two.")), "stop"))
+        entries, _ = self.script_run(client, items)
+        self.assertEqual((client.calls, len(entries)), (1, 4))
+
+    def test_a_first_run_saves_its_counts_when_the_api_fails(self):
+        items = [("text", "Alpha one.\n\nBeta two.")]
+
+        def reply(messages):
+            source = _source(messages)
+            if source == "Beta two.":
+                raise RuntimeError("server is down")
+            return json.dumps(_entries("Wrong." if source == items[0][1] else source)), "stop"
+        entries, output = self.script_run(FakeClient(reply), items)
+        self.assertIsNone(entries)
+        self.assertIn("Progress is saved", output)
+        first = self.stats(output)
+        self.assertEqual((first["replies"], first["rejected_text"]), (4, 3))
+        _, output = self.script_run(FakeClient(lambda m: (json.dumps(_entries(_source(m))), "stop")), items)
+        self.assertEqual(self.stats(output)["replies"], 5)
 
     def test_rejected_chunk_does_not_stop_the_script_and_is_retried_alone(self):
         items = [("text", "Alpha one goes here."), ("text", "Beta two goes here.\nGamma line three."),

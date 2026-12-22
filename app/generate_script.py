@@ -624,7 +624,8 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
     """
     total_chunks = sum(1 for kind, _ in items if kind == "text")
     completed_items, all_entries, stats = _load_script_progress(fingerprint)
-    matched = stats is not None
+    # A checkpoint of other settings stays until a text chunk of this run is done.
+    may_save = stats is not None or not os.path.exists(SCRIPT_PROGRESS_PATH)
     stats = stats or new_stats()
     retry = {e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)}
     if completed_items:
@@ -635,6 +636,9 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
               + ", ".join(map(str, sorted(retry))))
 
     def save_progress():
+        """Save the checkpoint when may_save; returns whether it did."""
+        if not may_save:
+            return False
         stats["unscripted_chunks"] = len({e["src"] for e in all_entries if e.get(_FAILED_MARK)})
         atomic_json_write({
             "fingerprint": fingerprint,
@@ -643,6 +647,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
             "entries": all_entries,
             "stats": stats,
         }, SCRIPT_PROGRESS_PATH)
+        return True
 
     def print_stats():
         print(f"Validation stats: {json.dumps(stats)}")
@@ -689,12 +694,11 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                     restored_runs=restored_runs,
                 )
             except LLMCallError as e:
-                # A checkpoint of other settings stays until this run has something to replace it.
-                if matched or completed_items:
-                    save_progress()
+                saved = save_progress()
                 print_stats()
                 print(f"Error: the LLM API failed on chunk {chunk_num}/{total_chunks}: {e}. "
-                      f"Progress is saved; run Generate Script again to resume from this chunk.")
+                      + ("Progress is saved; run Generate Script again to resume from this chunk." if saved else
+                         "Nothing was saved; the checkpoint of other settings is kept."))
                 sys.exit(1)
             except ChunkRejected as e:
                 print(f"Error: chunk {chunk_num}/{total_chunks} could not be turned into a script that "
@@ -723,6 +727,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         else:
             all_entries.extend(entries)
         completed_items = max(completed_items, i)
+        may_save = may_save or kind == "text"
         save_progress()
     print_stats()
     return all_entries

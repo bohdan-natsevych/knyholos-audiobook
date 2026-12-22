@@ -9,6 +9,7 @@ made from before it is accepted.
 import bisect
 import difflib
 import html
+import itertools
 import re
 
 from ref_check import DIGIT_GROUPS, spell_numbers
@@ -249,7 +250,7 @@ _QUOTE_CLOSERS = {"«": "»", "„": "“”", "“": "”", '"': '"'}
 # narration. Zero-width characters and BOMs are dropped before judging.
 _ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
 _DASHES = "-‐‑‒–—―⸺⸻﹘﹣－−─"
-_QUOTE_MARKS = "\"'«»‘’‚‛“”„‟‹›「」『』《》〈〉｢｣〝〞＂＇"
+_QUOTE_MARKS = "\"'`´«»‘’‚‛“”„‟‹›「」『』《》〈〉｢｣〝〞＂＇"
 _BEFORE_A_DASH = ".,!?…:;»”“\")]"
 # A text with more than this share of its line breaks inside blank-line blocks followed by
 # a lower-case letter is hard-wrapped: its paragraphs are the blocks.
@@ -289,16 +290,26 @@ def _quoted_chars(paragraph):
 
 
 def _paragraphs(text):
-    """`text` with one line per paragraph, of the same length, or None when its paragraphs
-    are unknown (hard-wrapped without blank lines)."""
+    """(`text` with one line per paragraph, of the same length, and the numbers of the lines
+    that are no single paragraph), or None when the paragraphs are unknown (hard-wrapped
+    without blank lines). A blank-line block of a hard-wrapped text is one paragraph only
+    when no line after its first is indented or starts with a dash."""
     lines = text.split("\n")
     inner = [line.lstrip() for previous, line in zip(lines, lines[1:]) if previous.strip() and line.strip()]
     if sum(line[0].islower() for line in inner) <= HARD_WRAP_LOWER_SHARE * len(inner):
-        return text
+        return text, set()
     if all(line.strip() for line in lines):
         return None
-    return lines[0] + "".join((" " if previous.strip() and line.strip() else "\n") + line
-                              for previous, line in zip(lines, lines[1:]))
+    joined, several = [], set()
+    for filled, block in itertools.groupby(lines, key=lambda line: bool(line.strip())):
+        block = list(block)
+        if not filled:
+            joined += block
+            continue
+        if any(line[0].isspace() or line[0] in _DASHES for line in block[1:]):
+            several.add(len(joined))
+        joined.append(" ".join(block))
+    return "\n".join(joined), several
 
 
 def book_marks(text):
@@ -311,12 +322,13 @@ def book_marks(text):
     text = str(text or "")
     plain, ranges = _plain_chars(text)
     kept = [i for i, char in enumerate(plain) if char not in _ZERO_WIDTH]
-    judged = _paragraphs("".join(plain[i] for i in kept))
+    paragraphs = _paragraphs("".join(plain[i] for i in kept))
     marks = [None] * len(text)
-    if judged is not None:
+    if paragraphs is not None:
+        judged, several = paragraphs
         codes, start = speech_codes(judged), 0
         for paragraph, line in enumerate(judged.split("\n")):
-            quoted = _quoted_chars(line)
+            quoted = None if paragraph in several else _quoted_chars(line)
             if quoted is not None:
                 for k, inside in enumerate(quoted, start):
                     if codes[k] == NARRATION and not inside:
