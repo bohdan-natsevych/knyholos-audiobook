@@ -37,6 +37,7 @@ BASE_URL = ""
 FULL_MODE = False
 TEST_PREFIX = "_test_"
 SERVER_START_SECONDS = 180
+FULL_JOB_SECONDS = 900      # a background job of a --full test: a model that loads, then answers
 
 results = {"passed": 0, "failed": 0, "skipped": 0}
 failures = []
@@ -116,6 +117,16 @@ def post(path, **kwargs):
 
 def delete(path, **kwargs):
     return requests.delete(f"{BASE_URL}{path}", timeout=30, **kwargs)
+
+
+def require_job_done(task, done):
+    """Wait until the background job `task` has ended: while it runs, other work gets 409. `done` is
+    in the last line of its log when it succeeded."""
+    if not wait_for_task(task, FULL_JOB_SECONDS):
+        raise TestFailure(f"{task} did not end within {FULL_JOB_SECONDS} s")
+    logs = get(f"/api/status/{task}").json()["logs"]
+    if not logs or done not in logs[-1]:
+        raise TestFailure(f"{task} did not succeed: {logs[-10:]}")
 
 
 # ── Test server ─────────────────────────────────────────────
@@ -1982,10 +1993,13 @@ def test_voice_design_delete_404():
     assert_status(r, 404)
 
 
+DESIGNED_TEXT = "This is a test of voice design."
+
+
 def test_voice_design_preview():
     r = post("/api/voice_design/preview", json={
         "description": "A clear young male voice with a steady tone",
-        "sample_text": "This is a test of voice design.",
+        "sample_text": DESIGNED_TEXT,
     })
     assert_status(r, 200)
     data = r.json()
@@ -2278,62 +2292,79 @@ def test_generate_script():
     if not source:
         raise TestFailure("SKIP: no uploaded file")
     r = post("/api/generate_script", json={"source_id": source})
-    if r.status_code == 409:
-        raise TestFailure("SKIP: another task is running")
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
+    require_job_done("script", "completed successfully")
 
 
 def test_review_script():
     if not shared.get("has_script"):
         raise TestFailure("SKIP: no annotated script loaded")
     r = post("/api/review_script")
-    if r.status_code == 409:
-        raise TestFailure("SKIP: another task is running")
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
+    require_job_done("review", "completed successfully")
 
+
+def lines_with_a_voice():
+    """The Editor's lines, their speakers with the voice that test_voice_design_preview made."""
+    require_chunks()
+    if not shared.get("preview_file"):
+        raise TestFailure("SKIP: no designed voice to render the lines with")
+    voice = {"type": "clone", "ref_audio": f"designed_voices/previews/{shared['preview_file']}",
+             "ref_text": DESIGNED_TEXT}
+    assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
+    return get("/api/chunks").json()
+
+
+def require_new_clips(before, indices):
+    """The lines `indices` must have another clip than in the list `before`. One that failed the clip
+    check is a clip too: a model does not say every word every time."""
+    after = get("/api/chunks").json()
+    lost = [(i, after[i]["status"]) for i in indices
+            if not after[i].get("audio_path") or after[i].get("clip_version") == before[i].get("clip_version")]
+    if lost:
+        raise TestFailure(f"Lines without a new clip (row, status): {lost}")
 
 
 def test_generate_chunk():
-    if not shared.get("has_chunks"):
-        raise TestFailure("SKIP: no chunks available")
-    r = post("/api/chunks/0/generate")
+    lines = lines_with_a_voice()
+    assert_status(post("/api/chunks/0/generate"), 200)
+    # The render of one line has no task to wait for.
+    deadline = time.time() + FULL_JOB_SECONDS
+    while time.time() < deadline:
+        line = get("/api/chunks").json()[0]
+        if line["status"] == "error" or (line["status"] == "done"
+                                         and line.get("clip_version") != lines[0].get("clip_version")):
+            break
+        time.sleep(1)
+    else:
+        raise TestFailure(f"Line 1 was not rendered within {FULL_JOB_SECONDS} s: {line}")
+    require_new_clips(lines, [0])
+
+
+def render_batch(endpoint, lines, indices):
+    r = post(endpoint, json={"indices": indices})
     assert_status(r, 200)
+    data = r.json()
+    if data.get("status") != "started":
+        raise TestFailure(f"Expected status=started, got {data}")
+    if not wait_for_task("audio", FULL_JOB_SECONDS):
+        raise TestFailure(f"The batch did not end within {FULL_JOB_SECONDS} s")
+    require_new_clips(lines, indices)
 
 
 def test_generate_batch():
-    if not shared.get("has_chunks"):
-        raise TestFailure("SKIP: no chunks available")
-    r = post("/api/generate_batch", json={"indices": [0]})
-    if r.status_code == 400:
-        raise TestFailure("SKIP: audio generation already running")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "started":
-        raise TestFailure(f"Expected status=started, got {data}")
-    # Wait for batch to finish so subsequent tests don't conflict
-    if not wait_for_task("audio", timeout=120):
-        raise TestFailure("generate_batch did not complete within 120s")
+    render_batch("/api/generate_batch", lines_with_a_voice(), [0])
 
 
 def test_generate_batch_fast():
-    if not shared.get("has_chunks"):
-        raise TestFailure("SKIP: no chunks available")
-    # Wait for any prior generation to finish
-    if not wait_for_task("audio", timeout=120):
-        raise TestFailure("SKIP: prior audio generation did not finish in time")
-    r = post("/api/generate_batch_fast", json={"indices": [0]})
-    if r.status_code == 400:
-        raise TestFailure("SKIP: audio generation already running")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "started":
-        raise TestFailure(f"Expected status=started, got {data}")
+    lines = lines_with_a_voice()
+    render_batch("/api/generate_batch_fast", lines, list(range(len(lines))))     # what test_export_audacity exports
 
 
 def test_cancel_audio():
@@ -2346,13 +2377,13 @@ def test_cancel_audio():
 
 
 def test_export_audacity():
-    r = post("/api/export_audacity")
-    if r.status_code == 400:
-        raise TestFailure("SKIP: already running")
+    # A line whose clip failed its check stops all exports but a preview.
+    r = post("/api/export_audacity", json={"allow_partial": True})
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
+    require_job_done("audacity_export", "Export complete")
 
 
 def test_lora_test_model():
@@ -2379,12 +2410,11 @@ def test_lora_generate_dataset():
             {"emotion": "happy", "text": "Great to see you today!"}
         ]
     })
-    if r.status_code == 400:
-        raise TestFailure("SKIP: already running or bad request")
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
+    require_job_done("dataset_gen", "2/2 samples generated")
 
 
 def test_dataset_builder_generate_sample():
