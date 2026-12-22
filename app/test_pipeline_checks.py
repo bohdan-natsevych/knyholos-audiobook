@@ -2659,7 +2659,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(os.stat(self._path("clone_voices/a.wav")).st_mtime_ns, ref_mtime)
         self.assertIsNone(project_store.interrupted_open(self.root))
         self.assertEqual([rel for rel in manifest["files"] if rel.endswith("a.wav")], ["clone_voices/a.wav"])
-        self.assertEqual(manifest["left_files"], [])
+        self.assertEqual((manifest["left_files"], manifest["skipped_outputs"]), ([], []))
         self.assertEqual(self._read("uploads/zzz/other.txt"), b"other")
 
     def test_manifest_describes_the_project(self):
@@ -2851,10 +2851,126 @@ class ProjectRevisionTests(unittest.TestCase):
             project_store.save_auto_revision(self.root, self.config, "x")
         self.assertIn(backup, [r["name"] for r in project_store.list_revisions(self.root)])
 
-    def test_unreadable_journal_is_an_interrupted_open(self):
-        self._write(project_store.OPEN_JOURNAL, b"{")
-        self.assertEqual(project_store.interrupted_open(self.root),
-                         {"revision": None, "backup": None, "started_at": None})
+    def test_journal_with_invalid_content_still_lets_a_revision_open(self):
+        self._save()
+        before = self._snapshot()
+        for content in (b"{", b"[]", b'{"revision": ["a"], "backup": 5}'):
+            with self.subTest(content=content):
+                self._write(project_store.OPEN_JOURNAL, content)
+                self.assertEqual(project_store.interrupted_open(self.root),
+                                 {"revision": None, "backup": None, "started_at": None})
+                self._open(backup=project_store.save_auto_revision(self.root, self.config, "x"))
+                self.assertEqual(self._snapshot(), before)
+
+    def _journal_in_use(self, times):
+        """Reading the journal fails `times` times, as while another process holds it."""
+        left = [times]
+
+        def opener(path, *args, **kwargs):
+            if os.path.basename(path) == project_store.OPEN_JOURNAL and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "in use")
+            return open(path, *args, **kwargs)
+
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(project_store, "open", opener, create=True))
+        patches.enter_context(mock.patch("time.sleep"))
+        return patches
+
+    def test_journal_in_use_for_a_moment_keeps_its_backup(self):
+        self._save()
+        self._write_json(project_store.OPEN_JOURNAL, {"revision": "a", "backup": "first", "started_at": "x"})
+        with self._journal_in_use(2):
+            self.assertEqual(project_store.interrupted_open(self.root)["backup"], "first")
+        with self._journal_in_use(2), \
+                mock.patch.object(project_store, "_link_into_place", side_effect=PermissionError(13, "in use")):
+            self._write_wav(self.CLIP, 2000)
+            with self.assertRaises(PermissionError):
+                self._open(backup="later")
+        self.assertEqual(project_store.interrupted_open(self.root)["backup"], "first")
+
+    def test_journal_that_stays_in_use_stops_an_open_and_the_pruning(self):
+        self._save()
+        for n in range(project_store.AUTO_KEPT + 1):
+            os.makedirs(self._path(f"projects/auto-20000101-000000-{n:06d}"))
+        self._write_json(project_store.OPEN_JOURNAL, {"revision": "a", "started_at": "x",
+                                                      "backup": "auto-20000101-000000-000000"})
+        self._change_everything()
+        before = self._snapshot()
+        with self._journal_in_use(10 ** 6):
+            with self.assertRaises(PermissionError):
+                project_store.interrupted_open(self.root)
+            with self.assertRaises(PermissionError):
+                self._open()
+            project_store.save_auto_revision(self.root, self.config, "x")
+        self.assertEqual(self._snapshot(), before)
+        self.assertTrue(os.path.isdir(self._path("projects/auto-20000101-000000-000000")))
+
+    def test_backup_holds_every_file_open_can_delete(self):
+        complete = {rel: self._read(rel) for rel in ("chunks.json", "voice_config.json", "state.json")}
+        for rel in [*project_store.COPIED_FILES, "persona_refs/a.json", "cloned_audiobook.mp3", self.CLIP]:
+            if rel != "annotated_script.json" and os.path.exists(self._path(rel)):
+                os.remove(self._path(rel))
+        os.remove(self._path("state.json"))
+        self._save("almost empty")
+        named = json.loads(complete["chunks.json"])
+        other = [dict(named[0], audio_path="voicelines/other.wav"), named[1]]
+        dotted = [dict(named[0], audio_path="voicelines/../" + self.CLIP), named[1]]
+        for case, chunks, clips in (("intact", complete["chunks.json"], 1), ("absent", None, 0),
+                                    ("damaged", b"{broken", 0), ("other clips", json.dumps(other).encode(), 0),
+                                    ("dotted path", json.dumps(dotted).encode(), 0)):
+            with self.subTest(case):
+                for rel in project_store.COPIED_FILES:
+                    if not rel.endswith(".json"):
+                        self._write(rel, b"cover")
+                    elif rel != "annotated_script.json":
+                        self._write_json(rel, {})
+                for rel, data in complete.items():
+                    self._write(rel, data)
+                for rel in project_store.LINKED_OUTPUTS:
+                    self._write(rel, rel.encode())
+                self._write_json("persona_refs/a.json", {})
+                self._write_wav(self.CLIP, 1000)
+                self._write_wav("voicelines/voiceline_n_B.WAV", 2000)
+                if chunks is None:
+                    os.remove(self._path("chunks.json"))
+                else:
+                    self._write("chunks.json", chunks)
+                before = self._snapshot()
+
+                backup = project_store.save_auto_revision(self.root, self.config, "x")
+                self._open("almost_empty", backup=backup)
+                deleted = set(before) - set(self._snapshot())
+                self.assertGreaterEqual(len(deleted), len(project_store.COPIED_FILES) + 4)
+                for rel in deleted - {"state.json"}:
+                    self.assertEqual(self._read(self._saved(backup, rel)), before[rel], rel)
+                with open(self._path(f"projects/{backup}/manifest.json"), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["clips"], clips)
+                if case == "damaged":
+                    continue  # its bytes are kept, but it cannot be opened
+                self._open(backup)
+                self.assertEqual(self._snapshot(), before)
+
+    def test_changed_or_missing_output_does_not_refuse_the_revision(self):
+        self._write("audiobook.m4b", b"m4b")
+        self._save()
+        backup = project_store.save_auto_revision(self.root, self.config, "x")
+        with open(self._path("cloned_audiobook.mp3"), "ab") as f:
+            f.write(b"ID3")   # in place, so every revision that links the file changes too
+        os.remove(self._saved("a", "audiobook.m4b"))
+        before = self._snapshot()
+        for name, skipped in (("a", ["cloned_audiobook.mp3", "audiobook.m4b"]), (backup, ["cloned_audiobook.mp3"])):
+            with self.subTest(name=name):
+                self._write("cloned_audiobook.mp3", b"another project's")
+                self._write("audiobook.m4b", b"another project's")
+                project_store.validate_revision(self.root, name)
+                manifest = self._open(name)
+                self.assertEqual((manifest["skipped_outputs"], manifest["left_files"]), (skipped, []))
+                self.assertEqual(self._snapshot(), {
+                    rel: data for rel, data in before.items() if rel not in skipped})
+        os.remove(self._saved("a", self.CLIP))
+        with self.assertRaises(project_store.RevisionError):
+            self._open()
 
     def test_file_in_use_that_the_revision_lacks_is_left_and_listed(self):
         self._save()
@@ -2905,6 +3021,70 @@ class ProjectRevisionTests(unittest.TestCase):
         project_store.validate_revision(self.root, "a")
         self.assertEqual(self._read(self._saved("a", "chunks.json")), saved)
         self.assertEqual(os.listdir(self._path("projects")), ["a"])
+
+    def test_overwrite_killed_between_its_renames_is_undone_at_startup(self):
+        self._save()
+        saved = self._read("chunks.json")
+        self._write_json("chunks.json", [])
+        real, renames = utils.replace_with_retries, []
+
+        def replace(src, dest, max_retries):
+            if os.path.dirname(dest) == self._path("projects"):
+                renames.append(dest)
+                if len(renames) > 1:
+                    raise SystemExit  # and no cleanup runs
+            real(src, dest, max_retries)
+
+        with mock.patch.object(utils, "replace_with_retries", replace), \
+                mock.patch.object(project_store.shutil, "rmtree"), self.assertRaises(SystemExit):
+            self._save(overwrite=True)
+        self.assertEqual(sorted(name[:5] for name in os.listdir(self._path("projects"))), [".old-", ".tmp-"])
+
+        self.assertEqual(project_store.recover_interrupted_saves(self.root), ["a"])
+        self.assertEqual(os.listdir(self._path("projects")), ["a"])
+        project_store.validate_revision(self.root, "a")
+        self.assertEqual(self._read(self._saved("a", "chunks.json")), saved)
+
+    def test_leftovers_of_killed_work_are_removed_only_at_startup(self):
+        self._save()
+        self._save("b")
+        copies = [f"projects/{name}" for name in (f".old-{'0' * 32}", f".tmp-{'1' * 32}", f".tmp-{'2' * 32}___",
+                                                  ".deleted-33333333")]
+        for rel in copies:
+            shutil.copytree(self._path("projects/a"), self._path(rel))
+        os.remove(self._path(copies[1] + "/manifest.json"))
+        temps = [f"{rel}.tmp-{'4' * 32}" for rel in (self.CLIP, "cloned_audiobook.mp3")]
+        others = ["voicelines/notes.tmp-1", f"notes.txt.tmp-{'4' * 32}"]
+        for rel in temps + others:
+            self._write(rel, b"x")
+        before = self._snapshot()
+
+        self._save("c")
+        project_store.list_revisions(self.root)
+        self._open("c")
+        self.assertTrue(all(os.path.exists(self._path(rel)) for rel in copies + temps))
+
+        self.assertEqual(project_store.recover_interrupted_saves(self.root), [])
+        self.assertEqual(sorted(os.listdir(self._path("projects"))), ["a", "b", "c"])
+        for name in "abc":
+            project_store.validate_revision(self.root, name)
+        self.assertEqual(self._snapshot(), {rel: data for rel, data in before.items() if rel not in temps})
+        self.assertEqual(project_store.recover_interrupted_saves(self._temp_dir()), [])
+
+    def test_replaced_revision_without_a_usable_name_is_brought_back_under_a_new_one(self):
+        self._save()
+        for n, manifest in enumerate((b"{", None, json.dumps({
+                **json.loads(self._read("projects/a/manifest.json")), "name": "../uploads"}).encode())):
+            with self.subTest(manifest=manifest):
+                old = f"projects/.old-{n}{'0' * 31}"
+                shutil.copytree(self._path("projects/a"), self._path(old))
+                os.remove(self._path(old + "/manifest.json"))
+                if manifest is not None:
+                    self._write(old + "/manifest.json", manifest)
+                name = f"recovered-{n}0000000"
+                self.assertEqual(project_store.recover_interrupted_saves(self.root), [name])
+                self.assertTrue(os.path.isfile(self._saved(name, self.CLIP)))
+        self.assertTrue(os.path.exists(self.book))
 
     def test_auto_revisions_keep_the_newest(self):
         self._save("keep")

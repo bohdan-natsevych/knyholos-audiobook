@@ -409,7 +409,8 @@ class ProjectManager:
             self._unsaved_checks_version += 1
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
-        self.engine = None  # the opened project has its own config.json
+        # CLAUDE CODE: The opened project has its own config.json.
+        self.engine = None
 
     def _wait_for_checks(self, cancel_check):
         """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""

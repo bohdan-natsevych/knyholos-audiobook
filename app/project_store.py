@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -38,13 +39,16 @@ CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict}
-_MANIFEST_FIELDS = {"kind": str, "reason": str, "saved_at": str, "state": (dict, type(None)),
-                    "source": (dict, type(None)), "lines": int, "clips": int, "missing_clips": list,
-                    "outside": list, "damaged": list, "files": dict, "config": bool}
+_MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
+                    "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
+                    "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
 
 _AUTO_FORMAT = AUTO_PREFIX + "%Y%m%d-%H%M%S-%f"
 _AUTO_NAME = re.compile(re.escape(AUTO_PREFIX) + r"\d{8}-\d{6}-\d{6}")
-_DELETED_PREFIX = ".deleted-"
+# CLAUDE CODE: Folders in projects/ that exist only during a save, an overwrite and a
+# deletion. A killed process leaves them for recover_interrupted_saves.
+_NEW_PREFIX, _OLD_PREFIX, _DELETED_PREFIX = ".tmp-", ".old-", ".deleted-"
+_LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
 
@@ -74,7 +78,8 @@ def _project_rel(data_dir, path):
     root = os.path.abspath(data_dir)
     try:
         rel = os.path.relpath(os.path.join(root, path), root).replace(os.sep, "/")
-    except ValueError:  # another drive
+    except ValueError:
+        # CLAUDE CODE: The path is on another drive.
         return None
     parts = rel.split("/")
     # CLAUDE CODE: Windows drops trailing dots and spaces of a name, so ".. " may be read as "..".
@@ -107,6 +112,14 @@ def _revision_folder(data_dir, name):
     if name not in _revision_names(data_dir):
         raise FileNotFoundError(f'There is no project "{name}".')
     return os.path.join(data_dir, REVISIONS_DIR, name)
+
+
+def _working_clips(data_dir):
+    """Every WAV in voicelines/: Open deletes those the revision lacks, so a backup must
+    hold them all."""
+    folder = os.path.join(data_dir, CLIPS_DIR)
+    return [f"{CLIPS_DIR}/{name}" for name in (os.listdir(folder) if os.path.isdir(folder) else [])
+            if name.lower().endswith(".wav") and os.path.isfile(os.path.join(folder, name))]
 
 
 def _parse(rel, data):
@@ -234,12 +247,8 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
                       "path": rel}
 
     chunks = parsed.get("chunks.json", [])
-    if "chunks.json" in damaged:
-        # CLAUDE CODE: Which clips belong to the lines is unknown: keep them all.
-        clips = _files_under(data_dir, CLIPS_DIR)
-    else:
-        clips = [project_rel(str(chunk["audio_path"]), f"The clip of line #{n}")
-                 for n, chunk in enumerate(chunks, 1) if isinstance(chunk, dict) and chunk.get("audio_path")]
+    clips = [project_rel(str(chunk["audio_path"]), f"The clip of line #{n}")
+             for n, chunk in enumerate(chunks, 1) if isinstance(chunk, dict) and chunk.get("audio_path")]
     clips = list(dict.fromkeys(rel for rel in clips if rel))
     missing = []
     for rel in clips:
@@ -247,6 +256,9 @@ def _save_files(data_dir, config_file, folder, allow_damaged):
             writer.add(rel, link=_is_linked(rel))
         else:
             missing.append(rel)
+    if allow_damaged:
+        for rel in _working_clips(data_dir):
+            writer.add(rel, link=True)
     for rel in LINKED_OUTPUTS:
         if os.path.isfile(os.path.join(data_dir, rel)):
             writer.add(rel, link=True)
@@ -277,9 +289,10 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
     when the project cannot be saved completely. `allow_damaged` saves what there is: a
     project file that does not parse is kept as it is and listed in the manifest's
-    "damaged", and a book, reference or clip outside the data root is left out and its path
-    listed in "outside". The revision appears only when it is finished; after an error
-    there is no new one and the old one is intact."""
+    "damaged", a book, reference or clip outside the data root is left out and its path
+    listed in "outside", and every WAV in voicelines/ is saved, also one no line names
+    ("clips" counts only those the lines name). The revision appears only when it is
+    finished; after an error there is no new one and the old one is intact."""
     safe_name = sanitize_name(name)
     if not safe_name:
         raise RevisionError("Give the project a name with letters or digits.")
@@ -295,7 +308,7 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     os.makedirs(revisions, exist_ok=True)
     # CLAUDE CODE: At least as long as the final name: a path too long for Windows then
     # fails here, not in the finished revision.
-    folder = os.path.join(revisions, f".tmp-{uuid.uuid4().hex}".ljust(len(safe_name), "_"))
+    folder = os.path.join(revisions, f"{_NEW_PREFIX}{uuid.uuid4().hex}".ljust(len(safe_name), "_"))
     try:
         os.makedirs(folder)
         manifest = {"format": FORMAT, "name": safe_name, "kind": kind, "reason": reason,
@@ -312,7 +325,7 @@ def _put_in_place(folder, target, overwrite):
     """Rename the finished `folder` to `target`, replacing the revision there if `overwrite`."""
     old = None
     if overwrite and os.path.lexists(target):
-        old = os.path.join(os.path.dirname(target), f".old-{uuid.uuid4().hex}")
+        old = os.path.join(os.path.dirname(target), f"{_OLD_PREFIX}{uuid.uuid4().hex}")
         utils.replace_with_retries(target, old, _RETRIES)
     try:
         utils.replace_with_retries(folder, target, _RETRIES)
@@ -321,7 +334,59 @@ def _put_in_place(folder, target, overwrite):
             utils.replace_with_retries(old, target, _RETRIES)
         raise
     if old:
-        shutil.rmtree(old, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            _discard(old)
+
+
+def _discard(folder):
+    """Delete a folder in projects/, and what earlier deletions left there.
+    CLAUDE CODE: The rename makes the deletion all or nothing: a file in use cannot leave
+    half a revision in the list, or half an old one to be brought back."""
+    revisions = os.path.dirname(folder)
+    utils.replace_with_retries(folder, os.path.join(revisions, _DELETED_PREFIX + uuid.uuid4().hex[:8]), _RETRIES)
+    for entry in os.listdir(revisions):
+        if entry.startswith(_DELETED_PREFIX):
+            shutil.rmtree(os.path.join(revisions, entry), ignore_errors=True)
+
+
+def recover_interrupted_saves(data_dir: str) -> list[str]:
+    """Undo or finish what a killed process left half done; returns the names of the
+    projects brought back. Call it once at startup, before anything can save or open: it
+    takes every temporary file for a leftover. What is in use stays for the next time.
+
+    An overwrite killed between its two renames gets its old revision back. One without a
+    usable manifest comes back as "recovered-<id>", because nothing else may hold its clips."""
+    revisions = os.path.join(data_dir, REVISIONS_DIR)
+    entries = os.listdir(revisions) if os.path.isdir(revisions) else []
+    restored = []
+    for entry in entries:
+        if not entry.startswith(_OLD_PREFIX):
+            continue
+        folder = os.path.join(revisions, entry)
+        try:
+            name = _read_manifest(folder)["name"]
+        except RevisionError:
+            name = ""
+        if not name or sanitize_name(name) != name:
+            name = "recovered-" + entry[len(_OLD_PREFIX):][:8]
+        with contextlib.suppress(OSError):
+            if os.path.lexists(os.path.join(revisions, name)):
+                _discard(folder)
+            else:
+                utils.replace_with_retries(folder, os.path.join(revisions, name), _RETRIES)
+                restored.append(name)
+    for entry in entries:
+        if entry.startswith((_NEW_PREFIX, _DELETED_PREFIX)):
+            shutil.rmtree(os.path.join(revisions, entry), ignore_errors=True)
+
+    clips_dir = os.path.join(data_dir, CLIPS_DIR)
+    clips = os.listdir(clips_dir) if os.path.isdir(clips_dir) else []
+    for rel in [*os.listdir(data_dir), *(f"{CLIPS_DIR}/{name}" for name in clips)]:
+        link = _LINK_TEMP.fullmatch(rel)
+        if link and _is_linked(link[1]):
+            with contextlib.suppress(OSError):
+                os.remove(_path(data_dir, rel))
+    return restored
 
 
 def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: str | None = None) -> str:
@@ -329,8 +394,9 @@ def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: st
     Older automatic backups than the AUTO_KEPT newest are deleted, except `protect`: the
     revision that is about to be opened."""
     now = datetime.now()
+    # CLAUDE CODE: Two backups can be made within one tick of the clock.
     while os.path.lexists(os.path.join(data_dir, REVISIONS_DIR, now.strftime(_AUTO_FORMAT))):
-        now += timedelta(microseconds=1)  # two within one tick of the clock
+        now += timedelta(microseconds=1)
     name = now.strftime(_AUTO_FORMAT)
     save_revision(data_dir, config_file, name, kind="auto", reason=reason, allow_damaged=True)
     # CLAUDE CODE: The new backup is protected by name: after the clock went back it is not
@@ -379,15 +445,7 @@ def list_revisions(data_dir: str) -> list[dict]:
 
 def delete_revision(data_dir: str, name: str) -> None:
     """Delete a saved project; raises FileNotFoundError when there is none of that name."""
-    folder = _revision_folder(data_dir, name)
-    revisions = os.path.dirname(folder)
-    # CLAUDE CODE: The rename makes the deletion all or nothing: a file in use cannot
-    # leave half a revision in the list. What is then left on the disk goes with the
-    # next deletion.
-    utils.replace_with_retries(folder, os.path.join(revisions, _DELETED_PREFIX + uuid.uuid4().hex[:8]), _RETRIES)
-    for entry in os.listdir(revisions):
-        if entry.startswith(_DELETED_PREFIX):
-            shutil.rmtree(os.path.join(revisions, entry), ignore_errors=True)
+    _discard(_revision_folder(data_dir, name))
 
 
 def prune_auto_revisions(data_dir: str, keep: int = AUTO_KEPT) -> list[str]:
@@ -397,8 +455,12 @@ def prune_auto_revisions(data_dir: str, keep: int = AUTO_KEPT) -> list[str]:
 
 def _prune(data_dir, keep, protected):
     """prune_auto_revisions that also keeps the `protected` names and the two revisions an
-    interrupted open needs. A backup that cannot be deleted now is left for the next time."""
-    journal = interrupted_open(data_dir) or {}
+    interrupted open needs. A backup that cannot be deleted now is left for the next time,
+    and so are all of them while it is unknown which ones that open needs."""
+    try:
+        journal = interrupted_open(data_dir) or {}
+    except OSError:
+        return []
     protected = protected | {journal.get("revision"), journal.get("backup")}
     names = sorted((n for n in _revision_names(data_dir) if _AUTO_NAME.fullmatch(n)), reverse=True)
     deleted = []
@@ -412,15 +474,27 @@ def _prune(data_dir, keep, protected):
 
 # --- Validate and open -------------------------------------------------------
 
+_NOT_A_PROJECT_PATH = "not a path of a project file"
+
+
 def validate_revision(data_dir: str, name: str) -> dict:
-    """The manifest of a revision that is complete and undamaged. Raises FileNotFoundError
-    when there is none of that name, and RevisionError listing every problem."""
+    """The manifest of a revision that can be opened. Raises FileNotFoundError when there is
+    none of that name, and RevisionError listing every problem. A missing or changed merged
+    output is not a problem: it can be made again from the clips."""
+    return _validate(data_dir, name)[0]
+
+
+def _validate(data_dir, name):
+    """(validate_revision's manifest, its merged outputs that cannot be used)."""
     folder = _revision_folder(data_dir, name)
     manifest = _read_manifest(folder)
     problems = [f"{rel}: saved damaged" for rel in manifest["damaged"]]
+    unusable_outputs = []
     for rel, entry in manifest["files"].items():
         problem = _file_problem(data_dir, folder, rel, entry, rel in manifest["damaged"])
-        if problem:
+        if problem and rel in LINKED_OUTPUTS and problem != _NOT_A_PROJECT_PATH:
+            unusable_outputs.append(rel)
+        elif problem:
             problems.append(f"{rel}: {problem}")
     book = (manifest["state"] or {}).get("input_file_path")
     if book and (not isinstance(book, str)
@@ -431,7 +505,7 @@ def validate_revision(data_dir: str, name: str) -> dict:
     if problems:
         more = f" and {len(problems) - 5} more" if len(problems) > 5 else ""
         raise RevisionError(f'Project "{name}" is damaged: {"; ".join(problems[:5])}{more}.', problems)
-    return manifest
+    return manifest, unusable_outputs
 
 
 def _file_problem(data_dir, folder, rel, entry, saved_damaged):
@@ -440,7 +514,7 @@ def _file_problem(data_dir, folder, rel, entry, saved_damaged):
     # or damaged must not name any other place.
     if (_project_rel(data_dir, rel) != rel or not isinstance(entry, dict)
             or not isinstance(entry.get("link"), bool) or (entry["link"] and not _is_linked(rel))):
-        return "not a path of a project file"
+        return _NOT_A_PROJECT_PATH
     path = _path(os.path.join(folder, "files"), rel)
     if not os.path.isfile(path):
         return "missing"
@@ -463,28 +537,40 @@ def _file_problem(data_dir, folder, rel, entry, saved_damaged):
 
 def interrupted_open(data_dir: str) -> dict | None:
     """{"revision", "backup", "started_at"} of an open that did not finish, else None. The
-    working project is then a mix of two: open one of the named revisions."""
-    try:
-        with open(os.path.join(data_dir, OPEN_JOURNAL), encoding="utf-8") as f:
-            journal = json.load(f)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        journal = None
+    working project is then a mix of two: open one of the named revisions. A value the
+    journal does not have is None. Raises OSError when the journal cannot be read."""
+    # CLAUDE CODE: On Windows another process may hold the file for a moment.
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            with open(os.path.join(data_dir, OPEN_JOURNAL), encoding="utf-8") as f:
+                journal = json.load(f)
+            break
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            journal = None
+            break
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
     journal = journal if isinstance(journal, dict) else {}
-    return {key: journal.get(key) for key in ("revision", "backup", "started_at")}
+    return {key: value if isinstance(value := journal.get(key), str) else None
+            for key in ("revision", "backup", "started_at")}
 
 
 def open_revision(data_dir: str, config_file: str, name: str, backup: str | None = None) -> dict:
     """Make the revision the working project and return its manifest, with "left_files":
-    working clips and outputs it does not have that could not be deleted.
+    working clips and outputs it does not have that could not be deleted, and
+    "skipped_outputs": its merged outputs that are missing or changed. Those are not
+    restored, and the working files of that name go like others the revision lacks.
 
     `backup` is the revision that holds the working project being replaced. Nothing changes
     when the revision is damaged (RevisionError) or unknown (FileNotFoundError). Any error
     after that leaves the journal (interrupted_open): the same call can be repeated."""
-    manifest = validate_revision(data_dir, name)
+    manifest, skipped_outputs = _validate(data_dir, name)
     saved = os.path.join(_revision_folder(data_dir, name), "files")
-    files = manifest["files"]
+    files = {rel: entry for rel, entry in manifest["files"].items() if rel not in skipped_outputs}
     # CLAUDE CODE: After an interrupted open the working project is a mix, so its own
     # backup stays the one to go back to, whatever was saved since.
     backup = (interrupted_open(data_dir) or {}).get("backup") or backup
@@ -524,7 +610,7 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     if manifest["config"]:
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)
     os.remove(journal)
-    return {**manifest, "left_files": left_files}
+    return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs}
 
 
 def _link_into_place(src: str, dest: str) -> None:
@@ -554,11 +640,8 @@ def _file_ids(data_dir, files):
 def _remove_other_audio(data_dir, files):
     """Delete the working clips and outputs that are not in `files`; returns those in use."""
     kept = _file_ids(data_dir, files)
-    clips_dir = os.path.join(data_dir, CLIPS_DIR)
-    clips = [name for name in (os.listdir(clips_dir) if os.path.isdir(clips_dir) else [])
-             if name.lower().endswith(".wav")]
     left = []
-    for rel in [f"{CLIPS_DIR}/{name}" for name in clips] + list(LINKED_OUTPUTS):
+    for rel in [*_working_clips(data_dir), *LINKED_OUTPUTS]:
         path = _path(data_dir, rel)
         try:
             if os.path.isfile(path) and _file_id(path) not in kept:
