@@ -537,6 +537,24 @@ class ScriptCheckTests(unittest.TestCase):
                  *({"speaker": speaker, "text": text, "instruct": "i"} for speaker, text in self.REPAIR_ENTRIES[3:])]
         self.assertEqual(script_check.repair_changed_words(self.REPAIR_SRC, reply, "Russian"), (reply, []))
 
+    def test_words_that_are_not_surely_narration_are_put_back_one_at_a_time(self):
+        # The marks prove nothing in the first paragraph, whose dashes have no spaces.
+        speech, quotation = "Замолчи, сказал Вальдор. Игнатум на марше.", "Он крикнул «Стой» и ушёл."
+        narration = self.REPAIR_SRC.split("\n\n")[2]
+        source = "\n\n".join(["–Замолчи,– сказал Вальдор. –Игнатум на марше.", quotation, narration])
+        for name, book, reply, put_back in (
+                ("a dropped attribution and as many added words", "сказал Вальдор", "прошу тебя", False),
+                ("two words", "Игнатум на", "Игнатиус в", False),
+                ("one word", "Игнатум", "Игнатиус", True),
+                ("a word of narration and one of a quotation", "крикнул «Стой", "кричал «Стоять", False),
+                ("one word of a quotation", "Стой", "Стоять", True)):
+            with self.subTest(name):
+                entries = [{"speaker": speaker, "text": text.replace(book, reply), "instruct": "i"}
+                           for speaker, text in (("ВАЛЬДОР", speech), ("NARRATOR", quotation), ("NARRATOR", narration))]
+                fixed, repairs = script_check.repair_changed_words(source, entries, "Russian")
+                self.assertEqual(repairs, [(reply, book)] if put_back else [])
+                self.assertEqual(bool(text_problems(source, fixed, "Russian")), not put_back)
+
     def test_repaired_replies_have_the_words_of_the_source(self):
         rng = random.Random(4)
 
@@ -1447,6 +1465,8 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(failed({"Beta", "Gamma"}), list(self.PARTS[1:3]))
         self.assertEqual(failed({"Alpha", "Beta", "Delta"}), list(self.PARTS[1:3]))
         self.assertEqual(failed({"Delta"}), [self.PARTS[3]])
+        # Beta has as many words as Delta.
+        self.assertEqual(failed({"Beta"}), [self.PARTS[3]])
         self.assertEqual(failed({"Alpha", "Beta", "Gamma", "Delta"}), [self.PARTS[3]])
         self.assertEqual(failed(set()), [])
 
@@ -1579,6 +1599,23 @@ class BookMarkTests(unittest.TestCase):
                         self.assertIn(text, texts)
                     if halves:
                         self.assertGreater(client.calls, 1)
+
+    def test_changed_words_are_judged_by_the_book(self):
+        book = self.BOOK + "\nОни долго шли вдоль реки и молчали." * 10
+        items = generate_script.book_items(book, 600)
+        chunk, marks = items[0][1], generate_script.chunk_marks(book, items)[0]
+        self.assertNotIn("\n", chunk)
+        for name, words, others, put_back in (
+                ("narration", "медленно поднимался", "быстро поднялся", True),
+                ("a dropped attribution and as many added words", "– сразу спросил Вальдор.", "Говори мне быстро.", False)):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.assertIn(words, chunk)
+                client = FakeClient(lambda messages: (json.dumps(
+                    _entries(_source(messages).replace(words, others)), ensure_ascii=False), "stop"))
+                entries = generate_script.generate_chunk_entries(
+                    client, "m", chunk, 1, 1, language="Russian", marks=marks, max_retries=0)
+                failed = [e["text"] for e in entries if e.get("_script_failed")]
+                self.assertEqual([words in text for text in failed], [] if put_back else [True])
 
     def test_the_script_stage_judges_by_the_book(self):
         book_path, config_path = os.path.join(self.tmp, "book.txt"), os.path.join(self.tmp, "config.json")

@@ -280,7 +280,7 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
-Every script reply must reproduce its part of the book word for word. Up to three words in a row that a reply changed inside a line are put back as the book has them, and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
 **Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
 1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word

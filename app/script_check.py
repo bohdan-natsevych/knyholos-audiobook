@@ -345,8 +345,8 @@ def _word_paragraphs(source_text, marks=None):
     return paragraphs
 
 
-# CLAUDE CODE: The most words in a row that repair_changed_words puts back, and the largest share
-# of all words of a reply: one with more changes is no copy of the text.
+# CLAUDE CODE: The most words of narration in a row that repair_changed_words puts back, and the
+# largest share of all words of a reply: one with more changes is no copy of the text.
 MAX_REPAIRED_RUN = 3
 MAX_REPAIRED_SHARE = 0.05
 
@@ -359,7 +359,10 @@ def repair_changed_words(source_text, entries, language, marks=None):
     CLAUDE CODE: An LLM that corrects a misprint of the book corrects it again when asked again.
     Only words changed one for one, inside an entry that has a copied word beside them, are put
     back, so that their speaker is known. Words that the reply left out or added are left for
-    text_problems: a dropped "сказал он" would become part of the speech beside it."""
+    text_problems: a dropped "сказал он" would become part of the speech beside it. A reply that
+    also added as many words to the speech looks like changed words, and text_problems does not
+    see speakers: the marks tell the two apart, and where they do not make the words narration,
+    only a single word is put back."""
     src = located_words(source_text)
     out = [(k, *located) for k, e in enumerate(entries) for located in located_words(e["text"])]
     narration = [paragraph is not None for paragraph in _word_paragraphs(source_text, marks)]
@@ -369,12 +372,15 @@ def repair_changed_words(source_text, entries, language, marks=None):
         if (difference["op"] != "changed" or i2 - i1 != j2 - j1 or j2 - j1 > MAX_REPAIRED_RUN
                 or out[j1][0] != out[j2 - 1][0]):
             continue
-        # The words right before and after a difference are copied ones; these are in the same entry.
-        beside = [i for i, j in ((i1 - 1, j1 - 1), (i2, j2)) if 0 <= j < len(out) and out[j][0] == out[j1][0]]
-        kinds, own = {narration[i] for i in beside}, {narration[i] for i in range(i1, i2)}
-        # A reply can also have dropped the narration in or beside a speech and added words to the
-        # speech there. A changed quotation inside narration is the narrator's.
-        if own <= kinds or (len(beside) == 2 and own == {False}):
+        # The words right before and after a difference are copied ones: is each in this entry narration?
+        beside = [narration[i] for i, j in ((i1 - 1, j1 - 1), (i2, j2))
+                  if 0 <= j < len(out) and out[j][0] == out[j1][0]]
+        if all(narration[i1:i2]):
+            fits = any(beside)
+        else:
+            # Between two words of narration it is a quotation, which the narrator reads.
+            fits = i2 - i1 == 1 and (len(beside) == 2 or not all(beside))
+        if fits:
             runs.append((i1, i2, j1, j2))
     if sum(j2 - j1 for _, _, j1, j2 in runs) > MAX_REPAIRED_SHARE * len(out):
         return entries, []
