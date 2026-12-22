@@ -12,6 +12,7 @@ import html
 import itertools
 import re
 from collections import Counter
+from typing import NamedTuple
 
 from ref_check import DIGIT_GROUPS, spell_numbers
 
@@ -138,24 +139,35 @@ def align_words(a, b):
     return mapping
 
 
+class BookPassage(NamedTuple):
+    """The book's text of some script entries, and the words the book has `around` it that no
+    entry has there."""
+    text: str
+    around: tuple = ()
+
+
 def locate_passage(source_text, entries, min_share=0.8, before=(), after=(), language=None):
-    """(start, end) character range of `source_text` that `entries` were made from: from the
-    first to the last of their words that it has (matched_words). None when it has less than
-    min_share of their words.
+    """(start, end, words around): the character range of `source_text` that `entries` were made
+    from, from the first to the last of their words that it has (matched_words), and its words
+    outside this range that no word of the neighbours is matched with. None when it has less
+    than min_share of their words.
 
     `before` and `after` are the entries around them that were made from `source_text` too.
     Without these, a common word at the edge of `entries` that the source does not have there
     can be found in the text of their neighbours."""
     before, own, after = ([w for e in part for w in words(e.get("text", ""))] for part in (before, entries, after))
+    source = words(source_text)
     # CLAUDE CODE: The marks at both ends keep the first and last word from being matched with
     # the same word at the ends of the source, far from the rest.
-    matched = matched_words(words(source_text), ["\0", *before, *own, *after, "\0"], language)
+    matched = matched_words(source, ["\0", *before, *own, *after, "\0"], language)
     start = 1 + len(before)
     found = [matched[k] for k in range(start, start + len(own)) if k in matched]
     if not found or len(found) < min_share * len(own):
         return None
+    first, end = found[0][0], found[-1][1]
+    known = {i for part in ((first, end), *matched.values()) for i in range(*part)}
     spans = word_spans(source_text)
-    return spans[found[0][0]][0], spans[found[-1][1] - 1][1]
+    return spans[first][0], spans[end - 1][1], tuple(w for i, w in enumerate(source) if i not in known)
 
 
 # CLAUDE CODE: Dialogue dashes and quotation marks at the edges of restored text.
@@ -339,7 +351,7 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     With `source_entries` (the review, whose source_text is their texts joined by spaces)
     a run goes back with the speaker and instruct of the entry it came from
     (_run_between_entries), cut where that entry ends: the review drops whole short entries
-    too, not only narration. With `book_passage`, the book's text of source_entries, a part
+    too, not only narration. With `book_passage`, the BookPassage of source_entries, a part
     stays out when leaving it out corrects the source (corrected_places): a passage the
     source has twice and the book once.
     """
@@ -366,7 +378,6 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     added = " " + " | ".join(" ".join(out[slice(*d["out"])]) for d in differences if d["op"] != "missing") + " "
     narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
     before = {}
-    book = None if book_passage is None else words(book_passage)
     runs = [(*d["src"], d["out"][0]) for d in differences if d["op"] == "missing"]
     for i1, i2, j in runs if src_owner is None else _joined_runs(src, out, runs):
         if src_owner is not None and (moved := _run_between_entries(src, src_owner, source_entries, out, owner,
@@ -380,8 +391,8 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
         parts = paragraphs if src_owner is None else src_owner
         cuts = [i1] + [i for i in range(i1 + 1, i2) if parts[i] != parts[i - 1]] + [i2]
         for a, b in zip(cuts, cuts[1:]):
-            if book is not None:
-                places, miscounted = corrected_places(book, src, src[:a] + src[b:], language)
+            if book_passage is not None:
+                places, miscounted = corrected_places(book_passage, src, src[:a] + src[b:], language)
                 if places is not None and not miscounted:
                     continue
             end = spans[b - 1][1]
@@ -556,21 +567,23 @@ def _word_counts(lists, language):
     return counts
 
 
-def corrected_places(book, original, reply, language):
+def corrected_places(book_passage, original, reply, language):
     """(places, miscounted words): whether word list `reply` only corrects word list `original`
-    by `book`. It does when `places` is a number and no word is miscounted.
+    by its BookPassage. It does when `places` is a number and no word is miscounted.
 
-    `places`: in how many of the places where the two differ the reply has the book's words;
-    None when it is not made of the two, which is at each place all words of the one or all
-    words of the other, and between the places their common ones.
+    `places`: in how many of the places where the original and the passage differ the reply has
+    the passage's words; None when it is not made of the two, which is at each place all words of
+    the one or all words of the other, and between the places their common ones.
 
     CLAUDE CODE: Words that stand in the wrong place are two places, one without them and one
     with, so a reply could lose or double them there. Hence it must also have every word as
-    often as one of the two or a number between; the others are the miscounted words.
+    often as one of the two or a number between. The right place can lie outside the passage, so
+    against losing a word the book's words around the passage count too. The miscounted words
+    are the others: {word: (how often the reply has it, how often the book)}.
 
-    The passage of the book starts and ends at words the original has: what the book has
-    instead of the original's words beyond them is not known, and the reply must keep these."""
-    book, original, reply = _in_common_words((book, original, reply), language)
+    The passage starts and ends at words the original has: what the book has instead of the
+    original's words beyond them is not known, and the reply must keep these."""
+    book, original, reply = _in_common_words((words(book_passage.text), original, reply), language)
     matched = matched_words(book, original, language)
     if matched:
         first, last = min(matched), max(matched)
@@ -578,9 +591,10 @@ def corrected_places(book, original, reply, language):
             book = book + original[last + 1:]
         if original[0] != book[0] and matched[first][0] == 0:
             book = original[:first] + book
-    in_book, in_original, in_reply = _word_counts((book, original, reply), language)
-    miscounted = {w for w in {*in_book, *in_original, *in_reply}
-                  if not min(in_book[w], in_original[w]) <= in_reply[w] <= max(in_book[w], in_original[w])}
+    in_book, in_original, in_reply, in_around = _word_counts((book, original, reply, book_passage.around), language)
+    miscounted = {w: (in_reply[w], in_book[w] + in_around[w]) for w in {*in_book, *in_original, *in_reply}
+                  if not (min(in_book[w] + in_around[w], in_original[w]) <= in_reply[w]
+                          <= max(in_book[w], in_original[w]))}
     return _places_from_book(book, original, reply, language), miscounted
 
 

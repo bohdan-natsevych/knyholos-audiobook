@@ -11,9 +11,9 @@ from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
-from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, attempt_messages, carry_field, corrected_places,
-                          count_restored_runs, entry_problems, locate_passage, matched_words, quoted_differences,
-                          restore_missing_text, strip_markup, text_problems, word_spans, words)
+from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
+                          corrected_places, count_restored_runs, entry_problems, locate_passage, matched_words,
+                          quoted_differences, restore_missing_text, strip_markup, text_problems, word_spans, words)
 from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
                    read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
@@ -269,7 +269,7 @@ def source_evidence(batch, source_chunks, guide):
     located = locate_passage(source, batch)
     if not located:
         return ""
-    start, end = located
+    start, end, _ = located
     before = source[:start]
     if len(before) < PRECEDING_SOURCE_CHARS and ids[0] > 0:
         before = source_chunks[ids[0] - 1] + "\n\n" + before
@@ -289,9 +289,10 @@ def source_evidence(batch, source_chunks, guide):
 
 
 def batch_book_passage(batch_entries, source_chunks, before=(), after=(), language=None):
-    """The book text `batch_entries` were made from, or None when their "src" chunks do not have
+    """The BookPassage `batch_entries` were made from, or None when their "src" chunks do not have
     it (script_check.locate_passage). `before` and `after` are the script entries around them.
-    Book text that none of these entries has stays out of the passages of all batches."""
+    Book text between two batches that none of these entries has is in no batch's passage, but
+    its words are around those of both."""
     ids = [e.get("src") for e in batch_entries]
     if not all(isinstance(i, int) and 0 <= i < len(source_chunks) for i in ids):
         return None
@@ -312,7 +313,10 @@ def batch_book_passage(batch_entries, source_chunks, before=(), after=(), langua
         return [e for e in entries if first <= e.get("src", -1) <= last]
     source = "\n".join(source_chunks[first:last + 1])
     located = locate_passage(source, batch_entries, before=near(before), after=near(after), language=language)
-    return source[slice(*located)] if located else None
+    if not located:
+        return None
+    start, end, around = located
+    return BookPassage(source[start:end], around)
 
 
 def _relevant_cast(batch, text, guide):
@@ -422,14 +426,13 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
     problem = accept), and at how many places it corrected them.
 
     The reply may move, split and merge text and change speakers and instructs. Its words are
-    the original ones, or at a place where these differ from `book_passage`, the book's text
+    the original ones, or at a place where these differ from `book_passage`, the BookPassage
     of the original entries, the book's (script_check.corrected_places); without the passage
     (None) always the original ones.
     """
     source = "\n".join(e.get("text", "") for e in original_entries)
     if book_passage is None:
         return text_problems(source, corrected_entries, language), 0
-    book = words(book_passage)
     original, reply = words(source), [w for e in corrected_entries for w in words(e.get("text", ""))]
     changes = list(quoted_differences(source, corrected_entries, language))
     if not changes:
@@ -443,35 +446,49 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
             end = difference["src"][1]
         return text + original[end:]
 
-    corrections, miscounted = corrected_places(book, original, with_changes(d for d, _ in changes), language)
+    def judged(accepted):
+        return corrected_places(book_passage, original, with_changes(d for d, _ in accepted), language)
+
+    corrections, miscounted = judged(changes)
     if corrections is not None and not miscounted:
         return [], corrections
+    good, bad = changes, []
     if corrections is None:
         # One by one, each after the good ones before it, to name the bad ones.
-        good, bad = [], []
+        good = []
         for change in changes:
-            if corrected_places(book, original, with_changes([*good, change[0]]), language)[0] is not None:
-                good.append(change[0])
+            if judged([*good, change])[0] is not None:
+                good.append(change)
             else:
                 bad.append(change)
                 if len(bad) == MAX_FEEDBACK_PROBLEMS:
                     break
-    else:
-        good = []
-        bad = [(d, message) for d, message in changes
-               if not miscounted.isdisjoint(original[slice(*d["src"])] + reply[slice(*d["out"])])] or changes
+        _, miscounted = judged(good)
 
-    matched, spans = matched_words(book, original, language), word_spans(book_passage)
+    book, spans = words(book_passage.text), word_spans(book_passage.text)
+    matched = matched_words(book, original, language)
 
     def book_there(difference):
         """The book's words at the difference and the three on each side of them."""
         first, end = difference["src"]
         start = max((matched[k][1] for k in matched if k < first), default=0)
         end = min((matched[k][0] for k in matched if k >= end), default=len(book))
-        text = book_passage[spans[max(0, start - 3)][0]:spans[min(len(book), end + 3) - 1][1]]
+        text = book_passage.text[spans[max(0, start - 3)][0]:spans[min(len(book), end + 3) - 1][1]]
         return " ".join(strip_markup(text).split())[:120]
-    return [f"adds a difference from the book: {message}; the book has here: '{book_there(d)}'"
-            for d, message in bad[:MAX_FEEDBACK_PROBLEMS]], len(good)
+
+    def half_moved(names):
+        """Why the changes with these miscounted words are refused though each fits its place."""
+        counts = "; ".join("'{}' {} time(s), the book {}".format(w, *miscounted[w]) for w in names[:3])
+        return f"with this change the reply has {counts}: move the words as a whole or leave them where they were"
+
+    problems = [f"adds a difference from the book: {message}; the book has here: '{book_there(d)}'" for d, message in bad]
+    counted = [(message, [w for w in dict.fromkeys(original[slice(*d["src"])] + reply[slice(*d["out"])]) if w in miscounted])
+               for d, message in good]
+    if miscounted and not any(names for _, names in counted):
+        # The words are written differently in the reply (glued, or a number in digits).
+        counted = [(message, sorted(miscounted)) for message, _ in counted]
+    problems += [f"{message}; {half_moved(names)}" for message, names in counted if names]
+    return problems[:MAX_FEEDBACK_PROBLEMS], len(good)
 
 
 def diff_entries(original, corrected):
