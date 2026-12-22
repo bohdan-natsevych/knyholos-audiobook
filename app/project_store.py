@@ -48,6 +48,9 @@ _AUTO_NAME = re.compile(re.escape(AUTO_PREFIX) + r"\d{8}-\d{6}-\d{6}")
 # CLAUDE CODE: Folders in projects/ that exist only during a save, an overwrite and a
 # deletion. A killed process leaves them for recover_interrupted_saves.
 _NEW_PREFIX, _OLD_PREFIX, _DELETED_PREFIX = ".tmp-", ".old-", ".deleted-"
+# CLAUDE CODE: A replaced revision's folder has the name it had in its own: the name in its
+# manifest is another one when the user renamed the folder.
+_REPLACED = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}-([^.].*)")
 _LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
@@ -122,6 +125,19 @@ def _working_clips(data_dir):
             if name.lower().endswith(".wav") and os.path.isfile(os.path.join(folder, name))]
 
 
+def _read_json(path):
+    """The JSON in `path`. On Windows another process may hold a file for a moment, so a
+    PermissionError is raised only when it lasts."""
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
     try:
@@ -136,9 +152,11 @@ def _parse(rel, data):
 # --- Save --------------------------------------------------------------------
 
 def has_work(data_dir: str) -> bool:
-    """True when the data root holds a project: a selected book, a script or lines."""
-    return any(os.path.exists(os.path.join(data_dir, name))
-               for name in (STATE_FILE, "annotated_script.json", "chunks.json"))
+    """True when the data root holds any project file, which opening a revision may delete."""
+    return (any(os.path.exists(os.path.join(data_dir, name))
+                for name in (STATE_FILE, *COPIED_FILES, *LINKED_OUTPUTS))
+            or any(_files_under(data_dir, name) for name in COPIED_DIRS)
+            or bool(_working_clips(data_dir)))
 
 
 class _Writer:
@@ -188,20 +206,25 @@ def _voice_files(voice):
 
 def _replaced_by_open(data_dir, name, saved):
     """The working files, except those in `saved`, that opening the revision `name` would
-    replace with other content; none when that revision cannot be opened."""
+    replace with other content; none when its manifest is unusable.
+    CLAUDE CODE: The revision is not validated: a file of it in use for a moment would make
+    it look damaged now and not when it is opened."""
     try:
-        files = _validate(data_dir, name)[0]["files"]
-        folder = os.path.join(_revision_folder(data_dir, name), "files")
-    except (RevisionError, OSError):
+        folder = _revision_folder(data_dir, name)
+        files = _read_manifest(folder)["files"]
+    except (RevisionError, FileNotFoundError):
         return []
 
     def differs(rel):
         try:
-            return utils.file_sha256(_path(data_dir, rel)) != utils.file_sha256(_path(folder, rel))
+            return utils.file_sha256(_path(data_dir, rel)) != utils.file_sha256(
+                _path(os.path.join(folder, "files"), rel))
         except OSError:
             return True
 
-    return [rel for rel in files if rel not in saved and os.path.isfile(_path(data_dir, rel)) and differs(rel)]
+    # CLAUDE CODE: state.json is in the manifest; only a damaged one is among the files.
+    return [rel for rel in files if rel not in saved and rel != STATE_FILE and _project_rel(data_dir, rel) == rel
+            and os.path.isfile(_path(data_dir, rel)) and differs(rel)]
 
 
 def _save_files(data_dir, config_file, folder, allow_damaged, opening):
@@ -327,7 +350,7 @@ def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_d
     if kind == "manual" and safe_name.startswith(AUTO_PREFIX):
         raise RevisionError(f'Names starting with "{AUTO_PREFIX}" are used for automatic backups.')
     if not has_work(data_dir):
-        raise RevisionError("There is no project to save yet: no book, script or lines.")
+        raise RevisionError("There is no project to save yet: no book, script, voices or audio.")
     revisions = os.path.join(data_dir, REVISIONS_DIR)
     target = os.path.join(revisions, safe_name)
     if not overwrite and os.path.lexists(target):
@@ -353,7 +376,7 @@ def _put_in_place(folder, target, overwrite):
     """Rename the finished `folder` to `target`, replacing the revision there if `overwrite`."""
     old = None
     if overwrite and os.path.lexists(target):
-        old = os.path.join(os.path.dirname(target), f"{_OLD_PREFIX}{uuid.uuid4().hex}")
+        old = os.path.join(os.path.dirname(target), f"{_OLD_PREFIX}{uuid.uuid4().hex[:8]}-{os.path.basename(target)}")
         utils.replace_with_retries(target, old, _RETRIES)
     try:
         utils.replace_with_retries(folder, target, _RETRIES)
@@ -382,27 +405,26 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
     projects brought back. Call it once at startup, before anything can save or open: it
     takes every temporary file for a leftover. What is in use stays for the next time.
 
-    An overwrite killed between its two renames gets its old revision back. One without a
-    usable manifest comes back as "recovered-<id>", because nothing else may hold its clips."""
+    An overwrite killed between its two renames gets its old revision back. A replaced
+    revision is deleted only when the one in its place is as new or newer; when that is not
+    certain, it comes back as "recovered-<id>", because nothing else may hold its clips."""
     revisions = os.path.join(data_dir, REVISIONS_DIR)
     entries = os.listdir(revisions) if os.path.isdir(revisions) else []
+    replaced = sorted(((_saved_at(os.path.join(revisions, entry)), entry) for entry in entries
+                       if entry.startswith(_OLD_PREFIX)), reverse=True)
     restored = []
-    for entry in entries:
-        if not entry.startswith(_OLD_PREFIX):
-            continue
+    for saved_at, entry in replaced:
         folder = os.path.join(revisions, entry)
-        try:
-            name = _read_manifest(folder)["name"]
-        except RevisionError:
-            name = ""
-        if not name or sanitize_name(name) != name:
-            name = "recovered-" + entry[len(_OLD_PREFIX):][:8]
+        recorded = _REPLACED.fullmatch(entry)
+        name = recorded[1] if recorded else ""
         with contextlib.suppress(OSError):
-            if os.path.lexists(os.path.join(revisions, name)):
-                _discard(folder)
-            else:
-                utils.replace_with_retries(folder, os.path.join(revisions, name), _RETRIES)
-                restored.append(name)
+            if not name or os.path.lexists(os.path.join(revisions, name)):
+                if name and saved_at and saved_at <= _saved_at(os.path.join(revisions, name)):
+                    _discard(folder)
+                    continue
+                name = f"recovered-{uuid.uuid4().hex[:8]}"
+            utils.replace_with_retries(folder, os.path.join(revisions, name), _RETRIES)
+            restored.append(name)
     for entry in entries:
         if entry.startswith((_NEW_PREFIX, _DELETED_PREFIX)):
             shutil.rmtree(os.path.join(revisions, entry), ignore_errors=True)
@@ -415,6 +437,14 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
             with contextlib.suppress(OSError):
                 os.remove(_path(data_dir, rel))
     return restored
+
+
+def _saved_at(folder):
+    """When a revision was saved; "" (older than any) when its manifest is unusable."""
+    try:
+        return _read_manifest(folder)["saved_at"]
+    except RevisionError:
+        return ""
 
 
 def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: str | None = None) -> str:
@@ -442,8 +472,7 @@ def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: st
 def _read_manifest(folder):
     """The manifest of a revision; raises RevisionError when it cannot be used."""
     try:
-        with open(os.path.join(folder, MANIFEST), encoding="utf-8") as f:
-            manifest = json.load(f)
+        manifest = _read_json(os.path.join(folder, MANIFEST))
         if (not isinstance(manifest, dict) or manifest.get("format") != FORMAT
                 or not all(isinstance(manifest.get(key), kind) for key, kind in _MANIFEST_FIELDS.items())):
             problem = f"{MANIFEST}: not a project of format {FORMAT}"
@@ -492,6 +521,8 @@ def _prune(data_dir, keep, protected):
     try:
         journal = interrupted_open(data_dir) or {}
     except OSError:
+        return []
+    if journal and not journal["revision"]:
         return []
     protected = protected | {journal.get("revision"), journal.get("backup")}
     names = sorted((n for n in _revision_names(data_dir) if _AUTO_NAME.fullmatch(n)), reverse=True)
@@ -569,26 +600,19 @@ def _file_problem(data_dir, folder, rel, entry, saved_damaged):
 
 def interrupted_open(data_dir: str) -> dict | None:
     """{"revision", "backup", "started_at"} of an open that did not finish, else None. The
-    working project is then a mix of two: open one of the named revisions. A value the
-    journal does not have is None. Raises OSError when the journal cannot be read."""
-    # CLAUDE CODE: On Windows another process may hold the file for a moment.
-    for wait in (0.05, 0.1, 0.2, 0.4, None):
-        try:
-            with open(os.path.join(data_dir, OPEN_JOURNAL), encoding="utf-8") as f:
-                journal = json.load(f)
-            break
-        except FileNotFoundError:
-            return None
-        except ValueError:
-            journal = None
-            break
-        except PermissionError:
-            if wait is None:
-                raise
-            time.sleep(wait)
-    journal = journal if isinstance(journal, dict) else {}
-    return {key: value if isinstance(value := journal.get(key), str) else None
-            for key in ("revision", "backup", "started_at")}
+    working project is then a mix of two: open one of the named revisions. "backup" may be
+    None; all three are None when the journal's content is invalid. Raises OSError when the
+    journal cannot be read."""
+    try:
+        journal = _read_json(os.path.join(data_dir, OPEN_JOURNAL))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        journal = None
+    if not (isinstance(journal, dict) and isinstance(journal.get("revision"), str)
+            and isinstance(journal.get("backup"), (str, type(None)))):
+        journal = {}
+    return {key: journal.get(key) for key in ("revision", "backup", "started_at")}
 
 
 def open_revision(data_dir: str, config_file: str, name: str, backup: str | None = None) -> dict:

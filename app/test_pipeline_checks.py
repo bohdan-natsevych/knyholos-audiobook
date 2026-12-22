@@ -2853,13 +2853,19 @@ class ProjectRevisionTests(unittest.TestCase):
 
     def test_journal_with_invalid_content_still_lets_a_revision_open(self):
         self._save()
+        for n in range(project_store.AUTO_KEPT + 1):
+            os.makedirs(self._path(f"projects/auto-20000101-000000-{n:06d}"))
+        saved = set(os.listdir(self._path("projects")))
         before = self._snapshot()
-        for content in (b"{", b"[]", b'{"revision": ["a"], "backup": 5}'):
+        for content in (b"{", b"[]", b'{"revision": ["a"], "backup": 5}', b'{"revision": "a", "backup": 5}'):
             with self.subTest(content=content):
                 self._write(project_store.OPEN_JOURNAL, content)
                 self.assertEqual(project_store.interrupted_open(self.root),
                                  {"revision": None, "backup": None, "started_at": None})
+                # Which backups that open needs is unknown, so none is deleted.
+                self.assertEqual(project_store.prune_auto_revisions(self.root), [])
                 self._open(backup=project_store.save_auto_revision(self.root, self.config, "x"))
+                self.assertLessEqual(saved, set(os.listdir(self._path("projects"))))
                 self.assertEqual(self._snapshot(), before)
 
     def _journal_in_use(self, times):
@@ -2984,11 +2990,41 @@ class ProjectRevisionTests(unittest.TestCase):
         self._save()
         self._write("projects/x/manifest.json", b"{")
         os.remove(self._saved("a", "clone_voices/a.wav"))
+        # Nothing outside the data root may be read into the backup either.
+        outside = os.path.join(self._temp_dir(), "secret.txt")
+        with open(outside, "wb") as f:
+            f.write(b"secret")
+        manifest = json.loads(self._read("projects/a/manifest.json"))
+        manifest["files"][os.path.relpath(outside, self.root).replace(os.sep, "/")] = {"size": 1, "link": False}
+        manifest["files"]["state.json"] = {"size": 1, "link": False}
+        self._write_json("projects/a/manifest.json", manifest)
         self._write_json("voice_config.json", {})
-        for name in ("a", "x", "unknown", "../uploads"):
+        for name, holds in (("a", True), ("x", False), ("unknown", False), ("../uploads", False)):
             with self.subTest(name=name):
                 backup = project_store.save_auto_revision(self.root, self.config, "x", protect=name)
-                self.assertNotIn("clone_voices/a.wav", project_store.validate_revision(self.root, backup)["files"])
+                files = project_store.validate_revision(self.root, backup)["files"]
+                self.assertEqual("clone_voices/a.wav" in files, holds)
+                self.assertFalse([rel for rel in files if "secret" in rel or rel == "state.json"])
+
+    def test_file_in_use_does_not_cost_the_overwrite_protection(self):
+        self._save()
+        self._write("clone_voices/a.wav", b"another clip")
+        self._write_json("voice_config.json", {})
+        for folder, _, names in list(os.walk(self._path("projects/a"))):
+            for locked in (os.path.join(folder, name) for name in names):
+                left = [1]
+
+                def opener(path, *args, **kwargs):
+                    if os.path.abspath(path) == locked and left[0]:
+                        left[0] -= 1
+                        raise PermissionError(13, "in use")
+                    return open(path, *args, **kwargs)
+
+                with self.subTest(locked=os.path.basename(locked)), mock.patch("time.sleep"), \
+                        mock.patch.object(project_store, "open", opener, create=True), \
+                        mock.patch.object(utils, "open", opener, create=True):
+                    backup = project_store.save_auto_revision(self.root, self.config, "x", protect="a")
+                    self.assertEqual(self._read(self._saved(backup, "clone_voices/a.wav")), b"another clip")
 
     def test_changed_or_missing_output_does_not_refuse_the_revision(self):
         self._write("audiobook.m4b", b"m4b")
@@ -3061,10 +3097,8 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(self._read(self._saved("a", "chunks.json")), saved)
         self.assertEqual(os.listdir(self._path("projects")), ["a"])
 
-    def test_overwrite_killed_between_its_renames_is_undone_at_startup(self):
-        self._save()
-        saved = self._read("chunks.json")
-        self._write_json("chunks.json", [])
+    def _killed_overwrite(self, name):
+        """Overwrite a revision in a process that dies between the two renames."""
         real, renames = utils.replace_with_retries, []
 
         def replace(src, dest, max_retries):
@@ -3076,7 +3110,13 @@ class ProjectRevisionTests(unittest.TestCase):
 
         with mock.patch.object(utils, "replace_with_retries", replace), \
                 mock.patch.object(project_store.shutil, "rmtree"), self.assertRaises(SystemExit):
-            self._save(overwrite=True)
+            self._save(name, overwrite=True)
+
+    def test_overwrite_killed_between_its_renames_is_undone_at_startup(self):
+        self._save()
+        saved = self._read("chunks.json")
+        self._write_json("chunks.json", [])
+        self._killed_overwrite("a")
         self.assertEqual(sorted(name[:5] for name in os.listdir(self._path("projects"))), [".old-", ".tmp-"])
 
         self.assertEqual(project_store.recover_interrupted_saves(self.root), ["a"])
@@ -3084,10 +3124,51 @@ class ProjectRevisionTests(unittest.TestCase):
         project_store.validate_revision(self.root, "a")
         self.assertEqual(self._read(self._saved("a", "chunks.json")), saved)
 
+    def test_killed_overwrite_of_a_folder_renamed_by_hand_is_undone(self):
+        self._save()
+        saved = self._read("chunks.json")
+        os.rename(self._path("projects/a"), self._path("projects/b"))
+        self._write_json("chunks.json", [])
+        self._save()
+        self._killed_overwrite("b")
+        self.assertEqual(project_store.recover_interrupted_saves(self.root), ["b"])
+        self.assertEqual(sorted(os.listdir(self._path("projects"))), ["a", "b"])
+        self.assertEqual(self._read(self._saved("b", "chunks.json")), saved)
+        self.assertEqual(self._read(self._saved("a", "chunks.json")), self._read("chunks.json"))
+
+    def _replaced(self, name, ids):
+        """Make projects/.old-<id>-<name> for each id, saved in this order; the text of the
+        only line in each is its id."""
+        for id_ in ids:
+            self._write_json("chunks.json", [{"uid": "u", "text": id_}])
+            self._save("work")
+            os.rename(self._path("projects/work"), self._path(f"projects/.old-{id_}-{name}"))
+
+    def _saved_text(self, name):
+        return json.loads(self._read(self._saved(name, "chunks.json")))[0]["text"]
+
+    def test_newest_of_several_replaced_revisions_is_brought_back(self):
+        for ids in (["00000000", "ffffffff"], ["ffffffff", "00000000"]):
+            with self.subTest(ids=ids):
+                self._replaced("a", ids)
+                self.assertEqual(project_store.recover_interrupted_saves(self.root), ["a"])
+                self.assertEqual(os.listdir(self._path("projects")), ["a"])
+                self.assertEqual(self._saved_text("a"), ids[-1])
+                project_store.delete_revision(self.root, "a")
+
+    def test_replaced_revision_is_removed_only_for_a_newer_one(self):
+        # The newer of two could not be brought back at the last startup, and the older one was.
+        self._replaced("a", ["00000000", "ffffffff"])
+        os.rename(self._path("projects/.old-00000000-a"), self._path("projects/a"))
+        restored = project_store.recover_interrupted_saves(self.root)
+        self.assertEqual(sorted(os.listdir(self._path("projects"))), ["a", *restored])
+        self.assertRegex(restored[0], r"^recovered-[0-9a-f]{8}$")
+        self.assertEqual([self._saved_text(name) for name in ("a", *restored)], ["00000000", "ffffffff"])
+
     def test_leftovers_of_killed_work_are_removed_only_at_startup(self):
         self._save()
         self._save("b")
-        copies = [f"projects/{name}" for name in (f".old-{'0' * 32}", f".tmp-{'1' * 32}", f".tmp-{'2' * 32}___",
+        copies = [f"projects/{name}" for name in (".old-00000000-a", f".tmp-{'1' * 32}", f".tmp-{'2' * 32}___",
                                                   ".deleted-33333333")]
         for rel in copies:
             shutil.copytree(self._path("projects/a"), self._path(rel))
@@ -3110,19 +3191,22 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), {rel: data for rel, data in before.items() if rel not in temps})
         self.assertEqual(project_store.recover_interrupted_saves(self._temp_dir()), [])
 
-    def test_replaced_revision_without_a_usable_name_is_brought_back_under_a_new_one(self):
+    def test_replaced_revision_that_cannot_be_judged_is_brought_back(self):
         self._save()
-        for n, manifest in enumerate((b"{", None, json.dumps({
-                **json.loads(self._read("projects/a/manifest.json")), "name": "../uploads"}).encode())):
-            with self.subTest(manifest=manifest):
-                old = f"projects/.old-{n}{'0' * 31}"
-                shutil.copytree(self._path("projects/a"), self._path(old))
-                os.remove(self._path(old + "/manifest.json"))
-                if manifest is not None:
-                    self._write(old + "/manifest.json", manifest)
-                name = f"recovered-{n}0000000"
-                self.assertEqual(project_store.recover_interrupted_saves(self.root), [name])
-                self.assertTrue(os.path.isfile(self._saved(name, self.CLIP)))
+        for old, damage, name in ((".old-00000000-free", b"{", "free"), (".old-00000000-gone", None, "gone"),
+                                  (".old-00000000-a", b"{", "recovered-"), (".old-1", b"", "recovered-"),
+                                  (".old-00000000-.hidden", b"", "recovered-")):
+            with self.subTest(old=old):
+                shutil.copytree(self._path("projects/a"), self._path(f"projects/{old}"))
+                if damage is None:
+                    os.remove(self._path(f"projects/{old}/manifest.json"))
+                elif damage:
+                    self._write(f"projects/{old}/manifest.json", damage)
+                restored = project_store.recover_interrupted_saves(self.root)
+                self.assertEqual(len(restored), 1)
+                self.assertTrue(restored[0].startswith(name))
+                self.assertTrue(os.path.isfile(self._saved(restored[0], self.CLIP)))
+        project_store.validate_revision(self.root, "a")
         self.assertTrue(os.path.exists(self.book))
 
     def test_auto_revisions_keep_the_newest(self):
@@ -3168,6 +3252,20 @@ class ProjectRevisionTests(unittest.TestCase):
             project_store.save_revision(root, self.config, "a")
         self.assertEqual(os.listdir(root), [])
         self.assertEqual(project_store.list_revisions(root), [])
+
+    def test_any_file_open_would_delete_is_work(self):
+        for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", *project_store.LINKED_OUTPUTS,
+                    "state.json", "pronunciations.json", "persona_refs/a.json"):
+            with self.subTest(rel):
+                self.root = self._temp_dir()
+                os.makedirs(self._path("voicelines"))
+                self._write("uploads/x/book.txt", b"book")
+                self.assertFalse(project_store.has_work(self.root))
+                self._write(rel, b"{}")
+                self.assertTrue(project_store.has_work(self.root))
+                before = self._snapshot()
+                self._open(project_store.save_auto_revision(self.root, self.config, "x"))
+                self.assertEqual(self._snapshot(), before)
 
     def test_reference_outside_the_data_root_is_refused(self):
         outside = os.path.join(self._temp_dir(), "other.wav")
