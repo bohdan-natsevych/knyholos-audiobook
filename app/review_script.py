@@ -139,7 +139,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
                  system_prompt=None, user_prompt_template=None,
                  max_tokens=8000, temperature=0.4, top_p=0.8, top_k=0,
-                 min_p=0, presence_penalty=0.0, banned_tokens=None, book_passage=None, language=None, stats=None):
+                 min_p=0, presence_penalty=0.0, banned_tokens=None, book_passage=None, *, language, stats=None):
     """Send a batch of script entries through the LLM for review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
@@ -260,30 +260,16 @@ def _llm_view(entry):
     return {k: entry.get(k) for k in ("speaker", "text", "instruct")}
 
 
-def source_evidence(batch, source_chunks, guide):
-    """Prompt text with the book passage `batch` was made from, the text just
-    before it, and the character guide entries for the people involved.
-    Returns "" when the batch has no source ids or its words do not match the
-    saved source (e.g. a script loaded from elsewhere)."""
-    ids = sorted({e["src"] for e in batch if isinstance(e.get("src"), int)})
-    if not ids or not source_chunks or ids[-1] >= len(source_chunks) or ids[0] < 0:
+def source_evidence(batch, book_passage, guide):
+    """Prompt text with the BookPassage of `batch`, the text just before it, and the
+    character guide entries for the people involved; "" without the passage (None)."""
+    if book_passage is None:
         return ""
-    source = "\n\n".join(source_chunks[ids[0]:ids[-1] + 1])
-    located = locate_passage(source, batch)
-    if not located:
-        return ""
-    start, end, _ = located
-    before = source[:start]
-    if len(before) < PRECEDING_SOURCE_CHARS and ids[0] > 0:
-        before = source_chunks[ids[0] - 1] + "\n\n" + before
-    before = before[-PRECEDING_SOURCE_CHARS:]
-    passage = source[start:end]
-
     parts = []
-    if before.strip():
-        parts.append("SOURCE TEXT BEFORE THE BATCH (context only):\n" + before.strip())
-    parts.append("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n" + passage)
-    cast = _relevant_cast(batch, before + " " + passage, guide)
+    if book_passage.before.strip():
+        parts.append("SOURCE TEXT BEFORE THE BATCH (context only):\n" + book_passage.before.strip())
+    parts.append("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n" + book_passage.text)
+    cast = _relevant_cast(batch, book_passage.before + " " + book_passage.text, guide)
     if cast:
         from character_guide import format_guide_for_chunk
         parts.append("CHARACTER GUIDE (people in or near this passage; use these labels as \"speaker\"):\n"
@@ -291,7 +277,7 @@ def source_evidence(batch, source_chunks, guide):
     return "\n\n".join(parts)
 
 
-def batch_book_passage(batch_entries, source_chunks, before=(), after=(), language=None):
+def batch_book_passage(batch_entries, source_chunks, before=(), after=(), *, language):
     """The BookPassage `batch_entries` were made from, or None when their "src" chunks do not have
     it (script_check.locate_passage). `before` and `after` are the script entries around them.
     Book text between two batches that none of these entries has is in no batch's passage, but
@@ -314,12 +300,13 @@ def batch_book_passage(batch_entries, source_chunks, before=(), after=(), langua
 
     def near(entries):
         return [e for e in entries if first <= e.get("src", -1) <= last]
-    source = "\n".join(source_chunks[first:last + 1])
+    source = "\n\n".join(source_chunks[first:last + 1])
     located = locate_passage(source, batch_entries, before=near(before), after=near(after), language=language)
     if not located:
         return None
     start, end, around = located
-    return BookPassage(source[start:end], around)
+    preceding = "\n\n".join([*source_chunks[:first], source[:start]])[-PRECEDING_SOURCE_CHARS:]
+    return BookPassage(source[start:end], around, preceding)
 
 
 def _relevant_cast(batch, text, guide):
@@ -759,7 +746,8 @@ def main():
             else:
                 previous_tail = [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
             source_context = None
-        evidence = source_evidence(batch, source_chunks, guide)
+        book_passage = batch_book_passage(batch, source_chunks, entries[:start], entries[end:], language=language)
+        evidence = source_evidence(batch, book_passage, guide)
         hints = batch_hints(entries, start, end, flags, guide)
         for extra in (evidence, hints):
             if extra:
@@ -778,7 +766,7 @@ def main():
             min_p=sampling["min_p"],
             presence_penalty=sampling["presence_penalty"],
             banned_tokens=sampling["banned_tokens"],
-            book_passage=batch_book_passage(batch, source_chunks, entries[:start], entries[end:], language),
+            book_passage=book_passage,
             language=language,
             stats=batch_stats,
         )
@@ -857,6 +845,10 @@ def main():
     # Runs before narrator merging, which only merges entries labelled NARRATOR.
     for old, new in fix_mixed_script_speakers(output).items():
         print(f"Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+    # CLAUDE CODE: Only this exact label is the narrator's voice.
+    for entry in output:
+        if str(entry.get("speaker")).strip().upper() == "NARRATOR":
+            entry["speaker"] = "NARRATOR"
     # CLAUDE CODE: The review can bring back another form of a guide name, and
     # this also repairs scripts generated before generate_script fixed them.
     for old, new in guide_label_fixes(output, guide).items():

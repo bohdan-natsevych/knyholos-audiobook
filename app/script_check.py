@@ -194,17 +194,22 @@ def align_words(a, b):
 
 
 class BookPassage(NamedTuple):
-    """The book's text of some script entries, and the words the book has `around` it that no
-    entry has there."""
+    """The book's text of some script entries, the words the book has `around` it that no entry
+    has there, and the end of the book's text `before` it."""
     text: str
     around: tuple = ()
+    before: str = ""
 
 
-def locate_passage(source_text, entries, min_share=0.8, before=(), after=(), language=None):
+# The smallest share of the words of some entries that a source text must have to be theirs.
+MIN_LOCATED_SHARE = 0.8
+
+
+def locate_passage(source_text, entries, before=(), after=(), *, language):
     """(start, end, words around): the character range of `source_text` that `entries` were made
     from, from the first to the last of their words that it has (matched_words), and its words
     outside this range that no word of the neighbours is matched with. None when it has less
-    than min_share of their words.
+    than MIN_LOCATED_SHARE of their words.
 
     `before` and `after` are the entries around them that were made from `source_text` too.
     Without these, a common word at the edge of `entries` that the source does not have there
@@ -216,7 +221,7 @@ def locate_passage(source_text, entries, min_share=0.8, before=(), after=(), lan
     matched = matched_words(source, ["\0", *before, *own, *after, "\0"], language)
     start = 1 + len(before)
     found = [matched[k] for k in range(start, start + len(own)) if k in matched]
-    if not found or len(found) < min_share * len(own):
+    if not found or len(found) < MIN_LOCATED_SHARE * len(own):
         return None
     first, end = found[0][0], found[-1][1]
     known = {i for part in ((first, end), *matched.values()) for i in range(*part)}

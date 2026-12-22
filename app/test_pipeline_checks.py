@@ -859,16 +859,16 @@ class ScriptCheckTests(unittest.TestCase):
 
     def test_locate_passage_finds_the_source_range(self):
         source = "Before text. The first sentence is here. After text."
-        start, end, *_ = locate_passage(source, _entries("The first sentence is here."))
+        start, end, *_ = locate_passage(source, _entries("The first sentence is here."), language="Russian")
         self.assertEqual(source[start:end], "The first sentence is here")
-        self.assertIsNone(locate_passage(source, _entries("Nothing like the source at all.")))
+        self.assertIsNone(locate_passage(source, _entries("Nothing like the source at all."), language="Russian"))
 
     def test_locate_passage_is_not_drawn_to_the_ends_of_the_source(self):
         source = "Он встал. Капитан долго ждал. Он снова сел и долго молчал. Матросы курили молча. Замолчал"
-        start, end, *_ = locate_passage(source, _entries("Он снова сел", "и долго молчал."))
+        start, end, *_ = locate_passage(source, _entries("Он снова сел", "и долго молчал."), language="Russian")
         self.assertEqual(source[start:end], "Он снова сел и долго молчал")
         source = "Матросы курили. Он снова сел и ждал. Капитан тоже ждал"
-        start, end, *_ = locate_passage(source, _entries("Он снова сел и ждал."))
+        start, end, *_ = locate_passage(source, _entries("Он снова сел и ждал."), language="Russian")
         self.assertEqual(source[start:end], "Он снова сел и ждал")
 
     def test_locate_passage_ends_at_words_written_differently(self):
@@ -882,7 +882,7 @@ class ScriptCheckTests(unittest.TestCase):
         # The first and last word of the entry are not the book's, but stand in the text around it.
         entry = _entries("Он капитан долго и молча смотрел на тёмные волны и")
         start, end, *_ = locate_passage(source, entry, before=_entries("Он встал и вышел."),
-                                        after=_entries("Матросы курили, и он ушёл."))
+                                        after=_entries("Матросы курили, и он ушёл."), language="Russian")
         self.assertEqual(source[start:end], "Капитан долго и молча смотрел на тёмные волны")
 
     def test_carry_field_follows_the_words(self):
@@ -1795,7 +1795,8 @@ class ReviewTests(unittest.TestCase):
         reply = [dict(batch[1], text="сразу спросил Вальдор. " + narration)]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             entries = review_script.review_batch(
-                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", batch, 1, 1)
+                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", batch, 1, 1,
+                language="Russian")
         self.assertEqual([(e["speaker"], e["text"], e["instruct"]) for e in entries], [
             ("ВАЛЬДОР", "– Где Ясарик?", "Urgent."), ("NARRATOR", reply[0]["text"], "Somber."),
             ("ЗЕФОН", "– Погиб.", "Grim.")])
@@ -1867,12 +1868,21 @@ class ReviewTests(unittest.TestCase):
                   "instruct": "n", "src": 1}]
         guide = [{"label": "КЕННЕТ", "gender": "male", "also_called": []},
                  {"label": "ANNA", "gender": "female", "also_called": []}]
-        evidence = review_script.source_evidence(batch, sources, guide)
-        self.assertIn("SOURCE PASSAGE OF THIS BATCH", evidence)
-        self.assertIn("Earlier words here.", evidence.split("SOURCE PASSAGE")[0])
+        passage = review_script.batch_book_passage(batch, sources, language="Russian")
+        evidence = review_script.source_evidence(batch, passage, guide)
+        before, after = evidence.split("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n")
+        self.assertIn("Old chunk text.\n\nEarlier words here.", before)
+        self.assertTrue(after.startswith(passage.text + "\n\nCHARACTER GUIDE"), after)
         self.assertIn("КЕННЕТ", evidence)
         self.assertNotIn("ANNA", evidence)
-        self.assertEqual(review_script.source_evidence([dict(batch[0], src=0)], sources, guide), "")
+        self.assertEqual(review_script.source_evidence(batch, None, guide), "")
+
+    def test_the_text_before_a_passage_has_one_length(self):
+        chunks = ["а " * 400, "Начало главы.", "Он встал. Капитан вышел."]
+        whole = "\n\n".join(chunks)
+        for text in ("Он встал.", "Капитан вышел."):
+            passage = review_script.batch_book_passage([dict(_entries(text)[0], src=2)], chunks, language="Russian")
+            self.assertEqual(passage.before, whole[:whole.index(text)][-review_script.PRECEDING_SOURCE_CHARS:])
 
     def test_batch_hints_list_speaker_checks_and_role_labels(self):
         book = ("   –Я изучал их предания. Это не просто статуи героев. Многие из них изображают ложных "
@@ -2374,21 +2384,21 @@ class ReviewTests(unittest.TestCase):
         script = [dict(e, src=src) for e, src in zip(
             _entries("Ночь была тихой.", "Он вошёл в зал.", "Сорок!", "крикнул он.", "Все встали.",
                      "Ветер стих к утру."), (0, 0, 1, 1, 1, 1))]
-        self.assertEqual(self.passage(script, 1, 3, chunks).text, "Он вошёл в зал.\n– 40")
+        self.assertEqual(self.passage(script, 1, 3, chunks).text, "Он вошёл в зал.\n\n– 40")
         self.assertEqual(self.passage(script, 2, 4, chunks).text, "40! – крикнул он")
         # An entry of two chunks has the src of one of them.
-        self.assertEqual(self.passage(script, 4, 6, chunks).text, "Все встали. Ветер\nстих к утру")
+        self.assertEqual(self.passage(script, 4, 6, chunks).text, "Все встали. Ветер\n\nстих к утру")
         self.assertEqual(self.passage([dict(e, src=2) if k == 5 else e for k, e in enumerate(script)], 5, 6, chunks).text,
-                         "Ветер\nстих к утру")
-        self.assertEqual(review_script.batch_book_passage(script[1:2], chunks).text, "Он вошёл в зал")
+                         "Ветер\n\nстих к утру")
+        self.assertEqual(review_script.batch_book_passage(script[1:2], chunks, language="Russian").text, "Он вошёл в зал")
         # What no entry has is around the passages of the batches near it.
         gap = script[:3] + script[4:]
         for start, end in ((0, 1), (1, 3), (3, 5)):
             self.assertEqual(self.passage(gap, start, end, chunks).around, ("крикнул", "он"))
         self.assertEqual(self.passage(gap, 2, 4, chunks).around, ())
-        self.assertEqual(review_script.batch_book_passage(script[1:2], chunks[:1]).around, ("ночь", "была", "тихой"))
+        self.assertEqual(self.passage(script[1:2], 0, 1, chunks[:1]).around, ("ночь", "была", "тихой"))
         self.assertIsNone(self.passage([dict(e, src=7) for e in script], 1, 3, chunks))
-        self.assertIsNone(review_script.batch_book_passage(_entries("Он вошёл в зал."), chunks))
+        self.assertIsNone(self.passage(_entries("Он вошёл в зал."), 0, 1, chunks))
         self.assertIsNone(self.passage(script[:1] + [dict(script[1], text="Совсем другие слова.")] + script[2:],
                                        1, 2, chunks))
 
@@ -2520,7 +2530,7 @@ class ReviewTests(unittest.TestCase):
             seen.append(messages)
             return json.dumps(repeated if len(seen) == 1 else batch, ensure_ascii=False), "stop"
         with contextlib.redirect_stdout(io.StringIO()):
-            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=1)
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=1, language="Russian")
         self.assertEqual(out, batch)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("КЕННЕТ", seen[1][2]["content"])
@@ -2539,7 +2549,7 @@ class ReviewTests(unittest.TestCase):
                                       httpx.Request("POST", "http://llm"), body=None)
             return json.dumps(repeated if len(sizes) == 1 else batch, ensure_ascii=False), "stop"
         with contextlib.redirect_stdout(io.StringIO()):
-            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2)
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2, language="Russian")
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(out, batch)
 
@@ -2566,7 +2576,7 @@ class ReviewRunTests(unittest.TestCase):
         with open(self.progress_path, "rb") as f:
             return f.read()
 
-    def review(self, reply, model="m", parallel=1, window=1, **generation):
+    def review(self, reply, model="m", parallel=1, window=1, language="Russian", **generation):
         """(exit code, output) of a review run; reply(batch number) gives the reply's texts, or
         whole entries, or raises openai.APIError. `generation` adds settings."""
         def create(**kwargs):
@@ -2576,7 +2586,7 @@ class ReviewRunTests(unittest.TestCase):
             return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
                 finish_reason="stop", message=types.SimpleNamespace(content=content))])
 
-        self.write("config.json", {"llm": {"model_name": model},
+        self.write("config.json", {"llm": {"model_name": model}, "tts": {"language": language},
                                    "generation": {"review_batch_size": 2, "review_parallel": parallel,
                                                   **generation}})
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
@@ -2627,6 +2637,50 @@ class ReviewRunTests(unittest.TestCase):
                         ("Строка номер один.", None), ("Строка номер", True), ("два.", True),
                         ("Строка номер три. Строка номер четыре.", True), ("Строка номер пять.", True),
                         ("Строка номер шесть.", None)])
+
+    def test_the_narrator_written_another_way_is_the_narrator(self):
+        self.write("annotated_script.json", [dict(e, src=0, fallback=True) for e in _entries(*self.LINES)])
+        speakers = iter(("Narrator", " NARRATOR ", "narrator", "N\u0430rrator", "NARRATOR", "РАССКАЗЧИК"))
+        code, _ = self.review(lambda batch: [{"speaker": next(speakers), "text": text, "instruct": "n"}
+                                             for text in self.lines(batch)])
+        self.assertEqual(code, 0)
+        self.assertEqual([(e["speaker"], e.get("fallback")) for e in self.script()],
+                         [("NARRATOR", True)] * 5 + [("РАССКАЗЧИК", None)])
+
+    def test_the_llm_is_shown_the_passage_its_reply_is_checked_against(self):
+        book = ["Он встал и вышел.", "Он закрыл дверь.", "Капитан долго смотрел на волны.", "Матросы курили.",
+                "Ветер стих.", "Все ушли."]
+        # "И" is a word of the script only; the book has one in the text of the batch before.
+        script = [dict(e, src=0) for e in _entries(*book[:2], "И капитан долго смотрел на волны.", *book[3:])]
+        self.write("annotated_script.json", script)
+        self.write("script_sources.json", {"chunks": [" ".join(book)]})
+        for window in (0, 1):
+            seen = []
+            with self.subTest(window=window), mock.patch.object(
+                    review_script, "review_batch",
+                    side_effect=lambda client, model, batch, *args, **kwargs: seen.append(kwargs) or batch):
+                self.assertEqual(self.review(self.fail, window=window)[0], 0)
+                self.assertEqual([k["book_passage"].text for k in seen],
+                                 [" ".join(book[k:k + 2]).rstrip(".") for k in (0, 2, 4)])
+                for kwargs in seen:
+                    self.assertIn("these entries were made from):\n" + kwargs["book_passage"].text,
+                                  kwargs["source_context"])
+
+    def test_replies_are_checked_in_the_language_of_the_settings(self):
+        lines = ["He was forty-two.", *self.LINES[1:]]
+        self.write("annotated_script.json", [dict(e, src=0) for e in _entries(*lines)])
+        self.write("script_sources.json", {"chunks": [" ".join(lines)]})
+        code, output = self.review(lambda batch: ["He was 42.", lines[1]] if batch == 1 else self.lines(batch),
+                                   language="English")
+        self.assertEqual((code, self.stats(output)["accepted_first_try"]), (0, 3), output)
+        self.assertEqual(self.script()[0]["text"], "He was 42.")
+
+    def test_a_checkpoint_of_another_language_is_ignored(self):
+        self.review(lambda batch: self.lines(batch) if batch == 1 else self.down())
+        asked = []
+        code, output = self.review(lambda batch: asked.append(batch) or self.lines(batch), language="English")
+        self.assertIn("Ignoring review checkpoint", output)
+        self.assertEqual((code, asked), (0, [1, 2, 3]))
 
     def test_review_prints_the_text_check(self):
         _, output = self.review(self.lines)
