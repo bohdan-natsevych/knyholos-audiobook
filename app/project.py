@@ -546,9 +546,10 @@ class ProjectManager:
     @staticmethod
     def _fallback_rows(lines):
         """The uids of the lines of a script chunk that the LLM could not script ("fallback") while
-        their speaker is still the narrator and not marked fine; the entries of the script have
-        no uids. A book read by one voice has no speakers to lose, unless every line is such a
-        line: then the one voice is only that of the failed chunks."""
+        their speaker is the narrator and not marked fine; the entries of the script have no
+        uids. A line that got a character keeps the mark, so it is listed when it is given to
+        the narrator again. A book read by one voice has no speakers to lose, unless every line
+        is such a line: then the one voice is only that of the failed chunks."""
         texts = [line for line in lines if (line.get("text") or "").strip() and not line.get("heading")]
         rows = [line["uid"] for line in texts if line.get("fallback") and line.get("uid")
                 and not line.get("speaker_ok") and line.get("speaker") == "NARRATOR"]
@@ -590,7 +591,6 @@ class ProjectManager:
             for chunk in changed:
                 chunk["speaker"] = new
                 chunk.pop("speaker_ok", None)
-                chunk.pop("fallback", None)
                 if chunk.get("status") == "error":
                     chunk["status"] = "pending"
             if changed:
@@ -865,8 +865,6 @@ class ProjectManager:
             # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
             if any(key in data and data[key] != chunk.get(key) for key in ("speaker", "text")):
                 chunk.pop("speaker_ok", None)
-            if "speaker" in data and data["speaker"] != chunk.get("speaker"):
-                chunk.pop("fallback", None)
             # Update fields
             if "text" in data: chunk["text"] = data["text"]
             if "instruct" in data: chunk["instruct"] = data["instruct"]

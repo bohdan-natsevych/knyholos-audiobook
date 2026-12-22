@@ -4698,12 +4698,21 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
         pm.update_chunk(len(rows) - 2, {"speaker": "ВАЛЬДОР"})
         self.assertEqual(pm.text_check()["fallback_rows"], marked[1:])
-        # The mark went with the first speaker: it does not come back with it.
+        # Nobody has said that the narrator is right when the row gets it again.
         pm.update_chunk(len(rows) - 2, {"speaker": "NARRATOR"})
-        self.assertEqual(pm.text_check()["fallback_rows"], marked[1:])
+        self.assertEqual(pm.text_check()["fallback_rows"], marked)
         pm.relabel_speaker("NARRATOR", "РАССКАЗЧИК")
-        pm.relabel_speaker("РАССКАЗЧИК", "NARRATOR")
         self.assertEqual(pm.text_check()["fallback_rows"], [])
+        pm.relabel_speaker("РАССКАЗЧИК", "NARRATOR")
+        self.assertEqual(pm.text_check()["fallback_rows"], marked)
+        # "Speaker is fine" was said about the speaker the row had then.
+        for change in (lambda new: pm.update_chunk(len(rows) - 2, {"speaker": new}),
+                       lambda new: pm.relabel_speaker(pm.load_chunks()[-2]["speaker"], new)):
+            pm.set_speaker_ok(len(rows) - 2, True)
+            self.assertEqual(pm.text_check()["fallback_rows"], marked[1:])
+            change("ДОРН")
+            change("NARRATOR")
+            self.assertEqual(pm.text_check()["fallback_rows"], marked)
 
     def test_a_one_voice_book_has_fallback_rows_only_when_every_line_is_one(self):
         marked = [dict(line, **({} if "structure" in line else {"speaker": "NARRATOR", "fallback": True}))
@@ -4721,6 +4730,10 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual([bool(c.get("heading")) for c in rows], [True, False, False])
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
         pm.insert_chunk(0)      # a row without text is no line
+        self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
+        pm.update_chunk(2, {"speaker": "ВАЛЬДОР"})
+        self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
+        pm.update_chunk(2, {"speaker": "NARRATOR"})
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
         pm.set_speaker_ok(2, True)
         self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
