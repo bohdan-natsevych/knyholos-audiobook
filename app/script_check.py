@@ -280,13 +280,15 @@ def _quoted_chars(paragraph):
 
 def _paragraphs(text):
     """(`text` with one line per paragraph, of the same length, and the numbers of the lines
-    that are no single paragraph), or None when the paragraphs are unknown (hard-wrapped
-    without blank lines). A blank-line block of a hard-wrapped text is one paragraph only
-    when no line after its first is indented or starts with a dash."""
+    that are not one whole paragraph), or None when the paragraphs are unknown (hard-wrapped
+    without blank lines). A line that goes on in lower case in the next one is only a part of
+    its paragraph. A blank-line block of a hard-wrapped text is one paragraph only when no
+    line after its first is indented or starts with a dash."""
     lines = text.split("\n")
-    inner = [line.lstrip() for previous, line in zip(lines, lines[1:]) if previous.strip() and line.strip()]
-    if sum(line[0].islower() for line in inner) <= HARD_WRAP_LOWER_SHARE * len(inner):
-        return text, set()
+    inner = [k for k in range(1, len(lines)) if lines[k - 1].strip() and lines[k].strip()]
+    lower = [k for k in inner if lines[k].lstrip()[0].islower()]
+    if len(lower) <= HARD_WRAP_LOWER_SHARE * len(inner):
+        return text, {part for k in lower for part in (k - 1, k)}
     if all(line.strip() for line in lines):
         return None
     joined, several = [], set()
@@ -301,11 +303,39 @@ def _paragraphs(text):
     return "\n".join(joined), several
 
 
+def _in_open_quotations(paragraphs):
+    """The numbers of the paragraphs that can belong to a quotation an earlier one leaves open:
+    all up to the one that closes it, or only the next one without quotation marks when
+    none does.
+    CLAUDE CODE: One mark closes all that are open, since each paragraph of a long quotation may
+    open it again."""
+    inside, still_open, unmarked = set(), {}, []   # still_open: {closing marks: paragraphs}
+    for n, paragraph in enumerate(paragraphs):
+        marks, own = re.findall('[«»„“”"]', paragraph), []
+        for mark in marks:
+            closed = [closers for closers in still_open if mark in closers]
+            if own and mark in own[-1]:
+                own.pop()
+            elif closed:
+                inside.update(range(min(still_open.pop(closers)[0] for closers in closed) + 1, n + 1))
+            elif mark in "«„“":
+                own.append(_QUOTE_CLOSERS[mark])
+        for closers in own:
+            still_open.setdefault(closers, []).append(n)
+        if paragraph.strip() and not marks:
+            unmarked.append(n)
+    for n in itertools.chain(*still_open.values()):
+        following = bisect.bisect(unmarked, n)
+        inside.update(unmarked[following:following + 1])
+    return inside
+
+
 def book_marks(text):
     """One value per non-space character of `text`, which has the book's lines: the number
     of its paragraph where the book's own marks make it narration
     (speaker_checks.speech_codes) outside every quotation of the paragraph, else None,
-    as everywhere in a paragraph with an unknown mark.
+    as everywhere in a paragraph with an unknown mark or possibly inside a quotation of an
+    earlier one.
     Chunking changes only whitespace, so a chunk's marks are a slice of its book part's."""
     from speaker_checks import NARRATION, speech_codes
     text = str(text or "")
@@ -313,10 +343,12 @@ def book_marks(text):
     paragraphs = _paragraphs(plain)
     marks = [None] * len(text)
     if paragraphs is not None:
-        judged, several = paragraphs
+        judged, unsure = paragraphs
+        lines = judged.split("\n")
+        unsure |= _in_open_quotations(lines)
         codes, start = speech_codes(judged), 0
-        for paragraph, line in enumerate(judged.split("\n")):
-            quoted = None if paragraph in several else _quoted_chars(line)
+        for paragraph, line in enumerate(lines):
+            quoted = None if paragraph in unsure else _quoted_chars(line)
             if quoted is not None:
                 for k, inside in enumerate(quoted, start):
                     if codes[k] == NARRATION and not inside:

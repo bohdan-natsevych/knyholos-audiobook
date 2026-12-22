@@ -556,7 +556,6 @@ class ScriptCheckTests(unittest.TestCase):
             ("single quotes", "He said, ‘Go now. Do not look back. Run.’", "Do not look back."),
             ("straight single quotes", "He said, 'Go now. Do not look back. Run.'", "Do not look back."),
             ("corner brackets", "He said. 「Go now. Do not look back. Run.」", "Do not look back."),
-            ("German guillemets", "Er rief. »Geh. Schau nicht zurück. Lauf.«", "Schau nicht zurück."),
             ("backticks", "He said, `Go now. Do not look back. Run.`", "Do not look back."),
             ("acute accents", "He said, ´Go now. Do not look back. Run.´", "Do not look back."),
             ("Spanish dashes", "—¿Dónde está? —preguntó él—. Responde ahora.", "Responde ahora."),
@@ -564,6 +563,9 @@ class ScriptCheckTests(unittest.TestCase):
         for name, paragraph, speech in cases:
             with self.subTest(name):
                 self.assert_only_the_attribution_is_restored(paragraph, speech)
+        # Nothing closes the last mark of German guillemets, so the next paragraph is not trusted either.
+        self.assert_only_the_attribution_is_restored("Er rief. »Geh. Schau nicht zurück. Lauf.«", "Schau nicht zurück.",
+                                                     separator="\nAlles schwieg.\n")
         # Apostrophes and hyphens of words are no marks.
         self.assertEqual(self.restored("Из-за O’Нила и Jones' собак.\nГород спал.", "Город спал."), ["Город спал."])
 
@@ -571,6 +573,41 @@ class ScriptCheckTests(unittest.TestCase):
         for paragraph in ('He was 6\'2" tall. "Go now," he said.', 'He was 6\'2" tall. "Go now," she was 6\'0" too.'):
             with self.subTest(paragraph=paragraph):
                 self.assert_only_the_attribution_is_restored(paragraph, "Go now,")
+
+    def assert_restored(self, source, restored, rejected):
+        """Of `source` each text of `restored` is put back when a reply drops it, none of `rejected`."""
+        for texts, expected in ((restored, True), (rejected, False)):
+            for text in texts:
+                with self.subTest(source=source, dropped=text):
+                    self.assertEqual(self.restored(source, text), [text] if expected else [])
+
+    def test_the_middle_of_a_quotation_over_several_paragraphs_is_not_restored(self):
+        for opening, closing in ("«»", "„“", "„”", "“”"):
+            for again in ("", opening):     # paragraphs may open the quotation again
+                self.assert_restored(
+                    f"Он прочёл письмо.\n\n{opening}Дорогой друг, я пишу тебе из крепости.\n\n"
+                    f"Здесь холодно.\n\n{again}Мы ждём весны, корабль цел.\n\nПрощай{closing}.\n\n"
+                    f"Он сложил лист.\n\nГород спал.",
+                    ["Он прочёл письмо.", "Он сложил лист.", "Город спал."], ["Здесь холодно.", "Мы ждём весны,"])
+        self.assert_restored("«Друг, я пишу тебе.\nКорабль «Аквила» ушёл.\nПрощай».\nОн сложил лист.",
+                             ["Он сложил лист."], ["Корабль", "Прощай"])
+        self.assert_restored("Он прочёл письмо.\n«Друг, вот слова „короля.\nИди на север.\nИ молчи“.\nПрощай навек.\n"
+                             "Твой брат».\nОн сложил лист.",
+                             ["Он прочёл письмо.", "Он сложил лист."], ["Иди на север.", "Прощай навек."])
+
+    def test_text_after_a_quotation_that_nothing_closes(self):
+        # The next paragraph without quotation marks can belong to it, the later ones are narration.
+        self.assert_restored("Город спал.\n\n«Дорогой друг, я пишу тебе.\n\nЗдесь холодно.\n\nОн сложил лист.",
+                             ["Город спал.", "Он сложил лист."], ["Здесь холодно."])
+        self.assert_restored("«Друг, я пишу тебе.\nКорабль «Аквила» ушёл.\nЗдесь холодно.\nОн сложил лист.",
+                             ["Он сложил лист."], ["Здесь холодно."])
+
+    def test_a_paragraph_broken_in_the_middle_of_a_sentence_is_not_restored(self):
+        whole = "\n".join(f"Наступил день номер {n}. Часовые сменились у ворот." for n in range(3, 43))
+        source = f"{whole}\n– Я видел, как он\nушёл на север. Ищи его там.\nГород спал."
+        self.assert_restored(source, ["Город спал."],
+                             ["Ищи его там."])
+        self.assert_restored(f"{whole}\nОн долго шёл и\nдумал о доме.\n\nгород спал.", ["город спал."], ["думал о доме."])
 
     def test_a_letter_that_lowers_to_two_characters(self):
         text = "Он видел İstanbul вчера."
