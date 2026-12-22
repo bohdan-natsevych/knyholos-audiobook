@@ -16,7 +16,7 @@ import clip_check
 import drama3_tts
 import paths
 import ref_check
-from utils import atomic_json_write, read_json_list, replace_with_retries
+from utils import ProjectFileError, atomic_json_write, read_json_list, replace_with_retries
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
@@ -214,6 +214,7 @@ class ProjectManager:
         os.makedirs(self.voicelines_dir, exist_ok=True)
 
         self.engine = None
+        self._engine_lock = threading.Lock()
         self._chunks_lock = threading.Lock()  # Thread-safe file writes
         # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
         # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
@@ -221,7 +222,7 @@ class ProjectManager:
         # CLAUDE CODE: Check results for clips already in chunks.json: {uid: [job, ok, heard,
         # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
-        # after the first one (_save_check_results), instead of a ~5 MB write per result. Results
+        # after the first one (save_check_results), instead of a ~5 MB write per result. Results
         # lost in a crash leave their lines "checking", and resume_interrupted_checks checks them again.
         self._unsaved_checks = {}
         self._unsaved_checks_version = 0   # part of chunks_tag
@@ -234,9 +235,15 @@ class ProjectManager:
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
     def get_engine(self):
-        if self.engine:
+        """The shared TTS engine, created on first use; None when that fails.
+        CLAUDE CODE: The lock keeps an engine made from the previous project's config.json
+        from appearing after reset_after_open dropped it."""
+        with self._engine_lock:
+            if not self.engine:
+                self.engine = self._create_engine()
             return self.engine
 
+    def _create_engine(self):
         # Load config
         config = {}
         if os.path.exists(self.config_path):
@@ -247,9 +254,9 @@ class ProjectManager:
                 pass
 
         try:
-            self.engine = TTSEngine(config)
-            print(f"TTS engine initialized (mode={self.engine.mode})")
-            return self.engine
+            engine = TTSEngine(config)
+            print(f"TTS engine initialized (mode={engine.mode})")
+            return engine
         except Exception as e:
             print(f"Failed to initialize TTS engine: {e}")
             return None
@@ -311,13 +318,13 @@ class ProjectManager:
             self._unsaved_checks[job["uid"]] = [job, ok, heard, error, reason, False]
             self._unsaved_checks_version += 1
             if self._check_save_timer is None:
-                self._check_save_timer = threading.Timer(CHECK_RESULT_SAVE_SECONDS, self._save_check_results)
+                self._check_save_timer = threading.Timer(CHECK_RESULT_SAVE_SECONDS, self.save_check_results)
                 self._check_save_timer.daemon = True
                 self._check_save_timer.start()
 
     def _merge_unsaved_checks(self, chunks):
         """Apply _unsaved_checks to `chunks` (just read from chunks.json); caller holds _chunks_lock."""
-        by_uid = {c["uid"]: c for c in chunks}
+        by_uid = {c.get("uid"): c for c in chunks}
         for uid, entry in self._unsaved_checks.items():
             job, ok, heard, error, reason, reported = entry
             chunk = by_uid.get(uid)
@@ -327,14 +334,20 @@ class ProjectManager:
             self._set_check_result(chunk, job, ok, heard, error, reason, line, report=not reported)
             entry[5] = True
 
-    def _save_check_results(self):
-        """Write the results in _unsaved_checks to chunks.json."""
+    def save_check_results(self):
+        """Write the check results that wait in memory (_unsaved_checks) to chunks.json now:
+        call it before the file is copied. An unreadable chunks.json has no lines to write
+        them to; they stay in memory in case the file is repaired."""
         with self._chunks_lock:
             if self._check_save_timer is not None:
                 self._check_save_timer.cancel()
                 self._check_save_timer = None
             if self._unsaved_checks and os.path.exists(self.chunks_path):
-                atomic_json_write(self._read_chunks(), self.chunks_path)
+                try:
+                    atomic_json_write(self._read_chunks(), self.chunks_path)
+                except ProjectFileError as e:
+                    print(f"Clip check results are not saved: {e}")
+                    return
             self._unsaved_checks.clear()
 
     @staticmethod
@@ -410,7 +423,8 @@ class ProjectManager:
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
         # CLAUDE CODE: The opened project has its own config.json.
-        self.engine = None
+        with self._engine_lock:
+            self.engine = None
 
     def _wait_for_checks(self, cancel_check):
         """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
@@ -443,18 +457,26 @@ class ProjectManager:
         """speaker_checks.check_lines flags of the Editor's lines, each with the line's
         `uid` and `id`, leaving out lines marked fine (`speaker_ok`); None when the
         uploaded book is gone (the checks read its dialogue marks)."""
+        return self.prepare_speaker_checks()()
+
+    def prepare_speaker_checks(self):
+        """Read the project files speaker_checks needs; returns a function that does the
+        rest of it without them."""
         import speaker_checks
 
         book_text, guide, aliases = speaker_checks.load_inputs(self.root_dir)
         if not book_text:
-            return None
+            return lambda: None
         chunks = self.load_chunks()
-        lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
-        if speaker_checks.single_voice(lines):
-            return []
-        flags = speaker_checks.check_lines(lines, book_text, guide, aliases)
-        return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
-                for f in flags if not chunks[f["index"]].get("speaker_ok")]
+
+        def check():
+            lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
+            if speaker_checks.single_voice(lines):
+                return []
+            flags = speaker_checks.check_lines(lines, book_text, guide, aliases)
+            return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
+                    for f in flags if not chunks[f["index"]].get("speaker_ok")]
+        return check
 
     def set_speaker_ok(self, index, ok):
         """Mark a line's speaker as checked and fine (or clear the mark); update_chunk clears
@@ -854,6 +876,30 @@ class ProjectManager:
             if changed:
                 atomic_json_write(chunks, self.chunks_path)
             return chunks
+
+    def lines_made_stale(self, tts_cfg):
+        """What saving `tts_cfg` as the TTS settings would do to the rendered lines: how many
+        lines have a clip that is current now, and how many of those clips it makes stale.
+        Reads the project, never writes it."""
+        counts = {"rendered_lines": 0, "stale_lines": 0}
+        if not os.path.exists(self.chunks_path):
+            return counts
+        voice_config = self._load_voice_config()
+        saved_cfg = self._load_tts_config()
+        file_stats = {}
+        with self._chunks_lock:
+            # CLAUDE CODE: Not _read_chunks, which writes the uids it adds.
+            chunks = read_json_list(self.chunks_path)
+            self._merge_unsaved_checks(chunks)
+        for chunk in chunks:
+            path = chunk.get("audio_path")
+            if (chunk.get("status") in ("done", "error") and path
+                    and os.path.exists(os.path.join(self.root_dir, path))
+                    and chunk.get("render_sig") == self.render_signature(chunk, voice_config, saved_cfg, file_stats)):
+                counts["rendered_lines"] += 1
+                if chunk["render_sig"] != self.render_signature(chunk, voice_config, tts_cfg, file_stats):
+                    counts["stale_lines"] += 1
+        return counts
 
     def chunks_tag(self):
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's

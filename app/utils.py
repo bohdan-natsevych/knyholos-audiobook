@@ -189,9 +189,9 @@ def load_speaker_lines(root_dir):
     annotated_script.json; [] when neither does. Raises as read_json_list does for
     a file that is there but cannot be read.
 
-    Script generation, review and script loading delete chunks.json, so it is
-    never older than annotated_script.json. Only speaker and text are returned,
-    so a value derived from the lines stays the same while clips render.
+    Script generation and review delete chunks.json, so it is never older than
+    annotated_script.json. Only speaker and text are returned, so a value derived
+    from the lines stays the same while clips render.
     """
     for name in ("chunks.json", "annotated_script.json"):
         try:

@@ -62,7 +62,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Batch Processing** - Optimized batch rendering with sub-batching for efficient GPU utilization
 - **Live Progress** - Real-time logs and status tracking for all operations
 - **Audio Preview** - Play individual chunks or sequence through the entire audiobook
-- **Script Library** - Save and load annotated scripts with voice configurations
+- **Projects** - Save and open the complete project: book, script, voices, rendered clips and settings
 
 ### Export Options
 - **Combined Audiobook** - Single MP3 with all voices and natural pauses
@@ -628,20 +628,26 @@ curl -X POST http://127.0.0.1:4200/api/merge \
 curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
-### Saved Scripts
+### Projects
+A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept).
+
 ```bash
-# List saved scripts
-curl http://127.0.0.1:4200/api/scripts
+# List saved projects
+curl http://127.0.0.1:4200/api/projects
 
-# Save current script
-curl -X POST http://127.0.0.1:4200/api/scripts/save \
+# Save the working project (409 when the name is taken, unless "overwrite" is true)
+curl -X POST http://127.0.0.1:4200/api/projects/save \
   -H "Content-Type: application/json" \
-  -d '{"name": "my-novel"}'
+  -d '{"name": "my-novel", "overwrite": false}'
 
-# Load a saved script
-curl -X POST http://127.0.0.1:4200/api/scripts/load \
-  -H "Content-Type: application/json" \
-  -d '{"name": "my-novel"}'
+# Open a saved project; the reply's backup names the project it replaced
+curl -X POST http://127.0.0.1:4200/api/projects/my-novel/open
+
+# Delete a saved project
+curl -X DELETE http://127.0.0.1:4200/api/projects/my-novel
+
+# Download the script lines as JSON
+curl -OJ http://127.0.0.1:4200/api/script/export
 ```
 
 ### Persona Generation

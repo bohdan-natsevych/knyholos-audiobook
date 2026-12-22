@@ -12,6 +12,7 @@ import errno
 import http.server
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -2360,6 +2361,33 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("3 of 3 lines", message)
 
+    def test_lines_made_stale_by_a_setting(self):
+        self.assertEqual(self.pm.lines_made_stale({}), {"rendered_lines": 0, "stale_lines": 0})
+        self.assertFalse(os.path.exists(self.pm.chunks_path))
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        self.pm._update_chunks_by_uid({self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
+        with open(self.pm.chunks_path, encoding="utf-8") as f:
+            chunks = json.load(f)
+        del chunks[0]["uid"]   # reading the lines for any other purpose would write a new one
+        utils.atomic_json_write(chunks, self.pm.chunks_path)
+        with open(self.pm.chunks_path, "rb") as f:
+            before = f.read()
+        saved = self.pm._load_tts_config()
+        self.assertEqual(self.pm.lines_made_stale(saved), {"rendered_lines": 3, "stale_lines": 0})
+        self.assertEqual(self.pm.lines_made_stale(dict(saved, language="Russian")),
+                         {"rendered_lines": 3, "stale_lines": 3})
+        self.assertEqual(self.pm.lines_made_stale(dict(saved, pause_scene_break_ms=9)),
+                         {"rendered_lines": 3, "stale_lines": 0})
+        with open(self.pm.chunks_path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+        # A line that is stale already and one whose clip is gone are not made stale by the setting.
+        self.pm.update_chunk(0, {"text": "Changed."})
+        os.remove(os.path.join(self.root, self.pm.load_chunks()[2]["audio_path"]))
+        self.assertEqual(self.pm.lines_made_stale(dict(saved, language="Russian")),
+                         {"rendered_lines": 1, "stale_lines": 1})
+
     def test_undone_edit_gives_the_line_its_clip_status_back(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
@@ -2547,6 +2575,299 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.load_chunks()[0]["status"], "checking")
         self.assertNotEqual(self.pm.chunks_tag(), tag)
         self.assertIsNone(self.pm.chunk_list_changes(self.pm.load_chunks(), version)[1])
+
+
+class ProjectApiTests(unittest.TestCase):
+    """The endpoints that save, open or replace the project, called as the event loop calls them:
+    a started task stays in `tasks` and has not run yet."""
+
+    def setUp(self):
+        import app as app_module
+        self.app = app_module
+        logging.disable(logging.INFO)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.config = os.path.join(self.root, "config.json")
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False}}, self.config)
+        book = os.path.join(self.root, "uploads", "x", "book.txt")
+        os.makedirs(os.path.dirname(book))
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("One. Two.")
+        self.source_id = utils.source_id(book)
+        utils.atomic_json_write({"input_file_path": book}, os.path.join(self.root, "state.json"))
+        utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""},
+                                 {"speaker": "B", "text": "Two.", "instruct": ""}],
+                                os.path.join(self.root, "annotated_script.json"))
+        state = {task: dict(s, running=False, logs=["the last run"]) for task, s in app_module.process_state.items()}
+        for patcher in (
+                mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": self.root, "ALEXANDRIA_CONFIG_PATH": self.config}),
+                mock.patch.dict(app_module.process_state, state),
+                mock.patch.multiple(
+                    app_module, DATA_DIR=self.root, CONFIG_PATH=self.config,
+                    UPLOADS_DIR=os.path.join(self.root, "uploads"),
+                    SCRIPT_PATH=os.path.join(self.root, "annotated_script.json"),
+                    CHUNKS_PATH=os.path.join(self.root, "chunks.json"),
+                    VOICE_CONFIG_PATH=os.path.join(self.root, "voice_config.json"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.pm = project.ProjectManager(self.root)
+        self.pm.engine = _Engine()
+        patcher = mock.patch.object(app_module, "project_manager", self.pm)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(app_module._line_renders.clear)
+        self.pm.load_chunks()
+        self.tasks = app_module.BackgroundTasks()
+
+    def generate(self, source_id=None):
+        return asyncio.run(self.app.generate_script(self.tasks, self.app.GenerateScriptRequest(
+            source_id=source_id or self.source_id, single_speaker=True)))
+
+    def upload(self, content=b"Another book.", name="new.txt"):
+        return asyncio.run(self.app.upload_file(self.app.UploadFile(io.BytesIO(content), filename=name)))
+
+    def save(self, name="a", **kwargs):
+        return asyncio.run(self.app.save_project(self.app.ProjectSaveRequest(name=name, **kwargs)))
+
+    def open(self, name="a"):
+        return asyncio.run(self.app.open_project(name))
+
+    def revisions(self):
+        return [r["name"] for r in project_store.list_revisions(self.root)]
+
+    def refused(self, status, call, *args):
+        """The detail of the HTTPException `call` must raise."""
+        with self.assertRaises(self.app.HTTPException) as caught:
+            call(*args)
+        self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
+        return caught.exception.detail
+
+    def saved_chunks(self, name):
+        with open(os.path.join(self.root, "projects", name, "files", "chunks.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_accepted_work_is_busy_before_it_starts(self):
+        app = self.app
+        batch = app.BatchGenerateRequest(indices=[0])
+        for name, start in {
+                "script": lambda tasks: app.generate_script(tasks, app.GenerateScriptRequest(source_id=self.source_id)),
+                "review": app.review_script,
+                "contextual review": lambda tasks: app.review_script_contextual(app.ContextualReviewRequest(), tasks),
+                "persona": app.generate_personas,
+                "merge": app.merge_audio_endpoint,
+                "audacity_export": app.export_audacity_endpoint,
+                "m4b_export": lambda tasks: app.merge_m4b_endpoint(app.M4bExportRequest(), tasks),
+                "batch": lambda tasks: app.generate_batch_endpoint(batch, tasks),
+                "fast batch": lambda tasks: app.generate_batch_fast_endpoint(batch, tasks),
+                "check clips": lambda tasks: app.check_clips_endpoint(app.CheckClipsRequest(), tasks),
+                "line": lambda tasks: app.generate_chunk_endpoint(0, tasks)}.items():
+            with self.subTest(name):
+                self.assertIsNone(app._project_busy())
+                tasks = app.BackgroundTasks()
+                asyncio.run(start(tasks))
+                self.assertEqual(len(tasks.tasks), 1)
+                self.assertIsNotNone(app._project_busy())
+                self.assertIn("wait until it has finished", self.refused(409, self.save))
+                self.assertNotIn("a", self.revisions())
+                for state in app.process_state.values():
+                    self.assertEqual(state["logs"], [] if state["running"] else ["the last run"])
+                    state.update(running=False, logs=["the last run"])
+                app._line_renders.clear()
+
+    def test_line_render_is_busy_until_its_clip_is_stored(self):
+        busy = []
+
+        def edit_while_rendering(*args):
+            self.pm.update_chunk(0, {"text": "Edited."})   # the line now reads "pending"
+            busy.append(self.app._project_busy())
+            return _Engine.generate_voice(self.pm.engine, *args)
+
+        asyncio.run(self.app.generate_chunk_endpoint(0, self.tasks))
+        with mock.patch.object(self.pm.engine, "generate_voice", edit_while_rendering), \
+                contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(self.tasks())
+        self.assertEqual(busy, ["lines are rendering or being checked"])
+        self.assertIsNone(self.app._project_busy())
+
+    def test_merge_is_refused_during_a_render(self):
+        # The end of the merge would mark the render as finished.
+        self.app.process_state["audio"]["running"] = True
+        self.refused(400, lambda: asyncio.run(self.app.merge_audio_endpoint(self.tasks)))
+        self.assertEqual(self.tasks.tasks, [])
+
+    def test_busy_project_is_not_replaced(self):
+        self.save()
+        uid = self.pm.load_chunks()[0]["uid"]
+        for status in ("generating", "checking"):
+            self.pm._update_chunks_by_uid({uid: {"status": status}})
+            for call in (self.generate, self.upload, self.save, self.open,
+                         lambda: asyncio.run(self.app.review_script(self.tasks)),
+                         lambda: asyncio.run(self.app.review_script_contextual(
+                             self.app.ContextualReviewRequest(), self.tasks))):
+                self.assertEqual(self.refused(409, call),
+                                 "lines are rendering or being checked: wait until it has finished.")
+        self.assertEqual((self.revisions(), self.tasks.tasks), (["a"], []))
+
+    def test_work_started_during_an_upload_refuses_it(self):
+        upload = self.app.UploadFile(io.BytesIO(b"Another book."), filename="new.txt")
+
+        async def read():
+            self.app.process_state["audio"]["running"] = True
+            return b"Another book."
+
+        with mock.patch.object(upload, "read", read):
+            self.refused(409, lambda: asyncio.run(self.app.upload_file(upload)))
+        self.assertEqual(self.app._current_source()[1], self.source_id)
+        self.assertEqual((self.revisions(), os.listdir(os.path.join(self.root, "uploads", ".incoming"))), ([], []))
+
+    def test_refused_requests_save_no_backup(self):
+        self.refused(409, self.generate, "0" * 16)
+        self.refused(404, self.open, "unknown")
+        self.refused(400, self.upload, b"not a zip", "broken.epub")
+        os.remove(self.app.SCRIPT_PATH)
+        self.refused(400, lambda: asyncio.run(self.app.review_script(self.tasks)))
+        self.refused(400, lambda: asyncio.run(self.app.review_script_contextual(
+            self.app.ContextualReviewRequest(), self.tasks)))
+        self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
+
+    def test_failed_backup_stops_the_work(self):
+        self.save()
+        before = self.pm.load_chunks()
+        for error in (OSError(errno.ENOSPC, "No space left on device"), project_store.RevisionError("clip missing")):
+            with mock.patch.object(project_store, "save_auto_revision", side_effect=error):
+                for call in (self.generate, self.upload, self.open,
+                             lambda: asyncio.run(self.app.review_script(self.tasks))):
+                    with self.assertRaises(project_store.RevisionError) as caught:
+                        call()
+                    self.assertIn("could not be backed up, so nothing was changed", str(caught.exception))
+                    self.assertIn(str(error), str(caught.exception))
+        self.assertEqual((self.tasks.tasks, self.app._project_busy(), self.pm.load_chunks()), ([], None, before))
+        self.assertEqual(self.app._current_source()[1], self.source_id)
+        self.assertEqual(os.listdir(os.path.join(self.root, "uploads", ".incoming")), [])
+
+    def test_backup_of_an_edited_book_is_taken_before_its_file_is_replaced(self):
+        first = self.upload(b"The book.", "book.txt")
+        with open(first["path"], "w", encoding="utf-8") as f:
+            f.write("The book, corrected.")
+        backup = self.upload(b"The book.", "book.txt")["backup"]
+        saved = os.path.join(self.root, "projects", backup, "files", os.path.relpath(first["path"], self.root))
+        with open(saved, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "The book, corrected.")
+
+    def test_saved_projects_hold_the_check_results(self):
+        with open(self.config, "w", encoding="utf-8") as f:
+            json.dump({"tts": {"mode": "local", "check_clips": True}}, f)
+        for save in (lambda: self.save()["name"], lambda: self.generate()["backup"]):
+            with mock.patch.object(clip_check, "needs_check", lambda text: True):
+                fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig")
+            uid = self.pm.load_chunks()[0]["uid"]
+            self.pm._update_chunks_by_uid({uid: fields})
+            job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
+            self.pm._apply_check_result(job, True, "one", None)
+            self.assertEqual([c["status"] for c in self.saved_chunks(save())], ["done", "pending"])
+            self.assertIsNone(self.pm._check_save_timer)
+
+    def test_unsaved_check_results_do_not_stop_the_recovery_from_unreadable_chunks(self):
+        self.save()
+        self.pm._apply_check_result({"uid": "u"}, True, "one", None)
+        with open(self.pm.chunks_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.open()
+        self.assertEqual((result["status"], result["name"]), ("opened", "a"))
+        self.assertEqual(len(self.pm.load_chunks()), 2)
+
+    def test_open_answers_with_what_it_could_not_restore(self):
+        self.save()
+        result = self.open()
+        self.assertEqual(result, {"status": "opened", "name": "a", "backup": result["backup"],
+                                  "skipped_outputs": [], "left_files": []})
+        with mock.patch.object(project_store, "open_revision",
+                               return_value={"skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"]}):
+            result = self.open()
+        self.assertEqual((result["skipped_outputs"], result["left_files"]), (["audiobook.m4b"], ["voicelines/x.wav"]))
+
+    def test_backup_before_open_protects_the_opened_revision(self):
+        self.save()
+        with mock.patch.object(project_store, "save_auto_revision", return_value="auto-x") as backup, \
+                mock.patch.object(project_store, "open_revision", wraps=project_store.open_revision) as opened:
+            self.open()
+        self.assertEqual((backup.call_args.args[2], backup.call_args.kwargs), ("before opening a", {"protect": "a"}))
+        self.assertEqual(opened.call_args.kwargs, {"backup": "auto-x"})
+
+    def test_open_stopped_by_a_file_in_use_can_be_repeated(self):
+        self.save()
+        with mock.patch.object(project_store.utils, "atomic_copy", side_effect=PermissionError(13, "in use", "x.json")):
+            self.assertIn("x.json", self.refused(500, self.open))
+        self.assertIsNone(self.pm.engine)
+        self.assertIn("Opening project a was interrupted: open it again, or open the backup auto-",
+                      self.refused(409, self.generate))
+        self.assertEqual(self.open()["status"], "opened")
+        self.assertIsNone(project_store.interrupted_open(self.root))
+
+    def test_unknown_state_of_the_last_open_blocks_work(self):
+        self.save()
+        journal = os.path.join(self.root, project_store.OPEN_JOURNAL)
+        with open(journal, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        self.assertEqual(self.refused(409, self.generate), "Opening a project was interrupted: open a saved project.")
+        self.refused(409, lambda: asyncio.run(self.app.delete_project("a")))
+        with mock.patch.object(project_store, "interrupted_open", side_effect=PermissionError(13, "in use")):
+            self.assertIn(project_store.OPEN_JOURNAL, self.refused(409, self.generate))
+            self.assertIn(project_store.OPEN_JOURNAL,
+                          self.refused(409, lambda: asyncio.run(self.app.delete_project("a"))))
+            status = asyncio.run(self.app.get_project_status())
+        self.assertEqual(status["interrupted_open"], {"revision": None, "backup": None, "started_at": None})
+        self.assertEqual(status["lines"], 2)
+        self.assertIn(project_store.OPEN_JOURNAL, status["error"])
+        self.assertEqual(self.revisions(), ["a"])
+
+    def test_script_export_without_editor_lines(self):
+        os.remove(self.pm.chunks_path)
+        utils.atomic_json_write([{"speaker": "A", "text": "Да.", "instruct": "calm", "src": 0},
+                                 structure_entry(HEADING, "Глава 1")], self.app.SCRIPT_PATH)
+        utils.atomic_json_write({"input_file_path": "uploads/x/Книга.txt"}, os.path.join(self.root, "state.json"))
+        response = asyncio.run(self.app.export_script())
+        self.assertEqual(json.loads(response.body), [
+            {"speaker": "A", "text": "Да.", "instruct": "calm"}, structure_entry(HEADING, "Глава 1")])
+        self.assertEqual(response.headers["content-disposition"],
+                         "attachment; filename*=utf-8''%D0%9A%D0%BD%D0%B8%D0%B3%D0%B0_script.json")
+        self.assertFalse(os.path.exists(self.pm.chunks_path))
+        os.remove(self.app.SCRIPT_PATH)
+        self.refused(404, lambda: asyncio.run(self.app.export_script()))
+
+    def test_no_endpoint_runs_beside_an_open(self):
+        """Open runs in the event loop without a pause; an endpoint declared with `def` runs in a thread."""
+        for route in self.app.app.routes:
+            endpoint = getattr(route, "endpoint", None)
+            if endpoint is not None and route.path.startswith("/api/"):
+                self.assertTrue(asyncio.iscoroutinefunction(endpoint), route.path)
+
+    def test_speaker_checks_read_the_project_in_the_event_loop(self):
+        readers = []
+
+        def seen(function):
+            def wrapper(*args):
+                readers.append(threading.get_ident())
+                return function(*args)
+            return wrapper
+
+        with mock.patch.object(speaker_checks, "load_inputs", seen(speaker_checks.load_inputs)), \
+                mock.patch.object(self.pm, "load_chunks", seen(self.pm.load_chunks)):
+            result = asyncio.run(self.app.get_speaker_checks())
+        self.assertEqual(result["available"], True)
+        self.assertEqual(readers, [threading.get_ident()] * 2)
+
+    def test_startup_brings_back_a_project_moved_aside(self):
+        self.save()
+        projects = os.path.join(self.root, "projects")
+        os.rename(os.path.join(projects, "a"), os.path.join(projects, ".old-01234567-a"))
+        run = subprocess.run([sys.executable, "-c", "import app"], cwd=paths.APP_DIR, env=paths.child_env(),
+                             capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
+        self.assertRegex(run.stdout.decode("utf-8"), r"Startup: .*\ba\b")
+        self.assertEqual(self.revisions(), ["a"])
 
 
 class ProjectRevisionTests(unittest.TestCase):
@@ -3504,7 +3825,7 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done"] * 3)
             self.assertNotEqual(self.pm.chunks_tag(), tag)
             with mock.patch.object(project, "atomic_json_write", wraps=project.atomic_json_write) as write:
-                self.pm._save_check_results()
+                self.pm.save_check_results()
             self.assertEqual(write.call_count, 1)
         with open(self.pm.chunks_path, encoding="utf-8") as f:
             self.assertEqual([c["status"] for c in json.load(f)], ["done"] * 3)

@@ -505,6 +505,33 @@ def test_save_persona_prompts_roundtrip():
     post("/api/config", json=restore)
 
 
+def test_config_impact_counts_without_saving():
+    """CLAUDE CODE: The settings of a POST /api/config body are only compared with the saved ones."""
+    path = shared["local"] and get("/api/instance").json()["config_path"]
+
+    def saved_bytes():
+        if not path or not os.path.exists(path):
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+
+    before, original = saved_bytes(), get("/api/config").json()
+    body = {key: original.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    language = "English" if original["tts"].get("language") == "Russian" else "Russian"
+    r = post("/api/config/impact", json={**body, "tts": {**original["tts"], "language": language}})
+    assert_status(r, 200)
+    data = r.json()
+    rendered, stale = data.get("rendered_lines"), data.get("stale_lines")
+    if type(rendered) is not int or type(stale) is not int or not 0 <= stale <= rendered:
+        raise TestFailure(f"Expected stale_lines <= rendered_lines, got {data}")
+    r = post("/api/config/impact", json=body)
+    assert_status(r, 200)
+    if r.json().get("stale_lines") != 0:
+        raise TestFailure(f"Unchanged settings make lines stale: {r.json()}")
+    if saved_bytes() != before or get("/api/config").json() != original:
+        raise TestFailure("The impact check changed the config")
+
+
 def test_get_default_prompts():
     r = get("/api/default_prompts")
     assert_status(r, 200)
@@ -634,6 +661,21 @@ def test_upload_same_name_new_text_gets_new_source():
                 raise TestFailure("The second upload overwrote the first book")
 
 
+def test_upload_backs_up_only_for_another_book():
+    first = upload_text(f"{TEST_PREFIX}first.txt", b"The current book.")
+    assert_status(first, 200)
+    again = upload_text(f"{TEST_PREFIX}again.txt", b"The current book.")
+    assert_status(again, 200)
+    if again.json().get("backup", "<missing>") is not None:
+        raise TestFailure(f"The same text needs no backup, got {again.json()}")
+    other = upload_text(f"{TEST_PREFIX}other.txt", b"Another book.")
+    assert_status(other, 200)
+    backup = other.json().get("backup")
+    listed = next((p for p in get("/api/projects").json() if p["name"] == backup), None)
+    if not listed or listed["source_name"] != f"{TEST_PREFIX}again.txt":
+        raise TestFailure(f"Expected a backup with the previous book, got {backup!r}: {listed}")
+
+
 def test_upload_cyrillic_name():
     r = upload_text(f"{TEST_PREFIX}книга.txt", "Глава первая.".encode("utf-8"))
     assert_status(r, 200)
@@ -677,12 +719,6 @@ def test_generate_script_single_speaker():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    # CLAUDE CODE: The task starts after the response is sent: until then it reads as not running.
-    for _ in range(100):
-        status = get("/api/status/script").json()
-        if status["running"] or status["logs"]:
-            break
-        time.sleep(0.1)
     if not wait_for_task("script", 120):
         raise TestFailure("generate_script did not complete within 120s")
     logs = get("/api/status/script").json()["logs"]
@@ -695,11 +731,13 @@ def test_generate_script_single_speaker():
 
 
 def test_generate_script_rejects_stale_source():
-    before = get("/api/status/script").json()["logs"]
+    before, projects = get("/api/status/script").json()["logs"], get("/api/projects").json()
     r = post("/api/generate_script", json={"source_id": "0" * 16, "single_speaker": True})
     assert_status(r, 409)
     if get("/api/status/script").json()["logs"] != before:
         raise TestFailure("A refused generation must not start a task")
+    if get("/api/projects").json() != projects:
+        raise TestFailure("A refused generation must not save a backup")
 
 
 def test_generate_script_requires_source_id():
@@ -718,61 +756,6 @@ def test_get_annotated_script():
     if not isinstance(data, list):
         raise TestFailure(f"Expected list, got {type(data).__name__}")
     shared["has_script"] = True
-
-
-# ── Section 5: Scripts CRUD ─────────────────────────────────
-
-def test_save_script():
-    if not shared.get("has_script"):
-        raise TestFailure("SKIP: no annotated script loaded")
-    r = post("/api/scripts/save", json={"name": f"{TEST_PREFIX}script"})
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "saved":
-        raise TestFailure(f"Expected status=saved, got {data}")
-
-
-def test_list_scripts():
-    r = get("/api/scripts")
-    assert_status(r, 200)
-    data = r.json()
-    if not isinstance(data, list):
-        raise TestFailure(f"Expected list, got {type(data).__name__}")
-    if shared.get("has_script"):
-        names = [s["name"] for s in data]
-        if f"{TEST_PREFIX}script" not in names:
-            raise TestFailure(f"Saved script not in list: {names}")
-
-
-def test_load_script():
-    if not shared.get("has_script"):
-        raise TestFailure("SKIP: no annotated script loaded")
-    # CLAUDE CODE: Loading a script deletes chunks.json, and the rebuilt chunks get new
-    # uids, so every rendered line loses its clip. Only load into a project with no audio.
-    r = get("/api/chunks")
-    assert_status(r, 200)
-    if any(c.get("audio_path") for c in r.json()):
-        raise TestFailure("SKIP: loading a script would unlink the project's rendered clips")
-    r = post("/api/scripts/load", json={"name": f"{TEST_PREFIX}script"})
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "loaded":
-        raise TestFailure(f"Expected status=loaded, got {data}")
-
-
-def test_delete_script():
-    if not shared.get("has_script"):
-        raise TestFailure("SKIP: no annotated script loaded")
-    r = delete(f"/api/scripts/{TEST_PREFIX}script")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "deleted":
-        raise TestFailure(f"Expected status=deleted, got {data}")
-
-
-def test_delete_script_404():
-    r = delete(f"/api/scripts/{TEST_PREFIX}nonexistent_xyz")
-    assert_status(r, 404)
 
 
 # ── Section 6: Voices ───────────────────────────────────────
@@ -1209,6 +1192,224 @@ def test_restore_chunk():
     delete(f"/api/chunks/{shared['deleted_chunk_index']}")
 
 
+# ── Section: Projects ───────────────────────────────────────
+
+PROJECT = f"{TEST_PREFIX}project"
+
+
+def require_chunks():
+    if not shared.get("has_chunks"):
+        raise TestFailure("SKIP: no chunks available")
+
+
+def require_local():
+    if not shared["local"]:
+        raise TestFailure("SKIP: the server's files are not on this machine")
+
+
+def save_project(name, **fields):
+    return post("/api/projects/save", json={"name": name, **fields})
+
+
+def listed_project(name):
+    return next((p for p in get("/api/projects").json() if p["name"] == name), None)
+
+
+def set_pause_setting(ms):
+    config = get("/api/config").json()
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    assert_status(post("/api/config", json={**body, "tts": {**config["tts"], "pause_between_speakers_ms": ms}}), 200)
+
+
+def test_projects_list():
+    r = get("/api/projects")
+    assert_status(r, 200)
+    if not isinstance(r.json(), list):
+        raise TestFailure(f"Expected list, got {type(r.json()).__name__}")
+
+
+def test_project_save_and_open_round_trip():
+    require_chunks()
+    first = get("/api/chunks").json()[0]
+    pause = get("/api/config").json()["tts"].get("pause_between_speakers_ms", 500)
+    try:
+        assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}saved", "pause_after": 0}), 200)
+        set_pause_setting(111)
+        r = save_project(PROJECT)
+        assert_status(r, 200)
+        lines = len(get("/api/chunks").json())
+        if r.json() != {"status": "saved", "name": PROJECT, "lines": lines, "clips": r.json().get("clips")}:
+            raise TestFailure(f"Unexpected answer to a save: {r.json()}")
+
+        assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}later", "pause_after": 500}), 200)
+        set_pause_setting(222)
+        r = post(f"/api/projects/{PROJECT}/open")
+        assert_status(r, 200)
+        data = r.json()
+        backup = listed_project(data.get("backup"))
+        if set(data) != {"status", "name", "backup", "skipped_outputs", "left_files"} or data["name"] != PROJECT:
+            raise TestFailure(f"Unexpected answer to an open: {data}")
+        if not data["backup"].startswith("auto-") or not backup or backup["kind"] != "auto":
+            raise TestFailure(f"The replaced project is not listed as a backup: {data['backup']!r}, {backup}")
+        chunk = get("/api/chunks").json()[0]
+        if chunk["text"] != f"{TEST_PREFIX}saved" or chunk.get("pause_after") != 0:
+            raise TestFailure(f"The saved line did not come back: {chunk}")
+        restored = get("/api/config").json()["tts"].get("pause_between_speakers_ms")
+        if restored != 111:
+            raise TestFailure(f"The saved settings did not come back: {restored}")
+    finally:
+        post("/api/chunks/0", json={"text": first["text"], "pause_after": first.get("pause_after")})
+        set_pause_setting(pause)
+
+
+def test_project_save_existing_name_409():
+    require_chunks()
+    assert_status(save_project(PROJECT), 409)
+    assert_status(save_project(PROJECT, overwrite=True), 200)
+
+
+def test_project_save_unusable_name_422():
+    for name in ("", "?!", "auto-mine"):
+        r = save_project(name)
+        assert_status(r, 422, f"name {name!r}")
+        if not isinstance(r.json().get("detail"), str):
+            raise TestFailure(f"Expected the reason, got {r.json()}")
+
+
+def test_project_open_unknown_404():
+    before = get("/api/projects").json()
+    assert_status(post(f"/api/projects/{TEST_PREFIX}no_such_project/open"), 404)
+    if get("/api/projects").json() != before:
+        raise TestFailure("A refused open must not save a backup")
+
+
+def test_project_open_damaged_422():
+    require_chunks()
+    require_local()
+    chunks, projects = get("/api/chunks").json(), get("/api/projects").json()
+    with open(os.path.join(shared["data_dir"], "projects", PROJECT, "files", "chunks.json"), "wb") as f:
+        f.write(b"[")
+    r = post(f"/api/projects/{PROJECT}/open")
+    assert_status(r, 422)
+    if not any("chunks.json" in problem for problem in r.json().get("problems", [])):
+        raise TestFailure(f"The problems do not name chunks.json: {r.json()}")
+    if get("/api/chunks").json() != chunks or get("/api/projects").json() != projects:
+        raise TestFailure("A refused open changed the project or saved a backup")
+
+
+def test_project_open_resets_editor_versions():
+    require_chunks()
+    r = get("/api/chunks")
+    version, first = r.headers["X-Chunks-Version"], r.json()[0]
+    assert_status(save_project(f"{TEST_PREFIX}v"), 200)
+    assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}edited"}), 200)
+    assert_status(post(f"/api/projects/{TEST_PREFIX}v/open"), 200)
+    chunks = get("/api/chunks", params={"since": version}).json()
+    if not isinstance(chunks, list):
+        raise TestFailure("A version sent before the open still gets changes instead of the whole list")
+    if chunks[0]["text"] != first["text"]:
+        raise TestFailure(f"The saved line did not come back: {chunks[0]}")
+
+
+def test_generate_script_saves_a_backup():
+    source = current_source_id()
+    if not source:
+        raise TestFailure("SKIP: no uploaded file")
+    r = post("/api/generate_script", json={"source_id": source, "single_speaker": True})
+    assert_status(r, 200)
+    backup = r.json().get("backup")
+    if not wait_for_task("script", 120, poll_interval=0.2):
+        raise TestFailure("generate_script did not complete within 120s")
+    listed = listed_project(backup)
+    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before generating the script":
+        raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
+
+
+def test_interrupted_open_blocks_work():
+    require_chunks()
+    require_local()
+    path = os.path.join(shared["data_dir"], ".project_open.json")
+    journal = {"revision": "r", "backup": "b", "started_at": "x"}
+    source = current_source_id()
+    work = [("/api/generate_script", {"json": {"source_id": source, "single_speaker": True}}),
+            ("/api/review_script", {}),
+            ("/api/review_script_contextual", {"json": {}}),
+            ("/api/generate_personas", {"json": {}}),
+            ("/api/chunks/0/generate", {}),
+            ("/api/generate_batch", {"json": {"indices": []}}),
+            ("/api/generate_batch_fast", {"json": {"indices": []}}),
+            ("/api/merge", {}),
+            ("/api/merge_m4b", {"json": {}}),
+            ("/api/export_audacity", {}),
+            ("/api/check_clips", {"json": {"indices": []}}),
+            ("/api/projects/save", {"json": {"name": f"{TEST_PREFIX}mixed"}}),
+            ("/api/upload", {"files": {"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}})]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(journal, f)
+    try:
+        r = get("/api/project/status")
+        assert_status(r, 200)
+        if r.json().get("interrupted_open") != journal:
+            raise TestFailure(f"The status does not show the interrupted open: {r.json()}")
+        expected = "Opening project r was interrupted: open it again, or open the backup b."
+        for endpoint, body in work:
+            r = post(endpoint, **body)
+            assert_status(r, 409, endpoint)
+            if r.json()["detail"] != expected:
+                raise TestFailure(f"{endpoint}: {r.json()['detail']!r}")
+        for name in ("r", "b"):
+            assert_status(delete(f"/api/projects/{name}"), 409, "a project the open needs")
+    finally:
+        os.remove(path)
+    if current_source_id() != source:
+        raise TestFailure("A refused upload changed the current book")
+
+
+def test_open_recovers_from_unreadable_chunks():
+    require_chunks()
+    require_local()
+    name = f"{TEST_PREFIX}good"
+    assert_status(save_project(name), 200)
+    with open(os.path.join(shared["data_dir"], "chunks.json"), "wb") as f:
+        f.write(b"{broken")
+    r = get("/api/project/status")
+    assert_status(r, 200)
+    status = r.json()
+    if status["lines"] is not None or "chunks.json" not in (status["error"] or ""):
+        raise TestFailure(f"The status does not name the unreadable file: {status}")
+    r = post(f"/api/projects/{name}/open")
+    assert_status(r, 200)
+    if not listed_project(r.json()["backup"]):
+        raise TestFailure(f"The backup of the damaged project is not listed: {r.json()}")
+    assert_status(get("/api/chunks"), 200)
+    status = get("/api/project/status").json()
+    if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "error": None}:
+        raise TestFailure(f"Unexpected status after the recovery: {status}")
+
+
+def test_script_export():
+    require_chunks()
+    r = get("/api/script/export")
+    assert_status(r, 200)
+    disposition = r.headers.get("Content-Disposition", "")
+    if "attachment" not in disposition or f"{TEST_PREFIX}book_script.json" not in disposition:
+        raise TestFailure(f"Unexpected Content-Disposition: {disposition!r}")
+    lines = r.json()
+    if not isinstance(lines, list) or [line["text"] for line in lines] != [
+            c["text"] for c in get("/api/chunks").json()]:
+        raise TestFailure(f"The export does not hold the Editor's lines: {str(lines)[:300]}")
+    if not all(set(line) - {"structure"} == {"speaker", "text", "instruct"} for line in lines):
+        raise TestFailure(f"Unexpected fields: {str(lines)[:300]}")
+
+
+def test_project_delete():
+    require_chunks()
+    assert_status(delete(f"/api/projects/{PROJECT}"), 200)
+    if listed_project(PROJECT):
+        raise TestFailure("The deleted project is still listed")
+    assert_status(delete(f"/api/projects/{PROJECT}"), 404)
+
+
 # ── Section 8: Status Polling ────────────────────────────────
 
 def test_merge_request_schema():
@@ -1615,8 +1816,8 @@ def test_generate_script():
     if not source:
         raise TestFailure("SKIP: no uploaded file")
     r = post("/api/generate_script", json={"source_id": source})
-    if r.status_code == 400:
-        raise TestFailure("SKIP: prerequisite not met (no uploaded file or already running)")
+    if r.status_code == 409:
+        raise TestFailure("SKIP: another task is running")
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
@@ -1627,8 +1828,8 @@ def test_review_script():
     if not shared.get("has_script"):
         raise TestFailure("SKIP: no annotated script loaded")
     r = post("/api/review_script")
-    if r.status_code == 400:
-        raise TestFailure("SKIP: already running")
+    if r.status_code == 409:
+        raise TestFailure("SKIP: another task is running")
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
@@ -1764,6 +1965,7 @@ def run_all_tests():
     run_test("pause_config_defaults", test_pause_config_defaults)
     run_test("save_review_prompts_roundtrip", test_save_review_prompts_roundtrip)
     run_test("save_persona_prompts_roundtrip", test_save_persona_prompts_roundtrip)
+    run_test("config_impact_counts_without_saving", test_config_impact_counts_without_saving)
     run_test("get_default_prompts", test_get_default_prompts)
 
     section("System Stats")
@@ -1778,6 +1980,7 @@ def run_all_tests():
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
     run_test("upload_returns_source_id", test_upload_returns_source_id)
     run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
+    run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
 
@@ -1789,13 +1992,6 @@ def run_all_tests():
 
     section("Annotated Script")
     run_test("get_annotated_script", test_get_annotated_script)
-
-    section("Scripts CRUD")
-    run_test("save_script", test_save_script)
-    run_test("list_scripts", test_list_scripts)
-    run_test("load_script", test_load_script)
-    run_test("delete_script", test_delete_script)
-    run_test("delete_script_404", test_delete_script_404)
 
     section("Voices")
     run_test("get_voices", test_get_voices)
@@ -1830,6 +2026,20 @@ def run_all_tests():
     run_test("delete_chunk", test_delete_chunk)
     run_test("delete_chunk_invalid", test_delete_chunk_invalid)
     run_test("restore_chunk", test_restore_chunk)
+
+    section("Projects")
+    run_test("projects_list", test_projects_list)
+    run_test("project_save_and_open_round_trip", test_project_save_and_open_round_trip)
+    run_test("project_save_existing_name_409", test_project_save_existing_name_409)
+    run_test("project_save_unusable_name_422", test_project_save_unusable_name_422)
+    run_test("project_open_unknown_404", test_project_open_unknown_404)
+    run_test("project_open_damaged_422", test_project_open_damaged_422)
+    run_test("project_open_resets_editor_versions", test_project_open_resets_editor_versions)
+    run_test("interrupted_open_blocks_work", test_interrupted_open_blocks_work)
+    run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
+    run_test("script_export", test_script_export)
+    run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
+    run_test("project_delete", test_project_delete)
 
     section("Status Polling")
     run_test("merge_request_schema", test_merge_request_schema)
@@ -1914,8 +2124,10 @@ def cleanup():
     items = []
 
     try:
-        delete(f"/api/scripts/{TEST_PREFIX}script")
-        items.append("test script")
+        for project in get("/api/projects").json():
+            if project["name"].startswith(TEST_PREFIX):
+                delete(f"/api/projects/{project['name']}")
+                items.append(f"project {project['name']}")
     except Exception:
         pass
 

@@ -10,7 +10,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from fastapi.concurrency import run_in_threadpool
 from typing import List, Literal, Optional, Dict
+from urllib.parse import quote
 import re
 import time
 import queue
@@ -18,14 +20,15 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ProjectFileError, atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines,
+from utils import (ProjectFileError, atomic_json_write, keep_unsent, load_speaker_lines, read_json_list,
                    source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import paths
+import project_store
 
 # Import ProjectManager
-from project import ProjectManager, throughput_text
+from project import ProjectManager, get_speaker, throughput_text
 from default_prompts import load_default_prompts
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
@@ -46,7 +49,6 @@ SCRIPT_PATH = os.path.join(DATA_DIR, "annotated_script.json")
 AUDIOBOOK_PATH = os.path.join(DATA_DIR, "cloned_audiobook.mp3")
 M4B_PATH = os.path.join(DATA_DIR, "audiobook.m4b")
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
-SCRIPTS_DIR = os.path.join(DATA_DIR, "scripts")
 CHUNKS_PATH = os.path.join(DATA_DIR, "chunks.json")
 DESIGNED_VOICES_DIR = os.path.join(DATA_DIR, "designed_voices")
 CLONE_VOICES_DIR = os.path.join(DATA_DIR, "clone_voices")
@@ -58,7 +60,6 @@ PREPARER_SCRIPT_PATH = os.path.join(BASE_DIR, "alexandria_preparer.py")
 PREPARER_OUTPUT_DIR = os.path.join(DATA_DIR, "preparer_output")
 
 os.makedirs(UPLOADS_DIR, exist_ok=True)
-os.makedirs(SCRIPTS_DIR, exist_ok=True)
 os.makedirs(DESIGNED_VOICES_DIR, exist_ok=True)
 os.makedirs(CLONE_VOICES_DIR, exist_ok=True)
 os.makedirs(LORA_MODELS_DIR, exist_ok=True)
@@ -98,6 +99,13 @@ project_manager = ProjectManager(DATA_DIR)
 @app.exception_handler(ProjectFileError)
 async def project_file_error(request: Request, e: ProjectFileError):
     return JSONResponse({"detail": str(e), "file": os.path.basename(e.path)}, status_code=409)
+
+@app.exception_handler(project_store.RevisionError)
+async def revision_error(request: Request, e: project_store.RevisionError):
+    return JSONResponse({"detail": str(e), "problems": e.problems}, status_code=422)
+
+for _restored in project_store.recover_interrupted_saves(DATA_DIR):
+    print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
 
 # CLAUDE CODE: An unreadable project file must not stop the app: it is where the user recovers.
 try:
@@ -475,6 +483,89 @@ process_state = {
     "batch_preparer": {"running": False, "logs": [], "cancel": False, "tasks": [], "current_task_idx": -1},
 }
 
+# CLAUDE CODE: The tasks that read or write the working project.
+_PROJECT_TASKS = {"script": "script generation", "review": "script review", "persona": "persona generation",
+                  "audio": "audio rendering, checking or merging", "audacity_export": "Audacity export",
+                  "m4b_export": "M4B export"}
+# CLAUDE CODE: One object per single-line render, from its request until its clip is stored. The
+# line's status does not tell: it is "generating" only once the render runs, and an edit resets it.
+_line_renders = set()
+
+
+def _start_task(background_tasks: BackgroundTasks, task_name: str, task, *args):
+    """Run `task` after the response.
+    CLAUDE CODE: It counts as running from now on, so that nothing can replace the
+    project between the response and its start (_project_busy)."""
+    state = process_state[task_name]
+    state["running"] = True
+    state["logs"] = []
+    if "cancel" in state:
+        state["cancel"] = False
+    background_tasks.add_task(task, *args)
+
+
+def _project_busy() -> str | None:
+    """What reads or writes the working project in the background, else None."""
+    for task_name, description in _PROJECT_TASKS.items():
+        if process_state[task_name]["running"]:
+            return f"{description} is running"
+    busy_lines = bool(_line_renders) or project_manager.clip_checker.pending() > 0
+    if not busy_lines and os.path.exists(CHUNKS_PATH):
+        # CLAUDE CODE: An unreadable file has no busy lines: opening a saved project replaces it.
+        try:
+            busy_lines = any(c.get("status") in ("generating", "checking") for c in project_manager.load_chunks())
+        except ProjectFileError:
+            pass
+    return "lines are rendering or being checked" if busy_lines else None
+
+
+def _require_project_idle():
+    """409 while background work uses the project."""
+    busy = _project_busy()
+    if busy:
+        raise HTTPException(status_code=409, detail=f"{busy}: wait until it has finished.")
+
+
+def _interrupted_open() -> dict | None:
+    """project_store.interrupted_open; 409 when that cannot be told."""
+    try:
+        return project_store.interrupted_open(DATA_DIR)
+    except OSError as e:
+        raise HTTPException(status_code=409, detail=_unknown_open_message(e))
+
+
+def _unknown_open_message(error: OSError) -> str:
+    return (f"It is not known whether the last opened project is complete: {project_store.OPEN_JOURNAL} "
+            f"cannot be read ({error}). Try again.")
+
+
+def _require_project_ready():
+    """409 while the working project is a mix of two, left by an interrupted open."""
+    journal = _interrupted_open()
+    if journal is None:
+        return
+    if not journal["revision"]:
+        detail = "Opening a project was interrupted: open a saved project."
+    else:
+        backup = f", or open the backup {journal['backup']}" if journal["backup"] else ""
+        detail = f"Opening project {journal['revision']} was interrupted: open it again{backup}."
+    raise HTTPException(status_code=409, detail=detail)
+
+
+def _backup_before(reason: str, protect: str | None = None) -> str | None:
+    """Save the working project as an automatic revision before it is replaced; returns its
+    name, or None without any work. Raises RevisionError when that fails: the caller must
+    then change nothing. `protect` is the revision about to be opened."""
+    try:
+        if not project_store.has_work(DATA_DIR):
+            return None
+        project_manager.save_check_results()
+        return project_store.save_auto_revision(DATA_DIR, CONFIG_PATH, reason, protect=protect)
+    except (project_store.RevisionError, OSError) as e:
+        raise project_store.RevisionError(
+            f"The current project could not be backed up, so nothing was changed: {e}") from e
+
+
 TASK_LOGS_DIR = os.path.join(DATA_DIR, "logs")
 
 
@@ -779,9 +870,8 @@ async def get_default_prompts():
         pass
     return result
 
-@app.post("/api/config")
-async def save_config(config: AppConfig):
-    os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
+def _config_to_save(config: AppConfig) -> dict:
+    """The content of config.json after saving `config`."""
     saved = config.model_dump()
     # CLAUDE CODE: Settings the request leaves out keep their value in config.json (keep_unsent);
     # an unreadable file has none to keep, and this save replaces it.
@@ -792,11 +882,22 @@ async def save_config(config: AppConfig):
         existing = {}
     if isinstance(existing, dict):
         keep_unsent(saved, config.model_dump(exclude_unset=True), existing)
+    return saved
+
+@app.post("/api/config")
+async def save_config(config: AppConfig):
+    os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
+    saved = _config_to_save(config)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(saved, f, indent=2, ensure_ascii=False)
     # Reset engine so it picks up new TTS settings on next use
     project_manager.engine = None
     return {"status": "saved"}
+
+@app.post("/api/config/impact")
+async def config_impact(config: AppConfig):
+    """How many rendered lines saving this config would make stale. Saves nothing."""
+    return project_manager.lines_made_stale(_config_to_save(config)["tts"])
 
 class _HTMLTextExtractor(HTMLParser):
     """Strip HTML tags from EPUB content, preserving block-level structure."""
@@ -928,12 +1029,15 @@ def _convert_upload(upload_path: str) -> str:
 
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
+    _require_project_ready()
+    _require_project_idle()
     name = os.path.basename(file.filename)
     if name in ("", ".", ".."):
         raise HTTPException(status_code=400, detail="The uploaded file has no name.")
     # CLAUDE CODE: Not splitext for these two: a name such as ".epub" has no extension to it.
     ext = next((e for e in (".epub", ".txt") if name.lower().endswith(e)), os.path.splitext(name)[1])
     stored_name = name[:-len(ext)] + ".txt" if ext == ".epub" else name
+    backup = None
 
     incoming_dir = os.path.join(UPLOADS_DIR, ".incoming")
     os.makedirs(incoming_dir, exist_ok=True)
@@ -942,10 +1046,16 @@ async def upload_file(file: UploadFile = File(...)):
     try:
         async with aiofiles.open(upload_path, 'wb') as out_file:
             await out_file.write(await file.read())
+        # CLAUDE CODE: Other requests were served while the file was read.
+        _require_project_ready()
+        _require_project_idle()
         converted_path = _convert_upload(upload_path)
+        book_id = source_id(converted_path)
+        current = _current_source()
+        if current is None or current[1] != book_id:
+            backup = _backup_before(f"before uploading {name}")
         # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
         # even under the same name.
-        book_id = source_id(converted_path)
         book_dir = os.path.join(UPLOADS_DIR, book_id)
         os.makedirs(book_dir, exist_ok=True)
         file_path = os.path.join(book_dir, stored_name)
@@ -961,7 +1071,7 @@ async def upload_file(file: UploadFile = File(...)):
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
-    return {"filename": stored_name, "path": file_path, "source_id": book_id}
+    return {"filename": stored_name, "path": file_path, "source_id": book_id, "backup": backup}
 
 class GenerateScriptRequest(BaseModel):
     source_id: str
@@ -971,6 +1081,8 @@ class GenerateScriptRequest(BaseModel):
 
 @app.post("/api/generate_script")
 async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest):
+    _require_project_ready()
+    _require_project_idle()
     source = _current_source()
     if not source:
         raise HTTPException(status_code=400, detail="No input file selected")
@@ -979,9 +1091,6 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
         raise HTTPException(status_code=409,
                             detail="The book changed since it was selected: select it again or reload the page.")
 
-    if process_state["script"]["running"]:
-         raise HTTPException(status_code=400, detail="Script generation already running")
-
     cmd = [sys.executable, "-u", "generate_script.py", input_file]
     if request.single_speaker:
         cmd += [
@@ -989,27 +1098,27 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
             "--speaker-name", request.speaker_name or "Narrator",
             "--instruct", request.instruct or "Neutral narration.",
         ]
-    background_tasks.add_task(run_process, cmd, "script")
-    return {"status": "started"}
+    backup = _backup_before("before generating the script")
+    _start_task(background_tasks, "script", run_process, cmd, "script")
+    return {"status": "started", "backup": backup}
 
 @app.post("/api/review_script")
 async def review_script(background_tasks: BackgroundTasks):
+    _require_project_ready()
+    _require_project_idle()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
 
-    if process_state["review"]["running"]:
-        raise HTTPException(status_code=400, detail="Script review already running")
-
-    background_tasks.add_task(run_process, [sys.executable, "-u", "review_script.py"], "review")
-    return {"status": "started"}
+    backup = _backup_before("before reviewing the script")
+    _start_task(background_tasks, "review", run_process, [sys.executable, "-u", "review_script.py"], "review")
+    return {"status": "started", "backup": backup}
 
 @app.post("/api/review_script_contextual")
 async def review_script_contextual(request: ContextualReviewRequest, background_tasks: BackgroundTasks):
+    _require_project_ready()
+    _require_project_idle()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
-
-    if process_state["review"]["running"]:
-        raise HTTPException(status_code=400, detail="Script review already running")
 
     window_size = max(1, min(int(request.window_size or 4), 12))
     script_entries = []
@@ -1031,13 +1140,15 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
 
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
-    background_tasks.add_task(
-        run_process,
+    backup = _backup_before("before reviewing the script")
+    _start_task(
+        background_tasks, "review", run_process,
         [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)],
         "review"
     )
     return {
         "status": "started",
+        "backup": backup,
         "mode": "contextual",
         "window_size": window_size,
         "batch_size": review_batch_size,
@@ -1102,6 +1213,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     - uses the VoiceDesign model to synthesize a preview and saves it,
     - updates `voice_config.json` with a clone-style reference for each character.
     """
+    _require_project_ready()
     if process_state["persona"]["running"]:
         raise HTTPException(status_code=400, detail="Persona generation already running")
     if request.discovery_only and not request.advanced:
@@ -1117,8 +1229,6 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     unknown = [s for s in request.speakers if s not in known or "," in s]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
-
-    process_state["persona"]["cancel"] = False
 
     # Unload TTS engine to free GPU for the subprocess
     if project_manager.engine is not None:
@@ -1136,7 +1246,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
             command.append("--compile-only")
     if request.speakers:
         command.extend(["--speakers", ",".join(request.speakers)])
-    background_tasks.add_task(run_process, command, "persona")
+    _start_task(background_tasks, "persona", run_process, command, "persona")
     return {"status": "started", "advanced": request.advanced, "speakers": request.speakers,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only}
 
@@ -1274,15 +1384,22 @@ async def delete_chunk(index: int):
 
 @app.post("/api/chunks/{index}/generate")
 async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks):
+    _require_project_ready()
     chunks = project_manager.load_chunks()
     if not (0 <= index < len(chunks)):
         raise HTTPException(status_code=404, detail="Invalid chunk index")
     if not chunks[index].get("text", "").strip():
         raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
 
-    def task():
-        project_manager.generate_chunk_audio(index)
+    render = object()
 
+    def task():
+        try:
+            project_manager.generate_chunk_audio(index)
+        finally:
+            _line_renders.discard(render)
+
+    _line_renders.add(render)
     background_tasks.add_task(task)
     return {"status": "started"}
 
@@ -1292,12 +1409,12 @@ class ExportRequest(BaseModel):
 
 @app.post("/api/merge")
 async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
-    # Reuse audio process state for merge if possible, or just background it
-    # For simplicity, we just background it and frontend will assume it works
-    # Or we can link it to process_state["audio"]
+    _require_project_ready()
+    # CLAUDE CODE: A merge shares the render's process state: its end would mark a running render as finished.
+    if process_state["audio"]["running"]:
+        raise HTTPException(status_code=400, detail="Audio generation already running")
 
     def task():
-        process_state["audio"]["running"] = True
         process_state["audio"]["logs"] = ["Starting merge..."]
         try:
             success, msg = project_manager.merge_audio(allow_partial=request.allow_partial)
@@ -1317,7 +1434,7 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
                     process_state["audio"]["logs"].append(f"Model unload warning: {e}")
             process_state["audio"]["running"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "audio", task)
     return {"status": "started"}
 
 @app.post("/api/unload")
@@ -1331,11 +1448,11 @@ async def unload_models_endpoint():
 
 @app.post("/api/export_audacity")
 async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
+    _require_project_ready()
     if process_state["audacity_export"]["running"]:
         raise HTTPException(status_code=400, detail="Audacity export already running")
 
     def task():
-        process_state["audacity_export"]["running"] = True
         process_state["audacity_export"]["logs"] = ["Starting Audacity export..."]
         try:
             success, msg = project_manager.export_audacity(allow_partial=request.allow_partial)
@@ -1348,7 +1465,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
         finally:
             process_state["audacity_export"]["running"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "audacity_export", task)
     return {"status": "started"}
 
 @app.get("/api/export_audacity")
@@ -1369,11 +1486,11 @@ class M4bExportRequest(BaseModel):
 
 @app.post("/api/merge_m4b")
 async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: BackgroundTasks):
+    _require_project_ready()
     if process_state["m4b_export"]["running"]:
         raise HTTPException(status_code=400, detail="M4B export already running")
 
     def task():
-        process_state["m4b_export"]["running"] = True
         process_state["m4b_export"]["logs"] = ["Starting M4B export..."]
         try:
             meta = {
@@ -1395,7 +1512,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
         finally:
             process_state["m4b_export"]["running"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "m4b_export", task)
     return {"status": "started"}
 
 @app.get("/api/audiobook_m4b")
@@ -1434,6 +1551,7 @@ def _log_check_failures(failed_ids):
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks in parallel using configured worker count."""
+    _require_project_ready()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
@@ -1460,8 +1578,6 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
         return process_state["audio"]["cancel"]
 
     def task():
-        process_state["audio"]["running"] = True
-        process_state["audio"]["cancel"] = False
         process_state["audio"]["logs"] = [
             f"Starting parallel generation of {total} chunks with {workers} workers..."
         ]
@@ -1491,13 +1607,14 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
             process_state["audio"]["running"] = False
             process_state["audio"]["cancel"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "audio", task)
     return {"status": "started", "workers": workers, "total_chunks": total}
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks using batch TTS API with single seed. Faster but less flexible.
     Requires custom Qwen3-TTS with /generate_batch endpoint."""
+    _require_project_ready()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
@@ -1530,8 +1647,6 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
         return process_state["audio"]["cancel"]
 
     def task():
-        process_state["audio"]["running"] = True
-        process_state["audio"]["cancel"] = False
         process_state["audio"]["logs"] = [
             f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})..."
         ]
@@ -1564,13 +1679,14 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             process_state["audio"]["running"] = False
             process_state["audio"]["cancel"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "audio", task)
     return {"status": "started", "batch_seed": batch_seed, "batch_size": batch_size, "total_chunks": total}
 
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
     or request.indices). Lines that fail the check become "error"; Render Pending re-renders them."""
+    _require_project_ready()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     if not project_manager.load_chunks():
@@ -1580,8 +1696,6 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
         return process_state["audio"]["cancel"]
 
     def task():
-        process_state["audio"]["running"] = True
-        process_state["audio"]["cancel"] = False
         process_state["audio"]["logs"] = ["Checking rendered clips with speech recognition..."]
         try:
             result = project_manager.check_existing_clips(request.indices, cancel_check=cancel_check)
@@ -1596,7 +1710,7 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
             process_state["audio"]["running"] = False
             process_state["audio"]["cancel"] = False
 
-    background_tasks.add_task(task)
+    _start_task(background_tasks, "audio", task)
     return {"status": "started"}
 
 @app.get("/api/chunks/{index}/check_review")
@@ -1616,11 +1730,12 @@ async def accept_chunk_clip(index: int):
     return chunk
 
 @app.get("/api/speaker_checks")
-def get_speaker_checks():
+async def get_speaker_checks():
     """CLAUDE CODE: Editor lines whose speaker does not fit the dialogue marks of the
     uploaded book (speaker_checks.check_lines), except lines marked fine. `available` is
-    false when the book file is gone. A sync endpoint: the check takes about a second."""
-    flags = project_manager.speaker_checks()
+    false when the book file is gone. The check takes about a second, so it runs in a
+    thread, on data read here: see open_project."""
+    flags = await run_in_threadpool(project_manager.prepare_speaker_checks())
     return {"available": flags is not None, "flags": flags or []}
 
 class SpeakerOkRequest(BaseModel):
@@ -1666,94 +1781,105 @@ async def cancel_audio():
             project_manager.save_chunks(chunks)
     return {"status": "not_running", "reset_chunks": reset_count}
 
-## ── Saved Scripts ──────────────────────────────────────────────
+## ── Projects ───────────────────────────────────────────────────
 
-def _sanitize_name(name: str) -> str:
-    """Make a string safe for use as a filename."""
-    name = re.sub(r'[^\w\- ]', '', name).strip()
-    name = re.sub(r'\s+', '_', name)
-    return name.lower()
-
-@app.get("/api/scripts")
-async def list_saved_scripts():
-    """List all saved scripts in the scripts/ directory."""
-    scripts = []
-    for f in os.listdir(SCRIPTS_DIR):
-        if f.endswith(".json") and not f.endswith(".voice_config.json"):
-            name = f[:-5]  # strip .json
-            filepath = os.path.join(SCRIPTS_DIR, f)
-            companion = os.path.join(SCRIPTS_DIR, f"{name}.voice_config.json")
-            scripts.append({
-                "name": name,
-                "created": os.path.getmtime(filepath),
-                "has_voice_config": os.path.exists(companion)
-            })
-    scripts.sort(key=lambda x: x["created"], reverse=True)
-    return scripts
-
-class ScriptSaveRequest(BaseModel):
+class ProjectSaveRequest(BaseModel):
     name: str
+    overwrite: bool = False
 
-@app.post("/api/scripts/save")
-async def save_script(request: ScriptSaveRequest):
-    """Save the current annotated_script.json (and voice_config.json) under a name."""
-    if not os.path.exists(SCRIPT_PATH):
-        raise HTTPException(status_code=404, detail="No annotated script to save. Generate a script first.")
+@app.get("/api/projects")
+async def list_projects():
+    """The saved projects (project_store.list_revisions), automatic backups included."""
+    return project_store.list_revisions(DATA_DIR)
 
-    safe_name = _sanitize_name(request.name)
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="Invalid script name.")
+@app.post("/api/projects/save")
+async def save_project(request: ProjectSaveRequest):
+    """Save the working project under a name."""
+    _require_project_ready()
+    _require_project_idle()
+    try:
+        project_manager.save_check_results()
+        manifest = project_store.save_revision(DATA_DIR, CONFIG_PATH, request.name, overwrite=request.overwrite)
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"The project could not be saved: {e}")
+    logger.info(f"Project saved as '{manifest['name']}'")
+    return {"status": "saved", "name": manifest["name"], "lines": manifest["lines"], "clips": manifest["clips"]}
 
-    dest = os.path.join(SCRIPTS_DIR, f"{safe_name}.json")
-    shutil.copy2(SCRIPT_PATH, dest)
+@app.post("/api/projects/{name}/open")
+async def open_project(name: str):
+    """Make a saved project the working one; the project it replaces is saved as a backup.
 
-    if os.path.exists(VOICE_CONFIG_PATH):
-        shutil.copy2(VOICE_CONFIG_PATH, os.path.join(SCRIPTS_DIR, f"{safe_name}.voice_config.json"))
+    CLAUDE CODE: Nothing else may use the project files meanwhile. So this runs in the event
+    loop from the busy check to the reset without an await, and so must every endpoint that
+    touches the project (declared with `async def`, no await between its reads and writes).
+    The work that runs in threads and child processes is what _project_busy() reports."""
+    _require_project_idle()
+    try:
+        project_store.validate_revision(DATA_DIR, name)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    backup = _backup_before(f"before opening {name}", protect=name)
+    try:
+        opened = project_store.open_revision(DATA_DIR, CONFIG_PATH, name, backup=backup)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Opening project {name} stopped: {e}. Close what uses the "
+                                                    "file, then open the project again.")
+    finally:
+        project_manager.reset_after_open()
+    logger.info(f"Project '{name}' opened; the previous one is saved as {backup}")
+    return {"status": "opened", "name": name, "backup": backup,
+            "skipped_outputs": opened["skipped_outputs"], "left_files": opened["left_files"]}
 
-    logger.info(f"Script saved as '{safe_name}'")
-    return {"status": "saved", "name": safe_name}
-
-class ScriptLoadRequest(BaseModel):
-    name: str
-
-@app.post("/api/scripts/load")
-async def load_script(request: ScriptLoadRequest):
-    """Load a saved script, replacing the current annotated_script.json and chunks."""
-    if process_state["audio"]["running"]:
-        raise HTTPException(status_code=409, detail="Cannot load a script while audio generation is running.")
-
-    src = os.path.join(SCRIPTS_DIR, f"{request.name}.json")
-    if not os.path.exists(src):
-        raise HTTPException(status_code=404, detail=f"Saved script '{request.name}' not found.")
-
-    # CLAUDE CODE: Copied atomically: a persona run may be reading voice_config.json.
-    atomic_copy(src, SCRIPT_PATH)
-
-    companion = os.path.join(SCRIPTS_DIR, f"{request.name}.voice_config.json")
-    if os.path.exists(companion):
-        atomic_copy(companion, VOICE_CONFIG_PATH)
-
-    # Delete chunks so they regenerate from the loaded script
-    if os.path.exists(CHUNKS_PATH):
-        os.remove(CHUNKS_PATH)
-
-    logger.info(f"Script '{request.name}' loaded")
-    return {"status": "loaded", "name": request.name}
-
-@app.delete("/api/scripts/{name}")
-async def delete_script(name: str):
-    """Delete a saved script."""
-    filepath = os.path.join(SCRIPTS_DIR, f"{name}.json")
-    if not os.path.exists(filepath):
-        raise HTTPException(status_code=404, detail=f"Saved script '{name}' not found.")
-
-    os.remove(filepath)
-    companion = os.path.join(SCRIPTS_DIR, f"{name}.voice_config.json")
-    if os.path.exists(companion):
-        os.remove(companion)
-
-    logger.info(f"Script '{name}' deleted")
+@app.delete("/api/projects/{name}")
+async def delete_project(name: str):
+    """Delete a saved project, unless an interrupted open needs it."""
+    journal = _interrupted_open()
+    if journal and (not journal["revision"] or name in (journal["revision"], journal["backup"])):
+        raise HTTPException(status_code=409, detail=f"Opening a project was interrupted and may need {name}: "
+                                                    "open a saved project first.")
+    try:
+        project_store.delete_revision(DATA_DIR, name)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Project {name} could not be deleted: {e}")
+    logger.info(f"Project '{name}' deleted")
     return {"status": "deleted", "name": name}
+
+@app.get("/api/project/status")
+async def get_project_status():
+    """Whether the working project is complete and readable, and how many lines it has."""
+    interrupted, lines, errors = None, None, []
+    try:
+        interrupted = project_store.interrupted_open(DATA_DIR)
+    except OSError as e:
+        interrupted = {"revision": None, "backup": None, "started_at": None}
+        errors.append(_unknown_open_message(e))
+    try:
+        lines = len(load_speaker_lines(DATA_DIR))
+    except (ProjectFileError, OSError) as e:
+        errors.append(str(e))
+    return {"interrupted_open": interrupted, "lines": lines, "error": " ".join(errors) or None}
+
+@app.get("/api/script/export")
+async def export_script():
+    """The script lines as a JSON download: the Editor's, else the generated script's."""
+    entries = []
+    for path in (CHUNKS_PATH, SCRIPT_PATH):
+        if not entries and os.path.exists(path):
+            entries = read_json_list(path)
+    if not entries:
+        raise HTTPException(status_code=404, detail="No script lines to download. Generate a script first.")
+    lines = [{"speaker": get_speaker(entry), "text": entry.get("text") or "", "instruct": entry.get("instruct") or "",
+              **({"structure": entry["structure"]} if entry.get("structure") else {})} for entry in entries]
+    book = os.path.splitext(os.path.basename(_read_state().get("input_file_path") or "project"))[0]
+    name = f"{book}_script.json"
+    # CLAUDE CODE: HTTP headers hold ASCII only; as in Starlette's FileResponse.
+    disposition = f'filename="{name}"' if quote(name) == name else f"filename*=utf-8''{quote(name)}"
+    return Response(json.dumps(lines, ensure_ascii=False, indent=2), media_type="application/json",
+                    headers={"Content-Disposition": f"attachment; {disposition}"})
 
 ## ── Voice Designer ──────────────────────────────────────────────
 
@@ -1814,7 +1940,7 @@ async def voice_design_save(request: VoiceDesignSaveRequest):
     if not os.path.exists(preview_path):
         raise HTTPException(status_code=404, detail="Preview file not found")
 
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid voice name")
 
@@ -1882,7 +2008,7 @@ async def clone_voices_upload(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=f"Unsupported format. Use: {', '.join(ALLOWED_AUDIO_EXTS)}")
 
     base_name = os.path.splitext(file.filename)[0]
-    safe_name = _sanitize_name(base_name)
+    safe_name = project_store.sanitize_name(base_name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
@@ -2027,7 +2153,7 @@ async def lora_generate_dataset(request: LoraGenerateDatasetRequest, background_
     if not sample_list:
         raise HTTPException(status_code=400, detail="Provide at least one sample text")
 
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid dataset name")
 
@@ -2157,7 +2283,7 @@ async def lora_start_training(request: LoraTrainingRequest, background_tasks: Ba
         raise HTTPException(status_code=400, detail=f"Dataset '{request.dataset_id}' not found")
 
     # Build output directory
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid adapter name")
 
@@ -2442,7 +2568,7 @@ async def dataset_builder_list():
 @app.post("/api/dataset_builder/create")
 async def dataset_builder_create(request: DatasetBuilderCreateRequest):
     """Create a new dataset builder project."""
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid dataset name")
     work_dir = os.path.join(DATASET_BUILDER_DIR, safe_name)
@@ -2454,7 +2580,7 @@ async def dataset_builder_create(request: DatasetBuilderCreateRequest):
 @app.post("/api/dataset_builder/update_meta")
 async def dataset_builder_update_meta(request: DatasetBuilderUpdateMetaRequest):
     """Update project description and global seed without touching samples."""
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     work_dir = os.path.join(DATASET_BUILDER_DIR, safe_name)
     if not os.path.exists(work_dir):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -2467,7 +2593,7 @@ async def dataset_builder_update_meta(request: DatasetBuilderUpdateMetaRequest):
 @app.post("/api/dataset_builder/update_rows")
 async def dataset_builder_update_rows(request: DatasetBuilderUpdateRowsRequest):
     """Update row definitions, preserving existing generation status/audio."""
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     work_dir = os.path.join(DATASET_BUILDER_DIR, safe_name)
     if not os.path.exists(work_dir):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -2560,7 +2686,7 @@ async def dataset_builder_generate_batch(request: DatasetBatchGenRequest):
     if not request.samples or len(request.samples) == 0:
         raise HTTPException(status_code=400, detail="No samples provided")
 
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid dataset name")
 
@@ -2682,7 +2808,7 @@ async def dataset_builder_status(name: str):
 @app.post("/api/dataset_builder/save")
 async def dataset_builder_save(request: DatasetSaveRequest):
     """Finalize dataset builder project as a training dataset."""
-    safe_name = _sanitize_name(request.name)
+    safe_name = project_store.sanitize_name(request.name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid dataset name")
 
