@@ -385,6 +385,63 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertEqual(restored, ["Над крышами поднимался дым.", "Город <Ур> спал."])
         self.assertEqual(script_check.text_problems(source, entries, "Russian"), [])
 
+    ATTRIBUTION = "– Где Ясарик? – сразу спросил Вальдор."
+
+    def restored(self, source, dropped):
+        """The texts restored for a reply that copies `source` without `dropped`."""
+        reply = _entries(*[t for t in source.split(dropped) if script_check.words(t)])
+        return script_check.restore_missing_text(source, reply, "Russian")[1]
+
+    def assert_only_the_attribution_is_restored(self, paragraph, speech, separator="\n"):
+        source = paragraph + separator + self.ATTRIBUTION
+        self.assertIn(speech, source)
+        self.assertEqual(self.restored(source, speech), [])
+        self.assertEqual(self.restored(source, "сразу спросил Вальдор."), ["сразу спросил Вальдор."])
+
+    def test_speech_in_hard_wrapped_lines_is_not_restored(self):
+        paragraph = ('"I do not want it, and I do\nnot care to know it. Leave this house at once and\n'
+                     'never come back."')
+        self.assert_only_the_attribution_is_restored(paragraph, "Leave this house at once and\nnever come back.",
+                                                     separator="\n\n")
+        # A wrapped paragraph is its blank-line block: one entry, also for a restored one.
+        source = "Ветер гнал по улицам\nпепел и обрывки\nзнамён.\n\nГород\nспал."
+        self.assertEqual(self.restored(source, "Ветер гнал по улицам\nпепел и обрывки\nзнамён."),
+                         ["Ветер гнал по улицам пепел и обрывки знамён."])
+        # Without blank lines the paragraphs of a wrapped text are unknown.
+        source = "Ветер гнал по улицам\nпепел и обрывки\nзнамён.\n" + self.ATTRIBUTION
+        self.assertEqual(self.restored(source, "сразу спросил Вальдор."), [])
+
+    def test_speech_after_an_unknown_dash_is_not_restored(self):
+        for dash in ("-", "\u2015 ", "\u2212 "):
+            with self.subTest(dash=dash):
+                self.assert_only_the_attribution_is_restored(f"Он вошёл.\n{dash}Где он?\nВсе молчали.",
+                                                             f"{dash}Где он?")
+        # Zero-width characters and a BOM do not hide a dash.
+        for mark in ("\u200b", "\ufeff"):
+            with self.subTest(mark=mark):
+                self.assert_only_the_attribution_is_restored(f"Он вошёл.\n{mark}– Где он?\nВсе молчали.", "Где он?")
+                self.assertEqual(self.restored(f"{mark}– Погиб, – сказал он тихо.", "сказал он тихо."),
+                                 ["сказал он тихо."])
+
+    def test_speech_in_an_unknown_quotation_style_is_not_restored(self):
+        cases = (
+            ("single quotes", "He said, ‘Go now. Do not look back. Run.’", "Do not look back."),
+            ("straight single quotes", "He said, 'Go now. Do not look back. Run.'", "Do not look back."),
+            ("corner brackets", "He said. 「Go now. Do not look back. Run.」", "Do not look back."),
+            ("German guillemets", "Er rief. »Geh. Schau nicht zurück. Lauf.«", "Schau nicht zurück."),
+            ("Spanish dashes", "—¿Dónde está? —preguntó él—. Responde ahora.", "Responde ahora."),
+        )
+        for name, paragraph, speech in cases:
+            with self.subTest(name):
+                self.assert_only_the_attribution_is_restored(paragraph, speech)
+        # Apostrophes and hyphens of words are no marks.
+        self.assertEqual(self.restored("Из-за O’Нила и Jones' собак.\nГород спал.", "Город спал."), ["Город спал."])
+
+    def test_speech_after_an_unbalanced_quote_is_not_restored(self):
+        for paragraph in ('He was 6\'2" tall. "Go now," he said.', 'He was 6\'2" tall. "Go now," she was 6\'0" too.'):
+            with self.subTest(paragraph=paragraph):
+                self.assert_only_the_attribution_is_restored(paragraph, "Go now,")
+
     def test_a_letter_that_lowers_to_two_characters(self):
         text = "Он видел İstanbul вчера."
         self.assertEqual(len(script_check.word_spans(text)), len(script_check.words(text)))
@@ -965,7 +1022,9 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(self.stats(output), {**first, "replies": 4, "accepted_first_try": 1})
 
     def test_checkpoint_of_the_old_check_is_ignored(self):
-        arguments = ("Alpha one.", 100, "m", "s", "u", self.SAMPLING, None)
+        arguments = ("Alpha one.", 100, "m", "s", "u", self.SAMPLING, None, "Russian")
+        self.assertNotEqual(generate_script._script_fingerprint(*arguments),
+                            generate_script._script_fingerprint(*arguments[:-1], "English"))
         old = hashlib.sha256(json.dumps({
             "format": generate_script.SCRIPT_FORMAT_VERSION, "chunk_size": 100, "model": "m", "system_prompt": "s",
             "user_prompt": "u", "sampling": self.SAMPLING, "guide": [], "book": "Alpha one.",
@@ -977,6 +1036,46 @@ class ScriptGenerationTests(unittest.TestCase):
                                           generate_script._script_fingerprint(*arguments))
         self.assertIn("Ignoring script checkpoint", output)
         self.assertEqual((client.calls, [e["text"] for e in entries]), (1, ["Alpha one."]))
+
+    def test_counts_of_halves_that_are_thrown_away_are_not_repeated(self):
+        attributed = "– Пора, – сказал он тихо."
+        items = [("text", "Alpha one."), ("text", attributed + "\n\nBeta two.")]
+        down = [True]
+
+        def reply(messages):
+            source = _source(messages)
+            if source == items[1][1]:
+                return json.dumps(_entries("Wrong.")), "stop"
+            if source == "Beta two." and down:
+                raise RuntimeError("server is down")
+            return json.dumps(_entries(source.replace("сказал он тихо.", "")), ensure_ascii=False), "stop"
+        for _ in range(2):
+            entries, output = self.script_run(FakeClient(reply), items)
+            self.assertIsNone(entries)
+            self.assertEqual((self.stats(output)["accepted_first_try"], self.stats(output)["restored_runs"]), (1, 0))
+        down.clear()
+        entries, output = self.script_run(FakeClient(reply), items)
+        stats = self.stats(output)
+        self.assertEqual((stats["accepted_first_try"], stats["restored_runs"]), (1, 1))
+        # Every LLM call is counted: the first chunk, then per run the whole chunk 3 times and the first half.
+        self.assertEqual((stats["replies"], stats["rejected_text"]), (1 + 3 * 4 + 1, 9))
+
+    def test_an_api_failure_keeps_the_checkpoint_of_other_settings(self):
+        items = [("text", "Alpha one."), ("text", "Beta two.")]
+        replies = [(json.dumps(_entries("Alpha one.")), "stop")]
+
+        def reply(messages):
+            if not replies:
+                raise RuntimeError("server is down")
+            return replies.pop()
+        self.script_run(FakeClient(reply), items)
+        with open(self.progress_path, "rb") as f:
+            saved = f.read()
+        entries, output = self.script_run(FakeClient(reply), items, fingerprint="mistyped model")
+        self.assertIsNone(entries)
+        self.assertIn("Validation stats", output)
+        with open(self.progress_path, "rb") as f:
+            self.assertEqual(f.read(), saved)
 
     def test_rejected_chunk_does_not_stop_the_script_and_is_retried_alone(self):
         items = [("text", "Alpha one goes here."), ("text", "Beta two goes here.\nGamma line three."),
@@ -1097,11 +1196,56 @@ class BookMarkTests(unittest.TestCase):
                 output = out.getvalue()
                 stats = json.loads(output.split("Validation stats: ", 1)[1].splitlines()[0])
                 self.assertEqual((code, stats["unscripted_chunks"], stats["restored_runs"]),
-                                 (0, 0, len(restored)) if restored else (1, 1, 0), output)
+                                 (0, 0, 1) if restored else (1, 1, 0), output)
                 with open(os.path.join(self.tmp, "annotated_script.json"), encoding="utf-8") as f:
                     texts = [e["text"] for e in json.load(f)]
                 for text in restored:
                     self.assertIn(text, texts)
+
+
+    def test_marks_of_a_book_with_headings_breaks_and_markup(self):
+        book = "\n".join(["Глава 1", "Город\u00a0спал &lt;Ур&gt;.", "– Пора.", "***",
+                          "[Картинка: _4.jpg] Ветер стих, – сказал он.", "– Да, – ответил он."])
+        items = generate_script.book_items(book, 3000)
+        marks = generate_script.chunk_marks(book, items)
+        chunks = [value for kind, value in items if kind == "text"]
+        self.assertEqual(len(marks), len(chunks))
+        narration = []
+        for chunk, chunk_marks in zip(chunks, marks):
+            flat = "".join(chunk.split())
+            self.assertEqual(len(chunk_marks), len(flat))
+            narration.append(script_check.words("".join(
+                c if mark is not None else " " for c, mark in zip(flat, chunk_marks))))
+        self.assertEqual(narration, [["городспал", "ур"], ["ветерстих", "сказалон", "ответилон"]])
+
+    def test_a_retry_of_failed_chunks_judges_by_the_book(self):
+        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE)
+        marks = generate_script.chunk_marks(self.BOOK, items)
+        chunks = [value for _, value in items]
+        sampling = ScriptGenerationTests.SAMPLING
+        progress = os.path.join(self.tmp, "progress.json")
+
+        def run(client):
+            out = io.StringIO()
+            with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", progress), \
+                    contextlib.redirect_stdout(out):
+                entries = generate_script.script_items(
+                    client, "m", items, "fingerprint", None, "s", "SOURCE TEXT:\n{chunk}", sampling, "Russian",
+                    marks=marks)
+            return entries, out.getvalue()
+
+        def first_fails(messages):
+            source = _source(messages)
+            wrong = source in chunks[0]
+            return json.dumps(_entries("Другое." if wrong else source), ensure_ascii=False), "stop"
+        entries, _ = run(FakeClient(first_fails))
+        self.assertTrue(any(e.get("_script_failed") for e in entries))
+        entries, output = run(self.dropping("– Погиб."))
+        self.assertIn("Retrying the 1 chunk", output)
+        self.assertTrue(any(e.get("_script_failed") for e in entries), output)
+        entries, output = run(self.dropping("сразу спросил Вальдор."))
+        self.assertFalse(any(e.get("_script_failed") for e in entries), output)
+        self.assertIn("сразу спросил Вальдор.", [e["text"] for e in entries])
 
 
 class CharacterGuideTests(unittest.TestCase):

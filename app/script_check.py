@@ -244,25 +244,86 @@ NARRATOR_INSTRUCT = "Professional audiobook narration, neutral and even."
 _QUOTE_CLOSERS = {"«": "»", "„": "“”", "“": "”", '"': '"'}
 
 
+# CLAUDE CODE: The restore fails closed: it takes a paragraph for narration only when it
+# knows every dash and quotation mark in it, since speech_codes reads an unknown one as
+# narration. Zero-width characters and BOMs are dropped before judging.
+_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
+_DASHES = "-‐‑‒–—―⸺⸻﹘﹣－−─"
+_QUOTE_MARKS = "\"'«»‘’‚‛“”„‟‹›「」『』《》〈〉｢｣〝〞＂＇"
+_BEFORE_A_DASH = ".,!?…:;»”“\")]"
+# A text with more than this share of its line breaks inside blank-line blocks followed by
+# a lower-case letter is hard-wrapped: its paragraphs are the blocks.
+HARD_WRAP_LOWER_SHARE = 0.05
+
+
+def _quoted_chars(paragraph):
+    """One flag per character of `paragraph`: it is inside a quotation. None when the
+    paragraph has a dash or quotation mark of an unknown form."""
+    first = len(paragraph) - len(paragraph.lstrip())
+    closers, quoted = [], []
+    for i, char in enumerate(paragraph):
+        before = paragraph[i - 1] if i else " "
+        after = paragraph[i + 1:i + 2] or " "
+        if char in _DASHES:
+            if i == first:
+                known = char in "–—-" and after.isspace()
+            elif char in "-‐‑" and before.isalnum():
+                known = True    # a hyphen
+            else:
+                # speech_codes reads "-" as a dash only with whitespace on both sides.
+                known = char in "–—-" and ((before.isspace() and after.isspace())
+                                           or (char != "-" and before in _BEFORE_A_DASH))
+            if not known:
+                return None
+        elif char in _QUOTE_MARKS:
+            if closers and char in closers[-1]:
+                if char == '"' and before.isspace():
+                    return None
+                closers.pop()
+            elif char in _QUOTE_CLOSERS and not (char == '"' and before.isalnum()):
+                closers.append(_QUOTE_CLOSERS[char])
+            elif not (char in "'’" and before.isalnum()):    # an apostrophe
+                return None
+        quoted.append(bool(closers))
+    return None if closers else quoted
+
+
+def _paragraphs(text):
+    """`text` with one line per paragraph, of the same length, or None when its paragraphs
+    are unknown (hard-wrapped without blank lines)."""
+    lines = text.split("\n")
+    inner = [line.lstrip() for previous, line in zip(lines, lines[1:]) if previous.strip() and line.strip()]
+    if sum(line[0].islower() for line in inner) <= HARD_WRAP_LOWER_SHARE * len(inner):
+        return text
+    if all(line.strip() for line in lines):
+        return None
+    return lines[0] + "".join((" " if previous.strip() and line.strip() else "\n") + line
+                              for previous, line in zip(lines, lines[1:]))
+
+
 def book_marks(text):
-    """One value per non-space character of `text`, which has the book's paragraphs (lines):
-    the number of its paragraph where the book's own marks make it narration
-    (speaker_checks.speech_codes) outside every quotation of the paragraph, else None.
+    """One value per non-space character of `text`, which has the book's lines: the number
+    of its paragraph where the book's own marks make it narration
+    (speaker_checks.speech_codes) outside every quotation of the paragraph, else None,
+    as everywhere in a paragraph with an unknown mark.
     Chunking changes only whitespace, so a chunk's marks are a slice of its book part's."""
     from speaker_checks import NARRATION, speech_codes
-    plain, ranges = _plain_chars(str(text or ""))
-    codes = speech_codes(plain)
-    marks, paragraph, closers = [None] * len(str(text or "")), 0, []
-    for i, char in enumerate(plain):
-        if char == "\n":
-            paragraph, closers = paragraph + 1, []
-        elif closers and char in closers[-1]:
-            closers.pop()
-        elif char in _QUOTE_CLOSERS:
-            closers.append(_QUOTE_CLOSERS[char])
-        start, end = ranges[i]
-        marks[start:end] = [paragraph if codes[i] == NARRATION and not closers else None] * (end - start)
-    return [mark for char, mark in zip(str(text or ""), marks) if not char.isspace()]
+    text = str(text or "")
+    plain, ranges = _plain_chars(text)
+    kept = [i for i, char in enumerate(plain) if char not in _ZERO_WIDTH]
+    judged = _paragraphs("".join(plain[i] for i in kept))
+    marks = [None] * len(text)
+    if judged is not None:
+        codes, start = speech_codes(judged), 0
+        for paragraph, line in enumerate(judged.split("\n")):
+            quoted = _quoted_chars(line)
+            if quoted is not None:
+                for k, inside in enumerate(quoted, start):
+                    if codes[k] == NARRATION and not inside:
+                        first, end = ranges[kept[k]]
+                        marks[first:end] = [paragraph] * (end - first)
+            start += len(line) + 1
+    return [mark for char, mark in zip(text, marks) if not char.isspace()]
 
 
 def _word_paragraphs(source_text, marks):
