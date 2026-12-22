@@ -135,7 +135,7 @@ _NUMBER_WORDS_LANG = {"russian": "ru", "english": "en", "german": "de", "french"
 # A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st", "2e", "1\u00ba".
 _NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
 # A number written in groups of three digits ("40,000", "200 000"); it is read as one number.
-_DIGIT_GROUPS = re.compile(r"(?<![\d,.])([1-9]\d{0,2})((?:[, \u00a0\u202f]\d{3})+)(?!\d|[,.]\d)")
+DIGIT_GROUPS = re.compile(r"(?<![\d,.])([1-9]\d{0,2})((?:[, \u00a0\u202f]\d{3})+)(?!\d|[,.]\d)")
 # Suffixes that make the number an ordinal (Russian: every suffix except the
 # cardinal case endings, as in "2-\u0445", "5-\u0442\u0438", "7-\u043c\u0438").
 _ORDINAL_SUFFIXES = {"en": {"st", "nd", "rd", "th"}, "fr": {"e", "er", "re", "\u00e8re", "eme", "\u00e8me"},
@@ -180,8 +180,14 @@ def spell_numbers(text, language):
         keep = "" if ordinal or lang == "ru" or not suffix else " " + match.group(2)
         return f" {words}{keep} "
 
-    text = _DIGIT_GROUPS.sub(lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), str(text or ""))
-    return _NUMBER.sub(spell, text)
+    def spell_or_keep(match):
+        try:
+            return spell(match)
+        except (KeyError, OverflowError):   # num2words: too many digits for the language
+            return match.group(0)
+
+    text = DIGIT_GROUPS.sub(lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), str(text or ""))
+    return _NUMBER.sub(spell_or_keep, text)
 
 
 # CLAUDE CODE: Whisper writes the Latin words of a Russian clip in Cyrillic ("Pax Imperialis" ->

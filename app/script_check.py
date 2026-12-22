@@ -6,11 +6,13 @@ contain unrelated text, and JSON repair can turn a broken reply into a shorter
 valid one. Every reply is therefore compared word by word with the text it was
 made from before it is accepted.
 """
+import bisect
 import difflib
 import html
+import itertools
 import re
 
-from ref_check import spell_numbers
+from ref_check import DIGIT_GROUPS, spell_numbers
 
 # CLAUDE CODE: Version of the word comparison (word_differences).
 CHECK_VERSION = 2
@@ -63,11 +65,29 @@ def strip_markup(text):
     return _plain_chars(str(text or ""))[0]
 
 
+def _tokens(plain):
+    """[(start, end, word)] of the words of `plain`, a text without markup."""
+    # CLAUDE CODE: "İ" stays as it is: lower() makes it two characters, and the offsets of
+    # the lower-case text must be those of `plain`.
+    lowered = "İ".join(part.lower() for part in plain.split("İ")).replace("ё", "е").replace("_", " ")
+    groups = {m.start(): m.end() for m in DIGIT_GROUPS.finditer(lowered)}
+    tokens, group_end = [], 0
+    for m in _WORD.finditer(lowered):
+        start, end, word = m.start(), m.end(), m.group()
+        if start < group_end:
+            continue
+        if start in groups:
+            end = group_end = groups[start]
+            word = " ".join(re.findall(r"\d+", lowered[start:end]))
+        tokens.append((start, end, word))
+    return tokens
+
+
 def words(text):
     """Lower-case words of `text` (_WORD); punctuation and dashes separate words, ё counts
-    as е, markup (strip_markup) is not a word."""
-    text = strip_markup(text).lower().replace("ё", "е").replace("_", " ")
-    return _WORD.findall(text)
+    as е, markup (strip_markup) is not a word. A number written in digit groups
+    (ref_check.DIGIT_GROUPS) is one word, its groups separated by a space ("40 000")."""
+    return [word for _, _, word in _tokens(strip_markup(text))]
 
 
 def entry_problems(entries, require_instruct=True):
@@ -187,8 +207,7 @@ def attempt_messages(system_prompt, user_prompt, rejected_reply=None, problems=N
 def word_spans(text):
     """(start, end) character offsets in `text` of each word returned by words(text)."""
     plain, ranges = _plain_chars(str(text or ""))
-    lowered = plain.lower().replace("ё", "е").replace("_", " ")
-    return [(ranges[m.start()][0], ranges[m.end() - 1][1]) for m in _WORD.finditer(lowered)]
+    return [(ranges[start][0], ranges[end - 1][1]) for start, end, _ in _tokens(plain)]
 
 
 def align_words(a, b):
@@ -240,9 +259,9 @@ def restore_missing_text(source_text, entries, narrator="NARRATOR", source_entri
     src, spans = words(source_text), word_spans(source_text)
     src_owner = None
     if source_entries is not None:
-        src_owner = [k for k, e in enumerate(source_entries) for _ in words(e.get("text", ""))]
-        if len(src_owner) != len(src):
-            src_owner = None
+        # By position: digits at the end of one entry and the start of the next can be one word.
+        starts = list(itertools.accumulate((len(e.get("text", "")) + 1 for e in source_entries), initial=0))
+        src_owner = [bisect.bisect_right(starts, a) - 1 for a, _ in spans]
     lists = [words(e.get("text", "")) for e in entries]
     out = [w for ws in lists for w in ws]
     owner = [k for k, ws in enumerate(lists) for _ in ws]
@@ -306,10 +325,13 @@ def carry_field(original_entries, new_entries, field):
     return new_entries
 
 
-# CLAUDE CODE: Differing parts with at most this many equal words between them are aligned
-# together: difflib can pair a word of a number's reading with the same word next to the
-# number ("40! Сорок?" read "Сорок! Сорок?"), which leaves the number without its reading.
-_REJOIN_EQUAL_WORDS = 4
+# CLAUDE CODE: The lists are split at anchors, runs of this many equal words that each list
+# has once, and only the parts between them are aligned. Shorter runs match by chance
+# more often; longer ones leave larger parts where differences are close together.
+_ANCHOR_WORDS = 4
+# Largest part (source words x reply words) that _differing_ranges aligns; its time and
+# memory grow with this product. A larger part is split by difflib's equal runs.
+_MAX_ALIGN_CELLS = 1_000_000
 
 
 def word_differences(source_words, out_words, language):
@@ -321,22 +343,68 @@ def word_differences(source_words, out_words, language):
     splitting digits), and a number in digits on one side read on the other as
     ref_check.spell_numbers writes it in `language` (the TTS language setting).
     """
-    if source_words == out_words:
-        return []
-    regions = []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, source_words, out_words, autojunk=False).get_opcodes():
-        if op == "equal":
-            continue
-        if regions and i1 - regions[-1][1] <= _REJOIN_EQUAL_WORDS:
-            regions[-1][1], regions[-1][3] = i2, j2
-        else:
-            regions.append([i1, i2, j1, j2])
-    found = []
-    for i1, i2, j1, j2 in regions:
-        for a1, a2, b1, b2 in _differing_ranges(source_words[i1:i2], out_words[j1:j2], language):
-            op = "extra" if a1 == a2 else "missing" if b1 == b2 else "changed"
-            found.append({"op": op, "src": [i1 + a1, i1 + a2], "out": [j1 + b1, j1 + b2]})
+    shortest = min(len(source_words), len(out_words))
+    head = 0
+    while head < shortest and source_words[head] == out_words[head]:
+        head += 1
+    tail = 0
+    while tail < shortest - head and source_words[-1 - tail] == out_words[-1 - tail]:
+        tail += 1
+    a, b = source_words[head:len(source_words) - tail], out_words[head:len(out_words) - tail]
+
+    found, next_a, next_b = [], 0, 0
+    for i, j in _anchors(a, b) + [(len(a), len(b))]:
+        if i >= next_a and j >= next_b:
+            for a1, a2, b1, b2 in _align_part(a[next_a:i], b[next_b:j], language):
+                op = "extra" if a1 == a2 else "missing" if b1 == b2 else "changed"
+                first, out_first = head + next_a, head + next_b
+                found.append({"op": op, "src": [first + a1, first + a2], "out": [out_first + b1, out_first + b2]})
+        elif i - j != next_a - next_b:
+            continue    # overlaps the previous anchor on another diagonal
+        next_a, next_b = i + _ANCHOR_WORDS, j + _ANCHOR_WORDS
     return found
+
+
+def _anchors(a, b):
+    """[(i, j)]: a[i:i + _ANCHOR_WORDS] equals b[j:j + _ANCHOR_WORDS] and occurs once in
+    each list; the longest such sequence that is in order in both."""
+    def occurring_once(side):
+        positions = {}
+        for i in range(len(side) - _ANCHOR_WORDS + 1):
+            run = tuple(side[i:i + _ANCHOR_WORDS])
+            positions[run] = None if run in positions else i
+        return positions
+
+    in_b = occurring_once(b)
+    pairs = sorted((i, in_b[run]) for run, i in occurring_once(a).items()
+                   if i is not None and in_b.get(run) is not None)
+    # Longest increasing subsequence of j: ends[k] is the lowest j that ends one of length k + 1.
+    ends, last, previous = [], [], []
+    for index, (_, j) in enumerate(pairs):
+        k = bisect.bisect_left(ends, j)
+        ends[k:k + 1] = [j]
+        last[k:k + 1] = [index]
+        previous.append(last[k - 1] if k else None)
+    chain, index = [], last[-1] if last else None
+    while index is not None:
+        chain.append(pairs[index])
+        index = previous[index]
+    return chain[::-1]
+
+
+def _align_part(a, b, language):
+    """_differing_ranges of a and b; a part over _MAX_ALIGN_CELLS is first split at the
+    equal runs difflib finds, and stays one difference when it finds none."""
+    if a == b:
+        return []
+    if len(a) * len(b) <= _MAX_ALIGN_CELLS:
+        return _differing_ranges(a, b, language)
+    opcodes = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    if len(opcodes) == 1:
+        return [(0, len(a), 0, len(b))]
+    return [(i1 + a1, i1 + a2, j1 + b1, j1 + b2)
+            for op, i1, i2, j1, j2 in opcodes if op != "equal"
+            for a1, a2, b1, b2 in _align_part(a[i1:i2], b[j1:j2], language)]
 
 
 def _is_number(word):
@@ -344,23 +412,13 @@ def _is_number(word):
 
 
 def _number_readings(side, language):
-    """{start: [(end, words)]}: how each run side[start:end] of numbers reads in words."""
-    def inside_group(k):
-        # "000" of "40,000" is no number of its own.
-        return 0 < k < len(side) and len(side[k]) == 3 and side[k][0] == "0" and _is_number(side[k - 1])
-
+    """{index: words}: how each number of `side` reads in words."""
     readings = {}
-    for start, word in enumerate(side):
-        if not _is_number(word) or inside_group(start):
-            continue
-        end = start
-        while end < len(side) and _is_number(side[end]):
-            end += 1
-            if inside_group(end):
-                continue
-            spoken = words(spell_numbers(" ".join(side[start:end]), language))
+    for i, word in enumerate(side):
+        if _is_number(word):
+            spoken = words(spell_numbers(word, language))
             if not any(map(_is_number, spoken)):
-                readings.setdefault(start, []).append((end, spoken))
+                readings[i] = spoken
     return readings
 
 
@@ -383,12 +441,12 @@ def _same_letters_end(a, b, x, y):
 
 def _differing_ranges(a, b, language):
     """[(i1, i2, j1, j2)]: the parts of word lists a and b that stay different when they are
-    aligned with the fewest words missing, extra or changed."""
+    aligned with the fewest words of either list left different."""
     n, m = len(a), len(b)
     if not n or not m:
         return [(0, n, 0, m)]
     a_readings, b_readings = _number_readings(a, language), _number_readings(b, language)
-    cost = [[n + m] * (m + 1) for _ in range(n + 1)]
+    cost = [[n + m + 1] * (m + 1) for _ in range(n + 1)]
     back = [[None] * (m + 1) for _ in range(n + 1)]   # (previous x, previous y, it differs)
     cost[0][0] = 0
 
@@ -405,14 +463,12 @@ def _differing_ranges(a, b, language):
                 end = _same_letters_end(a, b, x, y)
                 if end:
                     step(x, y, *end, False)
-            for i, spoken in a_readings.get(x, ()):
-                if b[y:y + len(spoken)] == spoken:
-                    step(x, y, i, y + len(spoken), False)
-            for j, spoken in b_readings.get(y, ()):
-                if a[x:x + len(spoken)] == spoken:
-                    step(x, y, x + len(spoken), j, False)
-            if x < n and y < m:
-                step(x, y, x + 1, y + 1, True)
+            spoken = a_readings.get(x)
+            if spoken and b[y:y + len(spoken)] == spoken:
+                step(x, y, x + 1, y + len(spoken), False)
+            spoken = b_readings.get(y)
+            if spoken and a[x:x + len(spoken)] == spoken:
+                step(x, y, x + len(spoken), y + 1, False)
             if x < n:
                 step(x, y, x + 1, y, True)
             if y < m:

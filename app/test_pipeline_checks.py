@@ -274,6 +274,90 @@ class ScriptCheckTests(unittest.TestCase):
         return [(d["op"], " ".join(src[slice(*d["src"])]), " ".join(out[slice(*d["out"])]))
                 for d in script_check.word_differences(src, out, language)]
 
+    def test_grouped_numbers_and_ranges_are_not_reread(self):
+        self.assertEqual(script_check.words("40,000 и 40\xa0500, но 5, 100 и 100–200"),
+                         ["40 000", "и", "40 500", "но", "5", "100", "и", "100", "200"])
+        for source, reply, language in (("40,500 солдат", "сорок пятьсот солдат", "Russian"),
+                                        ("1,500 men", "one five hundred men", "English"),
+                                        ("1,500 men", "one 500 men", "English"),
+                                        ("100–200 солдат", "сто тысяч двести солдат", "Russian"),
+                                        ("5–100 человек", "пять тысяч сто человек", "Russian"),
+                                        ("5, 100", "пять тысяч сто", "Russian"),
+                                        ("40,000 солдат", "40000 солдат", "Russian")):
+            with self.subTest(source=source, reply=reply):
+                self.assertTrue(self.differences(source, reply, language=language))
+        for source, reply in (("40,500 солдат", "сорок тысяч пятьсот солдат"), ("100–200 солдат", "сто – двести солдат"),
+                              ("5, 100", "пять, сто"), ("40,000 солдат", "40 000 солдат")):
+            with self.subTest(source=source, reply=reply):
+                self.assertEqual(self.differences(source, reply, language="Russian"), [])
+
+    def test_a_long_run_of_numbers_is_compared(self):
+        numbers = [str(n) for n in range(1001, 1201)]
+        read = ref_check.spell_numbers(", ".join(numbers), "russian")
+        self.assertEqual(self.differences(", ".join(numbers), read, language="Russian"), [])
+
+    def test_a_number_too_long_to_read_equals_only_itself(self):
+        number = "1" * 400
+        for language in ("Russian", "English"):
+            with self.subTest(language=language):
+                for long in ("1" * 36, number):
+                    self.assertEqual(self.differences(f"Код {long}.", f"Код {long}.", language=language), [])
+                    self.assertTrue(self.differences(f"Код {long}.", "Код один.", language=language))
+
+    def test_restored_entry_after_a_number_split_between_entries(self):
+        source = [{"speaker": "A", "text": "Их было 5", "instruct": "a"},
+                  {"speaker": "B", "text": "100 тысяч, не меньше, а может и больше.", "instruct": "b"},
+                  {"speaker": "C", "text": "Да ну!", "instruct": "c"}]
+        entries, restored = script_check.restore_missing_text(
+            " ".join(e["text"] for e in source), source[:2], source_entries=source)
+        self.assertEqual(restored, ["Да ну!"])
+        self.assertEqual(entries[-1], source[2])
+
+    def test_a_letter_that_lowers_to_two_characters(self):
+        text = "Он видел İstanbul вчера."
+        self.assertEqual(len(script_check.word_spans(text)), len(script_check.words(text)))
+        self.assertEqual([text[a:b] for a, b in script_check.word_spans(text)], ["Он", "видел", "İstanbul", "вчера"])
+        self.assertEqual(script_check.text_problems(text, _entries("Он видел İstanbul."), "Russian"),
+                         ["missing words: 'вчера'"])
+
+    def test_english_repeated_reordered_and_changed_number(self):
+        first, second = "He did not know what to answer.", "The sailors smoked in silence by the mast."
+        source = f"{first} {second} The captain counted 42 ships on the horizon before the night fell."
+        read = source.replace("42", "forty-two")
+        self.assertEqual(self.differences(source, read, language="English"), [])
+        self.assertEqual(self.differences(source, source.replace("42", "forty-three"), language="English"),
+                         [("changed", "42", "forty three")])
+        repeated = self.differences(source, read.replace(second, f"{second} {second}"), language="English")
+        self.assertEqual([op for op, _, _ in repeated], ["extra"])
+        swapped = read.replace(first, "@").replace(second, first).replace("@", second)
+        self.assertTrue(self.differences(source, swapped, language="English"))
+
+    def test_the_same_reading_twice_far_apart(self):
+        src = "– 40 минут до старта, капитан Вальдор! – 30. – Сорок минут до старта, капитан Вальдор!"
+        reply = "Сорок минут до старта, капитан Вальдор! Тридцать. Сорок минут до старта, капитан Вальдор!"
+        self.assertEqual(self.differences(src, reply, language="Russian"), [])
+
+    def test_a_part_over_the_alignment_limit_reports_its_changes(self):
+        source = "a b c d e f g h i j k l m n o p"
+        with mock.patch.object(script_check, "_MAX_ALIGN_CELLS", 4):
+            self.assertEqual(self.differences(source, "a x c d e f g h i j k l y n o p"),
+                             [("changed", "b", "x"), ("changed", "m", "y")])
+            self.assertEqual(self.differences("a b c d", "w x y z"), [("changed", "a b c d", "w x y z")])
+
+    def test_an_equal_part_over_the_alignment_limit_is_no_difference(self):
+        # "d d d d" stands between anchors: its own 4-word run is in each list many times.
+        middle = "p q r s " + "d " * 10 + "t u v w"
+        with mock.patch.object(script_check, "_MAX_ALIGN_CELLS", 4):
+            self.assertEqual(self.differences(f"m {middle} n", f"k {middle} o"),
+                             [("changed", "m", "k"), ("changed", "n", "o")])
+
+    def test_a_moved_passage_is_reported(self):
+        text = [f"w{i}" for i in range(1000)]
+        moved = text[:100] + text[300:700] + text[100:300] + text[700:]
+        differences = script_check.word_differences(text, moved, None)
+        self.assertEqual([(d["op"], d["src"], d["out"]) for d in differences],
+                         [("missing", [100, 300], [100, 100]), ("extra", [700, 700], [500, 700])])
+
     def test_one_missing_negation_is_a_difference(self):
         self.assertEqual(self.differences(self.RU_SRC, self.RU_SRC.replace("Он не знал", "Он знал")),
                          [("missing", "не", "")])
@@ -401,9 +485,9 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertEqual(coverage_problems(src, _entries(
             "Главный посыл Warhammer 40,000 всегда заключался в том, что человечество уничтожало само себя.")), [])
         self.assertEqual(script_check.words("посылWarhammer 40,000всегда"),
-                         ["посыл", "warhammer", "40", "000", "всегда"])
-        self.assertEqual([src[a:b] for a, b in script_check.word_spans(src)][1:6],
-                         ["посыл", "Warhammer", "40", "000", "всегда"])
+                         ["посыл", "warhammer", "40 000", "всегда"])
+        self.assertEqual([src[a:b] for a, b in script_check.word_spans(src)][1:5],
+                         ["посыл", "Warhammer", "40,000", "всегда"])
 
     def test_strip_markup_cleans_an_uploaded_text(self):
         self.assertEqual(script_check.strip_markup(self.MARKUP_SRC),
