@@ -125,21 +125,29 @@ def start_test_server(config_src):
     config_src, if given, is copied to the root's config.json.
     Returns (process, base URL, data root)."""
     data_dir = tempfile.mkdtemp(prefix="alexandria-api-test-")
-    process = None
     try:
         open(os.path.join(data_dir, paths.TEST_MARKER), "w").close()
-        config_path = os.path.join(data_dir, "config.json")
         if config_src:
-            shutil.copyfile(config_src, config_path)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir, paths.CONFIG_PATH_ENV: config_path,
-               "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port), "PYTHONUTF8": "1"}
-        log_path = os.path.join(data_dir, "server.log")
-        with open(log_path, "wb") as log:
-            process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, env=env,
-                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            shutil.copyfile(config_src, os.path.join(data_dir, "config.json"))
+        return (*launch_server(data_dir), data_dir)
+    except BaseException:
+        remove_data_root(data_dir)
+        raise
+
+
+def launch_server(data_dir):
+    """Start app.py on the data root `data_dir` and a free port. Returns (process, base URL)."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir,
+           paths.CONFIG_PATH_ENV: os.path.join(data_dir, "config.json"),
+           "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port), "PYTHONUTF8": "1"}
+    log_path = os.path.join(data_dir, "server.log")
+    with open(log_path, "wb") as log:
+        process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
         base_url = f"http://127.0.0.1:{port}"
         deadline = time.time() + SERVER_START_SECONDS
         while time.time() < deadline and process.poll() is None:
@@ -147,7 +155,7 @@ def start_test_server(config_src):
                 r = requests.get(f"{base_url}/api/instance", timeout=5)
                 # Another program may have taken the port: only our root's server counts.
                 if r.status_code == 200 and r.json().get("data_dir") == data_dir:
-                    return process, base_url, data_dir
+                    return process, base_url
             except (requests.RequestException, ValueError):
                 pass
             time.sleep(0.2)
@@ -156,19 +164,21 @@ def start_test_server(config_src):
         raise RuntimeError("The test server exited while starting" if process.poll() is not None
                            else f"The test server did not answer within {SERVER_START_SECONDS} s")
     except BaseException:
-        stop_test_server(process, data_dir)
+        stop_server(process)
         raise
 
 
-def stop_test_server(process, data_dir):
-    """Stop the server of start_test_server and remove its data root."""
-    if process is not None and process.poll() is None:
+def stop_server(process):
+    if process.poll() is None:
         process.terminate()
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def remove_data_root(data_dir):
     # Windows keeps a stopped process's files locked for a moment.
     for _ in range(3):
         shutil.rmtree(data_dir, ignore_errors=True)
@@ -966,35 +976,45 @@ def settings_files():
             "voice_config.json": os.path.join(shared["data_dir"], "voice_config.json")}
 
 
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_wav(path):
+    import numpy as np
+    import soundfile as sf
+    sf.write(path, np.full(2400, 1000, dtype=np.int16), 24000)
+
+
+def render_without_tts(data_dir, indices=None):
+    """CLAUDE CODE: Leaves lines of the data root (all without `indices`) as a render leaves them."""
+    import project
+    chunks_path = os.path.join(data_dir, "chunks.json")
+    chunks, config, voices = (json.loads(read(os.path.join(data_dir, name)))
+                              for name in ("chunks.json", "config.json", "voice_config.json"))
+    pm = project.ProjectManager(data_dir)
+    os.makedirs(os.path.join(data_dir, "voicelines"), exist_ok=True)
+    for chunk in chunks if indices is None else [chunks[i] for i in indices]:
+        path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
+        write_wav(os.path.join(data_dir, path))
+        chunk.update(status="done", audio_path=path, check=None,
+                     render_sig=pm.render_signature(chunk, voices, config["tts"]))
+    with open(chunks_path, "w", encoding="utf-8") as f:
+        json.dump(chunks, f, ensure_ascii=False)
+    return chunks
+
+
 def test_damaged_settings_keep_rendered_lines():
     """CLAUDE CODE: A damaged settings file must not make rendered lines pending, or be saved over."""
     require_chunks()
     require_local()
-    import numpy as np
-    import soundfile as sf
-    import project
-
-    def read(path):
-        with open(path, "rb") as f:
-            return f.read()
-
     chunks_path = os.path.join(shared["data_dir"], "chunks.json")
     original, config = read(chunks_path), get("/api/config").json()
     body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
     voice = {f"{TEST_PREFIX}voice": {"type": "custom"}}
-    tts_cfg, voices = (json.loads(read(path)) for path in settings_files().values())
-    tts_cfg = tts_cfg["tts"]
     try:
-        # CLAUDE CODE: The lines as a render leaves them, without a TTS model.
-        chunks = json.loads(original)
-        pm = project.ProjectManager(shared["data_dir"])
-        for chunk in chunks:
-            path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
-            sf.write(os.path.join(shared["data_dir"], path), np.full(2400, 1000, dtype=np.int16), 24000)
-            chunk.update(status="done", audio_path=path, check=None,
-                         render_sig=pm.render_signature(chunk, voices, tts_cfg))
-        with open(chunks_path, "w", encoding="utf-8") as f:
-            json.dump(chunks, f, ensure_ascii=False)
+        chunks = render_without_tts(shared["data_dir"])
         rendered = read(chunks_path)
 
         def require_all_done(when):
@@ -1577,6 +1597,90 @@ def test_open_recovers_from_damaged_settings():
         if r.json()["config_damaged"] is not True:
             raise TestFailure(f"The answer does not say that the settings stayed: {r.json()}")
         assert_status(get("/api/config"), 200)
+
+
+def project_files(data_dir):
+    """{path: bytes} of the working project: everything in the data root except the saved
+    projects and what the server itself writes."""
+    files = {}
+    for folder, folders, names in os.walk(data_dir):
+        if folder == data_dir:
+            folders[:] = [f for f in folders if f not in ("projects", "logs")]
+            names = [n for n in names if n not in ("server.log", paths.TEST_MARKER)]
+        for name in names:
+            path = os.path.join(folder, name)
+            files[os.path.relpath(path, data_dir).replace("\\", "/")] = read(path)
+    return files
+
+
+def test_project_survives_another_project_and_a_restart():
+    """CLAUDE CODE: On a server of its own, which it restarts."""
+    global BASE_URL
+    shared_url = BASE_URL
+    process, BASE_URL, root = start_test_server(None)
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    def new_book(name, speaker, pause_ms):
+        text = "\n\n".join(f"{speaker} {i}. " + "Lorem ipsum dolor sit amet. " * 15 for i in range(4))
+        source = ok(upload_text(f"{name}.txt", text.encode("utf-8")))["source_id"]
+        ok(post("/api/generate_script", json={"source_id": source, "single_speaker": True, "speaker_name": speaker}))
+        if not wait_for_task("script", 120, poll_interval=0.2) or len(ok(get("/api/chunks"))) < 3:
+            raise TestFailure(f"The script of {name} was not generated")
+        config = ok(get("/api/config"))
+        config["tts"]["pause_between_speakers_ms"] = pause_ms
+        ok(post("/api/config", json={key: config[key] for key in ("llm", "tts", "prompts", "generation")}))
+
+    def answers():
+        return {path: ok(get(path)) for path in ("/api/chunks", "/api/voices", "/api/config", "/api/project/status")}
+
+    def require_a(when):
+        files, shown = project_files(root), answers()
+        changed = sorted(name for name in {*files, *files_a} if files.get(name) != files_a.get(name))
+        if changed or shown != shown_a:
+            raise TestFailure(f"Project A differs {when}: files {changed}, "
+                              f"answers {[path for path in shown if shown[path] != shown_a[path]]}")
+
+    try:
+        new_book("b", "Bob", 111)
+        ok(save_project("b"))
+
+        new_book("a", "Alice", 222)
+        write_wav(os.path.join(root, "voice.wav"))
+        with open(os.path.join(root, "voice.wav"), "rb") as f:
+            reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
+        os.remove(os.path.join(root, "voice.wav"))
+        ok(post("/api/save_voice_config", json={"Alice": {
+            "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
+        ok(post("/api/chunks/0", json={"text": "An edited line.", "instruct": "Whispers."}))
+        ok(post("/api/chunks/1", json={"pause_after": 0}))
+        render_without_tts(root, [0])
+        with open(os.path.join(root, "cloned_audiobook.mp3"), "wb") as f:
+            f.write(b"the merged audiobook of A")
+        shown_a, files_a = answers(), project_files(root)
+        lines = shown_a["/api/chunks"]
+        if (lines[0]["text"], lines[0]["status"], lines[1]["pause_after"]) != ("An edited line.", "done", 0):
+            raise TestFailure(f"Project A is not set up: {lines[:2]}")
+
+        backup = ok(post("/api/projects/b/open"))["backup"]
+        files_b, shown_b = project_files(root), answers()
+        left = [name for name in files_b if name.startswith(("voice", "cloned"))]
+        if left or shown_b["/api/config"]["tts"]["pause_between_speakers_ms"] != 111 \
+                or {line["speaker"] for line in shown_b["/api/chunks"]} != {"Bob"}:
+            raise TestFailure(f"Project B is not the working project; left from A: {left}")
+        ok(post("/api/chunks/0", json={"text": "A line of B."}))
+
+        ok(post(f"/api/projects/{backup}/open"))
+        require_a("after it was opened again")
+        stop_server(process)
+        process, BASE_URL = launch_server(root)
+        require_a("after a restart")
+    finally:
+        BASE_URL = shared_url
+        stop_server(process)
+        remove_data_root(root)
 
 
 def test_script_export():
@@ -2233,6 +2337,7 @@ def run_all_tests():
     run_test("interrupted_open_blocks_work", test_interrupted_open_blocks_work)
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
     run_test("open_recovers_from_damaged_settings", test_open_recovers_from_damaged_settings)
+    run_test("project_survives_another_project_and_a_restart", test_project_survives_another_project_and_a_restart)
     run_test("script_export", test_script_export)
     run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
     run_test("generate_personas_saves_a_backup", test_generate_personas_saves_a_backup)
@@ -2401,7 +2506,8 @@ def main():
             cleanup()
     finally:
         if process is not None:
-            stop_test_server(process, data_dir)
+            stop_server(process)
+            remove_data_root(data_dir)
 
     # Summary
     total = results["passed"] + results["failed"] + results["skipped"]
