@@ -689,6 +689,14 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertEqual(source[start:end], "The first sentence is here")
         self.assertIsNone(locate_passage(source, _entries("Nothing like the source at all.")))
 
+    def test_locate_passage_is_not_drawn_to_the_ends_of_the_source(self):
+        source = "Он встал. Капитан долго ждал. Он снова сел и долго молчал. Матросы курили молча. Замолчал"
+        start, end = locate_passage(source, _entries("Он снова сел", "и долго молчал."))
+        self.assertEqual(source[start:end], "Он снова сел и долго молчал")
+        source = "Матросы курили. Он снова сел и ждал. Капитан тоже ждал"
+        start, end = locate_passage(source, _entries("Он снова сел и ждал."))
+        self.assertEqual(source[start:end], "Он снова сел и ждал")
+
     def test_locate_passage_ends_at_words_written_differently(self):
         source = "Он ждал. – 40! – крикнул он и ушёл к людьмилекарствами. Потом пришёл."
         start, end = locate_passage(source, _entries("Сорок!", "крикнул он и ушёл к людьми лекарствами."),

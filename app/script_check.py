@@ -146,8 +146,11 @@ def locate_passage(source_text, entries, min_share=0.8, before=(), after=(), lan
     Without these, a common word at the edge of `entries` that the source does not have there
     can be found in the text of their neighbours."""
     before, own, after = ([w for e in part for w in words(e.get("text", ""))] for part in (before, entries, after))
-    matched = matched_words(words(source_text), before + own + after, language)
-    found = [matched[k] for k in range(len(before), len(before) + len(own)) if k in matched]
+    # CLAUDE CODE: The marks at both ends keep the first and last word from being matched with
+    # the same word at the ends of the source, far from the rest.
+    matched = matched_words(words(source_text), ["\0", *before, *own, *after, "\0"], language)
+    start = 1 + len(before)
+    found = [matched[k] for k in range(start, start + len(own)) if k in matched]
     if not found or len(found) < min_share * len(own):
         return None
     spans = word_spans(source_text)
