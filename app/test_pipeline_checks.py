@@ -29,6 +29,7 @@ import threading
 import time
 import traceback
 import types
+import typing
 import unicodedata
 import unittest
 import zipfile
@@ -3147,6 +3148,14 @@ class ConfigStoreTests(unittest.TestCase):
                                      {k: limits[limit] for k, limit in (("min", "ge"), ("max", "le")) if limit in limits})
         self.assertEqual(compared, page.split('id="config-form"')[1].split("</form>")[0].count('type="number"'))
 
+    def test_the_page_offers_the_clone_engines_the_app_has(self):
+        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
+            select = re.search(r'id="tts-russian-clone-engine">(.*?)</select>', f.read(), re.S)[1]
+        offered = re.findall(r'<option value="([^"]*)"', select)
+        accepted = typing.get_args(config_store.TTSConfig.model_fields["russian_clone_engine"].annotation)
+        self.assertEqual((offered, list(accepted)), (["drama3", "qwen_stress", "qwen"],) * 2)
+        self.assertEqual([tts.clone_engine_name(_settings(russian_clone_engine=name)) for name in offered], offered)
+
     def test_the_stages_have_no_llm_settings_of_their_own(self):
         for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
             defaults = [name for name, p in inspect.signature(call).parameters.items()
@@ -3508,9 +3517,10 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(voice_config["ANNA"]["character_style"], "Female, about 30, warm mid pitch.")
         self.assertIn("fearful", voice_config["ANNA"]["description"])
 
-    def _design(self, heard_texts, max_seconds=30.0, ref_text="Зъясьте, мама! Укъяю козю."):
-        """Run _design_reference with fake 1 s takes that Whisper hears as heard_texts, one per take,
-        for an engine whose reference limit is max_seconds. Returns ((wav_path, ref_text, check),
+    def _design(self, heard_texts, max_seconds=30.0, ref_text="Зъясьте, мама! Укъяю козю.", chars_per_second=None):
+        """Run _design_reference with at most one fake take per item of heard_texts, what Whisper
+        hears in the takes it gets, for an engine whose reference limit is max_seconds. A take lasts
+        1 s, or as long as its text at chars_per_second. Returns ((wav_path, ref_text, check),
         paths of the takes made); self.design_texts gets the text of each take."""
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
@@ -3525,7 +3535,8 @@ class PersonaTests(unittest.TestCase):
             def generate_voice_design(self, description, sample_text):
                 test.design_texts.append(sample_text)
                 path = os.path.join(root, f"take{len(made)}.wav")
-                sf.write(path, np.full(24000, 1000, dtype=np.int16), 24000)
+                seconds = len(sample_text) / chars_per_second if chars_per_second else 1
+                sf.write(path, np.full(int(24000 * seconds), 1000, dtype=np.int16), 24000)
                 made.append(path)
                 return path, 24000
 
@@ -3538,16 +3549,20 @@ class PersonaTests(unittest.TestCase):
 
     SENTENCE = "Мы пойдём туда завтра утром, когда рассветёт."   # 45 characters, about 4 s
 
-    def test_espeech_first_take_text_fits_its_12_second_limit(self):
-        text = " ".join([self.SENTENCE] * 7)   # 321 characters, about 27 s
-        two = " ".join([self.SENTENCE] * 2)
-        (_, ref_text, _), _ = self._design([two], max_seconds=12.0, ref_text=text)
-        self.assertEqual((self.design_texts, ref_text), ([two], two))
+    def test_first_take_has_the_usual_reference_length(self):
+        usual = " ".join([self.SENTENCE] * 7)   # 321 characters, about 27 s
+        for max_seconds in (30.0, None):
+            for sentences in (7, 12):
+                with self.subTest(max_seconds=max_seconds, sentences=sentences):
+                    text = " ".join([self.SENTENCE] * sentences)
+                    (_, ref_text, _), _ = self._design([usual], max_seconds=max_seconds, ref_text=text)
+                    self.assertEqual((self.design_texts, ref_text), ([usual], usual))
 
-    def test_drama3_first_take_keeps_the_usual_reference_length(self):
-        text = " ".join([self.SENTENCE] * 7)
-        self._design([text], max_seconds=30.0, ref_text=text)
-        self.assertEqual(self.design_texts, [text])
+    def test_a_take_over_the_limit_is_redone_with_a_shorter_text(self):
+        text, shorter = " ".join([self.SENTENCE] * 7), " ".join([self.SENTENCE] * 4)
+        (wav_path, ref_text, check), made = self._design([shorter, ""], ref_text=text, chars_per_second=8)
+        self.assertEqual((self.design_texts, ref_text, check), ([text, shorter], shorter, None))
+        self.assertEqual((wav_path, os.path.exists(made[0])), (made[1], False))
 
     def test_a_take_below_the_match_bar_is_used_and_all_takes_are_kept(self):
         (wav_path, ref_text, check), made = self._design(["Ну мама.", "Здрасте, мама! Хочу козу."])

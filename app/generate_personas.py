@@ -273,9 +273,8 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
 # with a shorter text (_design_reference).
 REF_TEXT_MIN_CHARS = 260
 REF_TEXT_MAX_CHARS = 340
-# CLAUDE CODE: Usual VoiceDesign reading rate, and the share of a reference
-# limit a text is sized to, so that a take at the usual rate fits.
-REF_CHARS_PER_SECOND = 12
+# CLAUDE CODE: A take over the reference limit is redone with a text sized to
+# this share of the limit at that take's reading rate.
 REF_LENGTH_MARGIN = 0.85
 
 
@@ -956,10 +955,11 @@ def _remove_files(paths):
 def _design_reference(engine, description, ref_text, takes=1, language=None):
     """Design up to `takes` reference clips and return (wav_path, ref_text, check) of the best.
 
-    Each take is trimmed of silent edges and must fit the clone reference limit
-    (a too-long take shortens the text for the next one). Takes are transcribed;
-    one without speech is dropped. The take whose transcript matches its text best
-    wins, then the one closest to REF_TARGET_SECONDS.
+    The text is cut to REF_TEXT_MAX_CHARS. Each take is trimmed of silent edges
+    and must fit the clone reference limit (a too-long take shortens the text for
+    the next one). Takes are transcribed; one without speech is dropped. The take
+    whose transcript matches its text best wins, then the one closest to
+    REF_TARGET_SECONDS.
 
     check is None when the winner matches at least REF_MATCH_MIN, and the other
     takes are deleted. Otherwise it is {"takes": [{"path", "match", "heard",
@@ -970,11 +970,7 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     from utils import audio_duration_seconds
 
     max_seconds = engine.max_clone_ref_seconds()
-    if max_seconds is not None:
-        # CLAUDE CODE: A limit too short for the usual reference length (ESpeech's
-        # 12 s) gets a text sized to it, so the first take is not over it.
-        fits = int(max_seconds * REF_CHARS_PER_SECOND * REF_LENGTH_MARGIN)
-        ref_text = shorten_ref_text(ref_text, fits if fits < REF_TEXT_MIN_CHARS else REF_TEXT_MAX_CHARS)
+    ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
     candidates, rejected, too_long = [], [], 0
     for take in range(1, max(1, int(takes)) + 1):
         wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)

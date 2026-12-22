@@ -16,7 +16,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
 - **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
-- **Russian voices** - Russian clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. The community [Qwen Russian Stress](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) fine-tune of Qwen3-TTS Base (reads a TTS-only copy with [RUAccent](https://pypi.org/project/ruaccent/) stress marks; approved name stresses in `pronunciations.json`), [ESpeech](https://huggingface.co/ESpeech/ESpeech-TTS-1_RL-V2) and plain Qwen Base remain selectable.
+- **Russian voices** - Russian clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. The community [Qwen Russian Stress](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) fine-tune of Qwen3-TTS Base (reads a TTS-only copy with [RUAccent](https://pypi.org/project/ruaccent/) stress marks; approved name stresses in `pronunciations.json`) and plain Qwen Base remain selectable.
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
@@ -258,7 +258,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
 - **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
-- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit), **Qwen Russian Stress** (RUAccent stress marks, follows instructions), **ESpeech** (F5-TTS with stress marks, 12 s reference limit, ignores instructions) or **Qwen3-TTS** (Base). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
+- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit), **Qwen Russian Stress** (RUAccent stress marks, follows instructions) or **Qwen3-TTS** (Base). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips, the Designer and Voice Design voices: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
@@ -321,7 +321,7 @@ Aliases resolve transitively (A → B → C uses C's config) with cycle detectio
 **Clone Voice Mode:**
 - Select a designed voice or enter a custom reference audio path
 - Provide the exact transcript of the reference
-- Local Qwen and Drama 3 clone voices receive each line's instruct and, if selected, the character style (see **Clone Voice Instructions** in Setup); ESpeech ignores them
+- Local Qwen and Drama 3 clone voices receive each line's instruct and, if selected, the character style (see **Clone Voice Instructions** in Setup)
 
 **LoRA Voice Mode:**
 - Select a trained LoRA adapter from the Training tab
@@ -1013,7 +1013,6 @@ Alexandria/
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
 │   ├── ref_check.py           # Reference clip trimming + Whisper check
 │   ├── review_script.py       # LLM script review (second pass)
-│   ├── espeech_tts.py         # ESpeech (F5-TTS) engine for Russian clone voices
 │   ├── ru_stress.py           # RUAccent stress copy for Qwen Russian Stress
 │   ├── config_store.py        # Every setting with its default; reads, checks and writes config.json
 │   ├── utils.py               # Shared utilities (atomic JSON writes)

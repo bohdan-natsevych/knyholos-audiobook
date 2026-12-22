@@ -10,7 +10,6 @@ import difflib
 import re
 import threading
 
-# The model F5-TTS itself uses to transcribe reference clips.
 ASR_MODEL = "openai/whisper-large-v3-turbo"
 # On CPU, because during persona generation the GPU already holds the
 # VoiceDesign model and part of the LLM, and during rendering the TTS model.
@@ -247,11 +246,7 @@ def contains_text(haystack_lines, text):
 
 
 def trim_silent_edges(wav_path, threshold_db=-42.0, keep_seconds=0.1):
-    """Cut leading and trailing silence in place, keeping keep_seconds of it on each side.
-
-    The threshold matches F5-TTS remove_silence_edges, so the stored clip is
-    about as long as the part F5-TTS actually uses.
-    """
+    """Cut leading and trailing silence in place, keeping keep_seconds of it on each side."""
     import numpy as np
     import soundfile as sf
 

@@ -31,12 +31,11 @@ class TTSConfig(_Settings):
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
     # CLAUDE CODE: Engine for clone voices when language is Russian. "drama3": Fish Audio Drama 3
     # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
-    # line's instruct as a "[direction]"; the server renders one line at a time. "espeech": F5-TTS +
-    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen_stress": the Qwen
-    # Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
+    # line's instruct as a "[direction]"; the server renders one line at a time. "qwen_stress": the
+    # Qwen Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
     # (ru_stress.py). "qwen": Qwen3-TTS Base. Both Qwen options follow each line's instruct.
     # Other languages always use Qwen Base.
-    russian_clone_engine: Literal["drama3", "espeech", "qwen_stress", "qwen"] = "drama3"
+    russian_clone_engine: Literal["drama3", "qwen_stress", "qwen"] = "drama3"
     drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
     drama3_model: str = Field(default="drama-3", min_length=1)
     # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):

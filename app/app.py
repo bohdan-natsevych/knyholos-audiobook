@@ -1869,9 +1869,8 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
         result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
-        # CLAUDE CODE: A saved preview becomes the clone reference, and the
-        # Russian clone engine (ESpeech, Drama 3) has a reference length limit,
-        # so the UI warns before saving.
+        # CLAUDE CODE: A saved preview becomes the clone reference, and Drama 3
+        # has a reference length limit, so the UI warns before saving.
         from utils import audio_duration_seconds
         result["duration"] = round(audio_duration_seconds(wav_path), 2)
         max_seconds = engine.max_clone_ref_seconds()

@@ -286,12 +286,6 @@ def load_speaker_lines(root_dir):
     return []
 
 
-# CLAUDE CODE: ESpeech (F5-TTS) keeps only the first 12 s of a reference clip
-# but all of its ref_text, so with a longer clip it speaks the cut-off end of
-# ref_text instead of the requested text.
-ESPEECH_MAX_REF_SECONDS = 12.0
-
-
 def audio_duration_seconds(path):
     import soundfile as sf
     return sf.info(path).duration
