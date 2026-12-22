@@ -52,7 +52,6 @@ import project
 import project_store
 import ref_check
 import review_script
-import ru_stress
 import speaker_checks
 import text_integrity
 import tts
@@ -3153,7 +3152,7 @@ class ConfigStoreTests(unittest.TestCase):
             select = re.search(r'id="tts-russian-clone-engine">(.*?)</select>', f.read(), re.S)[1]
         offered = re.findall(r'<option value="([^"]*)"', select)
         accepted = typing.get_args(config_store.TTSConfig.model_fields["russian_clone_engine"].annotation)
-        self.assertEqual((offered, list(accepted)), (["drama3", "qwen_stress", "qwen"],) * 2)
+        self.assertEqual((offered, list(accepted)), (["drama3", "qwen"],) * 2)
         self.assertEqual([tts.clone_engine_name(_settings(russian_clone_engine=name)) for name in offered], offered)
 
     def test_the_stages_have_no_llm_settings_of_their_own(self):
@@ -3751,45 +3750,6 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(generate_personas._checked_ref_text(a + " " + b, [a, b, "Нет."]), a + " " + b)
 
 
-class RuStressTests(unittest.TestCase):
-    """ru_stress.prepare with a fake RUAccent (marks "+" before the stressed vowel)."""
-
-    def setUp(self):
-        self.seen = []
-
-    def fake(self, mapping):
-        def accentize(text):
-            self.seen.append(text)
-            for plain, marked in mapping.items():
-                text = text.replace(plain, marked)
-            return text.replace("…", "")   # RUAccent drops some characters
-        return accentize
-
-    def test_plus_becomes_acute_after_vowel_and_yo_is_restored(self):
-        out = ru_stress.prepare("Еще немного… Замок.", overrides={},
-                                accentize=self.fake({"еще": "ещё", "немного": "немн+ого", "замок": "з+амок"}))
-        self.assertEqual(out, "Ещё немно́го… За́мок.")
-        self.assertEqual(self.seen, ["еще немного… замок."])   # Title-case words lowercased first
-
-    def test_author_stress_and_approved_names_win(self):
-        out = ru_stress.prepare("Ма́стер и Кеннет.", overrides={"кеннет": "К+еннет"},
-                                accentize=self.fake({"мастер": "маст+ер", "кеннет": "кенн+ет"}))
-        self.assertEqual(out, "Ма́стер и Ке́ннет.")
-
-    def test_bad_override_is_ignored(self):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
-        path = os.path.join(tmp, "pronunciations.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"Кеннет": "Ке+ннет", "Анна": "А́нна", "Лидия": "Лида"}, f, ensure_ascii=False)
-        with contextlib.redirect_stdout(io.StringIO()) as log:   # warnings name the bad entries
-            self.assertEqual(ru_stress.load_overrides(path), {"анна": "А́нна"})
-        self.assertIn("Ке+ннет", log.getvalue())
-
-    def test_text_without_russian_words_is_unchanged(self):
-        self.assertEqual(ru_stress.prepare("OK, 42!", overrides={}, accentize=self.fake({})), "OK, 42!")
-
-
 class TaskLogTests(unittest.TestCase):
     def test_task_output_is_saved_to_a_log_file(self):
         import sys
@@ -4053,13 +4013,6 @@ class TTSSettingsTests(unittest.TestCase):
         self.assertEqual(self._engine(clone_instruct_mode="reference_only")._clone_instructs(["Angry."], voice),
                          ([""], ""))
 
-    def test_stress_engine_reads_a_marked_copy(self):
-        engine = self._engine(russian_clone_engine="qwen_stress")
-        with mock.patch.object(ru_stress, "prepare", lambda text: text + "́"):
-            self.assertEqual(engine._clone_tts_text("Да"), "Да́")
-        self.assertEqual(self._engine()._clone_tts_text("Да"), "Да")
-        self.assertEqual(tts.clone_engine_name(_settings(russian_clone_engine="qwen_stress")), "qwen_stress")
-
     def test_drama3_is_the_default_russian_clone_engine(self):
         self.assertEqual(tts.clone_engine_name(_settings()), "drama3")
         self.assertEqual(tts.clone_engine_name(_settings(mode="external")), "drama3")
@@ -4207,9 +4160,28 @@ class TTSSettingsTests(unittest.TestCase):
         ])
         self.assertEqual(self._lora_batch(5), [(5, ["c", "aa", "bbb"], ["Loud.", "Soft. Calm.", "Gruff."])])
 
-    def test_only_the_stress_model_gets_the_streaming_layout(self):
-        self.assertFalse(self._engine(russian_clone_engine="qwen_stress")._clone_non_streaming())
-        self.assertTrue(self._engine()._clone_non_streaming())
+    def test_qwen_clones_read_the_line_as_written(self):
+        calls = []
+
+        def generate(text, non_streaming_mode, **kwargs):
+            calls.append((text, non_streaming_mode))
+            return [np.full(2400, 0.1, dtype=np.float32) for _ in ([text] if isinstance(text, str) else text)], 24000
+
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        engine = self._engine()
+        engine._warmup_needed = False
+        lines = ["Еще один за́мок.", "Замок."]
+        chunks = [{"index": n, "speaker": "A", "text": text} for n, text in enumerate(lines)]
+        with (mock.patch.object(engine, "_init_local_clone", lambda: types.SimpleNamespace(generate_voice_clone=generate)),
+              mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
+              mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertTrue(engine.generate_clone_voice(lines[0], "A", {"A": {"type": "clone"}},
+                                                        os.path.join(out, "a.wav")))
+            result = engine.generate_batch(chunks, {"A": {"type": "clone"}}, out)
+        self.assertEqual((sorted(result["completed"]), result["failed"]), ([0, 1], []))
+        self.assertEqual(calls, [(lines[0], True), (lines[::-1], True)])   # a batch is sorted by length
 
     def test_clip_at_the_token_ceiling_fails(self):
         engine = self._engine(max_new_tokens=256)   # ~20 s of audio
@@ -4719,19 +4691,17 @@ class ProjectTests(unittest.TestCase):
         self.assertAlmostEqual(result["audio_seconds"], 0.3, places=2)
         self.assertIn("x real-time", project.throughput_text(result))
 
-    def test_approved_pronunciation_change_makes_only_its_lines_stale(self):
-        with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
-            json.dump({"language": "Russian", "tts": {"russian_clone_engine": "qwen_stress"}}, f)
-        voices = {"NARRATOR": {"type": "clone", "ref_audio": "x.wav"}, "A": {"type": "clone", "ref_audio": "x.wav"}}
-        chunk_a = {"speaker": "A", "text": "Кеннет пришёл.", "instruct": ""}
-        chunk_b = {"speaker": "NARRATOR", "text": "Дождь.", "instruct": ""}
-        config = self.pm._load_config()
-        with mock.patch.object(ru_stress, "load_overrides", lambda: {}):
-            before = [self.pm.render_signature(c, voices, config) for c in (chunk_a, chunk_b)]
-        with mock.patch.object(ru_stress, "load_overrides", lambda: {"кеннет": "Ке́ннет"}):
-            after = [self.pm.render_signature(c, voices, config) for c in (chunk_a, chunk_b)]
-        self.assertNotEqual(before[0], after[0])
-        self.assertEqual(before[1], after[1])
+    def test_signature_has_no_stress_inputs(self):
+        chunk = {"speaker": "A", "text": "За́мок.", "instruct": "Sad."}
+        voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
+        for name in typing.get_args(config_store.TTSConfig.model_fields["russian_clone_engine"].annotation):
+            with self.subTest(engine=name), mock.patch("hashlib.sha256", wraps=hashlib.sha256) as sha256:
+                self.pm.render_signature(chunk, voices, _settings(russian_clone_engine=name))
+                payload = json.loads(sha256.call_args.args[0])
+                self.assertEqual(sorted(payload), ["engine", "files", "instruct", "speaker", "text", "voice"])
+                self.assertEqual(payload["engine"], {
+                    "mode": "local", "language": "Russian", "clone_engine": name, "clone_instruct_mode": "line_only",
+                    **({"drama3_model": "drama-3"} if name == "drama3" else {})})
 
     def test_drama3_settings_change_the_render_signature(self):
         voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
@@ -6604,6 +6574,23 @@ class ProjectRevisionTests(unittest.TestCase):
             {"name": "моя_книга", "kind": "manual", "reason": "why", "saved_at": manifest["saved_at"],
              "source_name": "Книга.txt", "lines": 3, "clips": 1}])
 
+    def test_a_saved_state_file_the_app_does_not_have_is_ignored(self):
+        self._save()
+        manifest = json.loads(self._read("projects/a/manifest.json"))
+        manifest["files"]["other.json"] = {"size": 2, "link": False, "sha256": hashlib.sha256(b"{}").hexdigest()}
+        self._write_json("projects/a/manifest.json", manifest)
+        self._write("other.json", b'{"mine": 1}')
+        before = self._snapshot()
+        for saved in (b"{}", b"damaged", None):
+            with self.subTest(saved=saved):
+                if saved is None:
+                    os.remove(self._saved("a", "other.json"))
+                else:
+                    self._write("projects/a/files/other.json", saved)
+                self._change_everything()
+                self._open(backup=project_store.save_auto_revision(self.root, self.config, "x", protect="a"))
+                self.assertEqual(self._project(), before)
+
     def test_open_without_a_saved_file_removes_the_working_one(self):
         for rel in ("state.json", "chunks.json", "cloned_audiobook.mp3"):
             os.remove(self._path(rel))
@@ -7203,7 +7190,7 @@ class ProjectRevisionTests(unittest.TestCase):
 
     def test_any_file_open_would_delete_is_work(self):
         for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", *project_store.LINKED_OUTPUTS,
-                    "state.json", "pronunciations.json", "persona_refs/a.json"):
+                    "state.json", "persona_refs/a.json"):
             with self.subTest(rel):
                 self.root = self._temp_dir()
                 os.makedirs(self._path("voicelines"))

@@ -28,8 +28,7 @@ OPEN_JOURNAL = ".project_open.json"
 TEXT_CHECK = "text_check.json"
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", "persona_progress.json", "pronunciations.json", TEXT_CHECK,
-                "m4b_cover.jpg")
+                "review_failed.json", "persona_progress.json", TEXT_CHECK, "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
 LINKED_OUTPUTS = ("cloned_audiobook.mp3", "audiobook.m4b", "audacity_export.zip")
 CLIPS_DIR = "voicelines"
@@ -54,6 +53,7 @@ _NEW_PREFIX, _OLD_PREFIX, _DELETED_PREFIX = ".tmp-", ".old-", ".deleted-"
 # manifest is another one when the user renamed the folder.
 _REPLACED = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}-([^.].*)")
 _LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
+_ROOT_JSON = re.compile(r"\w+\.json")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
 
@@ -480,6 +480,10 @@ def _read_manifest(folder):
                 or not all(isinstance(manifest.get(key), kind) for key, kind in _MANIFEST_FIELDS.items())):
             problem = f"{MANIFEST}: not a project of format {FORMAT}"
         else:
+            # CLAUDE CODE: A JSON file in the root that is none of the project's (another version
+            # saved it) is ignored: Open neither checks it nor writes it to the data root.
+            manifest["files"] = {rel: entry for rel, entry in manifest["files"].items()
+                                 if rel in (*COPIED_FILES, STATE_FILE) or not _ROOT_JSON.fullmatch(rel)}
             return manifest
     except FileNotFoundError:
         problem = f"{MANIFEST}: missing"

@@ -935,17 +935,10 @@ class ProjectManager:
         engine = {"mode": tts_config["mode"], "language": config["language"]}
         if voice_type == "clone":
             engine["clone_engine"] = clone_engine_name(config)
-            if engine["clone_engine"] in ("qwen", "qwen_stress", "drama3"):
+            if engine["clone_engine"] in ("qwen", "drama3"):
                 engine["clone_instruct_mode"] = tts_config["clone_instruct_mode"]
             if engine["clone_engine"] == "drama3":
                 engine["drama3_model"] = tts_config["drama3_model"]
-            if engine["clone_engine"] == "qwen_stress":
-                # The model reads a stress-marked copy of the text; approved
-                # pronunciations of this line's words change that copy.
-                import ru_stress
-                engine["stress_prep"] = ru_stress.PREP_VERSION
-                engine["pronunciations"] = ru_stress.relevant_overrides(
-                    chunk.get("text", ""), ru_stress.load_overrides())
         if engine["mode"] != "local":
             engine["url"] = tts_config["url"]
         files = {}
@@ -1044,12 +1037,9 @@ class ProjectManager:
     def chunks_tag(self):
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
         code, chunks.json and the check results not written to it yet, the voice settings and
-        every voice's reference files, config.json and the approved pronunciations, from
-        their file stats. Taken before
+        every voice's reference files, and config.json, from their file stats. Taken before
         refresh_stale, an equal tag later means an equal result; a file changed in
         between gives the next call another tag."""
-        import ru_stress
-
         def stat(path):
             try:
                 st = os.stat(path)
@@ -1067,7 +1057,7 @@ class ProjectManager:
                 path = voice.get(key) if isinstance(voice, dict) else None
                 if path:
                     stats.append(stat(path if os.path.isabs(path) else os.path.join(self.root_dir, path)))
-        stats += [stat(p) for p in (self.chunks_path, self.config_path, ru_stress.PRONUNCIATIONS_PATH)]
+        stats += [stat(p) for p in (self.chunks_path, self.config_path)]
         payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 

@@ -5,6 +5,9 @@ pydub==0.25.1
 requests==2.33.0
 openai==2.16.0
 gradio_client==2.0.3
+# CLAUDE CODE: For qwen-tts, installed after these: the newest gradio, which it would take
+# itself, replaces the versions of fastapi, starlette and gradio_client given here.
+gradio==6.5.1
 soundfile==0.13.1
 numpy==2.2.6
 librosa==0.11.0
@@ -12,7 +15,6 @@ transformers==4.57.3
 peft==0.18.1
 python-multipart==0.0.27
 aiofiles==24.1.0
-ruaccent==1.5.8.3
 huggingface_hub
 faster-whisper==1.2.1
 num2words==0.5.14

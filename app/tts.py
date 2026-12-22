@@ -17,32 +17,23 @@ def sanitize_filename(name):
     return name.lower()
 
 
-# CLAUDE CODE: Community fine-tune of Qwen3-TTS 1.7B Base that follows Russian
-# stress marks (U+0301 after the stressed vowel); a drop-in Base replacement
-# for voice cloning. Apache-2.0.
-QWEN_RU_STRESS_MODEL = "siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf"
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 
 def clone_engine_name(config):
     """Engine that renders clone voices for this config (config_store.effective):
-    "drama3", "qwen_stress", "qwen" or "external".
+    "drama3", "qwen" or "external".
 
-    Russian clone voices use Fish Audio Drama 3 on the audio.cpp server (default),
-    the Qwen Russian Stress model with RUAccent stress marks, or plain Qwen Base,
-    per tts.russian_clone_engine.
+    Russian clone voices use Fish Audio Drama 3 on the audio.cpp server (default)
+    or Qwen Base, per tts.russian_clone_engine.
     """
     language = config["language"].strip().lower()
-    choice = config["tts"]["russian_clone_engine"]
-    if language == "russian" and choice == "drama3":
+    if language == "russian" and config["tts"]["russian_clone_engine"] == "drama3":
         return "drama3"
-    if config["tts"]["mode"] != "local":
-        return "external"
-    return "qwen_stress" if language == "russian" and choice == "qwen_stress" else "qwen"
+    return "qwen" if config["tts"]["mode"] == "local" else "external"
 
 
-CLONE_ENGINE_LABELS = {"drama3": "Drama 3", "qwen_stress": "Qwen Russian Stress", "qwen": "Qwen",
-                       "external": "external server"}
+CLONE_ENGINE_LABELS = {"drama3": "Drama 3", "qwen": "Qwen", "external": "external server"}
 
 
 # CLAUDE CODE: Qwen3-TTS 12Hz models emit about 12.5 codec tokens per second
@@ -69,11 +60,9 @@ class TTSEngine:
     When language is Russian and tts.russian_clone_engine is "drama3" (the
     default), clone voices are rendered by Fish Audio Drama 3 on the audio.cpp
     server (drama3_tts.py), one request at a time, reading plain text with the
-    line's instruct as a leading "[direction]". With "qwen_stress" they use the
-    Qwen Russian Stress fine-tune of Base and read a copy of each line with
-    RUAccent stress marks (ru_stress.py); with "qwen" they use the Qwen Base
-    model like other languages. Local Qwen clones receive each line's instruct
-    (see clone_instruct_mode).
+    line's instruct as a leading "[direction]". With "qwen" they use the Qwen
+    Base model like other languages. Local Qwen clones receive each line's
+    instruct (see clone_instruct_mode).
 
     Models and clients are lazily initialized on first use.
     """
@@ -135,25 +124,6 @@ class TTSEngine:
     def clone_engine_label(self):
         """Display name of the engine that renders clone voices."""
         return CLONE_ENGINE_LABELS.get(self._clone_engine(), self._clone_engine())
-
-    def _clone_tts_text(self, text):
-        """The text the local clone model reads: with the Qwen Russian Stress model,
-        a copy with RUAccent stress marks and restored "ё" (ru_stress.prepare)."""
-        if self._clone_engine() != "qwen_stress":
-            return text
-        import ru_stress
-        return ru_stress.prepare(text)
-
-    def _clone_non_streaming(self):
-        """non_streaming_mode for local clone renders.
-
-        CLAUDE CODE: The Qwen Russian Stress fine-tune was trained only on the
-        streaming text layout (the line fed alongside the audio frames, which is
-        also what its model card's generate_voice_clone defaults use). Given the
-        whole line before the audio (non-streaming), it ended most long lines
-        early. Qwen Base keeps the non-streaming layout.
-        """
-        return self._clone_engine() != "qwen_stress"
 
     def max_clone_ref_seconds(self):
         """Longest usable reference clip for clone voices, or None for no limit."""
@@ -609,8 +579,7 @@ class TTSEngine:
             return self._local_custom_model
 
     def _init_local_clone(self):
-        """Load the voice-cloning model on demand: Qwen3-TTS Base, or the Qwen
-        Russian Stress fine-tune of it when that engine is selected."""
+        """Load the voice-cloning model, Qwen3-TTS Base, on demand."""
         if self._local_clone_model is not None:
             return self._local_clone_model
 
@@ -627,12 +596,11 @@ class TTSEngine:
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
             self._unload_other_qwen_models(keep="_local_clone_model")
-            model_id = QWEN_RU_STRESS_MODEL if self._clone_engine() == "qwen_stress" else QWEN_BASE_MODEL
-            print(f"Loading {model_id} (voice cloning) on {device} ({dtype})...")
+            print(f"Loading {QWEN_BASE_MODEL} (voice cloning) on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
                 load_kwargs["device_map"] = device
-            self._local_clone_model = self._load_model(Qwen3TTSModel, model_id, load_kwargs)
+            self._local_clone_model = self._load_model(Qwen3TTSModel, QWEN_BASE_MODEL, load_kwargs)
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_clone_model)
             print("Voice cloning model loaded.")
@@ -1332,7 +1300,6 @@ class TTSEngine:
 
             import time
 
-            text = self._clone_tts_text(text)
             print(f"TTS [local clone] generating for speaker='{speaker}', "
                   f"instruct='{instruct_text}', text='{text[:50]}...'")
 
@@ -1353,7 +1320,7 @@ class TTSEngine:
                 text=text,
                 language=self._language,
                 voice_clone_prompt=prompt,
-                non_streaming_mode=self._clone_non_streaming(),
+                non_streaming_mode=True,
                 max_new_tokens=self._max_new_tokens,
                 **gen_extra,
             )
@@ -1585,7 +1552,7 @@ class TTSEngine:
                 self._warmup_needed = False
 
             seed = effective_seed(batch_seed, voice_config.get(speaker, {}))
-            texts = [self._clone_tts_text(c["text"]) for c in group]
+            texts = [c["text"] for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
             indices = [c["index"] for c in group]
 
@@ -1628,7 +1595,7 @@ class TTSEngine:
                             text=[sb_texts[p] for p in positions],
                             language=[self._language] * len(positions),
                             voice_clone_prompt=prompt,
-                            non_streaming_mode=self._clone_non_streaming(),
+                            non_streaming_mode=True,
                             max_new_tokens=self._max_new_tokens,
                             **gen_extra,
                         )

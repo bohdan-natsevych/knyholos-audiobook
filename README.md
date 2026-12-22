@@ -16,7 +16,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
 - **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
-- **Russian voices** - Russian clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. The community [Qwen Russian Stress](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) fine-tune of Qwen3-TTS Base (reads a TTS-only copy with [RUAccent](https://pypi.org/project/ruaccent/) stress marks; approved name stresses in `pronunciations.json`) and plain Qwen Base remain selectable.
+- **Russian voices** - Russian clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
@@ -155,7 +155,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
-- With Language **Russian** (the default), clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker select another Russian Clone Engine). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch. Qwen Russian Stress downloads ~4.6 GB and RUAccent (first load ~30 s)
+- With Language **Russian** (the default), clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker set **Russian Clone Engine** to Qwen3-TTS). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -258,7 +258,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
 - **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
-- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit), **Qwen Russian Stress** (RUAccent stress marks, follows instructions) or **Qwen3-TTS** (Base). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
+- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips, the Designer and Voice Design voices: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
@@ -386,10 +386,6 @@ Fine-tune your audiobook before export:
 
 Every clip records the text, voice and engine settings that produced it. A line whose text, voice, reference clip or engine changed shows as pending again. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
 
-**Russian stress (Qwen Russian Stress engine only; Drama 3 reads plain text):** the stress model reads a copy of each line with RUAccent stress marks; the script itself is not changed. To fix a wrong stress:
-- For a word that always has the same stress (usually a name), add it to `pronunciations.json` in the Alexandria folder, one entry per word form, e.g. `{"Кеннет": "Ке́ннет", "Кеннета": "Ке́ннета"}` (U+0301 after the stressed vowel, or `+` before it). Only lines containing that word become pending.
-- For a homograph that RUAccent resolved wrongly in one place (за́мок / замо́к), put U+0301 after the stressed vowel in that line in the Editor. Marks you write are kept.
-
 ### Render Modes
 
 Alexandria offers two methods for batch rendering audio:
@@ -508,7 +504,6 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 - `script_sources.json` - the book passage behind each script entry (used by the review)
 - `review_failed.json` - ranges a partial review could not fix
 - `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
-- `pronunciations.json` - your approved Russian stresses (you create it)
 
 **Audacity Export (per-speaker tracks):**
 ```
@@ -969,8 +964,6 @@ Conda's bundled ffmpeg on Windows often lacks the MP3 encoder (libmp3lame). Alex
 - Try different seeds for custom voices
 
 ### Wrong stress in Russian speech
-- With the Qwen Russian Stress engine, add names and other fixed-stress words to `pronunciations.json` (see [Editor Tab](#editor-tab))
-- For a homograph read wrongly in one line, put U+0301 after the stressed vowel in that line in the Editor
 - Whisper's checks cannot hear stress, so listen to the lines that matter
 
 ### Mojibake characters in output
@@ -1013,7 +1006,6 @@ Alexandria/
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
 │   ├── ref_check.py           # Reference clip trimming + Whisper check
 │   ├── review_script.py       # LLM script review (second pass)
-│   ├── ru_stress.py           # RUAccent stress copy for Qwen Russian Stress
 │   ├── config_store.py        # Every setting with its default; reads, checks and writes config.json
 │   ├── utils.py               # Shared utilities (atomic JSON writes)
 │   ├── default_prompts.py     # Generation prompt loader (reads default_prompts.txt)
@@ -1055,4 +1047,3 @@ MIT
 ### Third-Party Licenses
 
 - [qwen_tts](https://github.com/Qwen/Qwen3-TTS) — Apache License 2.0, Copyright Alibaba Qwen Team
-- [siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) — Apache License 2.0 (downloaded on first use)
