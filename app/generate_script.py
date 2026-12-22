@@ -9,7 +9,7 @@ from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
 from character_guide import guide_label_fixes
 from paths import config_path, data_path
-from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
+from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_or_exit
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -682,6 +682,9 @@ def main():
                         help="Voice direction used in single-speaker mode.")
     args = parser.parse_args()
 
+    app_config_path = config_path()
+    config = read_or_exit(read_config, app_config_path)
+
     input_file_path = args.input_file_path
     print(f"Processing book from: {input_file_path}")
 
@@ -702,16 +705,7 @@ def main():
         run_single_speaker(book_content, args.speaker_name, args.instruct)
         return
 
-    # Load LLM config
-    app_config_path = config_path()
-    config = {}
-    if os.path.exists(app_config_path):
-        try:
-            with open(app_config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        except Exception as e:
-            print(f"Warning: Failed to load config.json: {e}")
-    else:
+    if not os.path.exists(app_config_path):
         print("Warning: config.json not found. Using defaults.")
 
     llm_config = config.get("llm", {})

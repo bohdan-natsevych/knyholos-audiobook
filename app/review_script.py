@@ -13,7 +13,8 @@ from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import (attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage,
                           restore_missing_text, words)
-from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
+from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
+                   read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
 from speaker_checks import check_lines, load_inputs, single_voice
 from paths import config_path, data_dir, data_path
@@ -439,6 +440,11 @@ def main():
                         help="If > 0, review each entry with +/- N neighboring entries for better segmentation and speaker fixes")
     args = parser.parse_args()
 
+    app_config_path = config_path()
+    config = read_or_exit(read_config, app_config_path)
+    # CLAUDE CODE: The speaker checks read the aliases in it.
+    read_or_exit(read_json_object, data_path("voice_config.json"))
+
     # Locate annotated_script.json
     script_path = data_path("annotated_script.json")
     if not os.path.exists(script_path):
@@ -450,16 +456,7 @@ def main():
 
     print(f"Loaded {len(entries)} script entries for review")
 
-    # Load config
-    app_config_path = config_path()
-    config = {}
-    if os.path.exists(app_config_path):
-        try:
-            with open(app_config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        except Exception as e:
-            print(f"Warning: Failed to load config.json: {e}")
-    else:
+    if not os.path.exists(app_config_path):
         print("Warning: config.json not found. Using defaults.")
 
     llm_config = config.get("llm", {})

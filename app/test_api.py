@@ -15,6 +15,7 @@ change and delete what they find.
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -945,6 +946,110 @@ def test_unreadable_chunks_gives_409():
             f.write(original)
 
 
+@contextlib.contextmanager
+def damaged_file(path):
+    """`path` with content that does not parse; its bytes come back at the end."""
+    with open(path, "rb") as f:
+        original = f.read()
+    try:
+        with open(path, "wb") as f:
+            f.write(b"{broken")
+        yield
+    finally:
+        with open(path, "wb") as f:
+            f.write(original)
+
+
+def settings_files():
+    """{name: path} of config.json and voice_config.json."""
+    return {"config.json": shared["config_path"],
+            "voice_config.json": os.path.join(shared["data_dir"], "voice_config.json")}
+
+
+def test_damaged_settings_keep_rendered_lines():
+    """CLAUDE CODE: A damaged settings file must not make rendered lines pending, or be saved over."""
+    require_chunks()
+    require_local()
+    import numpy as np
+    import soundfile as sf
+    import project
+
+    def read(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    chunks_path = os.path.join(shared["data_dir"], "chunks.json")
+    original, config = read(chunks_path), get("/api/config").json()
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    voice = {f"{TEST_PREFIX}voice": {"type": "custom"}}
+    tts_cfg, voices = (json.loads(read(path)) for path in settings_files().values())
+    tts_cfg = tts_cfg["tts"]
+    try:
+        # CLAUDE CODE: The lines as a render leaves them, without a TTS model.
+        chunks = json.loads(original)
+        pm = project.ProjectManager(shared["data_dir"])
+        for chunk in chunks:
+            path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
+            sf.write(os.path.join(shared["data_dir"], path), np.full(2400, 1000, dtype=np.int16), 24000)
+            chunk.update(status="done", audio_path=path, check=None,
+                         render_sig=pm.render_signature(chunk, voices, tts_cfg))
+        with open(chunks_path, "w", encoding="utf-8") as f:
+            json.dump(chunks, f, ensure_ascii=False)
+        rendered = read(chunks_path)
+
+        def require_all_done(when):
+            statuses = {c["status"] for c in get("/api/chunks").json()}
+            if statuses != {"done"} or read(chunks_path) != rendered:
+                raise TestFailure(f"The rendered lines changed {when}: {statuses}")
+
+        require_all_done("before any damage")
+        for name, path in settings_files().items():
+            with damaged_file(path):
+                requests_ = {"/api/chunks": lambda: get("/api/chunks"),
+                             "/api/config": lambda: post("/api/config", json=body),
+                             "/api/config/impact": lambda: post("/api/config/impact", json=body)}
+                if name == "voice_config.json":
+                    requests_ = {"/api/chunks": requests_["/api/chunks"], "/api/voices": lambda: get("/api/voices"),
+                                 "/api/save_voice_config": lambda: post("/api/save_voice_config", json=voice)}
+                for endpoint, request in requests_.items():
+                    r = request()
+                    assert_status(r, 409, f"{endpoint} with a damaged {name}")
+                    if r.json().get("file") != name or "delete" in r.json()["detail"]:
+                        raise TestFailure(f"{endpoint}: unexpected error for {name}: {r.text}")
+                status = get("/api/project/status").json()
+                if name not in (status["error"] or "") or status["lines"] != len(chunks):
+                    raise TestFailure(f"The status does not name the damaged {name}: {status}")
+                if read(path) != b"{broken" or read(chunks_path) != rendered:
+                    raise TestFailure(f"A refused request with a damaged {name} wrote a file")
+            require_all_done(f"after {name} was repaired")
+    finally:
+        with open(chunks_path, "wb") as f:
+            f.write(original)
+
+
+def test_work_needs_readable_settings():
+    require_chunks()
+    require_local()
+    projects = get("/api/projects").json()
+    work = [("/api/generate_script", {"json": {"source_id": current_source_id(), "single_speaker": True}}),
+            ("/api/review_script", {}),
+            ("/api/review_script_contextual", {"json": {}}),
+            ("/api/generate_personas", {"json": {}}),
+            ("/api/chunks/0/generate", {}),
+            ("/api/generate_batch", {"json": {"indices": []}}),
+            ("/api/generate_batch_fast", {"json": {"indices": []}}),
+            ("/api/check_clips", {"json": {"indices": []}})]
+    for name, path in settings_files().items():
+        with damaged_file(path):
+            for endpoint, body in work:
+                r = post(endpoint, **body)
+                assert_status(r, 409, f"{endpoint} with a damaged {name}")
+                if r.json().get("file") != name:
+                    raise TestFailure(f"{endpoint}: the error does not name {name}: {r.text}")
+    if get("/api/projects").json() != projects:
+        raise TestFailure("Refused work must not save a backup")
+
+
 def test_update_chunk_pause_after():
     """Setting pause_after on a chunk persists and does not reset status."""
     if not shared.get("has_chunks"):
@@ -1247,7 +1352,8 @@ def test_project_save_and_open_round_trip():
         assert_status(r, 200)
         data = r.json()
         backup = listed_project(data.get("backup"))
-        if set(data) != {"status", "name", "backup", "skipped_outputs", "left_files"} or data["name"] != PROJECT:
+        if (set(data) != {"status", "name", "backup", "skipped_outputs", "left_files", "config_damaged"}
+                or data["name"] != PROJECT or data["config_damaged"] is not False):
             raise TestFailure(f"Unexpected answer to an open: {data}")
         if not data["backup"].startswith("auto-") or not backup or backup["kind"] != "auto":
             raise TestFailure(f"The replaced project is not listed as a backup: {data['backup']!r}, {backup}")
@@ -1441,6 +1547,33 @@ def test_open_recovers_from_unreadable_chunks():
     status = get("/api/project/status").json()
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
+
+
+def test_open_recovers_from_damaged_settings():
+    require_chunks()
+    require_local()
+    name = f"{TEST_PREFIX}settings"
+    assert_status(save_project(name), 200)
+    for file, path in settings_files().items():
+        with open(path, "wb") as f:
+            f.write(b"{broken")
+        r = save_project(f"{TEST_PREFIX}damaged")
+        assert_status(r, 422, f"saving a damaged {file}")
+        r = post(f"/api/projects/{name}/open")
+        assert_status(r, 200)
+        backup = r.json()["backup"]
+        assert_status(get("/api/chunks"), 200, f"after the open replaced {file}")
+        if get("/api/project/status").json()["error"]:
+            raise TestFailure(f"The open left {file} damaged")
+        # CLAUDE CODE: The lines of a backup are good work even when its settings are not.
+        r = post(f"/api/projects/{backup}/open")
+        if file == "voice_config.json":
+            assert_status(r, 422, "a backup with damaged voices")
+            continue
+        assert_status(r, 200, "a backup with damaged settings")
+        if r.json()["config_damaged"] is not True:
+            raise TestFailure(f"The answer does not say that the settings stayed: {r.json()}")
+        assert_status(get("/api/config"), 200)
 
 
 def test_script_export():
@@ -2066,6 +2199,8 @@ def run_all_tests():
     run_test("get_chunks_not_modified", test_get_chunks_not_modified)
     run_test("get_chunks_changes_since", test_get_chunks_changes_since)
     run_test("unreadable_chunks_gives_409", test_unreadable_chunks_gives_409)
+    run_test("damaged_settings_keep_rendered_lines", test_damaged_settings_keep_rendered_lines)
+    run_test("work_needs_readable_settings", test_work_needs_readable_settings)
     run_test("update_chunk_pause_after", test_update_chunk_pause_after)
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)
@@ -2094,6 +2229,7 @@ def run_all_tests():
     run_test("open_after_a_stopped_player", test_open_after_a_stopped_player)
     run_test("interrupted_open_blocks_work", test_interrupted_open_blocks_work)
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
+    run_test("open_recovers_from_damaged_settings", test_open_recovers_from_damaged_settings)
     run_test("script_export", test_script_export)
     run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
     run_test("generate_personas_saves_a_backup", test_generate_personas_saves_a_backup)
@@ -2252,6 +2388,7 @@ def main():
         instance = require_test_instance(BASE_URL)
         shared["own_server"] = process is not None
         shared["data_dir"] = instance["data_dir"]
+        shared["config_path"] = instance["config_path"]
         shared["local"] = os.path.isdir(instance["data_dir"])
         print(f"Server: {BASE_URL}")
         print(f"Data:   {shared['data_dir']}")

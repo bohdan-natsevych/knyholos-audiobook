@@ -16,7 +16,8 @@ import clip_check
 import drama3_tts
 import paths
 import ref_check
-from utils import ProjectFileError, atomic_json_write, read_json_list, replace_with_retries
+from utils import (ProjectFileError, atomic_json_write, read_config, read_json_list, read_json_object,
+                   replace_with_retries)
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
@@ -235,7 +236,8 @@ class ProjectManager:
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
     def get_engine(self):
-        """The shared TTS engine, created on first use; None when that fails.
+        """The shared TTS engine, created on first use; None when that fails. Raises
+        ProjectFileError for a damaged config.json.
         CLAUDE CODE: The lock keeps an engine made from the previous project's config.json
         from appearing after reset_after_open dropped it."""
         with self._engine_lock:
@@ -244,15 +246,7 @@ class ProjectManager:
             return self.engine
 
     def _create_engine(self):
-        # Load config
-        config = {}
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-            except Exception:
-                pass
-
+        config = read_config(self.config_path)
         try:
             engine = TTSEngine(config)
             print(f"TTS engine initialized (mode={engine.mode})")
@@ -262,12 +256,10 @@ class ProjectManager:
             return None
 
     def _load_tts_config(self):
-        """Load TTS config section from config.json for pause defaults."""
-        try:
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                return json.load(f).get("tts", {})
-        except Exception:
-            return {}
+        """The tts section of config.json; {} when there is none. Raises ProjectFileError for a
+        damaged file. CLAUDE CODE: So work that marks lines or has rendered clips reads it once,
+        before that, and hands it on: a file damaged meanwhile then cannot stop it half way."""
+        return read_config(self.config_path).get("tts", {})
 
     # --- Clip checks --------------------------------------------------------
     # CLAUDE CODE: A rendered clip of a line with at least clip_check.MIN_WORDS
@@ -276,16 +268,17 @@ class ProjectManager:
     # for the clip at chunk["check"]["audio"]; "accepted" marks a failed clip the
     # user kept. tts.check_clips (default on) turns the checks off.
 
-    def _checks_enabled(self):
-        return bool(self._load_tts_config().get("check_clips", True))
+    @staticmethod
+    def _checks_enabled(tts_cfg):
+        return bool(tts_cfg.get("check_clips", True))
 
-    def _clip_fields(self, text, audio_path, render_sig):
+    def _clip_fields(self, text, audio_path, render_sig, tts_cfg):
         """Chunk fields for a freshly rendered clip and whether it must be checked.
 
         CLAUDE CODE: clip_version is new for every rendered clip (a re-render keeps the
         file name); the Editor puts it in the audio URL so the browser fetches a clip
         again only after it was re-rendered."""
-        check = self._checks_enabled() and clip_check.needs_check(text)
+        check = self._checks_enabled(tts_cfg) and clip_check.needs_check(text)
         return {"status": "checking" if check else "done", "audio_path": audio_path,
                 "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
 
@@ -295,9 +288,8 @@ class ProjectManager:
         return (chunk["uid"], chunk.get("audio_path"), chunk.get("render_sig"), chunk.get("text", ""),
                 chunk.get("clip_version"))
 
-    def _submit_checks(self, jobs):
+    def _submit_checks(self, jobs, tts_cfg):
         """Queue (uid, audio_path, render_sig, text, clip_version) clips for the clip check."""
-        tts_cfg = self._load_tts_config()
         language = ref_check.whisper_language(tts_cfg.get("language", "English"))
         # CLAUDE CODE: Drama 3's failures (skipped words, repeats, drawn-out
         # sounds) usually keep the line's ending, so its clips are heard whole.
@@ -397,10 +389,11 @@ class ProjectManager:
     def resume_interrupted_checks(self):
         """Queue the check again for lines an earlier run of the app left "checking"
         (the check queue lives only in memory); with checks off they become "done".
-        Call once at startup, before anything is rendered. Returns the number queued."""
+        Call at startup and after an open, before anything is rendered. Returns the number queued."""
         if not os.path.exists(self.chunks_path):
             return 0
-        enabled = self._checks_enabled()
+        tts_cfg = self._load_tts_config()
+        enabled = self._checks_enabled(tts_cfg)
         jobs = []
         with self._chunks_lock:
             chunks = self._read_chunks()
@@ -412,8 +405,22 @@ class ProjectManager:
                     chunk["status"] = "done"
             if stuck and not enabled:
                 atomic_json_write(chunks, self.chunks_path)
-        self._submit_checks(jobs)
+        self._submit_checks(jobs, tts_cfg)
         return len(jobs)
+
+    def reset_interrupted_renders(self):
+        """Lines an earlier run of the app left "generating" go back to pending. Call it as
+        resume_interrupted_checks. Returns their number."""
+        if not os.path.exists(self.chunks_path):
+            return 0
+        with self._chunks_lock:
+            chunks = self._read_chunks()
+            stuck = [c for c in chunks if c.get("status") == "generating"]
+            for chunk in stuck:
+                chunk["status"] = "pending"
+            if stuck:
+                atomic_json_write(chunks, self.chunks_path)
+        return len(stuck)
 
     def reset_after_open(self):
         """Forget what is in memory about the project that was open: call it after
@@ -544,6 +551,7 @@ class ProjectManager:
         Lines that fail the check become "error"; Render Pending re-renders
         them. Returns {"checked": count, "failed": [row ids]}.
         """
+        tts_cfg = self._load_tts_config()
         if not self.refresh_stale():
             return {"checked": 0, "failed": []}
         wanted = None if indices is None else set(indices)
@@ -564,17 +572,15 @@ class ProjectManager:
             if jobs:
                 atomic_json_write(chunks, self.chunks_path)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
-        self._submit_checks(jobs)
+        self._submit_checks(jobs, tts_cfg)
         self._wait_for_checks(cancel_check)
         uids = {job[0] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
         return {"checked": len(jobs), "failed": failed}
 
     def _load_voice_config(self):
-        if os.path.exists(self.voice_config_path):
-            with open(self.voice_config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return {}
+        """The voice settings; {} when there are none. Raises ProjectFileError for a damaged file."""
+        return read_json_object(self.voice_config_path)
 
     def _read_chunks(self):
         chunks = read_json_list(self.chunks_path)
@@ -751,7 +757,7 @@ class ProjectManager:
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
         line was deleted: it comes back pending, or its clip is checked again."""
-        checks = []
+        checks, tts_cfg = [], {}
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return None
@@ -764,7 +770,8 @@ class ProjectManager:
             if chunk_data.get("status") == "generating":
                 chunk_data["status"] = "pending"
             elif chunk_data.get("status") == "checking":
-                if self._checks_enabled():
+                tts_cfg = self._load_tts_config()
+                if self._checks_enabled(tts_cfg):
                     checks = [self._check_job(chunk_data)]
                 else:
                     chunk_data["status"] = "done"
@@ -775,7 +782,7 @@ class ProjectManager:
                 chunk["id"] = i
 
             atomic_json_write(chunks, self.chunks_path)
-        self._submit_checks(checks)
+        self._submit_checks(checks, tts_cfg)
         return chunks
 
     def update_chunk(self, index, data):
@@ -936,9 +943,9 @@ class ProjectManager:
         stats = [stat(self.voice_config_path)]
         try:
             voice_config = self._load_voice_config()
-        except (OSError, ValueError):
+        except (OSError, ProjectFileError):
             voice_config = {}
-        for voice in voice_config.values() if isinstance(voice_config, dict) else ():
+        for voice in voice_config.values():
             for key in ("ref_audio", "adapter_path"):
                 path = voice.get(key) if isinstance(voice, dict) else None
                 if path:
@@ -990,16 +997,21 @@ class ProjectManager:
 
         chunk = chunks[index]
         uid = chunk["uid"]
+        try:
+            voice_config, tts_cfg = self._load_voice_config(), self._load_tts_config()
+            engine = self.get_engine()
+        except (ProjectFileError, OSError) as e:
+            # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
+            print(f"Chunk {index} was not rendered: {e}")
+            return False, str(e)
         self._update_chunks_by_uid({uid: {"status": "generating"}})
 
         try:
-            engine = self.get_engine()
             if not engine:
                 self._update_chunks_by_uid({uid: {"status": "error"}})
                 return False, "TTS engine not initialized"
 
-            voice_config = self._load_voice_config()
-            render_sig = self.render_signature(chunk, voice_config, self._load_tts_config())
+            render_sig = self.render_signature(chunk, voice_config, tts_cfg)
 
             speaker = chunk["speaker"]
             # Resolve aliases to canonical speaker used for TTS
@@ -1028,12 +1040,12 @@ class ProjectManager:
                 return False, "Generated audio has 0 duration"
 
             audio_path = self._store_clip(temp_path, uid, canonical_speaker)
-            fields, check = self._clip_fields(text, audio_path, render_sig)
+            fields, check = self._clip_fields(text, audio_path, render_sig, tts_cfg)
             missing = self._update_chunks_by_uid({uid: fields})
             if missing:
                 return False, "Chunk was deleted while it was rendered"
             if check:
-                self._submit_checks([(uid, audio_path, render_sig, text, fields["clip_version"])])
+                self._submit_checks([(uid, audio_path, render_sig, text, fields["clip_version"])], tts_cfg)
             return True, audio_path
 
         except Exception as e:
@@ -1565,7 +1577,7 @@ class ProjectManager:
                 speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
                 audio_path = self._store_clip(temp_path, uid, speaker)
                 text = chunk_by_index[idx].get("text", "")
-                fields, check = self._clip_fields(text, audio_path, render_sigs[idx])
+                fields, check = self._clip_fields(text, audio_path, render_sigs[idx], tts_cfg)
                 return fields, ((uid, audio_path, render_sigs[idx], text, fields["clip_version"]) if check else None)
 
             # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
@@ -1586,7 +1598,7 @@ class ProjectManager:
                     self._unsaved_clips[uid_by_index[idx]] = fields
                 early[idx] = None
                 if job:
-                    self._submit_checks([job])
+                    self._submit_checks([job], tts_cfg)
 
             try:
                 batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed,
@@ -1640,7 +1652,7 @@ class ProjectManager:
                 updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
             for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
-            self._submit_checks([job for job in check_jobs if job[0] not in deleted])
+            self._submit_checks([job for job in check_jobs if job[0] not in deleted], tts_cfg)
 
             if progress_callback:
                 progress_callback(len(results["completed"]), len(results["failed"]), total)
@@ -1723,11 +1735,12 @@ class ProjectManager:
 
     def _render_and_retry(self, uids, indices, first_pass, batch_size, progress_callback, cancel_check, log):
         """render_with_checks for the lines `uids`."""
+        tts_cfg = self._load_tts_config()
         results = first_pass(indices)
         results["check_failed"] = []
-        if not self._checks_enabled():
+        if not self._checks_enabled(tts_cfg):
             return results
-        passes = max(0, int(self._load_tts_config().get("check_retry_passes", 3)))
+        passes = max(0, int(tts_cfg.get("check_retry_passes", 3)))
         # CLAUDE CODE: {uid: words heard} of each failed line's last take, and the lines no
         # longer rendered: a take that fails with the same transcript as the one before
         # fails that way with any seed (often Whisper mishearing a name), so the user decides.

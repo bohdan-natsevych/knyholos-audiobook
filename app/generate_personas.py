@@ -15,7 +15,8 @@ from openai import OpenAI
 import soundfile as sf
 
 from tts import TTSEngine, sanitize_filename
-from utils import ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines, read_config,
+                   read_json_object, read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
@@ -601,11 +602,8 @@ class VoiceConfigSaver:
         would drop every speaker this run did not change."""
         for delay in self.READ_RETRY_DELAYS + (None,):
             try:
-                with open(self.path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except FileNotFoundError:
-                return {}
-            except (OSError, ValueError) as e:
+                return read_json_object(self.path)
+            except (OSError, ProjectFileError) as e:
                 if delay is None:
                     raise RuntimeError(f"{self.path} cannot be read ({e}); not saving over it") from e
                 time.sleep(delay)
@@ -1554,7 +1552,8 @@ def main():
 
     root = data_dir()
     voice_config_path = os.path.join(root, "voice_config.json")
-    app_config_path = config_path()
+    config = read_or_exit(read_config, config_path())
+    read_or_exit(read_json_object, voice_config_path)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
     try:
@@ -1581,15 +1580,6 @@ def main():
     window = max(1, int(args.narration_window or 4))
     for speaker in samples.keys():
         narrator_context[speaker] = _collect_narrator_context(script, speaker, window)
-
-    # Load LLM config
-    config = {}
-    if os.path.exists(app_config_path):
-        try:
-            with open(app_config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        except Exception as e:
-            print(f"Warning: Failed to load app/config.json: {e}")
 
     llm_cfg = config.get("llm", {})
     base_url = llm_cfg.get("base_url", "http://127.0.0.1:8080/v1")

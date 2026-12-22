@@ -146,6 +146,56 @@ class DataRootTests(unittest.TestCase):
             generate_personas.main()
         self.assertEqual(seen, [os.path.abspath(self.tmp)])
 
+    def test_stages_stop_on_damaged_settings_before_any_work(self):
+        requests = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            """Refuses and records every request, also those to the default LLM and TTS servers."""
+            def do_POST(self):
+                requests.append(self.path)
+                self.send_error(400)
+
+            do_GET = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        proxy = f"http://127.0.0.1:{server.server_port}"
+        book = os.path.join(self.tmp, "book.txt")
+        files = {"book.txt": "– Пора, – сказал он.", "state.json": json.dumps({"input_file_path": book}),
+                 "annotated_script.json": json.dumps([{"speaker": "A", "text": "– Пора.", "instruct": ""}])}
+        script, single = ["generate_script.py", book], ["generate_script.py", book, "--single-speaker"]
+        review, personas = ["review_script.py"], ["generate_personas.py"]
+        for command, damaged in (*((command, "config.json") for command in (script, single, review, personas)),
+                                 *((command, "voice_config.json") for command in (review, personas))):
+            with self.subTest(command=command, damaged=damaged):
+                before = {**files, "config.json": "{}", "voice_config.json": "{}", damaged: "{broken"}
+                for name in os.listdir(self.tmp):
+                    path = os.path.join(self.tmp, name)
+                    shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+                for name, data in before.items():
+                    with open(os.path.join(self.tmp, name), "w", encoding="utf-8") as f:
+                        f.write(data)
+                run = subprocess.run(
+                    [sys.executable, "-B", "-u", os.path.join(paths.APP_DIR, command[0]), *command[1:]],
+                    capture_output=True, timeout=120,
+                    env={**paths.child_env(), "http_proxy": proxy, "HTTP_PROXY": proxy, "no_proxy": "", "NO_PROXY": "",
+                         "ALEXANDRIA_DATA_DIR": self.tmp,
+                         "ALEXANDRIA_CONFIG_PATH": os.path.join(self.tmp, "config.json")})
+                output = run.stdout.decode("utf-8", "replace")
+                self.assertEqual(run.returncode, 1, output)
+                self.assertRegex(output, f"(?m)^Error: {damaged} is unreadable")
+                after = {}
+                for name in os.listdir(self.tmp):
+                    with open(os.path.join(self.tmp, name), encoding="utf-8") as f:
+                        after[name] = f.read()
+                self.assertEqual(after, before)
+        self.assertEqual(requests, [])
+
 
 def _epub_bytes(body):
     buffer = io.BytesIO()
@@ -1003,6 +1053,48 @@ class ConfigSaveTests(unittest.TestCase):
                           "generation": {"temperature": 0.3}})
 
 
+class SettingsFileTests(unittest.TestCase):
+    """config.json and voice_config.json: a missing file means defaults, a damaged one is an error."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "config.json")
+
+    def _write(self, content):
+        with open(self.path, "wb") as f:
+            f.write(content)
+
+    def test_missing_file_is_empty(self):
+        for read in (utils.read_json_object, utils.read_config):
+            self.assertEqual(read(self.path), {})
+
+    def test_damaged_file_is_an_error_that_does_not_advise_to_delete_it(self):
+        for content, reason in ((b"{broken", "Expecting"), (b"", "Expecting"), (b"\xff\xfe", "codec"),
+                                (b"[]", "not an object"), (b"null", "not an object")):
+            for read in (utils.read_json_object, utils.read_config):
+                with self.subTest(content=content, read=read.__name__):
+                    self._write(content)
+                    with self.assertRaises(utils.ProjectFileError) as caught:
+                        read(self.path)
+                    self.assertEqual(caught.exception.path, self.path)
+                    self.assertIn(reason, str(caught.exception))
+                    self.assertTrue(str(caught.exception).endswith("open a saved project, or fix the file."))
+        self.assertIn("fix or delete the file", str(utils.ProjectFileError("chunks.json", "x")))
+
+    def test_config_section_that_is_not_an_object_is_damage(self):
+        for section in ("llm", "tts", "generation", "prompts"):
+            for value in (b"[]", b"5", b'"x"') + ((b"null",) if section in ("llm", "tts") else ()):
+                with self.subTest(section=section, value=value):
+                    self._write(b'{"%s": %s}' % (section.encode(), value))
+                    with self.assertRaisesRegex(utils.ProjectFileError, f'"{section}" is not an object'):
+                        utils.read_config(self.path)
+
+    def test_sections_saved_without_a_value_are_missing(self):
+        self._write(b'{"tts": {"mode": "local"}, "generation": null, "prompts": null}')
+        self.assertEqual(utils.read_config(self.path), {"tts": {"mode": "local"}})
+
+
 class PersonaTests(unittest.TestCase):
     def test_guide_names_are_flagged_not_merged(self):
         guide = {"KENNETH": {"label": "KENNETH", "also_called": ["lieutenant"]},
@@ -1093,6 +1185,15 @@ class PersonaTests(unittest.TestCase):
             saver.save(voice_config)
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), '{"BOB": {"ty')
+
+    def test_a_file_that_holds_no_object_is_not_saved_over(self):
+        path, saver, voice_config = self._saver_with_changed_anna()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[]")
+        with self.assertRaisesRegex(RuntimeError, "cannot be read"):
+            saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "[]")
 
     def test_save_waits_for_a_file_that_is_being_replaced(self):
         path, saver, voice_config = self._saver_with_changed_anna()
@@ -2290,6 +2391,86 @@ class ProjectTests(unittest.TestCase):
             self.pm.load_chunks()
         self.assertFalse(os.path.exists(self.pm.chunks_path))
 
+    def _damage(self, name, content="{broken"):
+        """Replace config.json or voice_config.json; returns a function that puts it back."""
+        path = os.path.join(self.root, name)
+        with open(path, "rb") as f:
+            good = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        def repair():
+            with open(path, "wb") as f:
+                f.write(good)
+        return repair
+
+    def _chunks_bytes(self):
+        with open(self.pm.chunks_path, "rb") as f:
+            return f.read()
+
+    def test_damaged_settings_compute_and_write_nothing(self):
+        utils.atomic_json_write({"A": {"type": "custom"}}, self.pm.voice_config_path)
+        self.pm.load_chunks()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        tts_cfg, before = self.pm._load_tts_config(), self._chunks_bytes()
+        for name in ("config.json", "voice_config.json"):
+            for content in ("{broken", "[]"):
+                repair = self._damage(name, content)
+                for what, call in {
+                        "refresh": self.pm.refresh_stale, "export": self.pm.export_plan,
+                        "impact": lambda: self.pm.lines_made_stale(tts_cfg),
+                        "check clips": self.pm.check_existing_clips,
+                        "edit": lambda: self.pm.update_chunk(0, {"text": "Edited."}),
+                        "render": lambda: self.pm.render_with_checks(
+                            [0], lambda idx: self.pm.generate_chunks_batch(idx, -1, 1), 1),
+                        "batch": lambda: self.pm.generate_chunks_batch([0, 1], -1, 2)}.items():
+                    with self.subTest(file=name, content=content, call=what), \
+                            contextlib.redirect_stdout(io.StringIO()), self.assertRaises(utils.ProjectFileError):
+                        call()
+                self.pm.chunks_tag()   # the request goes on to refresh_stale, which reports the file
+                self.assertEqual(self._chunks_bytes(), before)
+                repair()
+                self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done"] * 3)
+                self.assertEqual(self._chunks_bytes(), before)
+
+    def test_damaged_settings_build_no_lines(self):
+        utils.atomic_json_write({"tts": {"mode": "local", "language": "Russian"}}, self.pm.config_path)
+        utils.atomic_json_write({}, self.pm.voice_config_path)
+        for name in ("config.json", "voice_config.json"):
+            with self.subTest(name):
+                repair = self._damage(name)
+                self.assertRaises(utils.ProjectFileError, self.pm.load_chunks)
+                self.assertFalse(os.path.exists(self.pm.chunks_path))
+                repair()
+
+    def test_damaged_config_creates_no_engine(self):
+        self.pm.engine = None
+        repair = self._damage("config.json")
+        with mock.patch.object(project, "TTSEngine") as engine:
+            self.assertRaises(utils.ProjectFileError, self.pm.get_engine)
+            engine.assert_not_called()
+            repair()
+            self.assertIs(self.pm.get_engine(), engine.return_value)
+
+    def test_line_keeps_its_status_when_its_render_cannot_read_the_settings(self):
+        utils.atomic_json_write({}, self.pm.voice_config_path)
+        self.pm.load_chunks()
+        self.pm.generate_chunk_audio(0)
+        before = self._chunks_bytes()
+        for name in ("config.json", "voice_config.json"):
+            repair = self._damage(name)
+            with contextlib.redirect_stdout(io.StringIO()):
+                for index in (0, 1):
+                    ok, message = self.pm.generate_chunk_audio(index)
+                    self.assertFalse(ok)
+                    self.assertIn(f"{name} is unreadable", message)
+                results = self.pm.render_with_checks([1, 2], lambda idx: self.pm.generate_chunks_parallel(idx, 2), 2) \
+                    if name == "voice_config.json" else self.pm.generate_chunks_parallel([1, 2], 2)
+            self.assertEqual([idx for idx, _ in sorted(results["failed"])], [1, 2])
+            self.assertEqual(self._chunks_bytes(), before)
+            repair()
+
     def test_insert_does_not_share_audio_files(self):
         self.pm.load_chunks()
         self.pm.update_chunk(1, {"speaker": "A"})
@@ -2582,9 +2763,8 @@ class ProjectTests(unittest.TestCase):
 
     def test_reset_after_open_forgets_the_previous_project(self):
         self.pm.load_chunks()
-        with mock.patch.object(self.pm, "_checks_enabled", lambda: True), \
-                mock.patch.object(clip_check, "needs_check", lambda text: True):
-            fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig")
+        with mock.patch.object(clip_check, "needs_check", lambda text: True):
+            fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", {"check_clips": True})
         uid = self.pm.load_chunks()[0]["uid"]
         self.pm._update_chunks_by_uid({uid: fields})
         job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -2774,16 +2954,162 @@ class ProjectApiTests(unittest.TestCase):
 
     def test_busy_project_is_not_replaced(self):
         self.save()
-        uid = self.pm.load_chunks()[0]["uid"]
-        for status in ("generating", "checking"):
-            self.pm._update_chunks_by_uid({uid: {"status": status}})
+        for name, busy in (("render", mock.patch.object(self.app, "_line_renders", {object()})),
+                           ("clip check", mock.patch.object(self.pm.clip_checker, "pending", lambda: 1))):
             for call in (self.generate, self.upload, self.save, self.open,
                          lambda: asyncio.run(self.app.review_script(self.tasks)),
                          lambda: asyncio.run(self.app.review_script_contextual(
                              self.app.ContextualReviewRequest(), self.tasks))):
-                self.assertEqual(self.refused(409, call),
-                                 "lines are rendering or being checked: wait until it has finished.")
+                with self.subTest(name), busy:
+                    self.assertEqual(self.refused(409, call),
+                                     "lines are rendering or being checked: wait until it has finished.")
         self.assertEqual((self.revisions(), self.tasks.tasks), (["a"], []))
+
+    def damage(self, name, content="{broken"):
+        """Damage config.json or voice_config.json (created when missing); returns a function that repairs it."""
+        path = os.path.join(self.root, name)
+        if not os.path.exists(path):
+            utils.atomic_json_write({"A": {"type": "custom"}}, path)
+        with open(path, "rb") as f:
+            good = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        def repair():
+            with open(path, "wb") as f:
+                f.write(good)
+        return repair
+
+    def read(self, name):
+        with open(os.path.join(self.root, name), "rb") as f:
+            return f.read()
+
+    def test_damaged_settings_are_an_error_everywhere(self):
+        app = self.app
+        chunks = self.pm.load_chunks()
+        config = app.AppConfig(llm=app.LLMConfig(base_url="x", api_key="x", model_name="x"), tts=app.TTSConfig())
+        for name, readers in {
+                "config.json": {"config": app.get_config, "save": lambda: app.save_config(config),
+                                "impact": lambda: app.config_impact(config),
+                                "preview": lambda: app.voice_design_preview(app.VoiceDesignPreviewRequest(
+                                    description="x", sample_text="x"))},
+                "voice_config.json": {"voices": app.get_voices, "speaker checks": app.get_speaker_checks,
+                                      "save voices": lambda: app.save_voice_config({"A": app.VoiceConfigItem()}),
+                                      "ref check": lambda: app.resolve_voice_ref_check(
+                                          "A", app.RefCheckChoice(use="script"))}}.items():
+            for content in ("{broken", "[]"):
+                repair = self.damage(name, content)
+                for what, call in readers.items():
+                    self.pm.engine = None
+                    with self.subTest(file=name, content=content, call=what), \
+                            self.assertRaisesRegex(utils.ProjectFileError, f"{name} is unreadable"):
+                        asyncio.run(call())
+                self.assertEqual(self.read(name), content.encode())
+                status = asyncio.run(app.get_project_status())
+                self.assertEqual(status["lines"], 2)
+                self.assertRegex(status["error"], f"^{name} is unreadable.*or fix the file\\.$")
+                repair()
+                self.assertIsNone(asyncio.run(app.get_project_status())["error"])
+        self.assertEqual(self.pm.load_chunks(), chunks)
+
+    def test_status_names_every_damaged_file(self):
+        for name in ("chunks.json", "voice_config.json", "config.json"):
+            self.damage(name)
+        error = asyncio.run(self.app.get_project_status())["error"]
+        for name in ("chunks.json", "voice_config.json", "config.json"):
+            self.assertIn(f"{name} is unreadable", error)
+
+    def test_work_does_not_start_with_damaged_settings(self):
+        app, tasks = self.app, self.tasks
+        batch = app.BatchGenerateRequest(indices=[0])
+        starts = {"script": self.generate, "personas": self.personas,
+                  "compile": lambda: self.personas(advanced=True, compile_only=True),
+                  **{name: lambda call=call: asyncio.run(call()) for name, call in {
+                      "review": lambda: app.review_script(tasks),
+                      "contextual review": lambda: app.review_script_contextual(app.ContextualReviewRequest(), tasks),
+                      "line": lambda: app.generate_chunk_endpoint(0, tasks),
+                      "batch": lambda: app.generate_batch_endpoint(batch, tasks),
+                      "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
+                      "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}}
+        before = self.read("chunks.json")
+        for name in ("config.json", "voice_config.json"):
+            repair = self.damage(name)
+            for what, start in starts.items():
+                with self.subTest(file=name, start=what), \
+                        self.assertRaisesRegex(utils.ProjectFileError, f"{name} is unreadable"):
+                    start()
+            repair()
+        self.assertEqual((self.revisions(), self.tasks.tasks, app._project_busy()), ([], [], None))
+        self.assertEqual(self.read("chunks.json"), before)
+        self.assertIsNotNone(self.pm.engine)
+
+    def test_dataset_generation_does_not_start_with_a_damaged_config(self):
+        self.pm.engine = None
+        self.damage("config.json")
+        with mock.patch.object(self.app, "DATASET_BUILDER_DIR", os.path.join(self.root, "dataset_builder")), \
+                self.assertRaises(utils.ProjectFileError):
+            asyncio.run(self.app.dataset_builder_generate_batch(self.app.DatasetBatchGenRequest(
+                name="x", description="x", samples=[self.app.LoraDatasetSample(text="x")])))
+        self.assertFalse(self.app.process_state["dataset_builder"]["running"])
+
+    def test_open_is_the_way_out_of_damaged_settings(self):
+        utils.atomic_json_write({"A": {"type": "custom", "voice": "Ryan"}}, self.app.VOICE_CONFIG_PATH)
+        self.save()
+        good = {name: self.read(name) for name in ("config.json", "voice_config.json", "chunks.json")}
+        for name in ("config.json", "voice_config.json"):
+            with self.subTest(name):
+                self.damage(name)
+                result = self.open()
+                self.assertEqual((result["status"], result["config_damaged"]), ("opened", False))
+                self.assertEqual({rel: self.read(rel) for rel in good}, good)
+                self.assertEqual(len(asyncio.run(self.app.get_voices())), 2)
+
+    def test_startup_with_a_damaged_config_leaves_no_busy_lines(self):
+        self.save()
+        uids = [c["uid"] for c in self.pm.load_chunks()]
+        self.pm._update_chunks_by_uid({uids[0]: {"status": "checking"}, uids[1]: {"status": "generating"}})
+        self.damage("config.json")
+        run = subprocess.run([sys.executable, "-c", "import app; print('busy:', app._project_busy())"],
+                             cwd=paths.APP_DIR, env=paths.child_env(), capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
+        output = run.stdout.decode("utf-8")
+        self.assertIn("Startup: config.json is unreadable", output)
+        self.assertIn("busy: None", output)
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["checking", "pending"])
+        self.assertEqual(self.open()["status"], "opened")
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["pending", "pending"])
+
+    def test_open_puts_right_the_lines_a_backup_holds_unfinished(self):
+        clip = "voicelines/x.wav"
+        sf.write(os.path.join(self.root, clip), np.full(2400, 1000, dtype=np.int16), 24000)
+        uids = [c["uid"] for c in self.pm.load_chunks()]
+        self.pm._update_chunks_by_uid({uids[0]: {"status": "checking", "audio_path": clip},
+                                       uids[1]: {"status": "generating"}})
+        backup = project_store.save_auto_revision(self.root, self.config, "x")
+        self.pm._update_chunks_by_uid({uid: {"status": "pending"} for uid in uids})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.open(backup)
+        # The checks are off in this config, so a clip that was never checked counts as done.
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "pending"])
+
+    def test_backup_with_a_damaged_config_opens_without_the_settings(self):
+        damaged = b"{broken"
+        self.save("good")
+        self.pm.update_chunk(0, {"text": "Good work."})
+        repair = self.damage("config.json", damaged.decode())
+        backup = self.open("good")["backup"]
+        repair()
+        config = self.read("config.json")
+        result = self.open(backup)
+        self.assertEqual((result["status"], result["config_damaged"]), ("opened", True))
+        self.assertEqual(self.pm.load_chunks()[0]["text"], "Good work.")
+        self.assertEqual(self.read("config.json"), config)
+        # Opened while the working file is damaged too, the project still has its lines.
+        self.damage("config.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.open(backup)["config_damaged"])
+        self.assertEqual(self.read("config.json"), damaged)
+        self.assertEqual(self.pm.load_chunks()[0]["text"], "Good work.")
 
     def line_changes(self):
         """{name: call} of every endpoint that changes lines or clips."""
@@ -2926,7 +3252,7 @@ class ProjectApiTests(unittest.TestCase):
             json.dump({"tts": {"mode": "local", "check_clips": True}}, f)
         for save in (lambda: self.save()["name"], lambda: self.generate()["backup"]):
             with mock.patch.object(clip_check, "needs_check", lambda text: True):
-                fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig")
+                fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", {"check_clips": True})
             uid = self.pm.load_chunks()[0]["uid"]
             self.pm._update_chunks_by_uid({uid: fields})
             job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -2948,11 +3274,12 @@ class ProjectApiTests(unittest.TestCase):
         self.save()
         result = self.open()
         self.assertEqual(result, {"status": "opened", "name": "a", "backup": result["backup"],
-                                  "skipped_outputs": [], "left_files": []})
-        with mock.patch.object(project_store, "open_revision",
-                               return_value={"skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"]}):
+                                  "skipped_outputs": [], "left_files": [], "config_damaged": False})
+        with mock.patch.object(project_store, "open_revision", return_value={
+                "skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True}):
             result = self.open()
-        self.assertEqual((result["skipped_outputs"], result["left_files"]), (["audiobook.m4b"], ["voicelines/x.wav"]))
+        self.assertEqual((result["skipped_outputs"], result["left_files"], result["config_damaged"]),
+                         (["audiobook.m4b"], ["voicelines/x.wav"], True))
 
     def test_backup_before_open_protects_the_opened_revision(self):
         self.save()
@@ -3843,6 +4170,37 @@ class ProjectRevisionTests(unittest.TestCase):
             project_store.validate_revision(self.root, name)
         self.assertEqual(caught.exception.problems, ["chunks.json: saved damaged"])
 
+    def test_damaged_config_is_kept_but_does_not_lock_the_backup(self):
+        for content in (b"{broken", b'{"tts": []}'):
+            with self.subTest(content=content):
+                with open(self.config, "wb") as f:
+                    f.write(content)
+                with self.assertRaisesRegex(project_store.RevisionError, "config.json is unreadable.*or fix the file"):
+                    self._save()
+                self.assertEqual([r for r in project_store.list_revisions(self.root) if r["kind"] == "manual"], [])
+                name = project_store.save_auto_revision(self.root, self.config, "x")
+                copy = os.path.join(self.root, "projects", name, "config.json")
+                self.assertEqual(self._read(copy), content)
+                self.assertEqual(project_store.validate_revision(self.root, name)["damaged"], ["config.json"])
+                before = self._project()
+                self._change_everything()
+                opened = self._open(name)
+                self.assertIs(opened["config_damaged"], True)
+                after = self._project()
+                self.assertEqual(json.loads(after.pop("config")), {"tts": {"language": "English"}})
+                del before["config"]
+                self.assertEqual(after, before)
+
+    def test_saved_config_that_was_damaged_later_refuses_the_revision(self):
+        self._save()
+        copy = os.path.join(self.root, "projects", "a", "config.json")
+        for content in (b"{broken", b"[]"):
+            with open(copy, "wb") as f:
+                f.write(content)
+            with self.assertRaises(project_store.RevisionError) as caught:
+                self._open()
+            self.assertEqual(caught.exception.problems, ["config.json: not valid JSON"])
+
     def test_damaged_state_is_kept_as_it_is(self):
         self._write("state.json", b"{broken")
         manifest = self._save("a", allow_damaged=True)
@@ -4142,6 +4500,108 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [1]})
             self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": []})
         self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
+
+    def _damage(self, name):
+        """Damage config.json or voice_config.json now; returns a function that repairs it."""
+        path = os.path.join(self.root, name)
+        with open(path, "rb") as f:
+            good = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+
+        def repair():
+            with open(path, "wb") as f:
+                f.write(good)
+        return repair
+
+    def _assert_all_done(self, pm=None):
+        """Every line keeps the clip that was rendered, checked, and is current with the repaired settings."""
+        chunks = (pm or self.pm).refresh_stale()
+        self.assertEqual([(c["status"], c["check"]["ok"]) for c in chunks], [("done", True)] * 3)
+        self.assertTrue(all(os.path.exists(os.path.join(self.root, c["audio_path"])) for c in chunks))
+
+    def test_settings_damaged_during_a_render_lose_nothing(self):
+        utils.atomic_json_write({}, self.pm.voice_config_path)
+        real = _Engine.generate_voice
+        fast = lambda idx: self.pm.generate_chunks_batch(idx, -1, 1)
+        for name in ("config.json", "voice_config.json"):
+            for how in ("batch", "line by line", "one batch"):
+                self.pm.engine.line_by_line = how == "line by line"
+                repairs = []
+
+                def generate_voice(engine, *args):
+                    if not repairs:   # while the first line renders
+                        repairs.append(self._damage(name))
+                    return real(engine, *args)
+
+                render = (lambda idx: self.pm.generate_chunks_batch(idx, -1, 3)) if how != "batch" else fast
+                with self.subTest(file=name, how=how), mock.patch.object(_Engine, "generate_voice", generate_voice), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    result = self.pm.render_with_checks([0, 1, 2], render, 3, log=lambda msg: None)
+                    self.assertEqual((len(result["completed"]), result["failed"], result["check_failed"]), (3, [], []))
+                    self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done"] * 3)
+                    repairs[0]()
+                    self._assert_all_done()
+
+    def test_settings_damaged_while_a_single_line_renders(self):
+        utils.atomic_json_write({}, self.pm.voice_config_path)
+        real = _Engine.generate_voice
+        for name in ("config.json", "voice_config.json"):
+            repairs = []
+
+            def generate_voice(engine, *args):
+                repairs.append(self._damage(name))
+                return real(engine, *args)
+
+            for index in range(3):
+                with self.subTest(file=name, index=index), \
+                        mock.patch.object(_Engine, "generate_voice", generate_voice), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertTrue(self.pm.generate_chunk_audio(index)[0])
+                    self.pm.clip_checker.wait()
+                    repairs.pop()()
+            self._assert_all_done()
+
+    def test_settings_damaged_before_a_retry_end_the_render(self):
+        self.bad_checks_left = 99
+
+        def first_pass(idx):
+            result = self.pm.generate_chunks_batch(idx, -1, 3)
+            self.pm.clip_checker.wait()
+            self._damage("config.json")
+            return result
+
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(utils.ProjectFileError):
+            self.pm.render_with_checks([0, 1, 2], first_pass, 3, log=lambda msg: None)
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
+        self.assertEqual(self.pm.clip_checker.pending(), 0)
+
+    def test_settings_damaged_while_existing_clips_are_checked(self):
+        self._config(check_clips=False)
+        self._render()
+        self._config(check_clips=True)
+        real, repairs = project.atomic_json_write, []
+
+        def write(data, path, *args, **kwargs):
+            real(data, path, *args, **kwargs)
+            if not repairs and any(c["status"] == "checking" for c in data):   # right after the lines are marked
+                repairs.append(self._damage("config.json"))
+
+        with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": []})
+        repairs[0]()
+        self._assert_all_done()
+
+    def test_line_comes_back_only_when_the_settings_can_be_read(self):
+        pm = self._restart_with_unfinished_checks([0])
+        deleted, before = pm.delete_chunk(0)
+        repair = self._damage("config.json")
+        self.assertRaises(utils.ProjectFileError, pm.restore_chunk, 0, deleted)
+        self.assertEqual(pm.load_chunks(), before)
+        repair()
+        pm.restore_chunk(0, deleted)
+        pm.clip_checker.wait()
+        self._assert_all_done(pm)
 
     def _restart_with_unfinished_checks(self, rows):
         """Leave `rows` "checking" as a stopped app does, then start a new ProjectManager

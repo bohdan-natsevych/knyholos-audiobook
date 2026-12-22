@@ -22,8 +22,8 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ProjectFileError, atomic_json_write, keep_unsent, load_speaker_lines, read_json_list,
-                   source_id)
+from utils import (ProjectFileError, atomic_json_write, keep_unsent, load_speaker_lines, read_config, read_json_list,
+                   read_json_object, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import paths
@@ -109,26 +109,21 @@ async def revision_error(request: Request, e: project_store.RevisionError):
 for _restored in project_store.recover_interrupted_saves(DATA_DIR):
     print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
 
-# CLAUDE CODE: An unreadable project file must not stop the app: it is where the user recovers.
-try:
-    # Reset any chunks stuck in "generating" from a prior interrupted session
-    _startup_chunks = project_manager.load_chunks()
-    _reset_count = 0
-    for chunk in _startup_chunks:
-        if chunk.get("status") == "generating":
-            chunk["status"] = "pending"
-            _reset_count += 1
-    if _reset_count:
-        project_manager.save_chunks(_startup_chunks)
-        print(f"Startup: reset {_reset_count} stuck 'generating' chunk(s) to 'pending'")
-    del _startup_chunks, _reset_count
-    # CLAUDE CODE: The clip check queue of the previous session ended with it.
-    _resumed_checks = project_manager.resume_interrupted_checks()
-    if _resumed_checks:
-        print(f"Startup: checking {_resumed_checks} clip(s) again that the previous session left unchecked")
-    del _resumed_checks
-except ProjectFileError as e:
-    print(f"Startup: {e}")
+def _resume_lines(when: str):
+    """Put right the lines that a render or clip check of another session left unfinished.
+    CLAUDE CODE: An unreadable project file must not stop the app: it is where the user recovers."""
+    try:
+        reset = project_manager.reset_interrupted_renders()
+        if reset:
+            print(f"{when}: reset {reset} stuck 'generating' chunk(s) to 'pending'")
+        # CLAUDE CODE: The queue of the clip checks lives only in memory.
+        resumed = project_manager.resume_interrupted_checks()
+        if resumed:
+            print(f"{when}: checking {resumed} clip(s) again that were left unchecked")
+    except (ProjectFileError, OSError) as e:
+        print(f"{when}: {e}")
+
+_resume_lines("Startup")
 
 # CORS for development
 app.add_middleware(
@@ -550,14 +545,11 @@ def _project_busy() -> str | None:
     for task_name, description in _PROJECT_TASKS.items():
         if process_state[task_name]["running"]:
             return f"{description} is running"
-    busy_lines = bool(_line_renders) or project_manager.clip_checker.pending() > 0
-    if not busy_lines and os.path.exists(CHUNKS_PATH):
-        # CLAUDE CODE: An unreadable file has no busy lines: opening a saved project replaces it.
-        try:
-            busy_lines = any(c.get("status") in ("generating", "checking") for c in project_manager.load_chunks())
-        except ProjectFileError:
-            pass
-    return "lines are rendering or being checked" if busy_lines else None
+    # CLAUDE CODE: A line's status does not tell: after a crash, or with a damaged config.json at
+    # startup, it says "generating" or "checking" although nothing works on the line.
+    if _line_renders or project_manager.clip_checker.pending():
+        return "lines are rendering or being checked"
+    return None
 
 
 def _require_project_idle():
@@ -591,6 +583,13 @@ def _require_project_ready():
         backup = f", or open the backup {journal['backup']}" if journal["backup"] else ""
         detail = f"Opening project {journal['revision']} was interrupted: open it again{backup}."
     raise HTTPException(status_code=409, detail=detail)
+
+
+def _require_settings():
+    """409 (ProjectFileError) while config.json or voice_config.json is damaged. Call it before
+    work that reads them starts, and before its backup: one with damaged voices cannot be opened."""
+    read_config(CONFIG_PATH)
+    read_json_object(VOICE_CONFIG_PATH)
 
 
 def _require_lines_kept():
@@ -843,8 +842,7 @@ async def get_config():
             pass
         config = default_config
     else:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            config = json.load(f)
+        config = read_config(CONFIG_PATH)
 
     # Ensure prompts section exists with defaults from file
     if "prompts" not in config:
@@ -922,25 +920,14 @@ async def get_default_prompts():
     return result
 
 def _config_to_save(config: AppConfig) -> dict:
-    """The content of config.json after saving `config`."""
-    saved = config.model_dump()
-    # CLAUDE CODE: Settings the request leaves out keep their value in config.json (keep_unsent);
-    # an unreadable file has none to keep, and this save replaces it.
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            existing = json.load(f)
-    except (OSError, ValueError):
-        existing = {}
-    if isinstance(existing, dict):
-        keep_unsent(saved, config.model_dump(exclude_unset=True), existing)
-    return saved
+    """The content of config.json after saving `config`: settings the request leaves out keep
+    their value in the file (keep_unsent). Raises ProjectFileError for a damaged file."""
+    return keep_unsent(config.model_dump(), config.model_dump(exclude_unset=True), read_config(CONFIG_PATH))
 
 @app.post("/api/config")
 async def save_config(config: AppConfig):
     os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
-    saved = _config_to_save(config)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(saved, f, indent=2, ensure_ascii=False)
+    atomic_json_write(_config_to_save(config), CONFIG_PATH)
     # Reset engine so it picks up new TTS settings on next use
     project_manager.engine = None
     return {"status": "saved"}
@@ -1141,6 +1128,7 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
     if request.source_id != current_id:
         raise HTTPException(status_code=409,
                             detail="The book changed since it was selected: select it again or reload the page.")
+    _require_settings()
 
     cmd = [sys.executable, "-u", "generate_script.py", input_file]
     if request.single_speaker:
@@ -1159,6 +1147,7 @@ async def review_script(background_tasks: BackgroundTasks):
     _require_project_idle()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
+    _require_settings()
 
     backup = _backup_before("before reviewing the script")
     _start_task(background_tasks, "review", run_process, [sys.executable, "-u", "review_script.py"], "review")
@@ -1170,6 +1159,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     _require_project_idle()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
+    _require_settings()
 
     window_size = max(1, min(int(request.window_size or 4), 12))
     script_entries = []
@@ -1180,14 +1170,10 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
         script_entries = []
     total_entries = len(script_entries)
 
-    review_batch_size = 25
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                review_batch_size = max(1, int(cfg.get("generation", {}).get("review_batch_size", 25)))
-        except (json.JSONDecodeError, ValueError, TypeError, OSError):
-            review_batch_size = 25
+    try:
+        review_batch_size = max(1, int(read_config(CONFIG_PATH).get("generation", {}).get("review_batch_size", 25)))
+    except (ValueError, TypeError):
+        review_batch_size = 25
 
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
@@ -1233,13 +1219,7 @@ async def get_voices():
         return []
 
     # Combine with config
-    voice_config = {}
-    if os.path.exists(VOICE_CONFIG_PATH):
-        try:
-            with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
-                voice_config = json.load(f)
-        except (json.JSONDecodeError, ValueError):
-            voice_config = {}
+    voice_config = read_json_object(VOICE_CONFIG_PATH)
 
     missing_speakers = {voice_name for voice_name in voices_list if voice_name not in voice_config}
 
@@ -1279,6 +1259,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     unknown = [s for s in request.speakers if s not in known or "," in s]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
+    _require_settings()
 
     # CLAUDE CODE: Only a run that designs voices replaces the speakers' old ones and their clips.
     partial = request.discovery_only or request.compile_only
@@ -1325,13 +1306,7 @@ async def cancel_persona():
 @app.post("/api/save_voice_config")
 async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     _require_project_ready()
-    current_config = {}
-    if os.path.exists(VOICE_CONFIG_PATH):
-        with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
-            try:
-                current_config = json.load(f)
-            except (json.JSONDecodeError, ValueError):
-                pass
+    current_config = read_json_object(VOICE_CONFIG_PATH)
 
     # CLAUDE CODE: Merge instead of replace. Voice cards only send the fields
     # they display, so a full replace would wipe fields written by persona
@@ -1359,10 +1334,7 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
     from generate_personas import resolve_ref_check
 
     _require_project_ready()
-    voice_config = {}
-    if os.path.exists(VOICE_CONFIG_PATH):
-        with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
-            voice_config = json.load(f)
+    voice_config = read_json_object(VOICE_CONFIG_PATH)
     if speaker not in voice_config:
         raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
     try:
@@ -1450,6 +1422,7 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks)
         raise HTTPException(status_code=404, detail="Invalid chunk index")
     if not chunks[index].get("text", "").strip():
         raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
+    _require_settings()
 
     render = object()
 
@@ -1614,16 +1587,9 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
+    _require_settings()
 
-    # Load worker count from config
-    workers = 16
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                workers = max(1, cfg.get("tts", {}).get("parallel_workers", 16))
-        except (json.JSONDecodeError, ValueError):
-            pass
+    workers = max(1, read_config(CONFIG_PATH).get("tts", {}).get("parallel_workers", 16))
 
     indices = request.indices
     total = len(indices)
@@ -1677,23 +1643,15 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
+    _require_settings()
 
-    # Load batch_seed and batch_size from config
-    batch_seed = -1
-    batch_size = 16
-    batch_group_by_type = True
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                tts_cfg = cfg.get("tts", {})
-                seed_val = tts_cfg.get("batch_seed")
-                if seed_val is not None and seed_val != "":
-                    batch_seed = int(seed_val)
-                batch_size = max(1, tts_cfg.get("parallel_workers", 16))
-                batch_group_by_type = tts_cfg.get("batch_group_by_type", True)
-        except (json.JSONDecodeError, ValueError):
-            pass
+    tts_cfg = read_config(CONFIG_PATH).get("tts", {})
+    try:
+        batch_seed = int(tts_cfg.get("batch_seed"))
+    except (TypeError, ValueError):  # not set: random
+        batch_seed = -1
+    batch_size = max(1, tts_cfg.get("parallel_workers", 16))
+    batch_group_by_type = tts_cfg.get("batch_group_by_type", True)
 
     indices = request.indices
     total = len(indices)
@@ -1751,6 +1709,7 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
         raise HTTPException(status_code=400, detail="Audio generation already running")
     if not project_manager.load_chunks():
         raise HTTPException(status_code=409, detail="No lines to check: generate a script or open a project first.")
+    _require_settings()
 
     def cancel_check():
         return process_state["audio"]["cancel"]
@@ -1892,9 +1851,10 @@ async def open_project(name: str):
                                                     "file, then open the project again.")
     finally:
         project_manager.reset_after_open()
+    _resume_lines(f"Open {name}")
     logger.info(f"Project '{name}' opened; the previous one is saved as {backup}")
-    return {"status": "opened", "name": name, "backup": backup,
-            "skipped_outputs": opened["skipped_outputs"], "left_files": opened["left_files"]}
+    return {"status": "opened", "name": name, "backup": backup, "skipped_outputs": opened["skipped_outputs"],
+            "left_files": opened["left_files"], "config_damaged": opened["config_damaged"]}
 
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):
@@ -1925,6 +1885,11 @@ async def get_project_status():
         lines = len(load_speaker_lines(DATA_DIR))
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
+    for read, path in ((read_config, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH)):
+        try:
+            read(path)
+        except (ProjectFileError, OSError) as e:
+            errors.append(str(e))
     return {"interrupted_open": interrupted, "lines": lines, "error": " ".join(errors) or None}
 
 @app.get("/api/script/export")
@@ -2766,6 +2731,10 @@ async def dataset_builder_generate_batch(request: DatasetBatchGenRequest):
 
     total = len(to_generate)
 
+    engine = project_manager.get_engine()
+    if not engine:
+        raise HTTPException(status_code=500, detail="Failed to initialize TTS engine")
+
     # Snapshot request data for the thread (request object may not survive)
     samples_snapshot = [(s.emotion.strip(), s.text.strip()) for s in request.samples]
     global_seed = request.global_seed
@@ -2775,12 +2744,6 @@ async def dataset_builder_generate_batch(request: DatasetBatchGenRequest):
         process_state["dataset_builder"]["running"] = True
         process_state["dataset_builder"]["logs"] = []
         process_state["dataset_builder"]["cancel"] = False
-
-        engine = project_manager.get_engine()
-        if not engine:
-            process_state["dataset_builder"]["logs"].append("[ERROR] Failed to initialize TTS engine")
-            process_state["dataset_builder"]["running"] = False
-            return
 
         state = _load_builder_state(safe_name)
         samples_state = state.get("samples", [])

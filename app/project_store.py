@@ -126,12 +126,13 @@ def _working_clips(data_dir):
 
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
+    can_delete = rel != "voice_config.json"
     try:
         value = json.loads(data.decode("utf-8"))
     except ValueError as e:
-        raise utils.ProjectFileError(rel, str(e)) from e
+        raise utils.ProjectFileError(rel, str(e), can_delete) from e
     if not isinstance(value, _PARSED[rel]):
-        raise utils.ProjectFileError(rel, "not a list" if _PARSED[rel] is list else "not an object")
+        raise utils.ProjectFileError(rel, "not a list" if _PARSED[rel] is list else "not an object", can_delete)
     return value
 
 
@@ -297,10 +298,16 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
 
     has_config = os.path.isfile(config_file)
     if has_config:
+        copy = os.path.join(folder, CONFIG_COPY)
         try:
-            shutil.copy2(config_file, os.path.join(folder, CONFIG_COPY))
+            shutil.copy2(config_file, copy)
+            utils.read_config(copy)
         except OSError as e:
             raise RevisionError(f"{os.path.basename(config_file)} could not be saved with the project: {e}") from e
+        except utils.ProjectFileError as e:
+            if not allow_damaged:
+                raise RevisionError(str(e)) from e
+            damaged.append(CONFIG_COPY)
 
     return {"state": state, "source": source,
             "lines": len(chunks or parsed.get("annotated_script.json", [])),
@@ -320,7 +327,7 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
 
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
     when the project cannot be saved completely. `allow_damaged` saves what there is: a
-    project file that does not parse is kept as it is and listed in the manifest's
+    project file or config that does not parse is kept as it is and listed in the manifest's
     "damaged", a book, reference or clip outside the data root is left out and its path
     listed in "outside", and every WAV in voicelines/ is saved, also one no line names
     ("clips" counts only those the lines name). The revision appears only when it is
@@ -529,7 +536,8 @@ _NOT_A_PROJECT_PATH = "not a path of a project file"
 def validate_revision(data_dir: str, name: str) -> dict:
     """The manifest of a revision that can be opened. Raises FileNotFoundError when there is
     none of that name, and RevisionError listing every problem. A missing or changed merged
-    output is not a problem: it can be made again from the clips."""
+    output is not a problem: it can be made again from the clips. Nor is a config that was
+    damaged when it was saved: the lines and clips are good work without it."""
     return _validate(data_dir, name)[0]
 
 
@@ -537,7 +545,7 @@ def _validate(data_dir, name):
     """(validate_revision's manifest, its merged outputs that cannot be used)."""
     folder = _revision_folder(data_dir, name)
     manifest = _read_manifest(folder)
-    problems = [f"{rel}: saved damaged" for rel in manifest["damaged"]]
+    problems = [f"{rel}: saved damaged" for rel in manifest["damaged"] if rel != CONFIG_COPY]
     unusable_outputs = []
     for rel, entry in manifest["files"].items():
         problem = _file_problem(data_dir, folder, rel, entry, rel in manifest["damaged"])
@@ -549,12 +557,27 @@ def _validate(data_dir, name):
     if book and (not isinstance(book, str)
                  or (_project_rel(data_dir, book) != book and book not in manifest["outside"])):
         problems.append(f"{STATE_FILE}: {book} is not a path in the data folder")
-    if manifest["config"] and not os.path.isfile(os.path.join(folder, CONFIG_COPY)):
-        problems.append(f"{CONFIG_COPY}: missing")
+    if manifest["config"] and CONFIG_COPY not in manifest["damaged"]:
+        problem = _config_problem(os.path.join(folder, CONFIG_COPY))
+        if problem:
+            problems.append(f"{CONFIG_COPY}: {problem}")
     if problems:
         more = f" and {len(problems) - 5} more" if len(problems) > 5 else ""
         raise RevisionError(f'Project "{name}" is damaged: {"; ".join(problems[:5])}{more}.', problems)
     return manifest, unusable_outputs
+
+
+def _config_problem(path):
+    """What is wrong with a revision's copy of config.json, or None."""
+    if not os.path.isfile(path):
+        return "missing"
+    try:
+        utils.read_config(path)
+    except utils.ProjectFileError:
+        return "not valid JSON"
+    except OSError as e:
+        return f"cannot be read ({e})"
+    return None
 
 
 def _file_problem(data_dir, folder, rel, entry, saved_damaged):
@@ -606,7 +629,8 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     working clips and outputs it does not have that could not be deleted, and outputs that
     could not be replaced by its own, and "skipped_outputs": its merged outputs that are
     missing or changed. Those are not restored, and the working files of that name go like
-    others the revision lacks.
+    others the revision lacks. "config_damaged" is True when its config was saved damaged:
+    the working one then stays as it is.
 
     `backup` is the revision that holds the working project being replaced. Nothing changes
     when the revision is damaged (RevisionError) or unknown (FileNotFoundError). Any error
@@ -658,10 +682,12 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
         if book and _project_rel(data_dir, book) == book:
             state["input_file_path"] = os.path.abspath(_path(data_dir, book))
         utils.atomic_json_write(state, os.path.join(data_dir, STATE_FILE))
-    if manifest["config"]:
+    config_damaged = CONFIG_COPY in manifest["damaged"]
+    if manifest["config"] and not config_damaged:
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)
     os.remove(journal)
-    return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs}
+    return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs,
+            "config_damaged": config_damaged}
 
 
 def _link_into_place(src: str, dest: str) -> None:

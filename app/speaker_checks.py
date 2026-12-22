@@ -17,6 +17,7 @@ import re
 
 from character_guide import guide_label_for, merge_name_forms
 from script_check import _plain_chars, word_spans, words
+from utils import read_json_object
 
 NARRATOR = "NARRATOR"
 NARRATION, SPEECH, QUOTE = 0, 1, 2
@@ -347,7 +348,8 @@ def _read_json(path):
 def load_inputs(root_dir):
     """(book text, guide entries, aliases) for check_lines, from the project files in
     root_dir: the uploaded book named in state.json ("" when it is gone), the character
-    guide with name forms merged, and {label: alias_of} from voice_config.json."""
+    guide with name forms merged, and {label: alias_of} from voice_config.json. Raises
+    ProjectFileError for a damaged voice_config.json."""
     state = _read_json(os.path.join(root_dir, "state.json"))
     book_path = state.get("input_file_path") if isinstance(state, dict) else None
     try:
@@ -359,7 +361,7 @@ def load_inputs(root_dir):
     guide = [e for e in (guide_file.get("guide", []) if isinstance(guide_file, dict) else [])
              if isinstance(e, dict) and e.get("label")]
     merge_name_forms(guide)
-    voices = _read_json(os.path.join(root_dir, "voice_config.json"))
-    aliases = {name: cfg["alias_of"] for name, cfg in (voices if isinstance(voices, dict) else {}).items()
+    voices = read_json_object(os.path.join(root_dir, "voice_config.json"))
+    aliases = {name: cfg["alias_of"] for name, cfg in voices.items()
                if isinstance(cfg, dict) and cfg.get("alias_of")}
     return book_text, guide, aliases

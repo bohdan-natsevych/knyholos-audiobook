@@ -2,6 +2,7 @@ import hashlib
 import os
 import json
 import shutil
+import sys
 import time
 import tempfile
 
@@ -41,11 +42,12 @@ def source_id(path: str) -> str:
 
 
 class ProjectFileError(Exception):
-    """A project file exists but its content cannot be used."""
+    """A project file exists but its content cannot be used. `can_delete` is False for a file
+    whose loss would cost the user more than its repair."""
 
-    def __init__(self, path: str, reason: str):
+    def __init__(self, path: str, reason: str, can_delete: bool = True):
         super().__init__(f"{os.path.basename(path)} is unreadable ({reason}). It was left as it is: "
-                         "open a saved project, or fix or delete the file.")
+                         f"open a saved project, or fix {'or delete ' if can_delete else ''}the file.")
         self.path = path
 
 
@@ -72,6 +74,47 @@ def read_json_list(path):
     if not isinstance(data, list):
         raise ProjectFileError(path, "not a list")
     return data
+
+
+def read_json_object(path):
+    """The object that a settings file (config.json, voice_config.json) holds; {} when there
+    is no file. Raises ProjectFileError when it does not parse or holds something else, and
+    OSError (locked) as read_json does.
+    CLAUDE CODE: Nothing may be computed or saved from a damaged file as if it were empty:
+    without the settings and voices every rendered line looks out of date, and a save would
+    replace what can still be repaired."""
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        raise ProjectFileError(path, str(e), can_delete=False) from e
+    if not isinstance(data, dict):
+        raise ProjectFileError(path, "not an object", can_delete=False)
+    return data
+
+
+def read_config(path):
+    """The content of config.json as read_json_object returns it. Each section it has is an
+    object, or the file is damaged; the optional ones that were saved without a value (null)
+    are left out."""
+    config = read_json_object(path)
+    for section in ("generation", "prompts"):
+        if section in config and config[section] is None:
+            del config[section]
+    for section in ("llm", "tts", "generation", "prompts"):
+        if not isinstance(config.get(section, {}), dict):
+            raise ProjectFileError(path, f'"{section}" is not an object', can_delete=False)
+    return config
+
+
+def read_or_exit(read, path):
+    """read(path) for a stage script: a file that cannot be used ends the script with exit code 1."""
+    try:
+        return read(path)
+    except (ProjectFileError, OSError) as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
 
 def atomic_json_write(data, target_path, max_retries=5):
