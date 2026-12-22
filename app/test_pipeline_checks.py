@@ -2120,6 +2120,21 @@ class ReviewTests(unittest.TestCase):
                 self.assertIn("- words not in the source: 'Капитан ждал'; with this change the reply has 'капитан' 2 time(s), "
                               "the book 1; 'ждал' 2 time(s), the book 1: leave them only where they were\n", seen[2])
 
+    def test_a_refused_swap_of_two_lines_asks_to_leave_them(self):
+        """Lines of equal length: each half of the swap is refused on its own."""
+        first, last = "Они пришли в порт рано утром и сразу легли спать.", "Потом все ушли."
+        wind = ("Ветер стих только к самому утру, и все долго молчали на палубе старого корабля, потому что говорить "
+                "было не о чем.")
+        waited, smoked = "Капитан долго ждал лодку.", "Матросы молча курили трубки."
+        for batch, right in (((wind, smoked, waited), (wind, waited, smoked)),
+                             ((smoked, waited, wind), (waited, smoked, wind))):
+            with self.subTest(batch=batch):
+                script = [dict(e, src=0) for e in _entries(first, *batch, last)]
+                passage = self.passage(script, 1, 4, [" ".join((first, *right, last))])
+                self.assertEqual(review_script.review_problems(script[1:4], _entries(*right), passage, "Russian")[0], [
+                    f"{change}: 'Матросы молча курили трубки'; these words cannot be moved like this: leave them only where "
+                    "they were" for change in ("missing words", "words not in the source")])
+
     def test_a_misplaced_line_beyond_words_of_a_neighbour_is_not_lost(self):
         first, wind, ships, noise, smoked, last = (
             "Они пришли в порт.", "Ветер стих только к самому утру, и паруса повисли.",

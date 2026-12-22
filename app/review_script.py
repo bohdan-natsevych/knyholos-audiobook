@@ -476,14 +476,18 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
         text = book_passage.text[spans[max(0, start - 3)][0]:spans[min(len(book), end + 3) - 1][1]]
         return " ".join(strip_markup(text).split())[:120]
 
-    # The words that the good changes alone lose or double. A change concerns those whose count is
-    # another one when it is left out (a good one) or added (a bad one).
+    # What the good changes lose or double without the bad ones.
     counts = judged(good)[1]
     problems = []
     for k in [*bad, *sorted(good)]:
         difference, message = changes[k]
-        others = judged(good ^ {k})[1] if counts else {}
-        concerned = [w for w in counts if others.get(w) != counts[w]]
+        # The words that this change has a part in losing or doubling: a bad one on its own, a good
+        # one together with the other good ones.
+        if k in bad:
+            concerned = judged({k})[1]
+        else:
+            others = judged(good - {k})[1] if counts else {}
+            concerned = [w for w in counts if others.get(w) != counts[w]]
         wrong = [w for w in concerned if w in miscounted]
         if concerned and not wrong:     # moved: the whole reply has them as often as it may
             problems.append(f"{message}; these words cannot be moved like this: leave them only where they were")
