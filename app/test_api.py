@@ -1089,9 +1089,7 @@ def test_work_needs_readable_settings():
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
             ("/api/check_clips", {"json": {"indices": []}})]
-    assert_status(get("/api/text_check"), 200)      # stores text_check.json
-    files = {**settings_files(), "text_check.json": os.path.join(shared["data_dir"], "text_check.json")}
-    for name, path in files.items():
+    for name, path in settings_files().items():
         with damaged_file(path):
             for endpoint, body in work:
                 r = post(endpoint, **body)
@@ -1357,10 +1355,40 @@ def text_check(**params):
     return r.json()
 
 
+def test_damaged_text_check():
+    """It stops renders and exports, and a project is saved without it."""
+    require_chunks()
+    require_local()
+    text_check()    # stores text_check.json
+    name = f"{TEST_PREFIX}damaged_check"
+    calls = [("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
+             ("/api/chunks/0/generate", {}),
+             ("/api/generate_batch", {"json": {"indices": []}}),
+             ("/api/generate_batch_fast", {"json": {"indices": []}}),
+             *((endpoint, {"json": {"allow_partial": True}})
+               for endpoint in ("/api/merge", "/api/export_audacity", "/api/merge_m4b"))]
+    path = os.path.join(shared["data_dir"], "text_check.json")
+    try:
+        with damaged_file(path):
+            for r in [get("/api/text_check"), *(post(endpoint, **body) for endpoint, body in calls)]:
+                assert_status(r, 409, f"{r.url} with a damaged text check")
+                if r.json().get("file") != "text_check.json" or "loses only the approvals" not in r.json()["detail"]:
+                    raise TestFailure(f"{r.url}: unexpected error: {r.text}")
+            if "text_check.json is unreadable" not in (get("/api/project/status").json()["error"] or ""):
+                raise TestFailure("The status does not name the damaged text check")
+            assert_status(post("/api/projects/save", json={"name": name}), 200)
+            assert_status(post(f"/api/projects/{name}/open"), 200)
+            if os.path.exists(path):
+                raise TestFailure("The saved project has the damaged text check")
+            text_check()
+    finally:
+        delete(f"/api/projects/{name}")
+
+
 def test_text_check_of_the_seeded_book():
     require_chunks()
     result = text_check()
-    if result["unresolved"] != 0 or result["discrepancies"] or result["fallback_rows"]:
+    if result["unresolved"] != 0 or result["discrepancies"] or result["fallback_rows"] or result["fallback_lines"]:
         raise TestFailure(f"The seeded lines should have every word of the book: {result}")
     if result["source_id"] != current_source_id():
         raise TestFailure(f"The check is of another book: {result}")
@@ -2467,6 +2495,7 @@ def run_all_tests():
 
     section("Text check")
     run_test("text_check_of_the_seeded_book", test_text_check_of_the_seeded_book)
+    run_test("damaged_text_check", test_damaged_text_check)
     run_test("render_and_export_are_blocked_by_open_discrepancies",
              test_render_and_export_are_blocked_by_open_discrepancies)
     run_test("approved_discrepancy_unblocks", test_approved_discrepancy_unblocks)

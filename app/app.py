@@ -597,12 +597,10 @@ def _require_project_ready():
 
 
 def _require_settings():
-    """409 (ProjectFileError) while config.json, voice_config.json or text_check.json is damaged.
-    Call it before work that reads them starts, and before its backup: one with damaged voices or
-    a damaged text check cannot be opened."""
+    """409 (ProjectFileError) while config.json or voice_config.json is damaged. Call it before
+    work that reads them starts, and before its backup: one with damaged voices cannot be opened."""
     read_config(CONFIG_PATH)
     read_json_object(VOICE_CONFIG_PATH)
-    read_json_object(project_manager.text_check_path)
 
 
 def _require_lines_kept():

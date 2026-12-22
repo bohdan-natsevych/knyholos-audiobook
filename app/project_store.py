@@ -25,9 +25,10 @@ AUTO_KEPT = 10
 # CLAUDE CODE: In the data root while a revision is being opened: the working project is incomplete.
 OPEN_JOURNAL = ".project_open.json"
 
+TEXT_CHECK = "text_check.json"
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", "persona_progress.json", "pronunciations.json", "text_check.json",
+                "review_failed.json", "persona_progress.json", "pronunciations.json", TEXT_CHECK,
                 "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
 LINKED_OUTPUTS = ("cloned_audiobook.mp3", "audiobook.m4b", "audacity_export.zip")
@@ -39,7 +40,7 @@ CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict,
-           "text_check.json": dict}
+           TEXT_CHECK: dict}
 _MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
                     "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
                     "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
@@ -155,12 +156,13 @@ class _Writer:
         self.data_dir = data_dir
         self.folder = os.path.join(folder, "files")
         self.files = {}
+        self.left_out = set()   # working files that `add` ignores
 
     def add(self, rel, data=None, link=False):
         """Add the working file `rel` as a copy (of `data`, its bytes, when they were
         read already) or as a hard link. A file that is there already stays as it is."""
         source, target = _path(self.data_dir, rel), _path(self.folder, rel)
-        if os.path.exists(target):
+        if rel in self.left_out or os.path.exists(target):
             return
         try:
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -244,6 +246,11 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
         try:
             parsed[rel] = _parse(rel, data)
         except utils.ProjectFileError as e:
+            # CLAUDE CODE: A revision without a text check opens and is checked again. All that a
+            # damaged one could add are approvals nobody can read.
+            if rel == TEXT_CHECK:
+                writer.left_out.add(rel)
+                continue
             if not allow_damaged:
                 raise RevisionError(str(e)) from e
             damaged.append(rel)
@@ -328,7 +335,8 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     """Save the working project as projects/<sanitized name>/ and return its manifest.
 
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
-    when the project cannot be saved completely. `allow_damaged` saves what there is: a
+    when the project cannot be saved completely; only a damaged text_check.json is left out
+    without an error. `allow_damaged` saves what there is: a
     project file or config that does not parse is kept as it is and listed in the manifest's
     "damaged", a book, reference or clip outside the data root is left out and its path
     listed in "outside", and every WAV in voicelines/ is saved, also one no line names

@@ -1485,10 +1485,12 @@ class ScriptGenerationTests(unittest.TestCase):
                           ("Delta four.", None)])
         self.assertFalse([e for e in script if "_script_failed" in e])
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
+        self.assertIn("Text check: 1 line(s) lost their speakers in a failed script chunk.", output)
 
         failing.clear()
         code, output, script = self.main_run(reply, book)
         self.assertEqual((code, [e for e in script if "fallback" in e]), (0, []))
+        self.assertNotIn("lost their speakers", " ".join(output))
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
 
     def test_replies_are_checked_in_the_language_of_the_settings(self):
@@ -2641,9 +2643,11 @@ class ReviewRunTests(unittest.TestCase):
     def test_the_narrator_written_another_way_is_the_narrator(self):
         self.write("annotated_script.json", [dict(e, src=0, fallback=True) for e in _entries(*self.LINES)])
         speakers = iter(("Narrator", " NARRATOR ", "narrator", "N\u0430rrator", "NARRATOR", "РАССКАЗЧИК"))
-        code, _ = self.review(lambda batch: [{"speaker": next(speakers), "text": text, "instruct": "n"}
-                                             for text in self.lines(batch)])
+        code, output = self.review(lambda batch: [{"speaker": next(speakers), "text": text, "instruct": "n"}
+                                                  for text in self.lines(batch)])
         self.assertEqual(code, 0)
+        self.assertIn("Text check: not done, the book file is missing.\n"
+                      "Text check: 5 line(s) lost their speakers in a failed script chunk.\n", output)
         self.assertEqual([(e["speaker"], e.get("fallback")) for e in self.script()],
                          [("NARRATOR", True)] * 5 + [("РАССКАЗЧИК", None)])
 
@@ -2694,6 +2698,7 @@ class ReviewRunTests(unittest.TestCase):
         self.assertIn("Text check: 1 discrepancies (1 missing)\n"
                       f"  missing at {text.index('с половиной')}: 'с половиной.' / ''\n", output)
         self.assertFalse(output.splitlines()[-1].startswith("  missing"))
+        self.assertNotIn("lost their speakers", output)
 
     def test_review_without_sources_stops(self):
         script = self.script()
@@ -5074,18 +5079,18 @@ class TextIntegrityTests(unittest.TestCase):
             change("NARRATOR")
             self.assertEqual(pm.text_check()["fallback_rows"], marked)
 
-    def test_a_one_voice_book_has_fallback_rows_only_when_every_line_is_one(self):
+    def test_fallback_rows_are_listed_in_a_one_voice_book(self):
         marked = [dict(line, **({} if "structure" in line else {"speaker": "NARRATOR", "fallback": True}))
                   for line in self.LINES]
         one_read = [dict(line) for line in marked]
         del one_read[2]["fallback"]
         one_read[2]["instruct"] = "other"   # its own row
         pm = self.project(one_read)
-        self.assertEqual([bool(c.get("fallback")) for c in pm.load_chunks()], [False, True, False, True, True])
-        self.assertEqual(pm.text_check()["fallback_rows"], [])
+        rows = pm.load_chunks()
+        self.assertEqual([bool(c.get("fallback")) for c in rows], [False, True, False, True, True])
+        self.assertEqual(pm.text_check()["fallback_rows"], [rows[k]["uid"] for k in (1, 3, 4)])
 
         pm = self.project(marked)
-        self.assertEqual(pm.text_check()["fallback_rows"], [])     # script entries have no uids
         rows = pm.load_chunks()
         self.assertEqual([bool(c.get("heading")) for c in rows], [True, False, False])
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
@@ -5097,6 +5102,21 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
         pm.set_speaker_ok(2, True)
         self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
+
+    def test_fallback_lines_are_counted_before_the_editor_opens(self):
+        lines = [dict(line, **({"fallback": True} if k in (2, 5, 6) else {})) for k, line in enumerate(self.LINES)]
+        lines[2]["speaker"] = "ВАЛЬДОР"
+        lines[6]["instruct"] = "other"  # its own row
+        pm = self.project(lines)
+        check = pm.text_check()
+        self.assertEqual((check["fallback_lines"], check["fallback_rows"]), (2, []))    # script entries have no uids
+        self.assertFalse(os.path.exists(pm.chunks_path))
+        pm.load_chunks()
+        check = pm.text_check()
+        self.assertEqual((check["fallback_lines"], len(check["fallback_rows"])), (2, 2))
+        pm.set_speaker_ok(len(pm.load_chunks()) - 1, True)
+        self.assertEqual(pm.text_check()["fallback_lines"], 1)
+        self.assertEqual(self.project().text_check()["fallback_lines"], 0)
 
     def test_a_row_inserted_after_a_fallback_row_has_its_mark(self):
         pm = self.project([dict(line, **({"fallback": True} if k == 1 else {})) for k, line in enumerate(self.LINES)])
@@ -5527,6 +5547,16 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(reply.status_code, 409)
         return json.loads(reply.body)
 
+    def test_an_interrupted_open_is_named_before_the_text_check(self):
+        self.pm.update_chunk(1, {"text": "Three."})
+        calls = {**self.renders(), **self.exports(False), **{f"{n} preview": c for n, c in self.exports(True).items()}}
+        utils.atomic_json_write({"revision": "r", "backup": None, "started_at": "x"},
+                                os.path.join(self.root, project_store.OPEN_JOURNAL))
+        for name, call in calls.items():
+            with self.subTest(name):
+                self.assertEqual(self.refused(409, call), "Opening project r was interrupted: open it again.")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "text_check.json")))
+
     def test_open_discrepancies_stop_renders_and_exports(self):
         calls = {**self.renders(), **self.exports(False),
                  **{f"{name} preview": call for name, call in self.exports(True).items()}}
@@ -5705,9 +5735,12 @@ class ProjectApiTests(unittest.TestCase):
                       "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
                       "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}}
         before = self.read("chunks.json")
-        for name in ("config.json", "voice_config.json", "text_check.json"):
+        readers = {**self.renders(), **self.exports(True), "text check": lambda: asyncio.run(app.get_text_check()),
+                   "approval": lambda: asyncio.run(app.approve_text_discrepancies(
+                       app.TextApprovalRequest(ids=["x"], note="x")))}
+        for name, calls in (("config.json", starts), ("voice_config.json", starts), ("text_check.json", readers)):
             repair = self.damage(name)
-            for what, start in starts.items():
+            for what, start in calls.items():
                 with self.subTest(file=name, start=what), \
                         self.assertRaisesRegex(utils.ProjectFileError, f"{name} is unreadable"):
                     start()
@@ -5744,9 +5777,22 @@ class ProjectApiTests(unittest.TestCase):
         uploaded = self.upload()
         self.assertIn(uploaded["backup"], self.revisions())
         self.assertEqual((self.read("chunks.json"), self.read("text_check.json")), (before, b"{broken"))
-        with self.assertRaisesRegex(utils.ProjectFileError, "text_check.json is unreadable"):
-            self.generate(uploaded["source_id"])
-        self.assertEqual((len(self.revisions()), self.tasks.tasks), (1, []))
+        self.assertIn(self.generate(uploaded["source_id"])["backup"], self.revisions())
+        self.assertEqual(self.read("text_check.json"), b"{broken")
+
+    def test_a_backup_of_a_damaged_text_check_opens(self):
+        asyncio.run(self.app.get_text_check())
+        good = self.read("text_check.json")
+        self.save()
+        self.damage("text_check.json")
+        self.save("b")
+        backup = self.open()["backup"]      # the project that opens has a text check
+        self.assertEqual(self.read("text_check.json"), good)
+        for name in ("b", backup):
+            with self.subTest(name):
+                self.assertEqual(self.open(name)["status"], "opened")
+                self.assertFalse(os.path.exists(os.path.join(self.root, "text_check.json")))
+                self.assertEqual(asyncio.run(self.app.get_text_check())["unresolved"], 0)
 
     def test_startup_with_a_damaged_config_leaves_no_busy_lines(self):
         self.save()
@@ -6857,17 +6903,21 @@ class ProjectRevisionTests(unittest.TestCase):
             project_store.validate_revision(self.root, name)
         self.assertEqual(caught.exception.problems, ["chunks.json: saved damaged"])
 
-    def test_open_replaces_a_damaged_text_check(self):
-        before = self._snapshot()
+    def test_a_revision_leaves_a_damaged_text_check_out(self):
         self._save()
         for content in (b"{broken", b"[]"):
-            with self.subTest(content=content):
-                self._write("text_check.json", content)
-                with self.assertRaisesRegex(project_store.RevisionError,
-                                            "text_check.json is unreadable.*or fix or delete the file \\(deleting it loses only"):
-                    self._save("b")
-                self._open()
-                self.assertEqual(self._snapshot(), before)
+            for save in (lambda: self._save("b", overwrite=True)["name"],
+                         lambda: project_store.save_auto_revision(self.root, self.config, "x"),
+                         # Opening "a" would replace the damaged file.
+                         lambda: project_store.save_auto_revision(self.root, self.config, "x", protect="a")):
+                with self.subTest(content=content):
+                    self._write("text_check.json", content)
+                    before = self._snapshot()
+                    name = save()
+                    manifest = self._open(name)
+                    self.assertEqual(manifest["damaged"], [])
+                    self.assertEqual(self._snapshot(), {rel: data for rel, data in before.items()
+                                                        if rel != "text_check.json"})
 
     def test_damaged_config_is_kept_but_does_not_lock_the_backup(self):
         for content in (b"{broken", b'{"tts": []}'):

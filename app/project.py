@@ -502,7 +502,9 @@ class ProjectManager:
         """The comparison of the whole book with the lines the app would read (the Editor's, else
         the script's); None without lines. {"source_id", "lines_digest", "checked_at", "seconds",
         "discrepancies": those of text_integrity.book_discrepancies, each with "approved" and
-        "note", "unresolved": how many are not approved, "fallback_rows"}.
+        "note", "unresolved": how many are not approved, "fallback_lines": how many
+        text_integrity.fallback_lines there are, "fallback_rows": their uids (the entries of the
+        script have none)}.
 
         The comparison is made again when `force`, or when the book, the lines, the language or
         the comparison itself has changed. Raises ProjectFileError for a missing book or a
@@ -574,13 +576,14 @@ class ProjectManager:
             approval = check["approvals"].get(d["id"])
             approved = approval is not None and approval["rows_digest"] == self._rows_digest(lines, d)
             discrepancies.append({**d, "approved": approved, "note": approval["note"] if approved else ""})
+        lost = text_integrity.fallback_lines(lines)
         return {**{key: check[key] for key in ("source_id", "lines_digest", "checked_at", "seconds")},
                 "discrepancies": discrepancies, "unresolved": sum(not d["approved"] for d in discrepancies),
-                "fallback_rows": self._fallback_rows(lines)}
+                "fallback_lines": len(lost), "fallback_rows": [line["uid"] for line in lost if line.get("uid")]}
 
     def fallback_rows(self):
         """The "fallback_rows" of text_check for the Editor's rows, without the comparison."""
-        return self._fallback_rows(self.load_chunks())
+        return [line["uid"] for line in text_integrity.fallback_lines(self.load_chunks())]
 
     def _lines_to_read(self):
         """The rows of chunks.json, or the entries of annotated_script.json while there are none."""
@@ -590,22 +593,6 @@ class ProjectManager:
             if chunks:
                 return chunks
         return read_json_list(self.script_path) if os.path.exists(self.script_path) else []
-
-    @staticmethod
-    def _fallback_rows(lines):
-        """The uids of the lines of a script chunk that the LLM could not script ("fallback") while
-        their speaker is the narrator and not marked fine; the entries of the script have no
-        uids. A line that got a character keeps the mark, so it is listed when it is given to
-        the narrator again. A book read by one voice has no speakers to lose, unless every line
-        is such a line: then the one voice is only that of the failed chunks."""
-        texts = [line for line in lines if (line.get("text") or "").strip() and not line.get("heading")]
-        rows = [line["uid"] for line in texts if line.get("fallback") and line.get("uid")
-                and not line.get("speaker_ok") and line.get("speaker") == "NARRATOR"]
-        if rows and not all(line.get("fallback") for line in texts):
-            from speaker_checks import single_voice
-            if single_voice(lines):
-                return []
-        return rows
 
     def set_speaker_ok(self, index, ok):
         """Mark a line's speaker as checked and fine (or clear the mark); update_chunk clears

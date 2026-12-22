@@ -592,7 +592,7 @@ def _write_script_output(all_entries, book_content, language, source_chunks=None
     headings = sum(1 for e in all_entries if e.get("structure") == HEADING)
     print(f"\nGenerated {len(all_entries)} script entries ({headings} headings, {breaks} scene breaks)")
     print(f"Speakers found: {', '.join(sorted(speakers))}")
-    print(text_integrity.summary(text_integrity.book_discrepancies(book_content, all_entries, language)))
+    print(text_integrity.report(book_content, all_entries, language))
     print(f"Output saved to: {output_path}")
 
 

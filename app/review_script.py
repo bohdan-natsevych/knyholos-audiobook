@@ -908,10 +908,7 @@ def main():
     print(f"{'=' * 60}")
     print(f"Output saved to: {script_path}")
     print(f"Validation stats: {json.dumps(stats)}")
-    if book_text:
-        print(text_integrity.summary(text_integrity.book_discrepancies(book_text, output, language)))
-    else:
-        print("Text check: not done, the book file is missing.")
+    print(text_integrity.report(book_text, output, language))
 
     if failed_batches:
         print(f"\nPARTIAL REVIEW: {len(failed_batches)} of {total_batches} batches could not be reviewed "
