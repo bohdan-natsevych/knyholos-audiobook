@@ -11,8 +11,9 @@ from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
-from script_check import (attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage,
-                          restore_missing_text, words)
+from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, attempt_messages, carry_field, count_restored_runs,
+                          entry_problems, is_towards, locate_passage, quoted_differences, restore_missing_text,
+                          text_problems, words)
 from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
                    read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
@@ -29,6 +30,18 @@ GUIDE_PATH = data_path("character_guide.json")
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
 _FAILED_MARK = "_review_failed"
+# CLAUDE CODE: What a run counts about the LLM's replies; kept in the review checkpoint. The
+# first group counts every LLM call, the second only batches that are in the checkpoint.
+REPLY_STATS = ("replies", "retries", "rejected_text", "rejected_format", "cut_off")
+ACCEPTED_STATS = ("accepted_first_try", "restored_runs", "corrections")
+STAT_NAMES = ("replies", "accepted_first_try", "retries", "rejected_text", "rejected_format", "cut_off",
+              "restored_runs", "failed_batches", "corrections")
+
+
+def new_stats():
+    return dict.fromkeys(STAT_NAMES, 0)
+
+
 # CLAUDE CODE: Batches reviewed in parallel (review_parallel) print and log whole messages
 # under this lock, so their lines do not mix.
 _OUTPUT_LOCK = threading.Lock()
@@ -118,13 +131,16 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
                  system_prompt=None, user_prompt_template=None,
                  max_tokens=8000, temperature=0.4, top_p=0.8, top_k=0,
-                 min_p=0, presence_penalty=0.0, banned_tokens=None, language=None):
+                 min_p=0, presence_penalty=0.0, banned_tokens=None, book_passage=None, language=None, stats=None):
     """Send a batch of script entries through the LLM for review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
-    unreadable, missing a field or did not carry exactly the batch's words
-    (see review_problems). Raises LLMUnavailableError when the API keeps failing.
+    unreadable, missing a field or changed the batch's words other than towards
+    `book_passage` (see review_problems). Raises LLMUnavailableError when the API
+    keeps failing. `stats` (new_stats) counts the replies; `language` is the TTS
+    language setting.
     """
+    stats = new_stats() if stats is None else stats
     sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
     usr_template = user_prompt_template or REVIEW_USER_PROMPT
 
@@ -147,6 +163,8 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
 
     rejected_reply, problems = None, None
     for attempt in range(max_retries + 1):
+        if attempt:
+            stats["retries"] += 1
         try:
             response = client.chat.completions.create(
                 model=model_name,
@@ -172,6 +190,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 continue
             raise LLMUnavailableError(str(e)) from e
 
+        stats["replies"] += 1
         choice = response.choices[0]
         text = (choice.message.content or "").strip()
         finish_reason = choice.finish_reason
@@ -192,22 +211,33 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
 
         # CLAUDE CODE: A cut-off reply is not sent back: the retry starts over.
         if finish_reason == "length":
+            stats["cut_off"] += 1
             problems = [f"reply cut off at max_tokens={max_tokens}; consider a smaller review batch size"]
             rejected_reply = None
         else:
-            entries = parse_script_reply(text)
-            problems = review_problems(batch_entries, entries)
-            if not problems:
-                if attempt > 0:
-                    _say(f"  Batch {batch_num}: succeeded on retry {attempt + 1}")
-                # CLAUDE CODE: The check lets a reply lose up to 5% of the words, e.g. a short
-                # entry or attribution; it goes back as it was in the script.
+            reply_entries = parse_script_reply(text)
+            problems = entry_problems(reply_entries) if reply_entries else ["no JSON array in the reply"]
+            if problems:
+                stats["rejected_format"] += 1
+            else:
                 entries, restored = restore_missing_text(" ".join(e.get("text", "") for e in batch_entries),
-                                                         entries, language, source_entries=batch_entries)
-                if restored:
-                    _say(f"  Batch {batch_num}: restored {len(restored)} passage(s) the reply left out: "
-                         + "; ".join(repr(t[:60]) for t in restored))
-                return entries
+                                                         reply_entries, language, source_entries=batch_entries,
+                                                         book_passage=book_passage)
+                problems, corrections = review_problems(batch_entries, entries, book_passage, language)
+                if not problems:
+                    stats["restored_runs"] += count_restored_runs(reply_entries, entries)
+                    stats["corrections"] += corrections
+                    if attempt > 0:
+                        _say(f"  Batch {batch_num}: succeeded on retry {attempt + 1}")
+                    else:
+                        stats["accepted_first_try"] += 1
+                    if restored:
+                        _say(f"  Batch {batch_num}: restored {len(restored)} passage(s) the reply left out: "
+                             + "; ".join(repr(t[:60]) for t in restored))
+                    if corrections:
+                        _say(f"  Batch {batch_num}: {corrections} correction(s) towards the book")
+                    return entries
+                stats["rejected_text"] += 1
             rejected_reply = text
 
         _say("\n".join([f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):"]
@@ -249,6 +279,23 @@ def source_evidence(batch, source_chunks, guide):
         parts.append("CHARACTER GUIDE (people in or near this passage; use these labels as \"speaker\"):\n"
                      + format_guide_for_chunk(cast))
     return "\n\n".join(parts)
+
+
+def batch_book_passage(batch_entries, source_chunks, before=(), after=(), language=None):
+    """The book text `batch_entries` were made from, or None when their "src" chunks do not have
+    it (script_check.locate_passage). `before` and `after` are the script entries around them.
+    Book text that none of these entries has stays out of the passages of all batches."""
+    ids = [e.get("src") for e in batch_entries]
+    if not all(isinstance(i, int) and 0 <= i < len(source_chunks) for i in ids):
+        return None
+    # CLAUDE CODE: An entry made from two chunks has the src of one of them.
+    first, last = max(0, min(ids) - 1), max(ids) + 1
+
+    def near(entries):
+        return [e for e in entries if first <= e.get("src", -1) <= last]
+    source = "\n".join(source_chunks[first:last + 1])
+    located = locate_passage(source, batch_entries, before=near(before), after=near(after), language=language)
+    return source[slice(*located)] if located else None
 
 
 def _relevant_cast(batch, text, guide):
@@ -339,19 +386,41 @@ def _load_review_sources():
     return list(sources.get("chunks", [])), guide
 
 
-def review_problems(original_entries, corrected_entries):
-    """Why a review reply cannot replace `original_entries` (empty list = accept).
+def review_problems(original_entries, corrected_entries, book_passage, language):
+    """(problems, corrections): why a review reply cannot replace `original_entries` (no
+    problem = accept), and how many places of them it corrected towards the book.
 
-    The reply may move, split and merge text and change speakers and
-    instructs, but must keep exactly the original words in order.
+    The reply may move, split and merge text and change speakers and instructs. Its words may
+    differ from the original ones only where that takes them towards `book_passage`, the
+    book's text of the original entries; without it (None) not at all.
     """
-    if not corrected_entries:
-        return ["no JSON array in the reply"]
-    problems = entry_problems(corrected_entries)
-    if problems:
-        return problems
-    source = " ".join(e.get("text", "") for e in original_entries)
-    return coverage_problems(source, corrected_entries)
+    source = "\n".join(e.get("text", "") for e in original_entries)
+    if book_passage is None:
+        return text_problems(source, corrected_entries, language), 0
+    book = words(book_passage)
+    original, reply = words(source), [w for e in corrected_entries for w in words(e.get("text", ""))]
+    changes = list(quoted_differences(source, corrected_entries, language))
+
+    def with_changes(accepted):
+        """The original words with those of `changes`."""
+        text, end = [], 0
+        for difference in accepted:
+            text += original[end:difference["src"][0]] + reply[slice(*difference["out"])]
+            end = difference["src"][1]
+        return text + original[end:]
+
+    if is_towards(book, original, with_changes(d for d, _ in changes), language):
+        return [], len(changes)
+    # One by one, each after the good ones before it, to name the bad ones.
+    good, problems = [], []
+    for difference, message in changes:
+        if is_towards(book, with_changes(good), with_changes(good + [difference]), language):
+            good.append(difference)
+        else:
+            problems.append(f"adds a difference from the book: {message}")
+            if len(problems) == MAX_FEEDBACK_PROBLEMS:
+                break
+    return problems, len(good)
 
 
 def diff_entries(original, corrected):
@@ -415,9 +484,10 @@ def _load_json(path):
         return None
 
 
-def _stop_for_unavailable_llm(batch_num, total_batches, error):
+def _stop_for_unavailable_llm(batch_num, total_batches, error, saved):
     print(f"\nError: LLM API unavailable at batch {batch_num}/{total_batches}: {error}")
-    print("Progress is saved; run the review again to resume from this batch.")
+    print("Progress is saved; run the review again to resume from this batch." if saved else
+          "Nothing was saved; the checkpoint of an earlier review is kept.")
     sys.exit(1)
 
 
@@ -494,10 +564,12 @@ def main():
     client = OpenAI(base_url=base_url, api_key=api_key)
 
     window = max(1, args.context_window) if args.context_window and args.context_window > 0 else 0
+    language = config.get("tts", {}).get("language", "Russian")
     settings = {
         "format": REVIEW_FORMAT_VERSION, "model": model_name, "system_prompt": review_sys,
         "user_prompt": review_usr, "sampling": sampling, "batch_size": batch_size,
         "context_window": window, "merge_narrators": merge_narrators_enabled,
+        "check": CHECK_VERSION, "language": language,
     }
     settings_sha = _sha(settings)
 
@@ -524,11 +596,12 @@ def main():
     print(f"Split into {total_batches} batches of up to {batch_size} entries")
 
     source_chunks, guide = _load_review_sources()
-    if source_chunks:
-        print(f"Using the book passages of {len(source_chunks)} script chunks and a character guide of "
-              f"{len(guide)} characters as review evidence")
-    else:
-        print("No saved source passages (script_sources.json); reviewing from the script entries alone")
+    if not source_chunks or any(not isinstance(e.get("src"), int) for e in entries if not is_structure(e)):
+        print('Error: the script has no saved book passages (script_sources.json, or "src" on its entries): '
+              'generate the script again.')
+        sys.exit(1)
+    print(f"Using the book passages of {len(source_chunks)} script chunks and a character guide of "
+          f"{len(guide)} characters as review evidence")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
     book_text, _, aliases = load_inputs(data_dir())
@@ -541,17 +614,25 @@ def main():
     fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
                         "sources": source_chunks, "guide": guide, "speaker_flags": flags})
     progress = _load_json(REVIEW_PROGRESS_PATH)
-    results = []
-    if progress and progress.get("fingerprint") == fingerprint:
+    results, stats = [], new_stats()
+    resumed = bool(progress) and progress.get("fingerprint") == fingerprint
+    if resumed:
         results = list(progress.get("results", []))
+        stats.update(progress.get("stats", {}))
         print(f"Resuming from checkpoint: {len(results)} batch(es) already reviewed")
     elif progress:
         print("Ignoring review checkpoint made from a different script, model, prompt or settings.")
+    # A checkpoint of other settings stays until a batch of this run is done.
+    may_save = resumed or not os.path.exists(REVIEW_PROGRESS_PATH)
 
     def save_progress():
-        atomic_json_write({"fingerprint": fingerprint, "results": results}, REVIEW_PROGRESS_PATH)
+        """Save the checkpoint when may_save; returns whether it did."""
+        if may_save:
+            stats["failed_batches"] = results.count(None)
+            atomic_json_write({"fingerprint": fingerprint, "results": results, "stats": stats}, REVIEW_PROGRESS_PATH)
+        return may_save
 
-    def review_one(batch_index):
+    def review_one(batch_index, batch_stats):
         start, end = batches[batch_index - 1]
         batch = entries[start:end]
         _say(f"\nReviewing batch {batch_index}/{total_batches} (entries {start + 1}-{end})...")
@@ -598,41 +679,55 @@ def main():
             min_p=sampling["min_p"],
             presence_penalty=sampling["presence_penalty"],
             banned_tokens=sampling["banned_tokens"],
-            language=config.get("tts", {}).get("language", "Russian"),
+            book_passage=batch_book_passage(batch, source_chunks, entries[:start], entries[end:], language),
+            language=language,
+            stats=batch_stats,
         )
         if corrected is None:
             _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
         else:
             carry_field(batch, corrected, "src")
-            stats = diff_entries(batch, corrected)
-            changes = stats["text_changed"] + stats["speaker_changed"] + stats["instruct_changed"]
+            diff = diff_entries(batch, corrected)
+            changes = diff["text_changed"] + diff["speaker_changed"] + diff["instruct_changed"]
             entry_diff = len(corrected) - len(batch)
             if changes or entry_diff:
-                _say(f"  Batch {batch_index}: {stats['text_changed']} text, {stats['speaker_changed']} speaker, "
-                     f"{stats['instruct_changed']} instruct changes, {entry_diff:+d} entries")
+                _say(f"  Batch {batch_index}: {diff['text_changed']} text, {diff['speaker_changed']} speaker, "
+                     f"{diff['instruct_changed']} instruct changes, {entry_diff:+d} entries")
             else:
                 _say(f"  Batch {batch_index}: no changes")
         return corrected
 
     # The checkpoint holds the reviewed batches in order: a batch finished ahead of an
-    # earlier one waits in `finished` until the earlier one is in.
-    save_progress()
+    # earlier one waits in `finished` until the earlier one is in. When the LLM fails, no new
+    # batch starts, and those under way are waited for. A worker counts in a dict of its own,
+    # read here once the worker is done.
+    failure = None
     with ThreadPoolExecutor(max_workers=parallel) as pool:
         running, finished, next_index = {}, {}, len(results) + 1
-        while len(results) < total_batches:
-            while next_index <= total_batches and len(running) < parallel:
-                running[pool.submit(review_one, next_index)] = next_index
+        while running or (not failure and len(results) < total_batches):
+            while not failure and next_index <= total_batches and len(running) < parallel:
+                batch_stats = new_stats()
+                running[pool.submit(review_one, next_index, batch_stats)] = next_index, batch_stats
                 next_index += 1
             done, _ = wait(running, return_when=FIRST_COMPLETED)
             for future in done:
-                batch_index = running.pop(future)
+                batch_index, batch_stats = running.pop(future)
+                for name in REPLY_STATS:
+                    stats[name] += batch_stats[name]
                 try:
-                    finished[batch_index] = future.result()
+                    finished[batch_index] = future.result(), batch_stats
                 except LLMUnavailableError as e:
-                    _stop_for_unavailable_llm(batch_index, total_batches, e)
+                    failure = failure or (batch_index, e)
             while len(results) + 1 in finished:
-                results.append(finished.pop(len(results) + 1))
-                save_progress()
+                corrected, batch_stats = finished.pop(len(results) + 1)
+                results.append(corrected)
+                for name in ACCEPTED_STATS:
+                    stats[name] += batch_stats[name]
+                may_save = True
+            saved = save_progress()
+    if failure:
+        print(f"Validation stats: {json.dumps(stats)}")
+        _stop_for_unavailable_llm(failure[0], total_batches, failure[1], saved)
 
     # Splice reviewed batches into the script; a failed batch keeps its
     # original entries, marked so its range can be recorded for a retry.
@@ -648,11 +743,11 @@ def main():
             failed_batches.append((batch_index, start, end))
             output.extend(dict(e, **{_FAILED_MARK: True}) for e in batch)
         else:
-            stats = diff_entries(batch, corrected)
+            diff = diff_entries(batch, corrected)
             for key in ("text_changed", "speaker_changed", "instruct_changed"):
-                total_stats[key] += stats[key]
-            diff = len(corrected) - len(batch)
-            total_stats["entries_added" if diff > 0 else "entries_removed"] += abs(diff)
+                total_stats[key] += diff[key]
+            added = len(corrected) - len(batch)
+            total_stats["entries_added" if added > 0 else "entries_removed"] += abs(added)
             output.extend(corrected)
         cursor = end
     output.extend(entries[cursor:])
@@ -715,6 +810,7 @@ def main():
     print(f"  Total changes:   {total_changes}")
     print(f"{'=' * 60}")
     print(f"Output saved to: {script_path}")
+    print(f"Validation stats: {json.dumps(stats)}")
 
     if failed_batches:
         print(f"\nPARTIAL REVIEW: {len(failed_batches)} of {total_batches} batches could not be reviewed "

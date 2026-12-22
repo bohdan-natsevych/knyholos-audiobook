@@ -352,7 +352,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     reply was cut off, unreadable, missing a field or not a word-for-word copy
     of the chunk.
     """
-    from script_check import attempt_messages, entry_problems, restore_missing_text, text_problems
+    from script_check import (attempt_messages, count_restored_runs, entry_problems, restore_missing_text,
+                              text_problems)
 
     stats = new_stats() if stats is None else stats
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
@@ -432,11 +433,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 last_problems = text_problems(chunk, entries, language)
                 if not last_problems:
                     if restored_runs is not None:
-                        # A run is one stretch of entries the reply does not have.
-                        replied = {id(e) for e in reply_entries}
-                        restored_runs.append(sum(
-                            id(e) not in replied and (k == 0 or id(entries[k - 1]) in replied)
-                            for k, e in enumerate(entries)))
+                        restored_runs.append(count_restored_runs(reply_entries, entries))
                     if attempt > 0:
                         print(f"  Succeeded on retry {attempt + 1}")
                     elif not part:

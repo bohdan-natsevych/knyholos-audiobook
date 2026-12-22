@@ -17,17 +17,6 @@ from ref_check import DIGIT_GROUPS, spell_numbers
 # CLAUDE CODE: Version of the word comparison (word_differences).
 CHECK_VERSION = 2
 
-# CLAUDE CODE: Thresholds for the word alignment. A faithful reply differs from
-# its source only by dropped dialogue dashes and quotes (not words) and by the
-# TTS spelling rules of the script prompt ("Dr." -> "Doctor", digits -> words),
-# which change a few words per chunk. A lost or repeated sentence, or text from
-# somewhere else, fails the per-sentence or per-entry check.
-MIN_TOTAL_COVERAGE = 0.95     # share of source words found, in order, in the reply
-MAX_EXTRA_SHARE = 0.05        # share of reply words that are not in the source
-MIN_PART_COVERAGE = 0.75      # same, for each source sentence and each reply entry
-MIN_PART_WORDS = 4            # shorter sentences/entries are only counted in the totals
-
-_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
 # CLAUDE CODE: A word is a run of digits, of Cyrillic letters or of other letters, so a
 # word glued to the next one where the alphabet changes (plain-text exports drop the
 # spaces around italics: "посылWarhammer 40,000всегда") splits as the LLM writes it.
@@ -106,77 +95,6 @@ def entry_problems(entries, require_instruct=True):
     return problems
 
 
-def coverage_problems(source_text, entries):
-    """Problems with how `entries` reproduce `source_text` (empty list = faithful).
-
-    The source words and the words of all entries are aligned in order. A
-    source sentence or an entry that is mostly unaligned means text was lost,
-    repeated, moved or invented.
-    """
-    sentences = [s for s in _SENTENCE_END.split(str(source_text or "").strip()) if s]
-    src, src_parts = _concat([words(s) for s in sentences])
-    out, out_parts = _concat([words(e.get("text", "")) for e in entries])
-    if not src:
-        return [] if not out else ["the reply has text but the source has none"]
-
-    matched_src = [False] * len(src)
-    matched_out = [False] * len(out)
-    out_to_src = {}
-    for block in difflib.SequenceMatcher(None, src, out, autojunk=False).get_matching_blocks():
-        for k in range(block.size):
-            matched_src[block.a + k] = True
-            matched_out[block.b + k] = True
-            out_to_src[block.b + k] = block.a + k
-
-    problems = []
-    total = sum(matched_src) / len(src)
-    if total < MIN_TOTAL_COVERAGE:
-        problems.append(f"only {total:.0%} of the source words are in the reply")
-    extra = (len(out) - sum(matched_out)) / len(out) if out else 0.0
-    if extra > MAX_EXTRA_SHARE:
-        problems.append(f"{extra:.0%} of the reply words are not in the source")
-    for (start, end), sentence in zip(src_parts, sentences):
-        if _poorly_matched(matched_src, start, end):
-            problems.append(f"source sentence missing or changed: {sentence[:80]!r}")
-    for k, ((start, end), entry) in enumerate(zip(out_parts, entries)):
-        if _poorly_matched(matched_out, start, end):
-            problems.append(f"entry not found in the source (repeated, moved or invented): "
-                            f"{str(entry.get('text', ''))[:80]!r}")
-        elif _read_twice(src, out, out_to_src, out_parts, k):
-            problems.append(f"words read twice (the source has them once): {str(entry.get('text', ''))[:80]!r}")
-    return problems
-
-
-# CLAUDE CODE: How many entries before and after a short entry are compared with it.
-REPEAT_NEIGHBOURS = 2
-
-
-def _count(seq, run):
-    return sum(1 for i in range(len(seq) - len(run) + 1) if seq[i:i + len(run)] == run)
-
-
-def _read_twice(src, out, out_to_src, out_parts, k):
-    """True when entry k, shorter than MIN_PART_WORDS, repeats words of a neighbouring entry
-    and the neighbourhood has more copies of them than the source passage it came from.
-
-    The LLM can keep a speech in the narrator entry and read it again as its own entry
-    ("– Да, да, – Лэнд махнул…" then "Да, да,"). Such entries are too short for the
-    per-entry check, and a few repeated words stay under MAX_EXTRA_SHARE. Which copy the
-    alignment leaves unmatched is arbitrary, so copies are counted instead."""
-    start, end = out_parts[k]
-    if not 0 < end - start < MIN_PART_WORDS:
-        return False
-    run = out[start:end]
-    first, last = max(0, k - REPEAT_NEIGHBOURS), min(len(out_parts), k + REPEAT_NEIGHBOURS + 1) - 1
-    if not any(_count(out[a:b], run) for j, (a, b) in enumerate(out_parts[first:last + 1], first) if j != k):
-        return False
-    lo, hi = out_parts[first][0], out_parts[last][1]
-    aligned = [out_to_src[i] for i in range(lo, hi) if i in out_to_src]
-    if not aligned:
-        return False
-    return _count(out[lo:hi], run) > _count(src[min(aligned):max(aligned) + 1], run)
-
-
 MAX_FEEDBACK_PROBLEMS = 10
 
 
@@ -219,19 +137,21 @@ def align_words(a, b):
     return mapping
 
 
-def locate_passage(source_text, entries, min_share=0.8):
-    """(start, end) character range of `source_text` that `entries` were made from,
-    or None when less than min_share of the entries' words align with it."""
-    out = [w for e in entries for w in words(e.get("text", ""))]
+def locate_passage(source_text, entries, min_share=0.8, before=(), after=(), language=None):
+    """(start, end) character range of `source_text` that `entries` were made from: from the
+    first to the last of their words that it has (matched_words). None when it has less than
+    min_share of their words.
+
+    `before` and `after` are the entries around them that were made from `source_text` too.
+    Without these, a common word at the edge of `entries` that the source does not have there
+    can be found in the text of their neighbours."""
+    before, own, after = ([w for e in part for w in words(e.get("text", ""))] for part in (before, entries, after))
+    matched = matched_words(words(source_text), before + own + after, language)
+    found = [matched[k] for k in range(len(before), len(before) + len(own)) if k in matched]
+    if not found or len(found) < min_share * len(own):
+        return None
     spans = word_spans(source_text)
-    src = words(source_text)
-    if not out or not src:
-        return None
-    mapping = align_words(src, out)
-    if len(mapping) < min_share * len(out):
-        return None
-    hits = sorted(mapping.values())
-    return spans[hits[0]][0], spans[hits[-1]][1]
+    return spans[found[0][0]][0], spans[found[-1][1] - 1][1]
 
 
 # CLAUDE CODE: Dialogue dashes and quotation marks at the edges of restored text.
@@ -351,7 +271,27 @@ def _word_paragraphs(source_text, marks):
     return paragraphs
 
 
-def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None, marks=None):
+def _run_between_entries(src, out, owner, i1, i2, j):
+    """(i1, i2, j) of the missing run src[i1:i2] moved to where word j of the reply starts or
+    ends an entry (`owner` = the entry of each reply word), or None when it lies inside one.
+    A run that begins or ends like the text beside it fits at several places: of "Он молчал."
+    and "Он встал." a reply with only the second lacks "Он молчал" or "молчал. Он"."""
+    for step in (1, -1):
+        a, b, k = i1, i2, j
+        while 0 < k < len(out) and owner[k - 1] == owner[k]:
+            if step == 1 and b < len(src) and src[a] == src[b] == out[k]:
+                a, b, k = a + 1, b + 1, k + 1
+            elif step == -1 and a > 0 and src[a - 1] == src[b - 1] == out[k - 1]:
+                a, b, k = a - 1, b - 1, k - 1
+            else:
+                break
+        else:
+            return a, b, k
+    return None
+
+
+def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None, marks=None,
+                         book_passage=None):
     """(entries, restored texts): `entries` with an entry added for each run of source words
     that word_differences (`language`) reports missing between two entries (or before the
     first or after the last). Every other difference is left for text_problems.
@@ -366,7 +306,9 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
 
     With `source_entries` (the review, whose source_text is their texts joined by spaces)
     a run goes back with the speaker and instruct of the entry it came from, cut where
-    that entry ends: the review drops whole short entries too, not only narration.
+    that entry ends: the review drops whole short entries too, not only narration. With
+    `book_passage`, the book's text of source_entries, each part goes back only when that
+    takes the reply closer to it: a passage the source has twice and the book once does not.
     """
     if source_entries is None:
         src, spans, src_owner = words(source_text), word_spans(source_text), None
@@ -391,9 +333,15 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     added = " " + " | ".join(" ".join(out[slice(*d["out"])]) for d in differences if d["op"] != "missing") + " "
     narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
     before = {}
+    book = None if book_passage is None else words(book_passage)
+    restored_out, added_words = out, 0
     for difference in differences:
         (i1, i2), j = difference["src"], difference["out"][0]
-        if difference["op"] != "missing" or (0 < j < len(out) and owner[j - 1] == owner[j]):
+        if difference["op"] != "missing":
+            continue
+        if src_owner is not None and (moved := _run_between_entries(src, out, owner, i1, i2, j)):
+            i1, i2, j = moved
+        if 0 < j < len(out) and owner[j - 1] == owner[j]:
             continue
         if f" {' '.join(src[i1:i2])} " in added or (src_owner is None and None in paragraphs[i1:i2]):
             continue
@@ -401,6 +349,12 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
         parts = paragraphs if src_owner is None else src_owner
         cuts = [i1] + [i for i in range(i1 + 1, i2) if parts[i] != parts[i - 1]] + [i2]
         for a, b in zip(cuts, cuts[1:]):
+            if book is not None:
+                at = j + added_words
+                longer = restored_out[:at] + src[a:b] + restored_out[at:]
+                if word_distance(book, longer, language) >= word_distance(book, restored_out, language):
+                    continue
+                restored_out, added_words = longer, added_words + b - a
             end = spans[b - 1][1]
             while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:
                 end += 1
@@ -421,6 +375,12 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
         if k < len(entries):
             result.append(entries[k])
     return result, [e["text"] for k in sorted(before) for e in before[k]]
+
+
+def count_restored_runs(reply_entries, entries):
+    """How many runs of `entries` (restore_missing_text of reply_entries) are not in the reply."""
+    replied = {id(e) for e in reply_entries}
+    return sum(id(e) not in replied and (k == 0 or id(entries[k - 1]) in replied) for k, e in enumerate(entries))
 
 
 def carry_field(original_entries, new_entries, field):
@@ -453,7 +413,7 @@ def carry_field(original_entries, new_entries, field):
 # has once, and only the parts between them are aligned. Shorter runs match by chance
 # more often; longer ones leave larger parts where differences are close together.
 _ANCHOR_WORDS = 4
-# Largest part (source words x reply words) that _differing_ranges aligns; its time and
+# Largest part (source words x reply words) that _unequal_ranges aligns; its time and
 # memory grow with this product. A larger part is split by difflib's equal runs.
 _MAX_ALIGN_CELLS = 1_000_000
 
@@ -468,6 +428,13 @@ def word_differences(source_words, out_words, language):
     "40", "000"), and a number in digits on one side read on the other as
     ref_check.spell_numbers writes it in `language` (the TTS language setting).
     """
+    return [{"op": "extra" if i1 == i2 else "missing" if j1 == j2 else "changed", "src": [i1, i2], "out": [j1, j2]}
+            for i1, i2, j1, j2, differs in _unequal_parts(source_words, out_words, language) if differs]
+
+
+def _unequal_parts(source_words, out_words, language):
+    """[(i1, i2, j1, j2, differs)] in order: the parts where the two lists do not have the same
+    words. `differs` is False for a part that is only written differently (word_differences)."""
     shortest = min(len(source_words), len(out_words))
     head = 0
     while head < shortest and source_words[head] == out_words[head]:
@@ -480,14 +447,62 @@ def word_differences(source_words, out_words, language):
     found, next_a, next_b = [], 0, 0
     for i, j in _anchors(a, b) + [(len(a), len(b))]:
         if i >= next_a and j >= next_b:
-            for a1, a2, b1, b2 in _align_part(a[next_a:i], b[next_b:j], language):
-                op = "extra" if a1 == a2 else "missing" if b1 == b2 else "changed"
-                first, out_first = head + next_a, head + next_b
-                found.append({"op": op, "src": [first + a1, first + a2], "out": [out_first + b1, out_first + b2]})
+            first, out_first = head + next_a, head + next_b
+            found += [(first + a1, first + a2, out_first + b1, out_first + b2, differs)
+                      for a1, a2, b1, b2, differs in _align_part(a[next_a:i], b[next_b:j], language)]
         elif i - j != next_a - next_b:
             continue    # overlaps the previous anchor on another diagonal
         next_a, next_b = i + _ANCHOR_WORDS, j + _ANCHOR_WORDS
     return found
+
+
+def matched_words(source_words, out_words, language):
+    """{index in out_words: (i1, i2)}: the source words source_words[i1:i2] each word is matched
+    with; words that are only written differently ("сорок", "два" for "42") have those of
+    their whole part. Words that differ are left out."""
+    matched, i, j = {}, 0, 0
+    end = (len(source_words), len(source_words), len(out_words), len(out_words), True)
+    for i1, i2, j1, j2, differs in _unequal_parts(source_words, out_words, language) + [end]:
+        matched.update((j + k, (i + k, i + k + 1)) for k in range(j1 - j))
+        if not differs:
+            matched.update((k, (i1, i2)) for k in range(j1, j2))
+        i, j = i2, j2
+    return matched
+
+
+def word_distance(source_words, out_words, language):
+    """How many words of the two lists word_differences leaves different."""
+    return sum(d[side][1] - d[side][0] for d in word_differences(source_words, out_words, language)
+               for side in ("src", "out"))
+
+
+def _in_finest_words(a, b, language):
+    """Word lists a and b, with each part that is only written differently in the words of the
+    side that has more of them ("людьми", "лекарствами" for a glued "людьмилекарствами")."""
+    finest_a, finest_b, i, j = [], [], 0, 0
+    for i1, i2, j1, j2, differs in _unequal_parts(a, b, language):
+        part_a, part_b = a[i1:i2], b[j1:j2]
+        if not differs:
+            part_a = part_b = max(part_a, part_b, key=len)
+        finest_a += a[i:i1] + part_a
+        finest_b += b[j:j1] + part_b
+        i, j = i2, j2
+    return finest_a + a[i:], finest_b + b[j:]
+
+
+def is_towards(source_words, before, after, language):
+    """True when the change of word list `before` into `after` only takes it towards
+    `source_words`: it takes away differences from the source and adds none.
+
+    CLAUDE CODE: word_distance is a distance, so this is so when `after` lies on a shortest way
+    from `before` to the source. Comparing where two alignments with the source differ would
+    not tell: one difference can be aligned at several places ("да, да" for "да, да, да").
+    The distances add up only when all three lists split their words the same way."""
+    source_words, after = _in_finest_words(source_words, after, language)
+    source_words, before = _in_finest_words(source_words, before, language)
+    source_words, after = _in_finest_words(source_words, after, language)
+    return (word_distance(before, after, language) + word_distance(source_words, after, language)
+            <= word_distance(source_words, before, language))
 
 
 def _anchors(a, b):
@@ -518,18 +533,18 @@ def _anchors(a, b):
 
 
 def _align_part(a, b, language):
-    """_differing_ranges of a and b; a part over _MAX_ALIGN_CELLS is first split at the
+    """_unequal_ranges of a and b; a part over _MAX_ALIGN_CELLS is first split at the
     equal runs difflib finds, and stays one difference when it finds none."""
     if a == b:
         return []
     if len(a) * len(b) <= _MAX_ALIGN_CELLS:
-        return _differing_ranges(a, b, language)
+        return _unequal_ranges(a, b, language)
     opcodes = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
     if len(opcodes) == 1:
-        return [(0, len(a), 0, len(b))]
-    return [(i1 + a1, i1 + a2, j1 + b1, j1 + b2)
+        return [(0, len(a), 0, len(b), True)]
+    return [(i1 + a1, i1 + a2, j1 + b1, j1 + b2, differs)
             for op, i1, i2, j1, j2 in opcodes if op != "equal"
-            for a1, a2, b1, b2 in _align_part(a[i1:i2], b[j1:j2], language)]
+            for a1, a2, b1, b2, differs in _align_part(a[i1:i2], b[j1:j2], language)]
 
 
 def _is_number(word):
@@ -582,12 +597,12 @@ def _same_groups_end(a, b, x, y):
     return i, j
 
 
-def _differing_ranges(a, b, language):
-    """[(i1, i2, j1, j2)]: the parts of word lists a and b that stay different when they are
-    aligned with the fewest words of either list left different."""
+def _unequal_ranges(a, b, language):
+    """_unequal_parts of word lists a and b aligned with the fewest words of either list left
+    different."""
     n, m = len(a), len(b)
     if not n or not m:
-        return [(0, n, 0, m)]
+        return [(0, n, 0, m, True)]
     a_readings, b_readings = _number_readings(a, language), _number_readings(b, language)
     cost = [[n + m + 1] * (m + 1) for _ in range(n + 1)]
     back = [[None] * (m + 1) for _ in range(n + 1)]   # (previous x, previous y, it differs)
@@ -622,47 +637,39 @@ def _differing_ranges(a, b, language):
         x, y, differs = back[i][j]
         if differs:
             open_end = open_end or (i, j)
-        elif open_end:
-            ranges.append((i, open_end[0], j, open_end[1]))
-            open_end = None
+        else:
+            if open_end:
+                ranges.append((i, open_end[0], j, open_end[1], True))
+                open_end = None
+            if a[x:i] != b[y:j]:
+                ranges.append((x, i, y, j, False))
         i, j = x, y
     if open_end:
-        ranges.append((0, open_end[0], 0, open_end[1]))
+        ranges.append((0, open_end[0], 0, open_end[1], True))
     return ranges[::-1]
 
 
-def text_problems(source_text, entries, language):
-    """One message per difference (word_differences) between `source_text` and the text of
-    `entries`, quoting both as written; at most MAX_FEEDBACK_PROBLEMS (empty list = the
-    same words)."""
+def quoted_differences(source_text, entries, language):
+    """(difference, message) for each of the word_differences between `source_text` and the
+    text of `entries`; the message quotes both as written."""
     source_text = str(source_text or "")
     spans = word_spans(source_text)
     texts = [str(e.get("text", "")) for e in entries]
     written = [strip_markup(t[a:b]) for t in texts for a, b in word_spans(t)]
-
-    problems = []
-    for difference in word_differences(words(source_text), [w for t in texts for w in words(t)],
-                                       language)[:MAX_FEEDBACK_PROBLEMS]:
+    for difference in word_differences(words(source_text), [w for t in texts for w in words(t)], language):
         (i1, i2), (j1, j2) = difference["src"], difference["out"]
         book = " ".join(strip_markup(source_text[spans[i1][0]:spans[i2 - 1][1]]).split())[:80] if i2 > i1 else ""
         reply = " ".join(written[j1:j2])[:80]
         if difference["op"] == "missing":
-            problems.append(f"missing words: '{book}'")
+            yield difference, f"missing words: '{book}'"
         elif difference["op"] == "extra":
-            problems.append(f"words not in the source: '{reply}'")
+            yield difference, f"words not in the source: '{reply}'"
         else:
-            problems.append(f"changed words: '{book}' -> '{reply}'")
-    return problems
+            yield difference, f"changed words: '{book}' -> '{reply}'"
 
 
-def _concat(word_lists):
-    flat, spans = [], []
-    for ws in word_lists:
-        spans.append((len(flat), len(flat) + len(ws)))
-        flat.extend(ws)
-    return flat, spans
-
-
-def _poorly_matched(flags, start, end):
-    n = end - start
-    return n >= MIN_PART_WORDS and sum(flags[start:end]) / n < MIN_PART_COVERAGE
+def text_problems(source_text, entries, language):
+    """The messages of quoted_differences, at most MAX_FEEDBACK_PROBLEMS (empty list = the
+    same words)."""
+    return [message for _, message in itertools.islice(quoted_differences(source_text, entries, language),
+                                                       MAX_FEEDBACK_PROBLEMS)]
