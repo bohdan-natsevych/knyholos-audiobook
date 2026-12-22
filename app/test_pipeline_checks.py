@@ -382,7 +382,7 @@ class ScriptCheckTests(unittest.TestCase):
         source = "Ветер стих.\n\nНад крышами поднимался дым.\n\nГород &lt;Ур&gt; спал.\n\nНаступило утро."
         entries, restored = script_check.restore_missing_text(
             source, _entries("Ветер стих.", "Наступило утро."), "Russian")
-        self.assertEqual(restored, ["Над крышами поднимался дым. Город <Ур> спал."])
+        self.assertEqual(restored, ["Над крышами поднимался дым.", "Город <Ур> спал."])
         self.assertEqual(script_check.text_problems(source, entries, "Russian"), [])
 
     def test_a_letter_that_lowers_to_two_characters(self):
@@ -1005,6 +1005,103 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual([e["text"] for e in entries], ["Alpha one goes here.", "Beta two goes here.",
                                                         "Gamma line three.", "Delta four goes here."])
         self.assertFalse(any(e.get("_script_failed") for e in entries))
+
+
+class BookMarkTests(unittest.TestCase):
+    """Missing text is judged by the book's paragraphs, which a chunk of a book with single
+    line breaks has lost."""
+
+    CHUNK_SIZE = 200
+    BOOK = "\n".join([
+        "Ветер гнал по улицам пепел.",
+        "– Пора.",
+        "– Погиб.",
+        "– Где Ясарик? – сразу спросил Вальдор. – Отвечай!",
+        "Над крышами медленно поднимался дым.",
+        "Город спал.",
+        "Наступило утро.",
+    ] + ["Они долго шли вдоль реки и молчали."] * 4)
+    # What the reply leaves out, and the entries restored for it (none: the reply is rejected).
+    DROPS = (
+        ("a speech line", "– Погиб.", []),
+        ("a speech sentence after the author's words", "– Отвечай!", []),
+        ("an attribution", "сразу спросил Вальдор.", ["сразу спросил Вальдор."]),
+        ("narration paragraphs", "Над крышами медленно поднимался дым. Город спал.",
+         ["Над крышами медленно поднимался дым.", "Город спал."]),
+    )
+
+    def setUp(self):
+        self.tmp = _fresh_data_dir(self)
+
+    def first_chunk(self):
+        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE)
+        chunk = items[0][1]
+        self.assertNotIn("\n", chunk)
+        return chunk, generate_script.chunk_marks(self.BOOK, items)[0]
+
+    def dropping(self, dropped, rejected=None):
+        """A fake LLM that copies the source without `dropped`; its reply to `rejected` has a wrong word."""
+        def reply(messages):
+            source = _source(messages)
+            if source == rejected:
+                return json.dumps(_entries("Совсем другое."), ensure_ascii=False), "stop"
+            texts = [text.strip() for text in source.split(dropped) if script_check.words(text)]
+            return json.dumps(_entries(*texts), ensure_ascii=False), "stop"
+        return FakeClient(reply)
+
+    def test_only_narration_of_the_book_is_restored(self):
+        chunk, marks = self.first_chunk()
+        for halves in (False, True):
+            for name, dropped, restored in self.DROPS:
+                with self.subTest(name, halves=halves):
+                    self.assertIn(dropped, chunk)
+                    client = self.dropping(dropped, rejected=chunk if halves else None)
+
+                    def script():
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            return generate_script.generate_chunk_entries(
+                                client, "m", chunk, 1, 2, language="Russian", marks=marks, max_retries=0)
+                    if not restored:
+                        with self.assertRaises(generate_script.ChunkRejected):
+                            script()
+                        continue
+                    entries = script()
+                    self.assertEqual(script_check.text_problems(chunk, entries, "Russian"), [])
+                    texts = [e["text"] for e in entries]
+                    for text in restored:
+                        self.assertIn(text, texts)
+                    if halves:
+                        self.assertGreater(client.calls, 1)
+
+    def test_the_script_stage_judges_by_the_book(self):
+        book_path, config_path = os.path.join(self.tmp, "book.txt"), os.path.join(self.tmp, "config.json")
+        with open(book_path, "w", encoding="utf-8") as f:
+            f.write(self.BOOK)
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump({"generation": {"chunk_size": self.CHUNK_SIZE, "character_guide_section_chars": 0}}, f)
+        for name, dropped, restored in self.DROPS:
+            with self.subTest(name):
+                out, code = io.StringIO(), 0
+                with mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config_path}), \
+                        mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH",
+                                          os.path.join(self.tmp, f"{len(dropped)}.progress.json")), \
+                        mock.patch.object(generate_script, "SCRIPT_SOURCES_PATH",
+                                          os.path.join(self.tmp, "script_sources.json")), \
+                        mock.patch.object(generate_script, "OpenAI", lambda **kw: self.dropping(dropped)), \
+                        mock.patch.object(sys, "argv", ["generate_script.py", book_path]), \
+                        contextlib.redirect_stdout(out):
+                    try:
+                        generate_script.main()
+                    except SystemExit as e:
+                        code = e.code
+                output = out.getvalue()
+                stats = json.loads(output.split("Validation stats: ", 1)[1].splitlines()[0])
+                self.assertEqual((code, stats["unscripted_chunks"], stats["restored_runs"]),
+                                 (0, 0, len(restored)) if restored else (1, 1, 0), output)
+                with open(os.path.join(self.tmp, "annotated_script.json"), encoding="utf-8") as f:
+                    texts = [e["text"] for e in json.load(f)]
+                for text in restored:
+                    self.assertIn(text, texts)
 
 
 class CharacterGuideTests(unittest.TestCase):

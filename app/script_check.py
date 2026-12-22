@@ -244,35 +244,52 @@ NARRATOR_INSTRUCT = "Professional audiobook narration, neutral and even."
 _QUOTE_CLOSERS = {"«": "»", "„": "“”", "“": "”", '"': '"'}
 
 
-def _narration_words(source_text):
-    """One flag per word of words(source_text): the book's own marks make it narration
-    (speaker_checks.speech_codes) and it lies in no quotation of its paragraph."""
+def book_marks(text):
+    """One value per non-space character of `text`, which has the book's paragraphs (lines):
+    the number of its paragraph where the book's own marks make it narration
+    (speaker_checks.speech_codes) outside every quotation of the paragraph, else None.
+    Chunking changes only whitespace, so a chunk's marks are a slice of its book part's."""
     from speaker_checks import NARRATION, speech_codes
-    plain = _plain_chars(str(source_text or ""))[0]
+    plain, ranges = _plain_chars(str(text or ""))
     codes = speech_codes(plain)
-    quoted, closers = [], []
-    for char in plain:
+    marks, paragraph, closers = [None] * len(str(text or "")), 0, []
+    for i, char in enumerate(plain):
         if char == "\n":
-            closers = []
+            paragraph, closers = paragraph + 1, []
         elif closers and char in closers[-1]:
             closers.pop()
         elif char in _QUOTE_CLOSERS:
             closers.append(_QUOTE_CLOSERS[char])
-        quoted.append(bool(closers))
-    return [not quoted[start] and all(code == NARRATION for code in codes[start:end])
-            for start, end, _ in _tokens(plain)]
+        start, end = ranges[i]
+        marks[start:end] = [paragraph if codes[i] == NARRATION and not closers else None] * (end - start)
+    return [mark for char, mark in zip(str(text or ""), marks) if not char.isspace()]
 
 
-def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None):
+def _word_paragraphs(source_text, marks):
+    """For each word of words(source_text): its paragraph in `marks` (book_marks of the
+    characters of source_text) when all of it is narration, else None."""
+    values = iter(marks)
+    by_char = [None if char.isspace() else next(values) for char in source_text]
+    plain, ranges = _plain_chars(source_text)
+    paragraphs = []
+    for start, end, _ in _tokens(plain):
+        found = [by_char[j] for i in range(start, end) for j in range(*ranges[i]) if not source_text[j].isspace()]
+        paragraphs.append(None if None in found else found[0])
+    return paragraphs
+
+
+def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None, marks=None):
     """(entries, restored texts): `entries` with an entry added for each run of source words
     that word_differences (`language`) reports missing between two entries (or before the
     first or after the last). Every other difference is left for text_problems.
 
     CLAUDE CODE: The LLM drops short attributions ("– Где Ясарик? – сразу спросил Вальдор."
     lost "сразу спросил Вальдор"). Only a run that is narration by the book's own marks
-    (_narration_words) has an unambiguous speaker: it goes to the narrator, with the
-    instruct of the nearest narrator entry. A run whose words the reply has elsewhere
-    (moved, not lost) is left alone.
+    (book_marks) has an unambiguous speaker: it goes to the narrator, one entry per
+    paragraph, with the instruct of the nearest narrator entry. `marks` are those of
+    source_text's characters in the book; without them the paragraphs of source_text
+    itself are judged. A run whose words the reply has elsewhere (moved, not lost) is left
+    alone.
 
     With `source_entries` (the review, whose source_text is their texts joined by spaces)
     a run goes back with the speaker and instruct of the entry it came from, cut where
@@ -280,6 +297,11 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     """
     if source_entries is None:
         src, spans, src_owner = words(source_text), word_spans(source_text), None
+        if marks is None:
+            marks = book_marks(source_text)
+        elif len(marks) != len("".join(source_text.split())):
+            raise ValueError("the marks are not those of the source text")
+        paragraphs = _word_paragraphs(source_text, marks)
     else:
         # Entry by entry: digits at the end of one and the start of the next would be one word.
         src, spans, src_owner, offset = [], [], [], 0
@@ -294,17 +316,17 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     owner = [k for k, ws in enumerate(lists) for _ in ws]
     differences = word_differences(src, out, language)
     added = " " + " | ".join(" ".join(out[slice(*d["out"])]) for d in differences if d["op"] != "missing") + " "
-    narration = _narration_words(source_text) if source_entries is None else None
     narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
     before = {}
     for difference in differences:
         (i1, i2), j = difference["src"], difference["out"][0]
         if difference["op"] != "missing" or (0 < j < len(out) and owner[j - 1] == owner[j]):
             continue
-        if f" {' '.join(src[i1:i2])} " in added or (narration and not all(narration[i1:i2])):
+        if f" {' '.join(src[i1:i2])} " in added or (src_owner is None and None in paragraphs[i1:i2]):
             continue
         position = owner[j] if j < len(out) else len(entries)
-        cuts = [i1] + [i for i in range(i1 + 1, i2) if src_owner and src_owner[i] != src_owner[i - 1]] + [i2]
+        parts = paragraphs if src_owner is None else src_owner
+        cuts = [i1] + [i for i in range(i1 + 1, i2) if parts[i] != parts[i - 1]] + [i2]
         for a, b in zip(cuts, cuts[1:]):
             end = spans[b - 1][1]
             while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:

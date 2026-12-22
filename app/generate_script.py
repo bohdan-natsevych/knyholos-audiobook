@@ -340,9 +340,10 @@ def parse_script_reply(text):
 def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
                   system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8,
                   top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None, label=None,
-                  previous_source=None, language=None, stats=None):
+                  previous_source=None, language=None, stats=None, marks=None):
     """Return script entries for `chunk` that have every word of it (script_check.text_problems,
-    `language` = the TTS language setting). `stats` (new_stats) counts the replies.
+    `language` = the TTS language setting). `stats` (new_stats) counts the replies. `marks`
+    are the chunk's (chunk_marks).
 
     Raises LLMCallError when the API keeps failing and ChunkRejected when every
     reply was cut off, unreadable, missing a field or not a word-for-word copy
@@ -423,7 +424,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
             if last_problems:
                 stats["rejected_format"] += 1
             else:
-                entries, restored = restore_missing_text(chunk, entries, language)
+                entries, restored = restore_missing_text(chunk, entries, language, marks=marks)
                 last_problems = text_problems(chunk, entries, language)
                 if not last_problems:
                     stats["restored_runs"] += len(restored)
@@ -465,24 +466,30 @@ def split_in_half(text):
 
 
 def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None,
-                           depth=0, label=None, previous_source=None, **kwargs):
+                           depth=0, label=None, previous_source=None, marks=None, **kwargs):
     """process_chunk, retrying a rejected chunk as two smaller halves (recursively)."""
     label = label or f"{chunk_num}/{total_chunks}"
     try:
         return process_chunk(client, model_name, chunk, chunk_num, total_chunks,
                              previous_entries=previous_entries, label=label,
-                             previous_source=previous_source, **kwargs)
+                             previous_source=previous_source, marks=marks, **kwargs)
     except ChunkRejected as e:
         halves = split_in_half(chunk) if depth < MAX_SPLIT_DEPTH else None
         if not halves:
             raise
         print(f"  Chunk {label} was rejected ({e}); retrying it as two smaller parts.")
+        first_marks = second_marks = None
+        if marks is not None:
+            cut = len("".join(halves[0].split()))
+            first_marks, second_marks = marks[:cut], marks[cut:]
         first = generate_chunk_entries(client, model_name, halves[0], chunk_num, total_chunks,
                                        previous_entries=previous_entries, depth=depth + 1,
-                                       label=f"{label}.1", previous_source=previous_source, **kwargs)
+                                       label=f"{label}.1", previous_source=previous_source,
+                                       marks=first_marks, **kwargs)
         second = generate_chunk_entries(client, model_name, halves[1], chunk_num, total_chunks,
                                         previous_entries=(previous_entries or []) + first, depth=depth + 1,
-                                        label=f"{label}.2", previous_source=halves[0], **kwargs)
+                                        label=f"{label}.2", previous_source=halves[0],
+                                        marks=second_marks, **kwargs)
         return first + second
 
 
@@ -500,6 +507,22 @@ def book_items(book_content, chunk_size):
         else:
             items.append((kind, value))
     return items
+
+
+def chunk_marks(book_content, items):
+    """For each text chunk of `items` (book_items of book_content), the script_check.book_marks
+    of its non-space characters, judged in the book's paragraphs: split_into_chunks joins the
+    sentences of a long block with spaces."""
+    from script_check import book_marks
+
+    marks = [mark for kind, value in split_book(book_content) if kind == "text" for mark in book_marks(value)]
+    result, start = [], 0
+    for kind, chunk in items:
+        if kind == "text":
+            end = start + len("".join(chunk.split()))
+            result.append(marks[start:end])
+            start = end
+    return result
 
 
 SCRIPT_PROGRESS_PATH = data_path("script_progress.json")
@@ -578,9 +601,10 @@ def _unscripted_entries(text):
 
 
 def script_items(client, model_name, items, fingerprint, character_guide, system_prompt,
-                 user_prompt_template, sampling, language):
+                 user_prompt_template, sampling, language, marks=None):
     """Script the book's items (book_items) in reading order and return all entries,
-    resuming from a matching checkpoint and saving it after every item.
+    resuming from a matching checkpoint and saving it after every item. `marks` is
+    chunk_marks of the book.
 
     A chunk rejected even in smaller parts does not stop the run: its text becomes
     NARRATOR entries marked _FAILED_MARK, and a later run with the same checkpoint
@@ -647,6 +671,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                     previous_source=previous_source,
                     language=language,
                     stats=stats,
+                    marks=marks[chunk_num - 1] if marks else None,
                 )
             except LLMCallError as e:
                 save_progress()
@@ -806,7 +831,8 @@ def main():
                                       user_prompt_template, sampling, character_guide)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
                                system_prompt, user_prompt_template, sampling,
-                               config.get("tts", {}).get("language", "Russian"))
+                               config.get("tts", {}).get("language", "Russian"),
+                               marks=chunk_marks(book_content, items))
 
     if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")
