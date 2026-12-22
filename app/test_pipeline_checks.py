@@ -462,6 +462,95 @@ class ScriptCheckTests(unittest.TestCase):
                 self.assertEqual(self.restored(source, dropped), ["спросил он тихо."])
                 self.assertEqual(self.restored(source, source[source.index("Ух"):source.index("\nОн по")]), [])
 
+    REPAIR_SRC = ("– Где Ясарик? – сразу спросил Вальдор. – Отвечай!\n\n– Диоклетиан погиб у врат, его не спас даже "
+                  "золотой щит, – тихо ответил Зефон.\n\nОни шли священным и одобренным путями, а над ними, ёжась от "
+                  "холода, кружили 42 чёрные птицы. Город спал, и никто из стражей не слышал, как медленно открылись "
+                  "ворота и как ветер гнал по пустым улицам пепел сожжённых знамён. К утру всё стихло.")
+    REPAIR_ENTRIES = (("ВАЛЬДОР", "Где Ясарик?"), ("NARRATOR", "сразу спросил Вальдор."), ("ВАЛЬДОР", "Отвечай!"),
+                      ("ЗЕФОН", "Диоклетиан погиб у врат, его не спас даже золотой щит,"),
+                      ("NARRATOR", "тихо ответил Зефон."),
+                      ("NARRATOR", REPAIR_SRC.split("\n\n")[2]))
+
+    def repaired(self, *changes):
+        """(reply, repair_changed_words of it): REPAIR_ENTRIES with each (old, new) text replaced."""
+        reply = [{"speaker": speaker, "text": text, "instruct": "i"} for speaker, text in self.REPAIR_ENTRIES]
+        for old, new in changes:
+            [entry] = [e for e in reply if old in e["text"]]
+            entry["text"] = entry["text"].replace(old, new, 1)
+        before = json.dumps(reply)
+        out = script_check.repair_changed_words(self.REPAIR_SRC, reply, "Russian")
+        self.assertEqual(json.dumps(reply), before, "the reply itself is changed")
+        return reply, out
+
+    def test_changed_words_inside_an_entry_are_put_back(self):
+        original = [{"speaker": speaker, "text": text, "instruct": "i"} for speaker, text in self.REPAIR_ENTRIES]
+        for name, book, reply in (("a corrected misprint", "путями", "путям"), ("a number", "42", "43"),
+                                  ("a negation", "не спас", "ни спас"), ("as the book writes it", "ёжась", "ежатся"),
+                                  ("a name at an entry's start", "Диоклетиан", "Диоклетиана"),
+                                  ("a name at an entry's end", "Зефон", "Зефрон"),
+                                  ("the chunk's last word", "стихло", "затихло"),
+                                  ("three words in a row", "из стражей не", "среди стражников ни")):
+            with self.subTest(name):
+                _, (entries, repairs) = self.repaired((book, reply))
+                self.assertEqual(entries, original)
+                self.assertEqual(sum(len(script_check.words(new)) for _, new in repairs),
+                                 1 if name != "three words in a row" else 3)
+        _, (entries, repairs) = self.repaired(("путями", "путям"), ("Диоклетиан", "Диоклетиана"))
+        self.assertEqual((entries, repairs), (original, [("Диоклетиана", "Диоклетиан"), ("путям", "путями")]))
+
+    def test_other_differences_are_not_repaired(self):
+        for name, *changes in (
+                ("one word for three", ("из стражей не", "ничего")),
+                ("one word for two", ("Город спал", "Засыпал")),
+                ("four words in a row", ("никто из стражей не", "все кроме стражников ни")),
+                ("beside a dropped word", ("Город спал, и никто", "Город спит никто")),
+                ("a dropped word", ("его не спас", "его спас")),
+                ("an added word", ("Город спал", "Город уже спал")),
+                ("across the border of two entries", ("щит,", "щиты,"), ("тихо ответил", "громко ответил")),
+                ("a whole entry", ("Отвечай!", "Отвечайте!")),
+                # The speech would get the narrator's word.
+                ("a dropped attribution beside an added word", ("Где Ясарик?", "Где Ясарик теперь?"),
+                 ("сразу спросил Вальдор.", "спросил Вальдор.")),
+                # Four words of 65: more than 5%.
+                ("too many words", ("путями", "путям"), ("спал", "уснул"), ("пепел", "пыль"), ("утру", "ночи"))):
+            with self.subTest(name):
+                reply, (entries, repairs) = self.repaired(*changes)
+                self.assertEqual((entries, repairs), (reply, []))
+                self.assertTrue(text_problems(self.REPAIR_SRC, entries, "Russian"))
+
+    def test_narration_is_not_put_into_a_speech(self):
+        # The reply dropped "сразу спросил Вальдор" and has three other words there, all in one speech.
+        reply = [{"speaker": "ВАЛЬДОР", "text": "Где Ясарик? Говори мне быстро. Отвечай!", "instruct": "i"},
+                 *({"speaker": speaker, "text": text, "instruct": "i"} for speaker, text in self.REPAIR_ENTRIES[3:])]
+        self.assertEqual(script_check.repair_changed_words(self.REPAIR_SRC, reply, "Russian"), (reply, []))
+
+    def test_repaired_replies_have_the_words_of_the_source(self):
+        rng = random.Random(4)
+
+        def word(letters, capital=False):
+            text = "".join(rng.choice(letters) for _ in range(rng.randint(2, 8)))
+            return text.capitalize() if capital else text
+        for case in range(150):
+            texts = [[word("абвгдеёжз", n == 0) for n in range(rng.randint(3, 12))] for _ in range(rng.randint(5, 25))]
+            total = sum(map(len, texts))
+            texts[0][1] = "42"
+            changed, left = [list(text) for text in texts], int(0.05 * total)
+            for text in rng.sample(changed, min(len(changed), left)):
+                size = min(rng.randint(1, 3), left, len(text) - 1)
+                at = rng.randint(0, len(text) - size)
+                # Letters that the source does not have, and no change on both sides of a border.
+                if size and not (at == 0 and text is not changed[0]):
+                    text[at:at + size] = [word("клмнопрст") for _ in range(size)]
+                    left -= size
+
+            def written(text):
+                return " ".join(text[:2]) + ", – " + " ".join(text[2:]) + "."
+            source = "\n\n".join(map(written, texts))
+            entries, repairs = script_check.repair_changed_words(source, _entries(*map(written, changed)), "Russian")
+            with self.subTest(case=case):
+                self.assertEqual(entries, _entries(*map(written, texts)))
+                self.assertEqual(sum(len(script_check.words(new)) for _, new in repairs), int(0.05 * total) - left)
+
     def test_speech_in_an_unknown_quotation_style_is_not_restored(self):
         cases = (
             ("single quotes", "He said, ‘Go now. Do not look back. Run.’", "Do not look back."),
@@ -955,7 +1044,7 @@ class ScriptGenerationTests(unittest.TestCase):
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
         with self.assertRaises(generate_script.ChunkRejected):
-            generate_script.process_chunk(client, "m", "One. Two.", 1, 1, max_retries=1)
+            generate_script.process_chunk(client, "m", "One. Two.", 1, 1, max_retries=1, language="English")
         self.assertEqual(client.calls, 2)
 
     def test_retry_gets_the_rejected_reply_and_its_problems(self):
@@ -967,7 +1056,7 @@ class ScriptGenerationTests(unittest.TestCase):
                 "First sentence is here.", "Second sentence is there."]
             return json.dumps(_entries(*texts)), "stop"
         generate_script.process_chunk(FakeClient(reply), "m", "First sentence is here. Second sentence is there.",
-                                      1, 1, max_retries=1)
+                                      1, 1, max_retries=1, language="English")
         self.assertEqual(len(seen[0]), 2)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("First sentence is here.", seen[1][2]["content"])
@@ -986,7 +1075,7 @@ class ScriptGenerationTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             out = generate_script.process_chunk(FakeClient(reply), "m",
                                                 "First sentence is here. Second sentence is there.", 1, 1,
-                                                max_retries=2)
+                                                max_retries=2, language="English")
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(len(out), 2)
 
@@ -1001,7 +1090,8 @@ class ScriptGenerationTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             entries = generate_script.process_chunk(
-                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", source, 1, 1)
+                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", source, 1, 1,
+                language="Russian")
         self.assertEqual(entries[1], {"speaker": "NARRATOR", "text": "сразу спросил Вальдор.",
                                       "instruct": "Somber narration."})
         self.assertEqual([e["speaker"] for e in entries], ["ВАЛЬДОР", "NARRATOR", "ЗЕФОН", "NARRATOR"])
@@ -1010,6 +1100,37 @@ class ScriptGenerationTests(unittest.TestCase):
         moved = [dict(reply[0], text="Где Ясарик? сразу спросил Вальдор."), reply[1], reply[2]]
         self.assertEqual(script_check.restore_missing_text(source, moved, "Russian"), (moved, []))
 
+    MISPRINT = ("Они шли священным и одобренным путями, пока над крепостью не стих ветер. Стражи молча стояли у ворот "
+                "и смотрели на пустую дорогу, а за их спинами догорал старый город.")
+
+    def test_a_corrected_misprint_is_put_back_without_another_reply(self):
+        items = [("text", self.MISPRINT), ("text", "Beta two goes here.")]
+
+        def reply(messages):
+            return json.dumps(_entries(_source(messages).replace("путями", "путям")), ensure_ascii=False), "stop"
+        client = FakeClient(reply)
+        entries, output = self.script_run(client, items)
+        self.assertEqual((client.calls, [e["text"] for e in entries]), (2, [value for _, value in items]))
+        self.assertIn("«путям» -> «путями»", output)
+        stats = self.stats(output)
+        self.assertEqual((stats["repaired_words"], stats["accepted_first_try"], stats["rejected_text"]), (1, 2, 0))
+
+    def test_repaired_words_count_once_their_chunk_is_accepted(self):
+        items, dropped = [("text", self.MISPRINT + "\n\nBeta two goes here.")], ["two "]
+
+        def reply(messages):
+            text = _source(messages).replace("путями", "путям").replace("".join(dropped), "")
+            return json.dumps(_entries(*text.split("\n\n")), ensure_ascii=False), "stop"
+        entries, output = self.script_run(FakeClient(reply), items)
+        self.assertEqual([e["text"] for e in entries], items[0][1].split("\n\n"))
+        self.assertIn("«путям» -> «путями»", output)    # in the first half
+        self.assertIn("    - missing words: 'two'", output)
+        self.assertNotIn("changed words", output)
+        self.assertEqual((self.stats(output)["repaired_words"], self.stats(output)["unscripted_chunks"]), (0, 1))
+        dropped.clear()
+        _, output = self.script_run(FakeClient(reply), items)
+        self.assertEqual((self.stats(output)["repaired_words"], self.stats(output)["unscripted_chunks"]), (1, 0))
+
     def test_previous_source_text_is_in_the_prompt(self):
         prompts = []
 
@@ -1017,7 +1138,7 @@ class ScriptGenerationTests(unittest.TestCase):
             prompts.append(messages[-1]["content"])
             return json.dumps(_entries(_source(messages))), "stop"
         generate_script.process_chunk(FakeClient(reply), "m", "Next part.", 2, 3,
-                                      previous_source="Earlier dialogue line.")
+                                      previous_source="Earlier dialogue line.", language="English")
         self.assertIn("SOURCE TEXT JUST BEFORE THIS PART", prompts[0])
         self.assertIn("Earlier dialogue line.", prompts[0].split("SOURCE TEXT:")[0])
 
@@ -1037,7 +1158,7 @@ class ScriptGenerationTests(unittest.TestCase):
                 paras[1] = paras[1].replace("several ", "")
             return json.dumps(_entries(*paras)), "stop"
         client = FakeClient(reply)
-        out = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, max_retries=0)
+        out = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, max_retries=0, language="English")
         self.assertEqual(client.calls, 3)   # the whole chunk, then its halves
         self.assertEqual(" ".join(e["text"] for e in out).split(), chunk.split())
 
@@ -1076,7 +1197,7 @@ class ScriptGenerationTests(unittest.TestCase):
         _, output = self.script_run(client, [("text", "Alpha one goes here.")])
         self.assertEqual(self.stats(output), {
             "replies": 2, "accepted_first_try": 0, "retries": 1, "rejected_text": 1, "rejected_format": 0,
-            "cut_off": 0, "restored_runs": 0, "unscripted_chunks": 0})
+            "cut_off": 0, "restored_runs": 0, "repaired_words": 0, "unscripted_chunks": 0})
 
     def test_validation_stats_go_on_after_a_resume(self):
         items = [("text", "Alpha one."), ("text", "Beta two.")]
@@ -1151,6 +1272,13 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("Validation stats", output)
         with open(self.progress_path, "rb") as f:
             self.assertEqual(f.read(), saved)
+        with open(self.progress_path, "wb") as f:
+            f.write(b"{broken")
+        entries, output = self.script_run(FakeClient(reply), items)
+        self.assertIsNone(entries)
+        self.assertIn("the earlier checkpoint, which cannot be used here, is kept", output)
+        with open(self.progress_path, "rb") as f:
+            self.assertEqual(f.read(), b"{broken")
 
     def test_structure_items_do_not_replace_the_checkpoint_of_other_settings(self):
         items = [(HEADING, "Глава 1"), (SCENE_BREAK, None), ("text", "Alpha one."), ("text", "Beta two.")]
@@ -1204,7 +1332,7 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(first["unscripted_chunks"], 1)
         self.assertEqual([(e["text"], e["speaker"], e["src"], bool(e.get("_script_failed"))) for e in entries],
                          [("Alpha one goes here.", "NARRATOR", 0, False), ("Beta two goes here.", "NARRATOR", 1, True),
-                          ("Gamma line three.", "NARRATOR", 1, True), ("Delta four goes here.", "NARRATOR", 2, False)])
+                          ("Gamma line three.", "NARRATOR", 1, False), ("Delta four goes here.", "NARRATOR", 2, False)])
 
         failing.clear()
         client = FakeClient(reply)
@@ -1216,11 +1344,66 @@ class ScriptGenerationTests(unittest.TestCase):
                                                         "Gamma line three.", "Delta four goes here."])
         self.assertFalse(any(e.get("_script_failed") for e in entries))
 
-    def main_run(self, reply, book, *arguments):
+    PARTS = ("– Alpha one, – said Bob.", "– Beta two!", "– Gamma three, – said Ann.", "– Delta four?")
+
+    def parts_reply(self, failing, prompts=None):
+        """A fake LLM that gives each paragraph to ANN and rejects the parts with a word of `failing`."""
+        def reply(messages):
+            source = _source(messages)
+            if prompts is not None:
+                prompts[source] = messages[-1]["content"]
+            if any(word in source for word in failing):
+                return json.dumps(_entries("Wrong text entirely.")), "stop"
+            return json.dumps([{"speaker": "ANN", "text": p, "instruct": "a"} for p in source.split("\n\n")]), "stop"
+        return FakeClient(reply)
+
+    def marked(self, entries):
+        return [(e["text"], e["speaker"], bool(e.get("_script_failed"))) for e in entries]
+
+    def test_the_accepted_parts_of_a_rejected_chunk_keep_their_speakers(self):
+        items = [("text", "\n\n".join(self.PARTS)), ("text", "– Omega five.")]
+        prompts = {}
+        entries, output = self.script_run(self.parts_reply({"Beta"}, prompts), items)
+        self.assertEqual(self.marked(entries),
+                         [(p, "NARRATOR" if "Beta" in p else "ANN", "Beta" in p) for p in self.PARTS]
+                         + [("– Omega five.", "ANN", False)])
+        self.assertEqual([e["src"] for e in entries], [0] * 4 + [1])
+        stats = self.stats(output)
+        self.assertEqual((stats["unscripted_chunks"], stats["accepted_first_try"]), (1, 1))
+        # What follows a rejected part does not see its dialogue as narration.
+        previous = prompts["\n\n".join(self.PARTS[2:])].split("Previous section ended with:")[1]
+        self.assertIn("Alpha one", previous.split("SOURCE TEXT JUST BEFORE")[0])
+        self.assertNotIn("Beta two", previous.split("SOURCE TEXT JUST BEFORE")[0])
+
+        client = self.parts_reply(set())
+        entries, output = self.script_run(client, items)
+        self.assertEqual((client.calls, self.marked(entries)),
+                         (1, [(p, "ANN", False) for p in (*self.PARTS, "– Omega five.")]))
+
+    def test_a_rejected_part_becomes_one_narrator_line_per_paragraph(self):
+        lines = [f"– Line {'x' * n} goes here." for n in range(1, 17)]
+        entries, _ = self.script_run(self.parts_reply({"Line"}), [("text", "\n".join(lines))])
+        self.assertEqual(self.marked(entries), [(line, "NARRATOR", True) for line in lines])
+
+    def test_a_retry_that_fails_never_leaves_more_narrator_lines(self):
+        items = [("text", "\n\n".join(self.PARTS)), ("text", "– Omega five.")]
+
+        def failed(failing):
+            entries, _ = self.script_run(self.parts_reply(failing), items)
+            self.assertEqual([e["text"] for e in entries], [*self.PARTS, "– Omega five."])
+            return [e["text"] for e in entries if e.get("_script_failed")]
+        self.assertEqual(failed({"Beta", "Gamma"}), list(self.PARTS[1:3]))
+        self.assertEqual(failed({"Alpha", "Beta", "Delta"}), list(self.PARTS[1:3]))
+        self.assertEqual(failed({"Delta"}), [self.PARTS[3]])
+        self.assertEqual(failed({"Alpha", "Beta", "Gamma", "Delta"}), [self.PARTS[3]])
+        self.assertEqual(failed(set()), [])
+
+    def main_run(self, reply, book, *arguments, language=None):
         """(exit code, output lines, written script) of generate_script.main() on the text `book`."""
         root = os.path.dirname(self.progress_path)
         config, book_path = os.path.join(root, "config.json"), os.path.join(root, "book.txt")
-        utils.atomic_json_write({"generation": {"character_guide_section_chars": 0}}, config)
+        utils.atomic_json_write({"generation": {"character_guide_section_chars": 0},
+                                 "tts": {"language": language} if language else {}}, config)
         with open(book_path, "w", encoding="utf-8") as f:
             f.write(book)
         out, code = io.StringIO(), 0
@@ -1239,7 +1422,7 @@ class ScriptGenerationTests(unittest.TestCase):
 
     def test_script_keeps_the_fallback_mark(self):
         book = "Alpha one goes here.\n\n***\n\nBeta two goes here.\n\nGamma line three.\n\n***\n\nDelta four."
-        failing = {"Beta", "Gamma"}
+        failing = {"Beta"}
 
         def reply(messages):
             source = _source(messages)
@@ -1248,7 +1431,7 @@ class ScriptGenerationTests(unittest.TestCase):
         code, output, script = self.main_run(reply, book)
         self.assertEqual(code, 1)
         self.assertEqual([(e["text"], e.get("fallback")) for e in script if e["text"]],
-                         [("Alpha one goes here.", None), ("Beta two goes here.", True), ("Gamma line three.", True),
+                         [("Alpha one goes here.", None), ("Beta two goes here.", True), ("Gamma line three.", None),
                           ("Delta four.", None)])
         self.assertFalse([e for e in script if "_script_failed" in e])
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
@@ -1257,6 +1440,23 @@ class ScriptGenerationTests(unittest.TestCase):
         code, output, script = self.main_run(reply, book)
         self.assertEqual((code, [e for e in script if "fallback" in e]), (0, []))
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
+
+    def test_replies_are_checked_in_the_language_of_the_settings(self):
+        book = "The captain counted 42 ships before the night fell over the cold and quiet harbour."
+
+        def reply(messages):
+            return json.dumps(_entries(_source(messages).replace("42", "forty-two"))), "stop"
+        code, output, script = self.main_run(reply, book, language="English")
+        self.assertEqual((code, script[0]["text"]), (0, book.replace("42", "forty-two")))
+        self.assertFalse([line for line in output if "Put back" in line])
+
+    def test_script_reads_the_book_as_the_text_check_does(self):
+        def reply(messages):
+            return json.dumps(_entries(_source(messages))), "stop"
+        for arguments in ((), ("--single-speaker",)):
+            with self.subTest(arguments):
+                code, _, script = self.main_run(reply, "He said \u00e2\u20ac\u0153no\u00e2\u20ac\x9d.", *arguments)
+                self.assertEqual((code, script[0]["text"]), (0, 'He said "no".'))
 
     def test_single_speaker_script_prints_the_text_check(self):
         code, output, _ = self.main_run(None, "Глава 1\n\nВечер был холодным.", "--single-speaker")
@@ -1314,15 +1514,11 @@ class BookMarkTests(unittest.TestCase):
                     self.assertIn(dropped, chunk)
                     client = self.dropping(dropped, rejected=chunk if halves else None)
 
-                    def script():
-                        with contextlib.redirect_stdout(io.StringIO()):
-                            return generate_script.generate_chunk_entries(
-                                client, "m", chunk, 1, 2, language="Russian", marks=marks, max_retries=0)
-                    if not restored:
-                        with self.assertRaises(generate_script.ChunkRejected):
-                            script()
-                        continue
-                    entries = script()
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        entries = generate_script.generate_chunk_entries(
+                            client, "m", chunk, 1, 2, language="Russian", marks=marks, max_retries=0)
+                    failed = [e["text"] for e in entries if e.get("_script_failed")]
+                    self.assertEqual(bool(failed), not restored)
                     self.assertEqual(script_check.text_problems(chunk, entries, "Russian"), [])
                     texts = [e["text"] for e in entries]
                     for text in restored:

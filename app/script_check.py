@@ -326,9 +326,14 @@ def book_marks(text):
     return [mark for char, mark in zip(text, marks) if not char.isspace()]
 
 
-def _word_paragraphs(source_text, marks):
+def _word_paragraphs(source_text, marks=None):
     """For each word of words(source_text): its paragraph in `marks` (book_marks of the
-    characters of source_text) when all of it is narration, else None."""
+    characters of source_text in the book; without them those of source_text itself) when all
+    of it is narration, else None."""
+    if marks is None:
+        marks = book_marks(source_text)
+    elif len(marks) != len("".join(source_text.split())):
+        raise ValueError("the marks are not those of the source text")
     values = iter(marks)
     by_char = [None if char.isspace() else next(values) for char in source_text]
     plain, ranges = _plain_chars(source_text)
@@ -337,6 +342,48 @@ def _word_paragraphs(source_text, marks):
         found = [by_char[j] for i in range(start, end) for j in range(*ranges[i]) if not source_text[j].isspace()]
         paragraphs.append(None if None in found else found[0])
     return paragraphs
+
+
+# CLAUDE CODE: The most words in a row that repair_changed_words puts back, and the largest share
+# of all words of a reply: one with more changes is no copy of the text.
+MAX_REPAIRED_RUN = 3
+MAX_REPAIRED_SHARE = 0.05
+
+
+def repair_changed_words(source_text, entries, language, marks=None):
+    """(entries, repairs): `entries`, a reply to source_text, with the words that it changed put
+    back as the source writes them, and the (changed, put back) texts. Nothing is put back when
+    that is more than MAX_REPAIRED_SHARE of the reply. `marks`: see restore_missing_text.
+
+    CLAUDE CODE: An LLM that corrects a misprint of the book corrects it again when asked again.
+    Only words changed one for one, inside an entry that has a copied word beside them, are put
+    back, so that their speaker is known. Words that the reply left out or added are left for
+    text_problems: a dropped "сказал он" would become part of the speech beside it."""
+    src = located_words(source_text)
+    out = [(k, *located) for k, e in enumerate(entries) for located in located_words(e["text"])]
+    narration = [paragraph is not None for paragraph in _word_paragraphs(source_text, marks)]
+    runs = []
+    for difference in word_differences([word for *_, word in src], [word for *_, word in out], language):
+        (i1, i2), (j1, j2) = difference["src"], difference["out"]
+        if (difference["op"] != "changed" or i2 - i1 != j2 - j1 or j2 - j1 > MAX_REPAIRED_RUN
+                or out[j1][0] != out[j2 - 1][0]):
+            continue
+        # The words right before and after a difference are copied ones; these are in the same entry.
+        beside = [i for i, j in ((i1 - 1, j1 - 1), (i2, j2)) if 0 <= j < len(out) and out[j][0] == out[j1][0]]
+        kinds, own = {narration[i] for i in beside}, {narration[i] for i in range(i1, i2)}
+        # A reply can also have dropped the narration in or beside a speech and added words to the
+        # speech there. A changed quotation inside narration is the narrator's.
+        if own <= kinds or (len(beside) == 2 and own == {False}):
+            runs.append((i1, i2, j1, j2))
+    if sum(j2 - j1 for _, _, j1, j2 in runs) > MAX_REPAIRED_SHARE * len(out):
+        return entries, []
+    entries, repairs = [dict(e) for e in entries], []
+    for i1, i2, j1, j2 in reversed(runs):
+        entry, start, end = entries[out[j1][0]], out[j1][1], out[j2 - 1][2]
+        book = " ".join(strip_markup(source_text[src[i1][0]:src[i2 - 1][1]]).split())
+        repairs.insert(0, (entry["text"][start:end], book))
+        entry["text"] = entry["text"][:start] + book + entry["text"][end:]
+    return entries, repairs
 
 
 def _joined_runs(src, out, runs):
@@ -409,10 +456,6 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     """
     if source_entries is None:
         src, spans, src_owner = words(source_text), word_spans(source_text), None
-        if marks is None:
-            marks = book_marks(source_text)
-        elif len(marks) != len("".join(source_text.split())):
-            raise ValueError("the marks are not those of the source text")
         paragraphs = _word_paragraphs(source_text, marks)
     else:
         # Entry by entry: digits at the end of one and the start of the next would be one word.
