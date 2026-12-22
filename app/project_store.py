@@ -27,7 +27,8 @@ OPEN_JOURNAL = ".project_open.json"
 
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", "persona_progress.json", "pronunciations.json", "m4b_cover.jpg")
+                "review_failed.json", "persona_progress.json", "pronunciations.json", "text_check.json",
+                "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
 LINKED_OUTPUTS = ("cloned_audiobook.mp3", "audiobook.m4b", "audacity_export.zip")
 CLIPS_DIR = "voicelines"
@@ -37,7 +38,8 @@ MANIFEST = "manifest.json"
 CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
-_PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict}
+_PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict,
+           "text_check.json": dict}
 _MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
                     "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
                     "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
@@ -126,7 +128,7 @@ def _working_clips(data_dir):
 
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
-    can_delete = rel != "voice_config.json"
+    can_delete = rel not in ("voice_config.json", "text_check.json")
     try:
         value = json.loads(data.decode("utf-8"))
     except ValueError as e:

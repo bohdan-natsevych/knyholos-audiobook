@@ -10,14 +10,17 @@ import uuid
 import hashlib
 import logging
 import tempfile
+from datetime import datetime
 import numpy as np
 import soundfile as sf
 import clip_check
 import drama3_tts
 import paths
 import ref_check
-from utils import (ProjectFileError, atomic_json_write, read_config, read_json_list, read_json_object,
-                   replace_with_retries)
+import script_check
+import text_integrity
+from utils import (MissingBookError, ProjectFileError, atomic_json_write, read_book, read_config, read_json_list,
+                   read_json_object, replace_with_retries, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
@@ -135,7 +138,7 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
     An entry longer than its limit is split at sentence or clause boundaries.
     A scene break record ends the current chunk and sets scene_break_after on
     it; a heading record becomes its own chunk with "heading": true. Text is
-    never merged across either.
+    never merged across either. A chunk with text of an entry marked "fallback" has the mark.
     """
     chunks = []
     current = None
@@ -178,6 +181,8 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
             else:
                 flush()
                 current = _make_chunk(speaker, text, instruct, pause_after)
+            if entry.get("fallback"):
+                current["fallback"] = True
     flush()
     return chunks
 
@@ -209,6 +214,7 @@ class ProjectManager:
         self.chunks_path = os.path.join(root_dir, "chunks.json")
         self.voicelines_dir = os.path.join(root_dir, "voicelines")
         self.voice_config_path = os.path.join(root_dir, "voice_config.json")
+        self.text_check_path = os.path.join(root_dir, text_integrity.CHECK_FILE)
         self.config_path = paths.config_path()
 
         # Ensure voicelines dir exists
@@ -492,6 +498,64 @@ class ProjectManager:
                     for f in flags if not chunks[f["index"]].get("speaker_ok")]
         return check
 
+    def text_check(self, force=False):
+        """The comparison of the whole book with the lines the app would read (the Editor's, else
+        the script's); None without lines. {"source_id", "lines_digest", "checked_at", "seconds",
+        "discrepancies": those of text_integrity.book_discrepancies, each with "approved" and
+        "note", "unresolved": how many are not approved, "fallback_rows"}.
+
+        The comparison is kept in text_check.json and made again when `force`, or when the
+        book, the lines, the language or the comparison itself has changed. Raises
+        ProjectFileError for a missing book or a project file that cannot be used, and
+        writes nothing then."""
+        started = time.perf_counter()
+        lines = self._lines_to_read()
+        if not lines:
+            return None
+        state_path = os.path.join(self.root_dir, "state.json")
+        book_path = read_json_object(state_path).get("input_file_path")
+        if not isinstance(book_path, str) or not os.path.isfile(book_path):
+            raise MissingBookError(state_path)
+        basis = {"format": text_integrity.FORMAT, "check_version": script_check.CHECK_VERSION,
+                 "language": self._load_tts_config().get("language", "Russian"),
+                 "source_id": source_id(book_path), "lines_digest": text_integrity.lines_digest(lines)}
+        check = read_json_object(self.text_check_path)
+        if force or any(check.get(key) != value for key, value in basis.items()):
+            try:
+                book_text = read_book(book_path)
+            except ValueError as e:
+                raise ProjectFileError(book_path, str(e)) from e
+            found = text_integrity.book_discrepancies(book_text, lines, basis["language"])
+            check = {**basis, "checked_at": datetime.now().isoformat(timespec="microseconds"),
+                     "seconds": round(time.perf_counter() - started, 3), "discrepancies": found}
+            atomic_json_write(check, self.text_check_path)
+        discrepancies = [{**d, "approved": False, "note": ""} for d in check["discrepancies"]]
+        return {**{key: check[key] for key in ("source_id", "lines_digest", "checked_at", "seconds")},
+                "discrepancies": discrepancies, "unresolved": sum(not d["approved"] for d in discrepancies),
+                "fallback_rows": self._fallback_rows(lines)}
+
+    def _lines_to_read(self):
+        """The rows of chunks.json, or the entries of annotated_script.json while there are none."""
+        if os.path.exists(self.chunks_path):
+            with self._chunks_lock:
+                chunks = self._read_chunks()
+            if chunks:
+                return chunks
+        return read_json_list(self.script_path) if os.path.exists(self.script_path) else []
+
+    @staticmethod
+    def _fallback_rows(lines):
+        """The uids of the lines of a script chunk that the LLM could not script ("fallback") while
+        their speaker is still the narrator and not marked fine. A book read by one voice has
+        no speakers to lose, and the entries of the script have no uids."""
+        rows = [line["uid"] for line in lines if line.get("fallback") and line.get("uid")
+                and not line.get("speaker_ok") and line.get("speaker") == "NARRATOR"]
+        if rows:
+            from speaker_checks import single_voice
+            if single_voice(lines):
+                return []
+        return rows
+
     def set_speaker_ok(self, index, ok):
         """Mark a line's speaker as checked and fine (or clear the mark); update_chunk clears
         it when the speaker or text changes. Returns (chunk, error message)."""
@@ -524,6 +588,7 @@ class ProjectManager:
             for chunk in changed:
                 chunk["speaker"] = new
                 chunk.pop("speaker_ok", None)
+                chunk.pop("fallback", None)
                 if chunk.get("status") == "error":
                     chunk["status"] = "pending"
             if changed:
@@ -796,6 +861,8 @@ class ProjectManager:
             # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
             if any(key in data and data[key] != chunk.get(key) for key in ("speaker", "text")):
                 chunk.pop("speaker_ok", None)
+            if "speaker" in data and data["speaker"] != chunk.get("speaker"):
+                chunk.pop("fallback", None)
             # Update fields
             if "text" in data: chunk["text"] = data["text"]
             if "instruct" in data: chunk["instruct"] = data["instruct"]

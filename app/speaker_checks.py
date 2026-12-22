@@ -17,7 +17,7 @@ import re
 
 from character_guide import guide_label_for, merge_name_forms
 from script_check import _plain_chars, word_spans, words
-from utils import read_json_object
+from utils import read_book, read_json_object
 
 NARRATOR = "NARRATOR"
 NARRATION, SPEECH, QUOTE = 0, 1, 2
@@ -353,8 +353,7 @@ def load_inputs(root_dir):
     state = _read_json(os.path.join(root_dir, "state.json"))
     book_path = state.get("input_file_path") if isinstance(state, dict) else None
     try:
-        with open(book_path, encoding="utf-8") as f:
-            book_text = f.read()
+        book_text = read_book(book_path)
     except (OSError, TypeError, ValueError):
         book_text = ""
     guide_file = _read_json(os.path.join(root_dir, "character_guide.json"))

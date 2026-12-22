@@ -7,6 +7,7 @@ import hashlib
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import openai
+import text_integrity
 from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
@@ -123,8 +124,9 @@ def merge_consecutive_narrators(entries, max_merged_length=800):
         }
         if "src" in entry:
             merged_entry["src"] = entry["src"]
-        if any(e.get(_FAILED_MARK) for e in entries[i:j]):
-            merged_entry[_FAILED_MARK] = True
+        for mark in (_FAILED_MARK, "fallback"):
+            if any(e.get(mark) for e in entries[i:j]):
+                merged_entry[mark] = True
         merged.append(merged_entry)
         if run_count > 1:
             merges += run_count - 1
@@ -345,6 +347,21 @@ SPEAKER_CHECKS_HEADER = (
     "to NARRATOR, and split an entry that mixes both:")
 ROLE_LABELS_HEADER = ("ROLE LABELS (a role or description can mean a guide character in one scene and "
                       "someone else in another):")
+
+
+def mark_fallback(batch_entries, corrected_entries, language):
+    """Set "fallback" on every entry of a reply that has words of a marked entry of its batch
+    (text of a chunk that generate_script could not script)."""
+    owner = [entry for entry in batch_entries for _ in words(entry.get("text", ""))]
+    lists = [words(entry.get("text", "")) for entry in corrected_entries]
+    matched = matched_words([w for entry in batch_entries for w in words(entry.get("text", ""))],
+                            [w for own in lists for w in own], language)
+    end = 0
+    for entry, own in zip(corrected_entries, lists):
+        start, end = end, end + len(own)
+        if any(source.get("fallback") for k in range(start, end) if k in matched
+               for source in owner[slice(*matched[k])]):
+            entry["fallback"] = True
 
 
 def speaker_flags(entries, book_text, guide, aliases):
@@ -769,6 +786,7 @@ def main():
             _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
         else:
             carry_field(batch, corrected, "src")
+            mark_fallback(batch, corrected, language)
             diff = diff_entries(batch, corrected)
             changes = diff["text_changed"] + diff["speaker_changed"] + diff["instruct_changed"]
             entry_diff = len(corrected) - len(batch)
@@ -844,6 +862,11 @@ def main():
     for old, new in guide_label_fixes(output, guide).items():
         print(f"Speaker label {old} -> {new} (character guide)")
 
+    # CLAUDE CODE: Text that the review gave to a character is no longer without its speaker.
+    for entry in output:
+        if entry.get("speaker") != "NARRATOR":
+            entry.pop("fallback", None)
+
     # Post-processing: merge consecutive NARRATOR entries with same instruct
     narrator_merges = 0
     if merge_narrators_enabled:
@@ -893,6 +916,10 @@ def main():
     print(f"{'=' * 60}")
     print(f"Output saved to: {script_path}")
     print(f"Validation stats: {json.dumps(stats)}")
+    if book_text:
+        print(text_integrity.summary(text_integrity.book_discrepancies(book_text, output, language)))
+    else:
+        print("Text check: not done, the book file is missing.")
 
     if failed_batches:
         print(f"\nPARTIAL REVIEW: {len(failed_batches)} of {total_batches} batches could not be reviewed "

@@ -41,6 +41,30 @@ def source_id(path: str) -> str:
     return file_sha256(path)[:16]
 
 
+# CLAUDE CODE: UTF-8 punctuation that was read as CP1252 and saved again.
+_MOJIBAKE = {
+    "\u00e2\u20ac\u2122": "\u2019",   # right single quote
+    "\u00e2\u20ac\u02dc": "\u2018",   # left single quote
+    "\u00e2\u20ac\u0153": '"',        # left double quote
+    "\u00e2\u20ac\x9d": '"',          # right double quote
+    "\u00e2\u20ac?": '"',              # the same, its last byte lost
+    "\u00e2\u20ac\u201d": "\u2014",   # em dash
+    "\u00e2\u20ac\u201c": "\u2013",   # en dash
+    '\u00e2\u20ac"': "\u2013",         # a dash whose last byte became a plain quote
+    "\u00e2\u20ac\u00a6": "\u2026",   # ellipsis
+}
+
+
+def read_book(path: str) -> str:
+    """The text of a book as the script is made from it. Whatever is compared with the book
+    must read it here."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    for garbled, meant in _MOJIBAKE.items():
+        text = text.replace(garbled, meant)
+    return text
+
+
 class ProjectFileError(Exception):
     """A project file exists but its content cannot be used. `can_delete` is False for a file
     whose loss would cost the user more than its repair."""
@@ -48,6 +72,14 @@ class ProjectFileError(Exception):
     def __init__(self, path: str, reason: str, can_delete: bool = True):
         super().__init__(f"{os.path.basename(path)} is unreadable ({reason}). It was left as it is: "
                          f"open a saved project, or fix {'or delete ' if can_delete else ''}the file.")
+        self.path = path
+
+
+class MissingBookError(ProjectFileError):
+    """The project names no book, or one that is gone. `path` is state.json."""
+
+    def __init__(self, path: str):
+        Exception.__init__(self, "the book of this project is missing: upload it again")
         self.path = path
 
 

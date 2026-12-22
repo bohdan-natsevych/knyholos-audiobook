@@ -1769,6 +1769,16 @@ async def get_speaker_checks():
     flags = await run_in_threadpool(project_manager.prepare_speaker_checks())
     return {"available": flags is not None, "flags": flags or []}
 
+@app.get("/api/text_check")
+async def get_text_check(force: bool = False):
+    """CLAUDE CODE: The whole book compared with the lines the app would read
+    (ProjectManager.text_check); `force` compares them again although nothing has changed."""
+    _require_project_ready()
+    result = project_manager.text_check(force)
+    if result is None:
+        raise HTTPException(status_code=404, detail="No lines to check.")
+    return result
+
 class SpeakerOkRequest(BaseModel):
     ok: bool = True
 
@@ -1897,7 +1907,8 @@ async def get_project_status():
         lines = len(load_speaker_lines(DATA_DIR))
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
-    for read, path in ((read_config, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH)):
+    for read, path in ((read_config, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
+                       (read_json_object, project_manager.text_check_path)):
         try:
             read(path)
         except (ProjectFileError, OSError) as e:

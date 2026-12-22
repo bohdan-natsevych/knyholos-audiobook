@@ -1,0 +1,222 @@
+"""Compares the whole book with the lines the app would read.
+
+Script generation and review check every LLM reply against its own part of the book
+(script_check). What goes wrong between two parts, and what is edited afterwards, only the
+comparison of the whole book shows.
+"""
+import hashlib
+import itertools
+import json
+import re
+from collections import Counter
+
+from script_check import _CLOSING_PUNCTUATION, located_words, word_differences
+
+# CLAUDE CODE: Version of the discrepancy records in CHECK_FILE.
+FORMAT = 1
+CHECK_FILE = "text_check.json"
+# Characters of the book quoted on each side of a discrepancy.
+CONTEXT_CHARS = 60
+KINDS = ("missing", "moved", "extra", "repeated", "changed")
+
+# CLAUDE CODE: Missing words that the lines have elsewhere were moved there, but a phrase of fewer
+# than MOVED_ANYWHERE_WORDS words only within MOVED_WITHIN_WORDS words of its place: "спросил он"
+# missing in one chapter and extra in another is two mistakes.
+MOVED_ANYWHERE_WORDS = 4
+MOVED_WITHIN_WORDS = 200
+# CLAUDE CODE: Two texts of more than ALIGNED_WORDS words each that share fewer than SHARED_RUNS of
+# their runs of 4 words are different books. Comparing these word by word would take seconds and
+# give hundreds of chance matches.
+ALIGNED_WORDS = 10_000
+SHARED_RUNS = 0.1
+
+_SENTENCE_BREAK = re.compile(r"[.!?…:\n–—]")
+SUMMARY_LINES = 10
+SUMMARY_QUOTE_CHARS = 80
+
+
+class _Text:
+    """The words of a list of texts (the book, or one text per row) and where each stands.
+    Each text is read on its own, so digits at the end of one and the start of the next
+    stay two numbers."""
+
+    def __init__(self, texts):
+        self.texts = [str(text or "") for text in texts]
+        self.words, self.places = [], []    # places: (row, first character, end) of each word
+        for row, text in enumerate(self.texts):
+            for start, end, word in located_words(text):
+                self.words.append(word)
+                self.places.append((row, start, end))
+
+    def edge(self, k):
+        """How well a quotation can start or end before word k: 2 where a text does, 1 where a
+        sentence or a speech does, else 0."""
+        if k in (0, len(self.words)) or self.places[k - 1][0] != self.places[k][0]:
+            return 2
+        row, start, _ = self.places[k]
+        return int(bool(_SENTENCE_BREAK.search(self.texts[row], self.places[k - 1][2], start)))
+
+    def rows(self, start, end):
+        return sorted({row for row, _, _ in self.places[start:end]})
+
+    def spans(self, start, end):
+        """[(row, first, last character)] of the words start:end as written, with the
+        punctuation that closes them."""
+        spans = []
+        for row, places in itertools.groupby(self.places[start:end], key=lambda place: place[0]):
+            places, text = list(places), self.texts[row]
+            last = places[-1][2]
+            while last < len(text) and text[last] in _CLOSING_PUNCTUATION:
+                last += 1
+            spans.append((row, places[0][1], last))
+        return spans
+
+    def quote(self, start, end):
+        return " ".join(self.texts[row][first:last] for row, first, last in self.spans(start, end))
+
+
+def _places(text, other, start, end, at, before, after):
+    """[(start, end, at)]: every place of a run of words of `text` that `other` lacks at its word
+    `at`. A run that begins or ends like the words beside it has several: of "Он ждал. Он ушёл."
+    a text with only "Он ушёл." lacks "Он ждал" or "ждал Он". `before` and `after` are where the
+    neighbouring differences end and start, as (word of text, word of other)."""
+    words, others = text.words, other.words
+    while start - 1 > before[0] and at - 1 > before[1] and words[start - 1] == words[end - 1] == others[at - 1]:
+        start, end, at = start - 1, end - 1, at - 1
+    places = [(start, end, at)]
+    while end + 1 < after[0] and at + 1 < after[1] and words[start] == words[end] == others[at]:
+        start, end, at = start + 1, end + 1, at + 1
+        places.append((start, end, at))
+    return places
+
+
+def _best(text, other, places):
+    """The place that quotes whole rows or sentences; the last one of equal places."""
+    return max(places, key=lambda p: (text.edge(p[0]) + text.edge(p[1]) + other.edge(p[2]), p))
+
+
+def _is_copy(words, place):
+    """Whether the run of words at `place` equals the words right before or after it."""
+    start, end, _ = place
+    size = end - start
+    return words[start:end] in (words[max(0, start - size):start], words[end:end + size])
+
+
+def _are_different_books(a, b):
+    """Whether two word lists have too little in common to be the same book (SHARED_RUNS),
+    judged by every 16th run of 4 words of `b`."""
+    if min(len(a), len(b)) <= ALIGNED_WORDS:
+        return False
+    sample = set(itertools.islice(zip(b, b[1:], b[2:], b[3:]), 0, None, 16))
+    return len(sample.intersection(zip(a, a[1:], a[2:], a[3:]))) < SHARED_RUNS * len(sample)
+
+
+def _kinds(book, read, language):
+    """[(kind, (first, end) word of the book, (first, end) word of the lines)] in book order."""
+    if _are_different_books(book.words, read.words):
+        return [("changed", (0, len(book.words)), (0, len(read.words)))]
+    differences = word_differences(book.words, read.words, language)
+    found, missing, extra = [], [], []
+    # CLAUDE CODE: No difference before the first one or after the last one.
+    ends = [(-1, -1), *((d["src"][1], d["out"][1]) for d in differences)]
+    starts = [*((d["src"][0], d["out"][0]) for d in differences[1:]), (len(book.words) + 1, len(read.words) + 1)]
+    for difference, before, after in zip(differences, ends, starts):
+        (i1, i2), (j1, j2) = difference["src"], difference["out"]
+        if difference["op"] == "changed":
+            found.append(("changed", (i1, i2), (j1, j2)))
+        elif difference["op"] == "missing":
+            missing.append(_places(book, read, i1, i2, j1, before, after))
+        else:
+            places = _places(read, book, j1, j2, i1, before[::-1], after[::-1])
+            copies = [place for place in places if _is_copy(read.words, place)]
+            if copies:
+                start, end, at = _best(read, book, copies)
+                found.append(("repeated", (at, at), (start, end)))
+            else:
+                extra.append(places)
+
+    by_words = {}
+    for n, places in enumerate(extra):
+        for place in places:
+            by_words.setdefault(tuple(read.words[place[0]:place[1]]), []).append((n, place))
+    moved = set()
+    for places in missing:
+        size = places[0][1] - places[0][0]
+        options = []
+        for place in places:
+            for n, there in by_words.get(tuple(book.words[place[0]:place[1]]), []):
+                distance = abs(extra[n][0][2] - places[0][0])
+                if n not in moved and (size >= MOVED_ANYWHERE_WORDS or distance <= MOVED_WITHIN_WORDS):
+                    whole = sum(map(book.edge, place[:2])) + sum(map(read.edge, there[:2]))
+                    options.append((distance, n, -whole, place, there))
+        if options:
+            _, n, _, place, there = min(options)
+            moved.add(n)
+            found.append(("moved", place[:2], there[:2]))
+        else:
+            start, end, at = _best(book, read, places)
+            found.append(("missing", (start, end), (at, at)))
+    for n, places in enumerate(extra):
+        if n not in moved:
+            start, end, at = _best(read, book, places)
+            found.append(("extra", (at, at), (start, end)))
+    return sorted(found, key=lambda record: record[1:])
+
+
+def book_discrepancies(book_text: str, lines: list[dict], language: str | None) -> list[dict]:
+    """Every place where the words of `lines` (Editor rows or script entries, in order) are not
+    those of the book, in book order; the allowed differences are those of
+    script_check.word_differences.
+
+    `kind`: "missing"; "extra"; "changed"; "repeated", extra words that equal those right before
+    or after them; "moved", missing words that the lines have at another place (MOVED_WITHIN_WORDS).
+    `book`: the character range of the words in book_text with their closing punctuation, None for
+    extra and repeated words; `book_text` and `line_text`: the words as written; `context`: the
+    book from CONTEXT_CHARS before the place to CONTEXT_CHARS after it.
+    `rows` and `uids`: the lines with the words; for missing words the line that lacks them, or
+    the two lines they are missing between. A script entry has no uid.
+    `id` depends on the kind, the place in the book and the words only."""
+    book, read = _Text([book_text]), _Text([line.get("text") for line in lines])
+    book_text = book.texts[0]
+    discrepancies = []
+    for kind, (i1, i2), (j1, j2) in _kinds(book, read, language):
+        if i2 > i1:
+            [(_, start, end)] = book.spans(i1, i2)
+        else:
+            start = end = book.places[i1][1] if i1 < len(book.words) else len(book_text)
+        # CLAUDE CODE: Without a word in any line, the first line stands for all of them.
+        rows = read.rows(j1, j2) or read.rows(max(0, j1 - 1), j1 + 1) or [0][:len(lines)]
+        identity = json.dumps([kind, [i1, i2], book.words[i1:i2], read.words[j1:j2]], ensure_ascii=False)
+        discrepancies.append({
+            "id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16],
+            "kind": kind,
+            "book": [start, end] if i2 > i1 else None,
+            "book_text": book_text[start:end],
+            "line_text": read.quote(j1, j2),
+            "context": book_text[max(0, start - CONTEXT_CHARS):end + CONTEXT_CHARS],
+            "rows": rows,
+            "uids": [lines[row]["uid"] for row in rows if lines[row].get("uid")],
+        })
+    return discrepancies
+
+
+def lines_digest(lines: list[dict]) -> str:
+    """SHA-256 of the uids and texts of the lines, in order."""
+    pairs = [[line.get("uid") or None, line.get("text") or ""] for line in lines]
+    return hashlib.sha256(json.dumps(pairs).encode("ascii")).hexdigest()
+
+
+def summary(discrepancies: list[dict]) -> str:
+    """The result of book_discrepancies for a log."""
+    if not discrepancies:
+        return "Text check: the lines have every word of the book."
+
+    def quote(text):
+        return " ".join(text.split())[:SUMMARY_QUOTE_CHARS]
+    kinds = Counter(d["kind"] for d in discrepancies)
+    counts = ", ".join(f"{kinds[kind]} {kind}" for kind in KINDS if kinds[kind])
+    listed = [f"Text check: {len(discrepancies)} discrepancies ({counts})"]
+    for d in discrepancies[:SUMMARY_LINES]:
+        place = f"at {d['book'][0]}" if d["book"] else f"in row {d['rows'][0] + 1}"
+        listed.append(f"  {d['kind']} {place}: '{quote(d['book_text'])}' / '{quote(d['line_text'])}'")
+    return "\n".join(listed)

@@ -602,6 +602,14 @@ def test_fresh_config_has_no_current_file():
         raise TestFailure(f"Expected current_file null, got {data.get('current_file', '<missing>')!r}")
 
 
+def test_text_check_without_lines_404():
+    skip_if_instance_has_book()
+    r = get("/api/text_check")
+    assert_status(r, 404)
+    if r.json()["detail"] != "No lines to check.":
+        raise TestFailure(f"Unexpected answer: {r.text}")
+
+
 def test_check_clips_without_lines_409():
     skip_if_instance_has_book()
     assert_status(post("/api/check_clips", json={}), 409)
@@ -1315,6 +1323,39 @@ def test_restore_chunk():
 
     # Clean up: delete the restored chunk so we leave chunks as we found them
     delete(f"/api/chunks/{shared['deleted_chunk_index']}")
+
+
+# ── Section: Text check ─────────────────────────────────────
+
+def text_check(**params):
+    r = get("/api/text_check", params=params)
+    assert_status(r, 200)
+    return r.json()
+
+
+def test_text_check_of_the_seeded_book():
+    require_chunks()
+    result = text_check()
+    if result["unresolved"] != 0 or result["discrepancies"] or result["fallback_rows"]:
+        raise TestFailure(f"The seeded lines should have every word of the book: {result}")
+    if result["source_id"] != current_source_id():
+        raise TestFailure(f"The check is of another book: {result}")
+    if text_check() != result:
+        raise TestFailure("Unchanged lines were compared again")
+    first = get("/api/chunks").json()[0]
+    try:
+        assert_status(post("/api/chunks/0", json={"text": first["text"].rsplit(None, 1)[0]}), 200)
+        cut = text_check()
+        if cut["unresolved"] != 1 or [d["kind"] for d in cut["discrepancies"]] != ["missing"]:
+            raise TestFailure(f"Expected one missing word, got {cut}")
+        found = cut["discrepancies"][0]
+        if found["book_text"] != first["text"].split()[-1] or first["uid"] not in found["uids"] or found["approved"]:
+            raise TestFailure(f"The missing word is not named: {found}")
+    finally:
+        post("/api/chunks/0", json={"text": first["text"]})
+    restored = text_check(force="true")
+    if restored["unresolved"] != 0 or restored["checked_at"] == cut["checked_at"]:
+        raise TestFailure(f"The restored line still differs: {restored}")
 
 
 # ── Section: Projects ───────────────────────────────────────
@@ -2270,6 +2311,7 @@ def run_all_tests():
     section("Fresh instance")
     run_test("fresh_config_has_no_current_file", test_fresh_config_has_no_current_file)
     run_test("check_clips_without_lines_409", test_check_clips_without_lines_409)
+    run_test("text_check_without_lines_404", test_text_check_without_lines_404)
 
     section("Upload")
     run_test("upload_file", test_upload_file)
@@ -2324,6 +2366,9 @@ def run_all_tests():
     run_test("delete_chunk", test_delete_chunk)
     run_test("delete_chunk_invalid", test_delete_chunk_invalid)
     run_test("restore_chunk", test_restore_chunk)
+
+    section("Text check")
+    run_test("text_check_of_the_seeded_book", test_text_check_of_the_seeded_book)
 
     section("Projects")
     run_test("projects_list", test_projects_list)

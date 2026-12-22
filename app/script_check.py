@@ -78,7 +78,33 @@ def words(text):
     """Lower-case words of `text` (_WORD); punctuation and dashes separate words, ё counts
     as е, markup (strip_markup) is not a word. A number written in digit groups
     (ref_check.DIGIT_GROUPS) is one word, its groups separated by a space ("40 000")."""
-    return [word for _, _, word in _tokens(strip_markup(text))]
+    return [word for _, _, word in located_words(text)]
+
+
+def located_words(text):
+    """[(start, end, word)]: the words(text), each with its characters in `text`."""
+    text = str(text or "")
+    if not _MARKUP.search(text):
+        return _tokens(text)
+    # CLAUDE CODE: Offsets are mapped per part (a markup, or the text between two), since the
+    # per-character ranges of _plain_chars take twice as long on a whole book.
+    # parts: (first character in the plain text, its place in `text`, end of the markup or None)
+    plain, parts, length, pos = [], [], 0, 0
+    for m in _MARKUP.finditer(text):
+        decoded = strip_markup(m.group())
+        parts += [(length, pos, None), (length + m.start() - pos, m.start(), m.end())]
+        plain += [text[pos:m.start()], decoded]
+        length += m.start() - pos + len(decoded)
+        pos = m.end()
+    parts.append((length, pos, None))
+    plain.append(text[pos:])
+    firsts = [first for first, *_ in parts]
+
+    def place(at):
+        """(start, end) in `text` of character `at` of the plain text."""
+        first, start, markup_end = parts[bisect.bisect_right(firsts, at) - 1]
+        return (start, markup_end) if markup_end else (start + at - first, start + at - first + 1)
+    return [(place(start)[0], place(end - 1)[1], word) for start, end, word in _tokens("".join(plain))]
 
 
 def entry_problems(entries, require_instruct=True):
@@ -126,8 +152,7 @@ def attempt_messages(system_prompt, user_prompt, rejected_reply=None, problems=N
 
 def word_spans(text):
     """(start, end) character offsets in `text` of each word returned by words(text)."""
-    plain, ranges = _plain_chars(str(text or ""))
-    return [(ranges[start][0], ranges[end - 1][1]) for start, end, _ in _tokens(plain)]
+    return [(start, end) for start, end, _ in located_words(text)]
 
 
 def align_words(a, b):

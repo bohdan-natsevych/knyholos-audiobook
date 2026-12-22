@@ -4,12 +4,14 @@ import json
 import re
 import argparse
 import hashlib
+import text_integrity
 from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
 from character_guide import guide_label_fixes
 from paths import config_path, data_path
-from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_or_exit
+from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_book, read_config,
+                   read_or_exit)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -186,24 +188,6 @@ def salvage_json_entries(json_text):
 
     return entries if entries else None
 
-
-def fix_mojibake(text):
-    """Fix common mojibake characters resulting from CP1252-as-UTF8."""
-    replacements = {
-        'â€™': ''',  # Right single quote
-        'â€˜': ''',  # Left single quote
-        'â€œ': '"',  # Left double quote
-        'â€\x9d': '"', # Right double quote
-        'â€?': '"', # Sometimes ? if undefined
-        'â€"': '—',  # Em dash
-        'â€"': '–',  # En dash
-        'â€¦': '…',  # Ellipsis
-    }
-
-    for bad, good in replacements.items():
-        text = text.replace(bad, good)
-
-    return text
 
 def split_into_chunks(text, max_size=3000):
     """Split text into chunks at paragraph/sentence boundaries."""
@@ -573,9 +557,10 @@ def _load_script_progress(fingerprint):
             {**new_stats(), **progress.get("stats", {})})
 
 
-def _write_script_output(all_entries, source_chunks=None):
+def _write_script_output(all_entries, book_content, language, source_chunks=None):
     """Write annotated_script.json (and the source chunks its entries' "src"
-    refers to, for the review) and clear stale chunks.json."""
+    refers to, for the review), clear stale chunks.json and print the comparison of the
+    script with the whole book."""
     output_path = data_path("annotated_script.json")
     if source_chunks:
         atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
@@ -594,11 +579,12 @@ def _write_script_output(all_entries, source_chunks=None):
     headings = sum(1 for e in all_entries if e.get("structure") == HEADING)
     print(f"\nGenerated {len(all_entries)} script entries ({headings} headings, {breaks} scene breaks)")
     print(f"Speakers found: {', '.join(sorted(speakers))}")
+    print(text_integrity.summary(text_integrity.book_discrepancies(book_content, all_entries, language)))
     print(f"Output saved to: {output_path}")
 
 
 # CLAUDE CODE: Marks, in the checkpoint, the entries of a chunk the LLM could not
-# script; written to the script without the mark.
+# script; in the script they have "fallback" instead.
 _FAILED_MARK = "_script_failed"
 
 
@@ -730,7 +716,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
     return all_entries
 
 
-def run_single_speaker(book_content, speaker_name, instruct):
+def run_single_speaker(book_content, speaker_name, instruct, language):
     """Bypass the LLM and emit one entry per text segment, all attributed
     to a single speaker. Used for first-person memoirs, non-fiction, etc.,
     where character detection is unnecessary."""
@@ -748,7 +734,7 @@ def run_single_speaker(book_content, speaker_name, instruct):
         print("Error: No script entries generated (input text is empty?)")
         sys.exit(1)
 
-    _write_script_output(entries)
+    _write_script_output(entries, book_content, language)
     if os.path.exists(SCRIPT_PROGRESS_PATH):
         os.remove(SCRIPT_PROGRESS_PATH)
 
@@ -774,17 +760,14 @@ def main():
         print(f"Error: Input file not found: {input_file_path}")
         sys.exit(1)
 
-    with open(input_file_path, 'r', encoding='utf-8') as f:
-        book_content = f.read()
-
-    # Fix encoding artifacts
-    book_content = fix_mojibake(book_content)
+    book_content = read_book(input_file_path)
 
     print(f"Read {len(book_content)} characters")
 
+    language = config.get("tts", {}).get("language", "Russian")
     if args.single_speaker:
         print(f"Single-speaker mode: attributing all narration to '{args.speaker_name}'")
-        run_single_speaker(book_content, args.speaker_name, args.instruct)
+        run_single_speaker(book_content, args.speaker_name, args.instruct, language)
         return
 
     if not os.path.exists(app_config_path):
@@ -847,7 +830,6 @@ def main():
     else:
         print("Character guide is off (character_guide_section_chars = 0).")
 
-    language = config.get("tts", {}).get("language", "Russian")
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide, language)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
@@ -859,8 +841,9 @@ def main():
         sys.exit(1)
 
     failed = sorted({e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)})
-    _write_script_output([{k: v for k, v in e.items() if k != _FAILED_MARK} for e in all_entries],
-                         [value for kind, value in items if kind == "text"])
+    script = [{**{k: v for k, v in e.items() if k != _FAILED_MARK}, "fallback": True} if e.get(_FAILED_MARK) else e
+              for e in all_entries]
+    _write_script_output(script, book_content, language, [value for kind, value in items if kind == "text"])
     if failed:
         # The checkpoint stays, with the failed chunks marked, so the next run retries only them.
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {total_chunks} chunks could not be turned into a script that "
