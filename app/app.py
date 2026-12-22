@@ -1014,6 +1014,7 @@ class _HTMLTextExtractor(HTMLParser):
         super().__init__()
         self.parts = []
         self._pending_newline = False
+        self._after_br = False
         self._skip_depth = 0
 
     def handle_starttag(self, tag, attrs):
@@ -1021,6 +1022,7 @@ class _HTMLTextExtractor(HTMLParser):
         if tag in self.SKIP_TAGS:
             self._skip_depth += 1
         elif tag in self.BLOCK_TAGS:
+            self._after_br = tag == 'br' and not self._pending_newline
             self._pending_newline = True
 
     def handle_endtag(self, tag):
@@ -1030,6 +1032,11 @@ class _HTMLTextExtractor(HTMLParser):
     def handle_data(self, data):
         if self._skip_depth > 0:
             return
+        if self._after_br:
+            # CLAUDE CODE: A file can go on in a new line after <br/>. Both together are one line
+            # break: a blank line would end the paragraph.
+            data = data.lstrip(' \t\r\n')
+            self._after_br = False
         if self._pending_newline and self.parts:
             self.parts.append('\n')
             self._pending_newline = False
@@ -1088,11 +1095,12 @@ def extract_epub_text(epub_path: str) -> str:
                 html_bytes = zf.read(href)
             except KeyError:
                 continue
-            # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
-            html_content = html_bytes.decode('utf-8', errors='replace').replace('\r\n', '\n')
+            html_content = html_bytes.decode('utf-8', errors='replace')
             extractor = _HTMLTextExtractor()
             extractor.feed(html_content)
-            text = extractor.get_text().strip()
+            # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
+            # The parser also makes an "\r" of "&#13;", which can stand before "\r\n".
+            text = re.sub(r'\r+\n', '\n', extractor.get_text()).strip()
             if text:
                 chapters.append(text)
 

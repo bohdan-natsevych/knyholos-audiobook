@@ -259,6 +259,19 @@ class UploadTests(unittest.TestCase):
                          [("Вступление.", None), ("Глава 1", HEADING),
                           ("– Прощай, – сказала Астарта и ушла\nнавсегда. – Помни\nменя!\n\nГород <Ур> спал.", None)])
 
+    def test_a_line_break_in_an_epub_paragraph_is_no_blank_line(self):
+        def text(body):
+            return utils.read_book(self.upload("book.epub", _epub_bytes(body))["path"])
+        for line_break in ("\n", "\r\n", "&#13;\n", "&#xD;\n", "&#13;\r\n", "&#13;&#10;", "<br/>", "<br/>\n",
+                           "<br/>\r\n    ", "<br/>&#13;\n"):
+            with self.subTest(line_break):
+                self.assertEqual(text(f"Ветер.</p><p>– Прощай, – сказала Астарта и ушла{line_break}навсегда.</p>\n<p>Город."),
+                                 "Ветер.\n– Прощай, – сказала Астарта и ушла\nнавсегда.\n\nГород.")
+        for blank_line in ("<br/>\n<br/>\n", "<br/><br/>\n", "<br/>\n</p>\n<p>"):
+            with self.subTest(blank_line):
+                self.assertRegex(text(f"Ветер.</p><p>Город спал.{blank_line}Наступило утро."),
+                                 r"спал\.\n\n+Наступило")
+
 
 class SourceIdTests(unittest.TestCase):
     def test_source_id_is_the_content_hash(self):
