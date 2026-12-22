@@ -7,6 +7,7 @@ import hashlib
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import openai
+import config_store
 import text_integrity
 from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
@@ -16,8 +17,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_passage,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_spans, words, words_beyond)
-from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
-                   read_or_exit)
+from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_json_object, read_or_exit
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
 from speaker_checks import check_lines, load_inputs, single_voice
 from paths import config_path, data_dir, data_path
@@ -590,7 +590,7 @@ def main():
     args = parser.parse_args()
 
     app_config_path = config_path()
-    config = read_or_exit(read_config, app_config_path)
+    config = read_or_exit(config_store.effective, app_config_path)
     # CLAUDE CODE: The speaker checks read the aliases in it.
     read_or_exit(read_json_object, data_path("voice_config.json"))
 
@@ -608,31 +608,23 @@ def main():
     if not os.path.exists(app_config_path):
         print("Warning: config.json not found. Using defaults.")
 
-    llm_config = config.get("llm", {})
-    base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
-    api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
+    llm_config = config["llm"]
+    base_url = llm_config["base_url"]
+    api_key = llm_config["api_key"]
+    model_name = llm_config["model_name"]
 
     # Load custom review prompts or use defaults from review_prompts.txt
-    prompts_config = config.get("prompts", {})
-    review_sys = prompts_config.get("review_system_prompt") or REVIEW_SYSTEM_PROMPT
-    review_usr = prompts_config.get("review_user_prompt") or REVIEW_USER_PROMPT
+    prompts_config = config["prompts"]
+    review_sys = prompts_config["review_system_prompt"] or REVIEW_SYSTEM_PROMPT
+    review_usr = prompts_config["review_user_prompt"] or REVIEW_USER_PROMPT
 
-    generation_config = config.get("generation", {})
-    batch_size = max(1, int(generation_config.get("review_batch_size", 25)))
-    sampling = {
-        "max_tokens": generation_config.get("max_tokens", 8192),
-        "temperature": generation_config.get("temperature", 0.4),
-        "top_p": generation_config.get("top_p", 0.8),
-        "top_k": generation_config.get("top_k", 20),
-        "min_p": generation_config.get("min_p", 0),
-        "presence_penalty": generation_config.get("presence_penalty", 0.0),
-        "banned_tokens": generation_config.get("banned_tokens", []),
-    }
-    merge_narrators_enabled = generation_config.get("merge_narrators", False)
+    generation_config = config["generation"]
+    batch_size = generation_config["review_batch_size"]
+    sampling = {name: generation_config[name] for name in config_store.SAMPLING_SETTINGS}
+    merge_narrators_enabled = generation_config["merge_narrators"]
     # CLAUDE CODE: How many batches go to the LLM at once (llama-server needs as many slots, -np).
     # Not part of the fingerprint: the batches and their prompts are the same either way.
-    parallel = max(1, int(generation_config.get("review_parallel", 1) or 1))
+    parallel = generation_config["review_parallel"]
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
@@ -643,7 +635,7 @@ def main():
     client = OpenAI(base_url=base_url, api_key=api_key)
 
     window = max(1, args.context_window) if args.context_window and args.context_window > 0 else 0
-    language = config.get("tts", {}).get("language", "Russian")
+    language = config["language"]
     settings = {
         "format": REVIEW_FORMAT_VERSION, "model": model_name, "system_prompt": review_sys,
         "user_prompt": review_usr, "sampling": sampling, "batch_size": batch_size,

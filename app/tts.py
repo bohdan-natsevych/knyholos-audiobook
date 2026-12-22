@@ -10,9 +10,6 @@ import audiocpp_design
 import drama3_tts
 from paths import data_dir, data_path
 
-DEFAULT_PAUSE_MS = 500  # Pause between different speakers
-SAME_SPEAKER_PAUSE_MS = 250  # Shorter pause for same speaker continuing
-
 
 def sanitize_filename(name):
     """Make a string safe for use in filenames"""
@@ -27,21 +24,21 @@ QWEN_RU_STRESS_MODEL = "siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf"
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 
-def clone_engine_name(tts_config):
-    """Engine that renders clone voices for this TTS config:
+def clone_engine_name(config):
+    """Engine that renders clone voices for this config (config_store.effective):
     "drama3", "espeech", "qwen_stress", "qwen" or "external".
 
     Russian clone voices use Fish Audio Drama 3 on the audio.cpp server (default),
     local ESpeech, the Qwen Russian Stress model with RUAccent stress marks, or
     plain Qwen Base, per tts.russian_clone_engine.
     """
-    language = str(tts_config.get("language", "English") or "").strip().lower()
-    choice = str(tts_config.get("russian_clone_engine", "drama3")).strip().lower()
+    language = config["language"].strip().lower()
+    choice = config["tts"]["russian_clone_engine"]
     if language == "russian" and choice == "drama3":
         return "drama3"
     if language == "russian" and choice == "espeech":
         return "espeech"
-    if tts_config.get("mode", "external") != "local":
+    if config["tts"]["mode"] != "local":
         return "external"
     return "qwen_stress" if language == "russian" and choice == "qwen_stress" else "qwen"
 
@@ -56,20 +53,6 @@ CLONE_ENGINE_LABELS = {"drama3": "Drama 3", "espeech": "ESpeech", "qwen_stress":
 CODEC_TOKENS_PER_SECOND = 12.5
 CUT_OFF_SHARE = 0.98
 
-# How local Qwen and Drama 3 clone voices use instructs (tts.clone_instruct_mode):
-#   line_and_traits - the line's instruct plus the voice's character_style
-#   line_only       - only the line's instruct
-#   reference_only  - no instruct; the voice comes from the reference clip alone
-CLONE_INSTRUCT_MODES = ("line_and_traits", "line_only", "reference_only")
-DEFAULT_CLONE_INSTRUCT_MODE = "line_only"
-
-
-# CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (tts.voice_design_engine): "audiocpp" sends
-# each request to the audio.cpp server at tts.voice_design_url (audiocpp_design.py);
-# "pytorch" loads the model into this process with qwen-tts.
-VOICE_DESIGN_ENGINES = ("audiocpp", "pytorch")
-
-
 def effective_seed(batch_seed, voice_data):
     """Seed for a batch render: batch_seed when >= 0, else the voice's own seed (-1 = random)."""
     if batch_seed is not None and int(batch_seed) >= 0:
@@ -81,7 +64,7 @@ def effective_seed(batch_seed, voice_data):
 class TTSEngine:
     """TTS engine supporting local (qwen-tts / ESpeech) and external (Gradio) backends.
 
-    Mode is determined by config["tts"]["mode"]:
+    `config` is config_store.effective(). Mode is determined by config["tts"]["mode"]:
       - "local": Loads Qwen3TTSModel directly. No external server needed.
       - "external": Connects via Gradio client to a running TTS server.
 
@@ -99,26 +82,24 @@ class TTSEngine:
     """
 
     def __init__(self, config):
-        tts_config = config.get("tts", {})
-        self._mode = tts_config.get("mode", "external")
-        self._url = tts_config.get("url", "http://127.0.0.1:7860")
-        self._device = tts_config.get("device", "auto")
-        self._compile_codec_enabled = tts_config.get("compile_codec", False)
+        tts_config = config["tts"]
+        self._mode = tts_config["mode"]
+        self._url = tts_config["url"]
+        self._device = tts_config["device"]
+        self._compile_codec_enabled = tts_config["compile_codec"]
 
         # Language setting (passed to Qwen3-TTS)
-        self._language = tts_config.get("language", "English")
-        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "drama3")).strip().lower()
-        self._clone_instruct_mode = str(tts_config.get("clone_instruct_mode", DEFAULT_CLONE_INSTRUCT_MODE))
-        if self._clone_instruct_mode not in CLONE_INSTRUCT_MODES:
-            raise ValueError(f"tts.clone_instruct_mode must be one of {', '.join(CLONE_INSTRUCT_MODES)}")
+        self._language = config["language"]
+        self._clone_engine_name = clone_engine_name(config)
+        self._clone_instruct_mode = tts_config["clone_instruct_mode"]
         # Ceiling on generated codec tokens per line (local Qwen custom, clone and LoRA voices).
-        self._max_new_tokens = max(256, int(tts_config.get("max_new_tokens", 2048)))
+        self._max_new_tokens = tts_config["max_new_tokens"]
 
         # Sub-batching config
-        self._sub_batch_enabled = tts_config.get("sub_batch_enabled", True)
-        self._sub_batch_min_size = max(1, tts_config.get("sub_batch_min_size", 4))
-        self._sub_batch_ratio = max(1.0, float(tts_config.get("sub_batch_ratio", 5)))
-        self._sub_batch_max_items = int(tts_config.get("sub_batch_max_items", 12))  # 0 = auto; 12 fits a 12 GB GPU
+        self._sub_batch_enabled = tts_config["sub_batch_enabled"]
+        self._sub_batch_min_size = tts_config["sub_batch_min_size"]
+        self._sub_batch_ratio = tts_config["sub_batch_ratio"]
+        self._sub_batch_max_items = tts_config["sub_batch_max_items"]  # 0 = auto; 12 fits a 12 GB GPU
 
         # Lazy-loaded backends (guarded by _model_lock to prevent concurrent loads)
         self._model_lock = threading.Lock()
@@ -141,26 +122,20 @@ class TTSEngine:
         # CURSOR: ESpeech used for Russian clone voices; lazy-loaded on first use
         self._espeech_engine = None
         # CLAUDE CODE: Drama 3 server client; created on first use
-        self._drama3_url = tts_config.get("drama3_url") or drama3_tts.DEFAULT_URL
-        self._drama3_model = tts_config.get("drama3_model") or drama3_tts.DEFAULT_MODEL
+        self._drama3_url = tts_config["drama3_url"]
+        self._drama3_model = tts_config["drama3_model"]
         self._drama3 = None
-        self._voice_design_engine = str(tts_config.get("voice_design_engine", "audiocpp")).strip().lower()
-        if self._voice_design_engine not in VOICE_DESIGN_ENGINES:
-            raise ValueError(f"tts.voice_design_engine must be one of {', '.join(VOICE_DESIGN_ENGINES)}")
-        self._voice_design_url = tts_config.get("voice_design_url") or audiocpp_design.DEFAULT_URL
-        self._voice_design_model = tts_config.get("voice_design_model") or audiocpp_design.DEFAULT_MODEL
+        self._voice_design_engine = tts_config["voice_design_engine"]
+        self._voice_design_url = tts_config["voice_design_url"]
+        self._voice_design_model = tts_config["voice_design_model"]
         self._design_client = None
 
     @property
     def mode(self):
         return self._mode
 
-    def _is_russian_tts(self):
-        return str(self._language or "").strip().lower() == "russian"
-
     def _clone_engine(self):
-        return clone_engine_name({"language": self._language, "mode": self._mode,
-                                  "russian_clone_engine": self._russian_clone_engine})
+        return self._clone_engine_name
 
     def clone_engine_label(self):
         """Display name of the engine that renders clone voices."""

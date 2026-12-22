@@ -254,9 +254,9 @@ def test_save_config_roundtrip():
 
     # Build test config with modified language
     test_config = {
+        "language": "_test_roundtrip_lang",
         "llm": original["llm"],
-        "tts": {**original.get("tts", {}), "language": "_test_roundtrip_lang",
-                "russian_clone_engine": "qwen"},
+        "tts": {**original.get("tts", {}), "russian_clone_engine": "qwen"},
         "prompts": original.get("prompts"),
         "generation": {**(original.get("generation") or {}),
                        "narrator_voice_description": "_test_narrator_description",
@@ -274,7 +274,7 @@ def test_save_config_roundtrip():
     r = get("/api/config")
     assert_status(r, 200)
     readback = r.json()
-    if readback.get("tts", {}).get("language") != "_test_roundtrip_lang":
+    if readback.get("language") != "_test_roundtrip_lang":
         raise TestFailure("Config round-trip failed: language not persisted")
     if readback.get("tts", {}).get("russian_clone_engine") != "qwen":
         raise TestFailure("Config round-trip failed: russian_clone_engine not persisted")
@@ -300,6 +300,7 @@ def test_save_config_roundtrip():
 
     # Restore original
     restore = {
+        "language": original["language"],
         "llm": original["llm"],
         "tts": original.get("tts", {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"}),
         "prompts": original.get("prompts"),
@@ -353,6 +354,73 @@ def test_save_pause_config_roundtrip():
         "generation": original.get("generation"),
     }
     post("/api/config", json=restore)
+
+
+def test_minimal_config_round_trip():
+    original = get("/api/config").json()
+    check_clips = original["tts"]["check_clips"]
+    try:
+        assert_status(post("/api/config", json={"tts": {"check_clips": not check_clips}}), 200)
+        saved = get("/api/config").json()
+        if saved != {**original, "tts": {**original["tts"], "check_clips": not check_clips}}:
+            raise TestFailure(f"A save of one setting changed others: {saved}")
+        impact = post("/api/config/impact", json={"tts": {"check_clips": check_clips}})
+        assert_status(impact, 200)
+        if set(impact.json()) != {"rendered_lines", "stale_lines"} or get("/api/config").json() != saved:
+            raise TestFailure(f"Unexpected answer of the impact check, or it saved the setting: {impact.json()}")
+    finally:
+        assert_status(post("/api/config", json={"tts": {"check_clips": check_clips}}), 200)
+
+
+def test_invalid_config_post_422():
+    original = get("/api/config").json()
+    for body, name in (({"tts": {"russian_clone_engine": "_bad_"}}, "tts.russian_clone_engine"),
+                       ({"tts": {"language": "Russian"}}, "tts.language"), ({"tts": None}, "tts"),
+                       ({"generation": {"temperature": None}, "language": "English"}, "generation.temperature")):
+        for path in ("/api/config", "/api/config/impact"):
+            r = post(path, json=body)
+            assert_status(r, 422, f"{path} {body}")
+            problems = r.json().get("problems")
+            if [p.split(":")[0] for p in problems or []] != [name] or problems[0] not in r.json()["detail"]:
+                raise TestFailure(f"{path}: the answer does not name {name}: {r.text}")
+    if get("/api/config").json() != original:
+        raise TestFailure("A refused save changed the settings")
+
+
+def test_invalid_config_file_409():
+    """CLAUDE CODE: A config.json of another version: the answer has what the Settings page needs to save it again."""
+    require_local()
+    path, original = shared["config_path"], get("/api/config").json()
+    before = read(path) if os.path.exists(path) else None
+    old = json.dumps({"tts": {"language": "English", "pause_same_speaker_ms": 7}}).encode()
+    try:
+        with open(path, "wb") as f:
+            f.write(old)
+        r = get("/api/config")
+        assert_status(r, 409)
+        data = r.json()
+        if (data["detail"], [p.split(":")[0] for p in data["problems"]], data["config"]["tts"]["pause_same_speaker_ms"],
+                data["current_file"]) != ("config.json is invalid: save Settings again.", ["tts.language"], 7,
+                                          original["current_file"]):
+            raise TestFailure(f"Unexpected answer: {data}")
+        status = get("/api/project/status").json()
+        if "tts.language" not in (status["error"] or ""):
+            raise TestFailure(f"The status does not name the setting: {status}")
+        assert_status(post("/api/config", json={"language": 5}), 422)
+        if read(path) != old:
+            raise TestFailure("A read or a refused save changed the invalid file")
+        assert_status(post("/api/config/impact", json=data["config"]), 200)
+        assert_status(post("/api/config", json=data["config"]), 200)
+        saved = get("/api/config")
+        assert_status(saved, 200)
+        if {key: saved.json()[key] for key in data["config"]} != data["config"]:
+            raise TestFailure(f"The saved settings differ from those the page was given: {saved.json()}")
+    finally:
+        if before is None:
+            os.remove(path)
+        else:
+            with open(path, "wb") as f:
+                f.write(before)
 
 
 def test_save_config_keeps_unsent_settings():
@@ -539,9 +607,9 @@ def test_config_impact_counts_without_saving():
             return f.read()
 
     before, original = saved_bytes(), get("/api/config").json()
-    body = {key: original.get(key) for key in ("llm", "tts", "prompts", "generation")}
-    language = "English" if original["tts"].get("language") == "Russian" else "Russian"
-    r = post("/api/config/impact", json={**body, "tts": {**original["tts"], "language": language}})
+    body = {key: original.get(key) for key in ("language", "llm", "tts", "prompts", "generation")}
+    language = "English" if original["language"] == "Russian" else "Russian"
+    r = post("/api/config/impact", json={"language": language})
     assert_status(r, 200)
     data = r.json()
     rendered, stale = data.get("rendered_lines"), data.get("stale_lines")
@@ -578,6 +646,9 @@ def test_get_default_prompts():
         raise TestFailure("persona_user_prompt is empty")
     if not data["persona_advanced_prompt"]:
         raise TestFailure("persona_advanced_prompt is empty")
+    if data.get("generation", {}).get("chunk_size") != 3000 or set(data["generation"]) != set(
+            get("/api/config").json()["generation"]):
+        raise TestFailure(f"Expected the default generation settings: {data.get('generation')}")
 
 
 # ── Section 2b: System Stats ───────────────────────────────
@@ -1030,17 +1101,18 @@ def write_wav(path):
 
 def render_without_tts(data_dir, indices=None):
     """CLAUDE CODE: Leaves lines of the data root (all without `indices`) as a render leaves them."""
+    import config_store
     import project
     chunks_path = os.path.join(data_dir, "chunks.json")
-    chunks, config, voices = (json.loads(read(os.path.join(data_dir, name)))
-                              for name in ("chunks.json", "config.json", "voice_config.json"))
+    chunks, voices = (json.loads(read(os.path.join(data_dir, name))) for name in ("chunks.json", "voice_config.json"))
+    config = config_store.effective(os.path.join(data_dir, "config.json"))
     pm = project.ProjectManager(data_dir)
     os.makedirs(os.path.join(data_dir, "voicelines"), exist_ok=True)
     for chunk in chunks if indices is None else [chunks[i] for i in indices]:
         path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
         write_wav(os.path.join(data_dir, path))
         chunk.update(status="done", audio_path=path, check=None,
-                     render_sig=pm.render_signature(chunk, voices, config["tts"]))
+                     render_sig=pm.render_signature(chunk, voices, config))
     with open(chunks_path, "w", encoding="utf-8") as f:
         json.dump(chunks, f, ensure_ascii=False)
     return chunks
@@ -2451,6 +2523,9 @@ def run_all_tests():
     run_test("get_config", test_get_config)
     run_test("save_config_roundtrip", test_save_config_roundtrip)
     run_test("save_pause_config_roundtrip", test_save_pause_config_roundtrip)
+    run_test("minimal_config_round_trip", test_minimal_config_round_trip)
+    run_test("invalid_config_post_422", test_invalid_config_post_422)
+    run_test("invalid_config_file_409", test_invalid_config_file_409)
     run_test("save_config_keeps_unsent_settings", test_save_config_keeps_unsent_settings)
     run_test("save_review_batch_size_roundtrip", test_save_review_batch_size_roundtrip)
     run_test("save_tts_render_settings_roundtrip", test_save_tts_render_settings_roundtrip)

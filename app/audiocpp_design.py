@@ -11,8 +11,6 @@ import urllib.request
 
 import audiocpp_http
 
-DEFAULT_URL = "http://127.0.0.1:8036"
-DEFAULT_MODEL = "qwen3-tts-voicedesign"
 REQUEST_TIMEOUT_SECONDS = 1800
 
 # CLAUDE CODE: The server runs one request per model at a time and answers a
@@ -26,7 +24,7 @@ class DesignError(RuntimeError):
 
 
 class DesignClient:
-    def __init__(self, url=DEFAULT_URL, model=DEFAULT_MODEL, timeout=REQUEST_TIMEOUT_SECONDS):
+    def __init__(self, url, model, timeout=REQUEST_TIMEOUT_SECONDS):
         self.url = url.rstrip("/")
         self.model = model
         self.timeout = timeout

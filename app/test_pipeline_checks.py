@@ -39,6 +39,7 @@ import soundfile as sf
 
 import character_guide
 import clip_check
+import config_store
 import audiocpp_design
 import drama3_tts
 import generate_personas
@@ -75,6 +76,11 @@ class FakeClient:
 
 def _entries(*texts):
     return [{"speaker": "NARRATOR", "text": t, "instruct": "n"} for t in texts]
+
+
+def _settings(language="Russian", **tts):
+    """The effective configuration with these settings."""
+    return config_store.AppConfig(language=language, tts=tts).model_dump()
 
 
 def _source(messages):
@@ -176,10 +182,15 @@ class DataRootTests(unittest.TestCase):
                  "annotated_script.json": json.dumps([{"speaker": "A", "text": "– Пора.", "instruct": ""}])}
         script, single = ["generate_script.py", book], ["generate_script.py", book, "--single-speaker"]
         review, personas = ["review_script.py"], ["generate_personas.py"]
-        for command, damaged in (*((command, "config.json") for command in (script, single, review, personas)),
-                                 *((command, "voice_config.json") for command in (review, personas))):
-            with self.subTest(command=command, damaged=damaged):
-                before = {**files, "config.json": "{}", "voice_config.json": "{}", damaged: "{broken"}
+        invalid = '{"generation": {"chunk_size": "big"}}'
+        for command, name, content, error in (
+                *((command, "config.json", *case) for command in (script, single, review, personas) for case in (
+                    ("{broken", "config.json is unreadable"),
+                    (invalid, "config.json is invalid: generation.chunk_size: .*Save Settings again"))),
+                *((command, "voice_config.json", "{broken", "voice_config.json is unreadable")
+                  for command in (review, personas))):
+            with self.subTest(command=command, name=name, content=content):
+                before = {**files, "config.json": "{}", "voice_config.json": "{}", name: content}
                 for name in os.listdir(self.tmp):
                     path = os.path.join(self.tmp, name)
                     shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
@@ -194,7 +205,7 @@ class DataRootTests(unittest.TestCase):
                          "ALEXANDRIA_CONFIG_PATH": os.path.join(self.tmp, "config.json")})
                 output = run.stdout.decode("utf-8", "replace")
                 self.assertEqual(run.returncode, 1, output)
-                self.assertRegex(output, f"(?m)^Error: {damaged} is unreadable")
+                self.assertRegex(output, f"(?m)^Error: {error}")
                 after = {}
                 for name in os.listdir(self.tmp):
                     with open(os.path.join(self.tmp, name), encoding="utf-8") as f:
@@ -1488,7 +1499,7 @@ class ScriptGenerationTests(unittest.TestCase):
         root = os.path.dirname(self.progress_path)
         config, book_path = os.path.join(root, "config.json"), os.path.join(root, "book.txt")
         utils.atomic_json_write({"generation": {"character_guide_section_chars": 0},
-                                 "tts": {"language": language} if language else {}}, config)
+                                 **({"language": language} if language else {})}, config)
         with open(book_path, "w", encoding="utf-8") as f:
             f.write(book)
         out, code = io.StringIO(), 0
@@ -2640,7 +2651,7 @@ class ReviewRunTests(unittest.TestCase):
             return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
                 finish_reason="stop", message=types.SimpleNamespace(content=content))])
 
-        self.write("config.json", {"llm": {"model_name": model}, "tts": {"language": language},
+        self.write("config.json", {"llm": {"model_name": model}, "language": language,
                                    "generation": {"review_batch_size": 2, "review_parallel": parallel,
                                                   **generation}})
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
@@ -2973,16 +2984,140 @@ class AtomicCopyTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), ["voice_config.json"])
 
 
-class ConfigSaveTests(unittest.TestCase):
-    def test_settings_the_page_does_not_send_keep_their_saved_value(self):
-        saved = {"tts": {"language": "Russian", "drama3_model": "drama-3", "check_threads": 0},
-                 "generation": None}
-        sent = {"tts": {"language": "Russian"}}
-        existing = {"tts": {"language": "English", "drama3_model": "my-model"},
-                    "generation": {"temperature": 0.3}}
-        self.assertEqual(utils.keep_unsent(saved, sent, existing),
-                         {"tts": {"language": "Russian", "drama3_model": "my-model", "check_threads": 0},
-                          "generation": {"temperature": 0.3}})
+class ConfigStoreTests(unittest.TestCase):
+    """config_store: the defaults, and reading and writing config.json."""
+
+    # A config.json with an unknown setting, tts.language.
+    OLD = {"llm": {"base_url": "http://llm/v1", "api_key": "k", "model_name": "m"},
+           "tts": {"mode": "local", "language": "English", "russian_clone_engine": "qwen", "drama3_model": "mine",
+                   "pause_same_speaker_ms": 0},
+           "prompts": {"system_prompt": "Mine."}, "generation": {"temperature": 0.3, "review_parallel": 2}}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "config.json")
+
+    def _write(self, config):
+        with open(self.path, "wb") as f:
+            f.write(config if isinstance(config, bytes) else json.dumps(config).encode())
+
+    def _bytes(self):
+        with open(self.path, "rb") as f:
+            return f.read()
+
+    def _refused(self, call, *args):
+        """The ConfigError that `call` must raise, without a change of the file."""
+        before = self._bytes()
+        with self.assertRaises(config_store.ConfigError) as caught:
+            call(*args)
+        self.assertEqual((self._bytes(), os.listdir(self.dir)), (before, ["config.json"]))
+        return caught.exception
+
+    def test_fresh_defaults_match_the_ui_and_dispatch(self):
+        import app
+        defaults = config_store.AppConfig()
+        self.assertEqual((defaults.language, defaults.tts.mode), ("Russian", "local"))
+        for content in (None, {}, {"generation": None, "prompts": None}, {"tts": {}}):
+            with self.subTest(content=content):
+                if content is not None:
+                    self._write(content)
+                self.assertEqual(config_store.load(self.path), defaults)
+                config = config_store.effective(self.path)
+                self.assertEqual(config, defaults.model_dump())
+                engine = tts.TTSEngine(config)
+                self.assertEqual((engine.mode, engine._language, engine.clone_engine_label()),
+                                 ("local", "Russian", "Drama 3"))
+                with mock.patch.object(app, "CONFIG_PATH", self.path):
+                    shown = asyncio.run(app.get_config())
+                self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation")},
+                                 {key: config[key] for key in ("language", "llm", "tts", "generation")})
+
+    def test_partial_save_keeps_the_other_fields(self):
+        first = config_store.save(self.path, {"language": "English", "tts": {"drama3_model": "mine", "batch_seed": 5},
+                                              "generation": {"banned_tokens": ["a", "b"]}})
+        self.assertEqual(config_store.load(self.path), first)
+        saved = config_store.save(self.path, {"tts": {"check_clips": False, "batch_seed": None},
+                                              "generation": {"banned_tokens": ["c"]}})
+        self.assertEqual(config_store.load(self.path), saved)
+        expected = first.model_dump()
+        expected["tts"].update(check_clips=False, batch_seed=None)
+        expected["generation"]["banned_tokens"] = ["c"]
+        self.assertEqual(saved.model_dump(), expected)
+        self.assertEqual(json.loads(self._bytes()), expected)
+
+    def test_save_creates_the_folder_of_the_file(self):
+        path = os.path.join(self.dir, "config", "config.json")
+        config_store.save(path, {"language": "English"})
+        self.assertEqual(config_store.load(path).language, "English")
+
+    def test_null_section_is_rejected(self):
+        for content in ({"tts": None}, {"llm": None}, {"tts": []}, {"generation": 5}, b"{broken", b"null"):
+            with self.subTest(content=content):
+                self._write(content)
+                for error in (self._refused(config_store.load, self.path),
+                              self._refused(config_store.save, self.path, {"language": "English"})):
+                    self.assertIsNone(error.usable)
+                    self.assertRegex(str(error), "^config.json is unreadable .*open a saved project, or fix the file.$")
+                    self.assertEqual(error.problems, [str(error)])
+
+    def test_invalid_config_file_is_reported_not_replaced(self):
+        self._write({"tts": {"russian_clone_engine": "new", "parallel_workers": 0, "url": None}, "language": 5})
+        error = self._refused(config_store.load, self.path)
+        self.assertIsInstance(error, utils.ProjectFileError)
+        self.assertEqual(error.path, self.path)
+        self.assertEqual(sorted(p.split(":")[0] for p in error.problems),
+                         ["language", "tts.parallel_workers", "tts.russian_clone_engine", "tts.url"])
+        for problem in error.problems:
+            self.assertIn(problem, str(error))
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as stop:
+            utils.read_or_exit(config_store.effective, self.path)
+        self.assertEqual((stop.exception.code, out.getvalue()), (1, f"Error: {error}\n"))
+
+    def test_unknown_settings_are_named_with_their_value(self):
+        self._write({**self.OLD, "extra": 1, "llm": {"apikey": "secret"}})
+        error = self._refused(config_store.load, self.path)
+        self.assertEqual(sorted(error.problems), ["extra: unknown setting (value: 1)", "llm.apikey: unknown setting",
+                                                  'tts.language: unknown setting (value: "English")'])
+
+    def test_save_over_an_invalid_file_keeps_its_valid_fields(self):
+        self._write({**self.OLD, "generation": {"temperature": "warm", "review_parallel": 2, "banned_tokens": ["a", 5]}})
+        usable = self._refused(config_store.load, self.path).usable
+        expected = config_store.AppConfig().model_dump()
+        old = json.loads(json.dumps(self.OLD))
+        del old["tts"]["language"]
+        for section in ("llm", "tts", "prompts"):
+            expected[section].update(old[section])
+        expected["generation"]["review_parallel"] = 2
+        self.assertEqual(usable.model_dump(), expected)
+        saved = config_store.save(self.path, {"language": "English"})
+        self.assertEqual(saved.model_dump(), {**expected, "language": "English"})
+        self.assertEqual(config_store.load(self.path), saved)
+
+    def test_invalid_settings_are_not_saved(self):
+        for content in ({"tts": {"check_threads": 3}}, self.OLD):
+            self._write(content)
+            for partial, name in (({"tts": None}, "tts"), ({"generation": None}, "generation"),
+                                  ({"tts": {"language": "Russian"}}, "tts.language"), ({"current_file": "x"}, "current_file"),
+                                  ({"tts": {"mode": "remote"}}, "tts.mode"), ({"tts": {"drama3_url": ""}}, "tts.drama3_url"),
+                                  ({"tts": {"voice_design_engine": "gpu"}}, "tts.voice_design_engine"),
+                                  ({"tts": {"pause_same_speaker_ms": -1}}, "tts.pause_same_speaker_ms"),
+                                  ({"generation": {"chunk_size": 0}}, "generation.chunk_size"),
+                                  ({"generation": {"temperature": None}}, "generation.temperature"),
+                                  ({"generation": {"top_p": float("nan")}}, "generation.top_p"), ({"tts": 5}, "tts")):
+                with self.subTest(content=content, partial=partial):
+                    error = self._refused(config_store.save, self.path, partial)
+                    self.assertIsInstance(error, config_store.InvalidSettings)
+                    self.assertEqual([p.split(":")[0] for p in error.problems], [name])
+                    self.assertIn(error.problems[0], str(error))
+
+    def test_save_is_atomic(self):
+        self._write({"tts": {"check_threads": 3}})
+        before = self._bytes()
+        with mock.patch.object(utils.os, "replace", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            config_store.save(self.path, {"language": "English"})
+        self.assertEqual((self._bytes(), os.listdir(self.dir)), (before, ["config.json"]))
 
 
 class SettingsFileTests(unittest.TestCase):
@@ -3684,7 +3819,7 @@ class Drama3ClientTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir)
         self.ref = os.path.join(self.dir, "ангав.wav")
         sf.write(self.ref, np.zeros(2400, dtype=np.float32), 24000)
-        self.client = drama3_tts.Drama3Client(self.server.url)
+        self.client = drama3_tts.Drama3Client(self.server.url, "drama-3")
 
     def _out(self, name="out.wav"):
         return os.path.join(self.dir, name)
@@ -3720,12 +3855,12 @@ class Drama3ClientTests(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}")
+        client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}", "drama-3")
         with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 11"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
 
     def test_slow_server_is_a_drama3_error(self):
-        client = drama3_tts.Drama3Client(self.server.url, timeout=0.05)   # the fake answers after 0.2 s
+        client = drama3_tts.Drama3Client(self.server.url, "drama-3", timeout=0.05)   # the fake answers after 0.2 s
         with self.assertRaisesRegex(drama3_tts.Drama3Error, "did not answer"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
 
@@ -3736,7 +3871,7 @@ class Drama3ClientTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self._out()))
 
     def test_requests_are_sent_one_at_a_time(self):
-        clients = [self.client, drama3_tts.Drama3Client(self.server.url)]
+        clients = [self.client, drama3_tts.Drama3Client(self.server.url, "drama-3")]
         threads = [threading.Thread(target=clients[i % 2].synthesize,
                                     args=("Да.", self.ref, "Текст.", i, self._out(f"o{i}.wav")))
                    for i in range(3)]
@@ -3759,11 +3894,11 @@ class VoiceDesignClientTests(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
         self.out = os.path.join(self.dir, "preview.wav")
-        self.client = audiocpp_design.DesignClient(self.server.url)
+        self.client = audiocpp_design.DesignClient(self.server.url, "voice-design")
 
     def test_request_carries_description_text_language_and_seed(self):
         self.client.design("Male, low.", "Текст.", "Russian", 7, self.out)
-        self.assertEqual(self.server.bodies[-1], {"model": "qwen3-tts-voicedesign", "input": "Текст.", "seed": 7,
+        self.assertEqual(self.server.bodies[-1], {"model": "voice-design", "input": "Текст.", "seed": 7,
                                                   "options": {"instruct": "Male, low.", "language": "Russian"}})
         self.assertGreater(sf.info(self.out).frames, 0)
 
@@ -3780,7 +3915,7 @@ class VoiceDesignClientTests(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        client = audiocpp_design.DesignClient(f"http://127.0.0.1:{port}")
+        client = audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design")
         with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
             client.design("Male.", "Текст.", "Russian", 1, self.out)
 
@@ -3792,7 +3927,7 @@ class VoiceDesignClientTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
-            audiocpp_design.DesignClient(f"http://127.0.0.1:{port}").check()
+            audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design").check()
 
     def test_reply_that_is_not_audio_is_an_error(self):
         self.server.reply = b'{"error": "no"}'
@@ -3800,12 +3935,12 @@ class VoiceDesignClientTests(unittest.TestCase):
             self.client.design("Male.", "Текст.", "Russian", 1, self.out)
 
     def test_slow_server_is_a_design_error(self):
-        client = audiocpp_design.DesignClient(self.server.url, timeout=0.05)   # the fake answers after 0.2 s
+        client = audiocpp_design.DesignClient(self.server.url, "voice-design", timeout=0.05)   # the fake answers after 0.2 s
         with self.assertRaisesRegex(audiocpp_design.DesignError, "Voice design server did not answer"):
             client.design("Male.", "Текст.", "Russian", 1, self.out)
 
     def test_requests_are_sent_one_at_a_time(self):
-        threads = [threading.Thread(target=audiocpp_design.DesignClient(self.server.url).design,
+        threads = [threading.Thread(target=audiocpp_design.DesignClient(self.server.url, "voice-design").design,
                                     args=("Male.", "Текст.", "Russian", i, self.out + f"{i}.wav"))
                    for i in range(3)]
         for t in threads:
@@ -3818,8 +3953,7 @@ class VoiceDesignClientTests(unittest.TestCase):
 
 class TTSSettingsTests(unittest.TestCase):
     def _engine(self, **tts_cfg):
-        return tts.TTSEngine({"tts": dict({"mode": "local", "language": "Russian",
-                                           "russian_clone_engine": "qwen"}, **tts_cfg)})
+        return tts.TTSEngine(_settings(**{"russian_clone_engine": "qwen", **tts_cfg}))
 
     def test_clone_instruct_modes(self):
         voice = {"character_style": "Male, low."}
@@ -3834,13 +3968,12 @@ class TTSSettingsTests(unittest.TestCase):
         with mock.patch.object(ru_stress, "prepare", lambda text: text + "́"):
             self.assertEqual(engine._clone_tts_text("Да"), "Да́")
         self.assertEqual(self._engine()._clone_tts_text("Да"), "Да")
-        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian",
-                                                "russian_clone_engine": "qwen_stress"}), "qwen_stress")
+        self.assertEqual(tts.clone_engine_name(_settings(russian_clone_engine="qwen_stress")), "qwen_stress")
 
     def test_drama3_is_the_default_russian_clone_engine(self):
-        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian"}), "drama3")
-        self.assertEqual(tts.clone_engine_name({"mode": "external", "language": "Russian"}), "drama3")
-        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "English"}), "qwen")
+        self.assertEqual(tts.clone_engine_name(_settings()), "drama3")
+        self.assertEqual(tts.clone_engine_name(_settings(mode="external")), "drama3")
+        self.assertEqual(tts.clone_engine_name(_settings("English")), "qwen")
 
     def _drama3_engine(self, fail_on=None, **tts_cfg):
         """Drama 3 engine with a fake client; returns (engine, fake, voices, ref path, output dir)."""
@@ -3940,10 +4073,6 @@ class TTSSettingsTests(unittest.TestCase):
         engine._design_client = mock.Mock()
         engine.check_voice_design()
         engine._design_client.check.assert_called_once_with()
-
-    def test_unknown_voice_design_engine_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "voice_design_engine"):
-            self._engine(voice_design_engine="gpu")
 
     def _lora_batch(self, batch_seed):
         """Run _local_batch_lora on a fake model; returns [(seed, texts, instructs)] per generate call."""
@@ -4386,13 +4515,13 @@ class ProjectTests(unittest.TestCase):
         self.pm.load_chunks()
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        tts_cfg, before = self.pm._load_tts_config(), self._chunks_bytes()
+        config, before = self.pm._load_config(), self._chunks_bytes()
         for name in ("config.json", "voice_config.json"):
             for content in ("{broken", "[]"):
                 repair = self._damage(name, content)
                 for what, call in {
                         "refresh": self.pm.refresh_stale, "export": self.pm.export_plan,
-                        "impact": lambda: self.pm.lines_made_stale(tts_cfg),
+                        "impact": lambda: self.pm.lines_made_stale(config),
                         "check clips": self.pm.check_existing_clips,
                         "edit": lambda: self.pm.update_chunk(0, {"text": "Edited."}),
                         "render": lambda: self.pm.render_with_checks(
@@ -4408,7 +4537,7 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(self._chunks_bytes(), before)
 
     def test_damaged_settings_build_no_lines(self):
-        utils.atomic_json_write({"tts": {"mode": "local", "language": "Russian"}}, self.pm.config_path)
+        utils.atomic_json_write({"language": "Russian"}, self.pm.config_path)
         utils.atomic_json_write({}, self.pm.voice_config_path)
         for name in ("config.json", "voice_config.json"):
             with self.subTest(name):
@@ -4466,8 +4595,9 @@ class ProjectTests(unittest.TestCase):
     def test_drama3_lines_are_built_to_fit_one_generation_pass(self):
         sentence = "Это довольно длинное предложение для проверки. "
         with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
-            json.dump({"tts": {"mode": "local", "language": "Russian", "russian_clone_engine": "drama3",
-                               "clone_instruct_mode": "line_and_traits", "drama3_max_input_chars": 200}}, f)
+            json.dump({"language": "Russian", "tts": {
+                "russian_clone_engine": "drama3", "clone_instruct_mode": "line_and_traits",
+                "drama3_max_input_chars": 200}}, f)
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
             json.dump({"A": {"type": "clone", "character_style": "Male, about 40, low-pitched."},
                        "Q": {"type": "custom"}}, f)
@@ -4501,26 +4631,25 @@ class ProjectTests(unittest.TestCase):
 
     def test_approved_pronunciation_change_makes_only_its_lines_stale(self):
         with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
-            json.dump({"tts": {"mode": "local", "language": "Russian", "russian_clone_engine": "qwen_stress"}}, f)
+            json.dump({"language": "Russian", "tts": {"russian_clone_engine": "qwen_stress"}}, f)
         voices = {"NARRATOR": {"type": "clone", "ref_audio": "x.wav"}, "A": {"type": "clone", "ref_audio": "x.wav"}}
         chunk_a = {"speaker": "A", "text": "Кеннет пришёл.", "instruct": ""}
         chunk_b = {"speaker": "NARRATOR", "text": "Дождь.", "instruct": ""}
-        tts_cfg = self.pm._load_tts_config()
+        config = self.pm._load_config()
         with mock.patch.object(ru_stress, "load_overrides", lambda: {}):
-            before = [self.pm.render_signature(c, voices, tts_cfg) for c in (chunk_a, chunk_b)]
+            before = [self.pm.render_signature(c, voices, config) for c in (chunk_a, chunk_b)]
         with mock.patch.object(ru_stress, "load_overrides", lambda: {"кеннет": "Ке́ннет"}):
-            after = [self.pm.render_signature(c, voices, tts_cfg) for c in (chunk_a, chunk_b)]
+            after = [self.pm.render_signature(c, voices, config) for c in (chunk_a, chunk_b)]
         self.assertNotEqual(before[0], after[0])
         self.assertEqual(before[1], after[1])
 
     def test_drama3_settings_change_the_render_signature(self):
         voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
         chunk = {"speaker": "A", "text": "Да.", "instruct": "Sad."}
-        base = {"mode": "local", "language": "Russian", "russian_clone_engine": "drama3"}
-        signature = self.pm.render_signature(chunk, voices, base)
+        signature = self.pm.render_signature(chunk, voices, _settings())
         self.assertNotEqual(signature, self.pm.render_signature(
-            chunk, voices, dict(base, clone_instruct_mode="reference_only")))
-        self.assertNotEqual(signature, self.pm.render_signature(chunk, voices, dict(base, drama3_model="other")))
+            chunk, voices, _settings(clone_instruct_mode="reference_only")))
+        self.assertNotEqual(signature, self.pm.render_signature(chunk, voices, _settings(drama3_model="other")))
 
     def test_unreported_batch_item_is_a_failure_not_a_cancel(self):
         self.pm.load_chunks()
@@ -4542,7 +4671,7 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("3 of 3 lines", message)
 
     def test_lines_made_stale_by_a_setting(self):
-        self.assertEqual(self.pm.lines_made_stale({}), {"rendered_lines": 0, "stale_lines": 0})
+        self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 0, "stale_lines": 0})
         self.assertFalse(os.path.exists(self.pm.chunks_path))
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
@@ -4553,11 +4682,9 @@ class ProjectTests(unittest.TestCase):
         utils.atomic_json_write(chunks, self.pm.chunks_path)
         with open(self.pm.chunks_path, "rb") as f:
             before = f.read()
-        saved = self.pm._load_tts_config()
-        self.assertEqual(self.pm.lines_made_stale(saved), {"rendered_lines": 3, "stale_lines": 0})
-        self.assertEqual(self.pm.lines_made_stale(dict(saved, language="Russian")),
-                         {"rendered_lines": 3, "stale_lines": 3})
-        self.assertEqual(self.pm.lines_made_stale(dict(saved, pause_scene_break_ms=9)),
+        self.assertEqual(self.pm.lines_made_stale(self.pm._load_config()), {"rendered_lines": 3, "stale_lines": 0})
+        self.assertEqual(self.pm.lines_made_stale(_settings("English")), {"rendered_lines": 3, "stale_lines": 3})
+        self.assertEqual(self.pm.lines_made_stale(_settings(pause_scene_break_ms=9)),
                          {"rendered_lines": 3, "stale_lines": 0})
         with open(self.pm.chunks_path, "rb") as f:
             self.assertEqual(f.read(), before)
@@ -4565,8 +4692,15 @@ class ProjectTests(unittest.TestCase):
         # A line that is stale already and one whose clip is gone are not made stale by the setting.
         self.pm.update_chunk(0, {"text": "Changed."})
         os.remove(os.path.join(self.root, self.pm.load_chunks()[2]["audio_path"]))
-        self.assertEqual(self.pm.lines_made_stale(dict(saved, language="Russian")),
-                         {"rendered_lines": 1, "stale_lines": 1})
+        self.assertEqual(self.pm.lines_made_stale(_settings("English")), {"rendered_lines": 1, "stale_lines": 1})
+
+    def test_lines_made_stale_by_repairing_the_settings(self):
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        utils.atomic_json_write({"language": "English", "tts": {"check_threads": 99}}, self.pm.config_path)
+        # Nothing tells which clips are current, so each counts.
+        self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 3, "stale_lines": 0})
+        self.assertEqual(self.pm.lines_made_stale(_settings("English")), {"rendered_lines": 3, "stale_lines": 3})
 
     def test_undone_edit_gives_the_line_its_clip_status_back(self):
         self.pm.load_chunks()
@@ -4657,8 +4791,7 @@ class ProjectTests(unittest.TestCase):
         for change in (lambda: self.pm.update_chunk(0, {"text": "Changed."}),
                        lambda: os.utime(ref, ns=(10 ** 18, 10 ** 18)),
                        lambda: write(voices_path, {"A": {"type": "clone", "ref_audio": "ref.wav", "seed": 1}}),
-                       lambda: write(os.environ["ALEXANDRIA_CONFIG_PATH"],
-                                     {"tts": {"mode": "local", "language": "Russian"}})):
+                       lambda: write(os.environ["ALEXANDRIA_CONFIG_PATH"], {"language": "English"})):
             change()
             tags.append(self.pm.chunks_tag())
         self.assertEqual(len(set(tags)), len(tags))
@@ -4737,7 +4870,7 @@ class ProjectTests(unittest.TestCase):
     def test_reset_after_open_forgets_the_previous_project(self):
         self.pm.load_chunks()
         with mock.patch.object(clip_check, "needs_check", lambda text: True):
-            fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", {"check_clips": True})
+            fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", _settings())
         uid = self.pm.load_chunks()[0]["uid"]
         self.pm._update_chunks_by_uid({uid: fields})
         job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -4980,7 +5113,7 @@ class TextIntegrityTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config})
         env.start()
         self.addCleanup(env.stop)
-        self.write("config.json", {"tts": {"mode": "local", "language": "Russian", "russian_clone_engine": "qwen"}})
+        self.write("config.json", {"language": "Russian", "tts": {"russian_clone_engine": "qwen"}})
         self.book_path = os.path.join(self.root, "book.txt")
         with open(self.book_path, "w", encoding="utf-8") as f:
             f.write(book)
@@ -5027,7 +5160,7 @@ class TextIntegrityTests(unittest.TestCase):
                 pm.text_check()
             return len(calls)
         self.assertEqual(compared(), 0)
-        self.write("config.json", {"tts": {"mode": "local", "language": "English"}})
+        self.write("config.json", {"language": "English"})
         self.assertEqual((compared(), calls[0][2]), (1, "English"))
         with open(self.book_path, "a", encoding="utf-8") as f:
             f.write("Конец.")
@@ -5527,7 +5660,7 @@ class ProjectApiTests(unittest.TestCase):
     def test_damaged_settings_are_an_error_everywhere(self):
         app = self.app
         chunks = self.pm.load_chunks()
-        config = app.AppConfig(llm=app.LLMConfig(base_url="x", api_key="x", model_name="x"), tts=app.TTSConfig())
+        config = {"llm": {"model_name": "x"}}
         for name, readers in {
                 "config.json": {"config": app.get_config, "save": lambda: app.save_config(config),
                                 "impact": lambda: app.config_impact(config),
@@ -5551,6 +5684,43 @@ class ProjectApiTests(unittest.TestCase):
                 repair()
                 self.assertIsNone(asyncio.run(app.get_project_status())["error"])
         self.assertEqual(self.pm.load_chunks(), chunks)
+
+    def test_an_invalid_config_is_shown_and_saved_again(self):
+        app = self.app
+        uid = self.pm.load_chunks()[0]["uid"]
+        self.pm._update_chunks_by_uid({uid: {"status": "checking", "audio_path": "voicelines/x.wav"}})
+        stored = {"language": "English", "tts": {"check_clips": False, "language": "English", "batch_seed": 7}}
+        utils.atomic_json_write(stored, self.config)
+        problems = ['tts.language: unknown setting (value: "English")']
+        reply = asyncio.run(app.get_config())
+        shown = json.loads(reply.body)
+        self.assertEqual((reply.status_code, shown["detail"], shown["problems"]),
+                         (409, "config.json is invalid: save Settings again.", problems))
+        self.assertEqual((shown["current_file"], shown["source_id"]), ("book.txt", self.source_id))
+        self.assertTrue(shown["config"]["prompts"]["system_prompt"])
+        self.assertIn(problems[0], asyncio.run(app.get_project_status())["error"])
+        for what, call in {"text check": app.get_text_check, "lines": lambda: app.get_chunks(mock.Mock(headers={})),
+                           "render": lambda: app.generate_chunk_endpoint(1, self.tasks)}.items():
+            with self.subTest(what), self.assertRaises(config_store.ConfigError):
+                asyncio.run(call())
+        self.assertEqual(json.loads(self.read("config.json")), stored)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(app.save_config({}))
+        expected = config_store.AppConfig(language="English", tts={"check_clips": False, "batch_seed": 7})
+        self.assertEqual(json.loads(self.read("config.json")), expected.model_dump())
+        self.assertIsNone(asyncio.run(app.get_project_status())["error"])
+        # Its clip check could not be queued again with the invalid file; checks are off, so it is done.
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
+
+    def test_a_project_saved_with_settings_that_are_invalid_now_opens(self):
+        utils.atomic_json_write({"tts": {"language": "English", "check_clips": False}}, self.config)
+        self.save()
+        utils.atomic_json_write({}, self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.open()
+        self.assertEqual(json.loads(self.read("config.json")), {"tts": {"language": "English", "check_clips": False}})
+        self.assertIn("tts.language: unknown setting", asyncio.run(self.app.get_project_status())["error"])
 
     def test_status_names_every_damaged_file(self):
         for name in ("chunks.json", "voice_config.json", "config.json", "text_check.json"):
@@ -6035,7 +6205,7 @@ class ProjectApiTests(unittest.TestCase):
             json.dump({"tts": {"mode": "local", "check_clips": True}}, f)
         for save in (lambda: self.save()["name"], lambda: self.generate()["backup"]):
             with mock.patch.object(clip_check, "needs_check", lambda text: True):
-                fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", {"check_clips": True})
+                fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", "sig", _settings())
             uid = self.pm.load_chunks()[0]["uid"]
             self.pm._update_chunks_by_uid({uid: fields})
             job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -6152,7 +6322,7 @@ class ProjectRevisionTests(unittest.TestCase):
     def setUp(self):
         self.root = self._temp_dir()
         self.config = os.path.join(self._temp_dir(), "config.json")
-        self._write_json(self.config, {"tts": {"language": "Russian"}})
+        self._write_json(self.config, {"language": "Russian"})
         incoming = os.path.join(self.root, "book")
         with open(incoming, "w", encoding="utf-8") as f:
             f.write("– Пора, – сказал Вальдор.\n")
@@ -6231,7 +6401,7 @@ class ProjectRevisionTests(unittest.TestCase):
         chunks[0]["text"] = "Другой текст"
         self._write_json("chunks.json", chunks)
         self._write_json("voice_config.json", {})
-        self._write_json(self.config, {"tts": {"language": "English"}})
+        self._write_json(self.config, {"language": "English"})
         self._write("uploads/zzz/other.txt", b"other")
         self._write_json("state.json", {"input_file_path": self._path("uploads/zzz/other.txt")})
         self._write_wav(self.CLIP, 2000)
@@ -6988,7 +7158,7 @@ class ProjectRevisionTests(unittest.TestCase):
                 opened = self._open(name)
                 self.assertIs(opened["config_damaged"], True)
                 after = self._project()
-                self.assertEqual(json.loads(after.pop("config")), {"tts": {"language": "English"}})
+                self.assertEqual(json.loads(after.pop("config")), {"language": "English"})
                 del before["config"]
                 self.assertEqual(after, before)
 
@@ -7106,9 +7276,9 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=self._check)
         self.pm.load_chunks()
 
-    def _config(self, **tts):
+    def _config(self, language="English", **tts):
         with open(self.cfg, "w", encoding="utf-8") as f:
-            json.dump({"tts": dict({"mode": "local"}, **tts)}, f)
+            json.dump({"language": language, "tts": tts}, f)
 
     def _check(self, path, text, language, whole):
         self.wholes.append(whole)

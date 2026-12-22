@@ -98,20 +98,20 @@
                 </div>
                 <div class="card-body">
                     <div id="config-error" class="alert alert-danger d-none" role="alert"></div>
-                    <form id="config-form">
+                    <form id="config-form" novalidate>
                         <h5 class="mb-3">LLM Settings (Script Generation)</h5>
                         <div class="mb-3">
                             <label class="form-label">Base URL</label>
-                            <input type="text" class="form-control" id="llm-url" value="http://127.0.0.1:8080/v1" placeholder="http://localhost:1234/v1">
+                            <input type="text" class="form-control" id="llm-url" placeholder="http://localhost:1234/v1">
                             <div class="form-text">URL for your OpenAI-compatible server (LM Studio, Ollama, etc.)</div>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">API Key</label>
-                            <input type="text" class="form-control" id="llm-key" value="local">
+                            <input type="text" class="form-control" id="llm-key">
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Model Name</label>
-                            <input type="text" class="form-control" id="llm-model" value="qwen3.6-35b-a3b" placeholder="local-model">
+                            <input type="text" class="form-control" id="llm-model" placeholder="local-model">
                         </div>
 
                         <h5 class="mb-3 mt-4">TTS Settings (Voice Generation)</h5>
@@ -120,13 +120,13 @@
                                 <label class="form-label">TTS Mode</label>
                                 <select class="form-select" id="tts-mode" onchange="toggleTTSMode()">
                                     <option value="external">External Server</option>
-                                    <option value="local" selected>Local Model</option>
+                                    <option value="local">Local Model</option>
                                 </select>
                                 <div class="form-text">Local loads model in-process; External connects to a Gradio TTS server</div>
                             </div>
                             <div class="col-md-5" id="tts-url-group">
                                 <label class="form-label">TTS Server URL</label>
-                                <input type="text" class="form-control" id="tts-url" value="http://127.0.0.1:7860">
+                                <input type="text" class="form-control" id="tts-url">
                                 <div class="form-text">URL for the Qwen3-TTS Gradio server</div>
                             </div>
                             <div class="col-md-4" id="tts-device-group" style="display:none;">
@@ -140,7 +140,7 @@
                                 <div class="form-text">Device for local model inference</div>
                             </div>
                             <div class="col-md-3" id="tts-language-group">
-                                <label class="form-label">TTS Language</label>
+                                <label class="form-label">Language</label>
                                 <select class="form-select" id="tts-language">
                                     <option value="Auto">Auto (detect)</option>
                                     <option value="English">English</option>
@@ -151,26 +151,26 @@
                                     <option value="Japanese">Japanese</option>
                                     <option value="Korean">Korean</option>
                                     <option value="Portuguese">Portuguese</option>
-                                    <option value="Russian" selected>Russian</option>
+                                    <option value="Russian">Russian</option>
                                     <option value="Spanish">Spanish</option>
                                 </select>
-                                <div class="form-text">Language for audio synthesis only. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
+                                <div class="form-text">The book's language: for speech, the clip checks and the comparison with the book. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
                             </div>
                             <div class="col-md-3" id="tts-russian-clone-engine-group">
                                 <label class="form-label">Russian Clone Engine</label>
                                 <select class="form-select" id="tts-russian-clone-engine">
-                                    <option value="drama3" selected>Fish Audio Drama 3 (audio.cpp server, performs line directions)</option>
+                                    <option value="drama3">Fish Audio Drama 3 (audio.cpp server, performs line directions)</option>
                                     <option value="qwen_stress">Qwen Russian Stress (RUAccent stress marks, follows instructions)</option>
                                     <option value="espeech">ESpeech (stress marks, ignores instructions)</option>
                                     <option value="qwen">Qwen3-TTS (follows instructions)</option>
                                 </select>
-                                <div class="form-text">Engine for Clone voices when TTS Language is Russian. Drama 3 reads plain text (no stress marks) and renders one line at a time on its own server. Qwen Russian Stress only: approved stresses for names go in <code>pronunciations.json</code> in the Alexandria folder, e.g. <code>{"Кеннет": "Ке́ннет"}</code>.</div>
+                                <div class="form-text">Engine for Clone voices when Language is Russian. Drama 3 reads plain text (no stress marks) and renders one line at a time on its own server. Qwen Russian Stress only: approved stresses for names go in <code>pronunciations.json</code> in the Alexandria folder, e.g. <code>{"Кеннет": "Ке́ннет"}</code>.</div>
                                 <label class="form-label mt-2">Drama 3 Server URL</label>
-                                <input type="text" class="form-control" id="tts-drama3-url" value="http://127.0.0.1:8035">
+                                <input type="text" class="form-control" id="tts-drama3-url">
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Parallel Workers</label>
-                                <input type="number" class="form-control" id="parallel-workers" value="16" min="1">
+                                <input type="number" class="form-control" id="parallel-workers" min="1">
                                 <div class="form-text">Concurrent TTS requests</div>
                             </div>
                             <div class="col-md-2">
@@ -183,14 +183,14 @@
                             <div class="col-md-4">
                                 <label class="form-label">Voice Design Engine</label>
                                 <select class="form-select" id="tts-voice-design-engine">
-                                    <option value="audiocpp" selected>Qwen3-TTS VoiceDesign on the audio.cpp server</option>
+                                    <option value="audiocpp">Qwen3-TTS VoiceDesign on the audio.cpp server</option>
                                     <option value="pytorch">Qwen3-TTS VoiceDesign in Alexandria (PyTorch)</option>
                                 </select>
                                 <div class="form-text">Runs persona reference clips, the Designer and Voice Design voices. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 8); PyTorch loads the model into Alexandria.</div>
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Voice Design Server URL</label>
-                                <input type="text" class="form-control" id="tts-voice-design-url" value="http://127.0.0.1:8036">
+                                <input type="text" class="form-control" id="tts-voice-design-url">
                             </div>
                         </div>
                         <div class="row mb-3" id="tts-local-options" style="display:none;">
@@ -203,31 +203,31 @@
                             </div>
                             <div class="col-md-2">
                                 <div class="form-check form-switch mt-4">
-                                    <input class="form-check-input" type="checkbox" id="batch-group-by-type" checked>
+                                    <input class="form-check-input" type="checkbox" id="batch-group-by-type">
                                     <label class="form-check-label" for="batch-group-by-type">Optimize Batch Order</label>
                                 </div>
                                 <div class="form-text">Group by voice type for GPU efficiency (disables sequential order)</div>
                             </div>
                             <div class="col-md-2">
                                 <div class="form-check form-switch mt-4">
-                                    <input class="form-check-input" type="checkbox" id="sub-batch-enabled" checked>
+                                    <input class="form-check-input" type="checkbox" id="sub-batch-enabled">
                                     <label class="form-check-label" for="sub-batch-enabled">Sub-batching</label>
                                 </div>
                                 <div class="form-text">Split batches by text length to reduce padding waste</div>
                             </div>
                             <div class="col-md-2" id="sub-batch-min-group">
                                 <label class="form-label">Min Sub-batch Size</label>
-                                <input type="number" class="form-control" id="sub-batch-min-size" value="4" min="1">
+                                <input type="number" class="form-control" id="sub-batch-min-size" min="1">
                                 <div class="form-text">Min chunks before splitting</div>
                             </div>
                             <div class="col-md-2" id="sub-batch-ratio-group">
                                 <label class="form-label">Length Ratio</label>
-                                <input type="number" class="form-control" id="sub-batch-ratio" value="5" min="1" step="0.5">
+                                <input type="number" class="form-control" id="sub-batch-ratio" min="1" step="0.5">
                                 <div class="form-text">Max long/short ratio before split</div>
                             </div>
                             <div class="col-md-2" id="sub-batch-max-items-group">
                                 <label class="form-label">Max Items/Batch</label>
-                                <input type="number" class="form-control" id="sub-batch-max-items" value="12" min="0" step="1">
+                                <input type="number" class="form-control" id="sub-batch-max-items" min="0" step="1">
                                 <div class="form-text">Hard cap on sequences per sub-batch (0 = auto from VRAM estimate)</div>
                             </div>
                         </div>
@@ -236,54 +236,54 @@
                                 <label class="form-label">Clone Voice Instructions (Qwen, Drama 3)</label>
                                 <select class="form-select" id="clone-instruct-mode">
                                     <option value="line_and_traits">Line emotion + stable voice traits</option>
-                                    <option value="line_only" selected>Line emotion only</option>
+                                    <option value="line_only">Line emotion only</option>
                                     <option value="reference_only">Reference clip only (no instructions)</option>
                                 </select>
                                 <div class="form-text">What local Qwen and Drama 3 clone voices are told besides the reference clip. Changing it marks those lines pending, so you can render a few and compare.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Max Chunk Length (chars)</label>
-                                <input type="number" class="form-control" id="max-chunk-chars" value="500" min="50" max="2000" step="50">
+                                <input type="number" class="form-control" id="max-chunk-chars" min="50" max="2000" step="50">
                                 <div class="form-text">Longer lines are split at sentence/clause ends. Applies when the chunk list is rebuilt from the script.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Max New Tokens</label>
-                                <input type="number" class="form-control" id="max-new-tokens" value="2048" min="256" max="8192" step="256">
+                                <input type="number" class="form-control" id="max-new-tokens" min="256" max="8192" step="256">
                                 <div class="form-text">Qwen audio tokens per line (~12.5 per second). A line that reaches it fails instead of being cut off silently.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Clip Endings</label>
                                 <div class="form-check mt-1">
-                                    <input class="form-check-input" type="checkbox" id="check-clips" checked>
+                                    <input class="form-check-input" type="checkbox" id="check-clips">
                                     <label class="form-check-label" for="check-clips">Whisper check</label>
                                 </div>
                                 <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). Off renders faster and nothing is re-rendered.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Retry Passes</label>
-                                <input type="number" class="form-control" id="check-retry-passes" value="3" min="0" max="10" step="1">
+                                <input type="number" class="form-control" id="check-retry-passes" min="0" max="10" step="1">
                                 <div class="form-text">Times lines that fail the check are re-rendered after the others; the last time in two halves.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check CPU Threads</label>
-                                <input type="number" class="form-control" id="check-threads" value="0" min="0" max="64" step="1">
+                                <input type="number" class="form-control" id="check-threads" min="0" max="64" step="1">
                                 <div class="form-text">0 = one per CPU core. Fewer leave the CPU to a TTS server that keeps part of its model in RAM (Drama 3 with CPU expert layers). Applies to the whole app, including local TTS on the CPU.</div>
                             </div>
                         </div>
                         <div class="row mb-3">
                             <div class="col-md-2">
                                 <label class="form-label">Speaker Change Pause (ms)</label>
-                                <input type="number" class="form-control" id="pause-between-speakers" value="500" min="0" step="50">
+                                <input type="number" class="form-control" id="pause-between-speakers" min="0" step="50">
                                 <div class="form-text">Silence between different speakers on merge</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Same Speaker Pause (ms)</label>
-                                <input type="number" class="form-control" id="pause-same-speaker" value="250" min="0" step="50">
+                                <input type="number" class="form-control" id="pause-same-speaker" min="0" step="50">
                                 <div class="form-text">Silence when same speaker continues on merge</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Scene Break Pause (ms)</label>
-                                <input type="number" class="form-control" id="pause-scene-break" value="1500" min="0" step="100">
+                                <input type="number" class="form-control" id="pause-scene-break" min="0" step="100">
                                 <div class="form-text">Silence at a scene break (e.g. "***" in the book) on merge</div>
                             </div>
                         </div>
@@ -298,24 +298,24 @@
                             <div class="row mb-3">
                                 <div class="col-md-6">
                                     <label class="form-label">Chunk Size (characters)</label>
-                                    <input type="number" class="form-control" id="chunk-size" value="3000" min="500">
+                                    <input type="number" class="form-control" id="chunk-size" min="500">
                                     <div class="form-text">Size of text chunks sent to LLM (characters). Smaller = more precise, larger = more context.</div>
                                 </div>
                                 <div class="col-md-6">
                                     <label class="form-label">Max Tokens (response)</label>
-                                    <input type="number" class="form-control" id="max-tokens" value="8192" min="256">
+                                    <input type="number" class="form-control" id="max-tokens" min="256">
                                     <div class="form-text">Maximum tokens for LLM response. Increase if output is being truncated.</div>
                                 </div>
                             </div>
                             <div class="row mb-3">
                                 <div class="col-md-6">
                                     <label class="form-label">Character Guide Section (characters)</label>
-                                    <input type="number" class="form-control" id="character-guide-section-chars" value="110000" min="0" step="1000">
+                                    <input type="number" class="form-control" id="character-guide-section-chars" min="0" step="1000">
                                     <div class="form-text">Before the script is written, the LLM reads the book in sections of this size and builds a guide of who is who (names, roles, other ways the text refers to each character). Needs an LLM context of about 48k tokens for 110000. 0 = off.</div>
                                 </div>
                                 <div class="col-md-6">
                                     <label class="form-label">Review Batch Size (entries)</label>
-                                    <input type="number" class="form-control" id="review-batch-size" value="25" min="1" max="200" step="1">
+                                    <input type="number" class="form-control" id="review-batch-size" min="1" max="200" step="1">
                                     <div class="form-text">Script entries sent to the LLM per review call. Lower it if review replies are cut off at Max Tokens.</div>
                                 </div>
                             </div>
@@ -327,7 +327,7 @@
                             <div class="row mb-3">
                                 <div class="col-md-6">
                                     <label class="form-label">Voice Takes per Persona</label>
-                                    <input type="number" class="form-control" id="persona-voice-takes" value="3" min="1" max="10" step="1">
+                                    <input type="number" class="form-control" id="persona-voice-takes" min="1" max="10" step="1">
                                     <div class="form-text">Generate Personas designs up to this many reference clips per speaker, checks each with speech recognition and keeps the one that says its text most exactly. It stops early on a near-perfect take. Each take adds about one voice-design run.</div>
                                 </div>
                             </div>
@@ -335,27 +335,27 @@
                             <div class="row mb-3">
                                 <div class="col">
                                     <label class="form-label">Temperature</label>
-                                    <input type="number" class="form-control" id="temperature" value="0.6" min="0" max="2" step="0.05">
+                                    <input type="number" class="form-control" id="temperature" min="0" max="2" step="0.05">
                                     <div class="form-text">Randomness (0 = deterministic)</div>
                                 </div>
                                 <div class="col">
                                     <label class="form-label">Top P</label>
-                                    <input type="number" class="form-control" id="top-p" value="0.8" min="0" max="1" step="0.05">
+                                    <input type="number" class="form-control" id="top-p" min="0" max="1" step="0.05">
                                     <div class="form-text">Nucleus sampling threshold</div>
                                 </div>
                                 <div class="col">
                                     <label class="form-label">Top K</label>
-                                    <input type="number" class="form-control" id="top-k" value="20" min="0" max="200" step="1">
+                                    <input type="number" class="form-control" id="top-k" min="0" max="200" step="1">
                                     <div class="form-text">Top-K token filtering (0 = disabled)</div>
                                 </div>
                                 <div class="col">
                                     <label class="form-label">Min P</label>
-                                    <input type="number" class="form-control" id="min-p" value="0" min="0" max="1" step="0.01">
+                                    <input type="number" class="form-control" id="min-p" min="0" max="1" step="0.01">
                                     <div class="form-text">Minimum probability cutoff (0 = disabled)</div>
                                 </div>
                                 <div class="col">
                                     <label class="form-label">Presence Penalty</label>
-                                    <input type="number" class="form-control" id="presence-penalty" value="0" min="-2" max="2" step="0.1">
+                                    <input type="number" class="form-control" id="presence-penalty" min="-2" max="2" step="0.1">
                                     <div class="form-text">Penalize repeated topics</div>
                                 </div>
                             </div>
@@ -1425,215 +1425,124 @@
         // CLAUDE CODE: Selected files whose question (or whether there is one) is still open.
         let openSelections = 0;
 
-        // CLAUDE CODE: True while the form shows the saved configuration. Until then it holds
-        // defaults, and saving it would replace the user's settings with them.
+        // CLAUDE CODE: The form's field of each setting that it shows.
+        const CONFIG_FIELDS = {
+            app: { language: 'tts-language' },
+            llm: { base_url: 'llm-url', api_key: 'llm-key', model_name: 'llm-model' },
+            tts: {
+                mode: 'tts-mode', url: 'tts-url', device: 'tts-device',
+                russian_clone_engine: 'tts-russian-clone-engine', drama3_url: 'tts-drama3-url',
+                voice_design_engine: 'tts-voice-design-engine', voice_design_url: 'tts-voice-design-url',
+                parallel_workers: 'parallel-workers', batch_seed: 'batch-seed', compile_codec: 'compile-codec',
+                batch_group_by_type: 'batch-group-by-type', sub_batch_enabled: 'sub-batch-enabled',
+                sub_batch_min_size: 'sub-batch-min-size', sub_batch_ratio: 'sub-batch-ratio',
+                sub_batch_max_items: 'sub-batch-max-items', clone_instruct_mode: 'clone-instruct-mode',
+                max_chunk_chars: 'max-chunk-chars', max_new_tokens: 'max-new-tokens', check_clips: 'check-clips',
+                check_retry_passes: 'check-retry-passes', check_threads: 'check-threads',
+                pause_between_speakers_ms: 'pause-between-speakers', pause_same_speaker_ms: 'pause-same-speaker',
+                pause_scene_break_ms: 'pause-scene-break'
+            },
+            generation: {
+                chunk_size: 'chunk-size', max_tokens: 'max-tokens',
+                character_guide_section_chars: 'character-guide-section-chars',
+                narrator_voice_description: 'narrator-voice-description', persona_voice_takes: 'persona-voice-takes',
+                temperature: 'temperature', top_p: 'top-p', top_k: 'top-k', min_p: 'min-p',
+                presence_penalty: 'presence-penalty', banned_tokens: 'banned-tokens',
+                merge_narrators: 'merge-narrators', review_batch_size: 'review-batch-size'
+            },
+            prompts: {
+                system_prompt: 'system-prompt', user_prompt: 'user-prompt',
+                review_system_prompt: 'review-system-prompt', review_user_prompt: 'review-user-prompt',
+                persona_system_prompt: 'persona-system-prompt', persona_user_prompt: 'persona-user-prompt',
+                persona_advanced_prompt: 'persona-advanced-prompt'
+            }
+        };
+
+        function showSettings(fields, settings) {
+            for (const [name, id] of Object.entries(fields)) {
+                const field = document.getElementById(id), value = settings[name];
+                if (value === undefined) continue;
+                if (field.type === 'checkbox') {
+                    field.checked = value;
+                    continue;
+                }
+                // CLAUDE CODE: Else a value the list does not have would be saved as an empty one.
+                if (field.tagName === 'SELECT' && ![...field.options].some(o => o.value === value)) {
+                    field.add(new Option(value, value));
+                }
+                field.value = Array.isArray(value) ? value.join(', ') : value ?? '';
+            }
+        }
+
+        // CLAUDE CODE: The settings as they stand in the form; the server checks them and names
+        // the wrong ones. A number field without a number is null.
+        function readSettings(fields) {
+            return Object.fromEntries(Object.entries(fields).map(([name, id]) => {
+                const field = document.getElementById(id);
+                if (field.type === 'checkbox') return [name, field.checked];
+                if (field.type === 'number') return [name, field.value === '' ? null : Number(field.value)];
+                if (name === 'banned_tokens') return [name, field.value.split(',').map(t => t.trim()).filter(t => t)];
+                return [name, field.type === 'text' ? field.value.trim() : field.value];
+            }));
+        }
+
+        // CLAUDE CODE: True while the form shows the settings that a save starts from. A save of the
+        // form before that would replace the user's settings.
         let configLoaded = false;
 
         async function loadConfig() {
             const uploadsBefore = uploadCount;
             configLoaded = false;
 
+            let reply, problems = [], error = '';
             try {
-                const config = await API.get('/api/config');
-                // CLAUDE CODE: A setting this config does not have gets its default, not the
-                // value of the project that was open before.
-                document.getElementById('config-form').reset();
-                document.getElementById('llm-url').value = config.llm.base_url;
-                document.getElementById('llm-key').value = config.llm.api_key;
-                document.getElementById('llm-model').value = config.llm.model_name;
-                document.getElementById('tts-mode').value = config.tts.mode || 'local';
-                document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
-                document.getElementById('tts-device').value = config.tts.device || 'auto';
-                document.getElementById('tts-language').value = config.tts.language || 'Russian';
-                document.getElementById('tts-russian-clone-engine').value = config.tts.russian_clone_engine || 'drama3';
-                document.getElementById('tts-drama3-url').value = config.tts.drama3_url || 'http://127.0.0.1:8035';
-                document.getElementById('tts-voice-design-engine').value = config.tts.voice_design_engine || 'audiocpp';
-                document.getElementById('tts-voice-design-url').value = config.tts.voice_design_url || 'http://127.0.0.1:8036';
-                document.getElementById('clone-instruct-mode').value = config.tts.clone_instruct_mode || 'line_only';
-                if (config.tts.max_chunk_chars != null) {
-                    document.getElementById('max-chunk-chars').value = config.tts.max_chunk_chars;
-                }
-                if (config.tts.max_new_tokens != null) {
-                    document.getElementById('max-new-tokens').value = config.tts.max_new_tokens;
-                }
-                document.getElementById('check-clips').checked = config.tts.check_clips !== false;
-                if (config.tts.check_retry_passes != null) {
-                    document.getElementById('check-retry-passes').value = config.tts.check_retry_passes;
-                }
-                document.getElementById('check-threads').value = config.tts.check_threads || 0;
-                document.getElementById('parallel-workers').value = config.tts.parallel_workers || 16;
-                if (config.tts.batch_seed != null) {
-                    document.getElementById('batch-seed').value = config.tts.batch_seed;
-                }
-                document.getElementById('compile-codec').checked = !!config.tts.compile_codec;
-                document.getElementById('batch-group-by-type').checked = config.tts.batch_group_by_type !== false;
-                document.getElementById('sub-batch-enabled').checked = config.tts.sub_batch_enabled !== false;
-                if (config.tts.sub_batch_min_size != null) {
-                    document.getElementById('sub-batch-min-size').value = config.tts.sub_batch_min_size;
-                }
-                if (config.tts.sub_batch_ratio != null) {
-                    document.getElementById('sub-batch-ratio').value = config.tts.sub_batch_ratio;
-                }
-                if (config.tts.sub_batch_max_items != null) {
-                    document.getElementById('sub-batch-max-items').value = config.tts.sub_batch_max_items;
-                }
-                if (config.tts.pause_between_speakers_ms != null) {
-                    document.getElementById('pause-between-speakers').value = config.tts.pause_between_speakers_ms;
-                }
-                if (config.tts.pause_same_speaker_ms != null) {
-                    document.getElementById('pause-same-speaker').value = config.tts.pause_same_speaker_ms;
-                }
-                if (config.tts.pause_scene_break_ms != null) {
-                    document.getElementById('pause-scene-break').value = config.tts.pause_scene_break_ms;
-                }
-                toggleTTSMode();
-
-                // Load custom prompts if they exist and are non-empty
-                if (config.prompts) {
-                    if (config.prompts.system_prompt) {
-                        document.getElementById('system-prompt').value = config.prompts.system_prompt;
-                    }
-                    if (config.prompts.user_prompt) {
-                        document.getElementById('user-prompt').value = config.prompts.user_prompt;
-                    }
-                    if (config.prompts.review_system_prompt) {
-                        document.getElementById('review-system-prompt').value = config.prompts.review_system_prompt;
-                    }
-                    if (config.prompts.review_user_prompt) {
-                        document.getElementById('review-user-prompt').value = config.prompts.review_user_prompt;
-                    }
-                    if (config.prompts.persona_system_prompt) {
-                        document.getElementById('persona-system-prompt').value = config.prompts.persona_system_prompt;
-                    }
-                    if (config.prompts.persona_user_prompt) {
-                        document.getElementById('persona-user-prompt').value = config.prompts.persona_user_prompt;
-                    }
-                    if (config.prompts.persona_advanced_prompt) {
-                        document.getElementById('persona-advanced-prompt').value = config.prompts.persona_advanced_prompt;
-                    }
-                }
-
-                // If review/persona prompts are still empty, fetch defaults
-                if (!document.getElementById('review-system-prompt').value || !document.getElementById('review-user-prompt').value
-                    || !document.getElementById('persona-system-prompt').value || !document.getElementById('persona-user-prompt').value) {
-                    try {
-                        const defaults = await API.get('/api/default_prompts');
-                        if (!document.getElementById('review-system-prompt').value && defaults.review_system_prompt) {
-                            document.getElementById('review-system-prompt').value = defaults.review_system_prompt;
-                        }
-                        if (!document.getElementById('review-user-prompt').value && defaults.review_user_prompt) {
-                            document.getElementById('review-user-prompt').value = defaults.review_user_prompt;
-                        }
-                        if (!document.getElementById('persona-system-prompt').value && defaults.persona_system_prompt) {
-                            document.getElementById('persona-system-prompt').value = defaults.persona_system_prompt;
-                        }
-                        if (!document.getElementById('persona-user-prompt').value && defaults.persona_user_prompt) {
-                            document.getElementById('persona-user-prompt').value = defaults.persona_user_prompt;
-                        }
-                        if (!document.getElementById('persona-advanced-prompt').value && defaults.persona_advanced_prompt) {
-                            document.getElementById('persona-advanced-prompt').value = defaults.persona_advanced_prompt;
-                        }
-                    } catch (e) {
-                        console.warn("Could not fetch default prompts", e);
-                    }
-                }
-
-                // Load generation settings
-                if (config.generation) {
-                    if (config.generation.chunk_size) {
-                        document.getElementById('chunk-size').value = config.generation.chunk_size;
-                    }
-                    if (config.generation.max_tokens) {
-                        document.getElementById('max-tokens').value = config.generation.max_tokens;
-                    }
-                    if (config.generation.character_guide_section_chars != null) {
-                        document.getElementById('character-guide-section-chars').value = config.generation.character_guide_section_chars;
-                    }
-                    if (config.generation.review_batch_size != null) {
-                        document.getElementById('review-batch-size').value = config.generation.review_batch_size;
-                    }
-                    document.getElementById('narrator-voice-description').value = config.generation.narrator_voice_description || '';
-                    if (config.generation.persona_voice_takes != null) {
-                        document.getElementById('persona-voice-takes').value = config.generation.persona_voice_takes;
-                    }
-                    if (config.generation.temperature != null) {
-                        document.getElementById('temperature').value = config.generation.temperature;
-                    }
-                    if (config.generation.top_p != null) {
-                        document.getElementById('top-p').value = config.generation.top_p;
-                    }
-                    if (config.generation.top_k != null) {
-                        document.getElementById('top-k').value = config.generation.top_k;
-                    }
-                    if (config.generation.min_p != null) {
-                        document.getElementById('min-p').value = config.generation.min_p;
-                    }
-                    if (config.generation.presence_penalty != null) {
-                        document.getElementById('presence-penalty').value = config.generation.presence_penalty;
-                    }
-                    if (config.generation.banned_tokens && config.generation.banned_tokens.length > 0) {
-                        document.getElementById('banned-tokens').value = config.generation.banned_tokens.join(', ');
-                    }
-                    document.getElementById('merge-narrators').checked = !!config.generation.merge_narrators;
-                }
-
-                // Show previously loaded file, unless the user has selected one since
-                if (uploadCount === uploadsBefore) {
-                    currentSourceId = config.source_id;
-                    document.getElementById('upload-status').innerHTML = config.current_file
-                        ? `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(config.current_file)}</span>` : '';
-                }
-                configLoaded = true;
+                reply = await API.get('/api/config');
             } catch (e) {
                 console.error("Failed to load config", e);
-                document.getElementById('config-error').textContent =
-                    `Your settings could not be loaded, so this form does not show them and cannot be saved. Reload the page once the reason is fixed: ${e.message}`;
-                if (uploadCount === uploadsBefore) {
-                    currentSourceId = null;
-                    document.getElementById('upload-status').innerHTML = '';
+                error = e.message;
+                if (e.reply?.config) {
+                    // An invalid config.json: `config` has its valid settings.
+                    reply = { ...e.reply.config, current_file: e.reply.current_file, source_id: e.reply.source_id };
+                    problems = e.reply.problems;
                 }
             }
-            document.getElementById('config-error').classList.toggle('d-none', configLoaded);
+            if (reply) {
+                const { app, ...sections } = CONFIG_FIELDS;
+                showSettings(app, reply);
+                Object.entries(sections).forEach(([section, fields]) => showSettings(fields, reply[section]));
+                toggleTTSMode();
+                configLoaded = true;
+            }
+            showConfigError(error, problems);
+
+            // Show previously loaded file, unless the user has selected one since
+            if (uploadCount === uploadsBefore) {
+                currentSourceId = reply ? reply.source_id : null;
+                document.getElementById('upload-status').innerHTML = reply?.current_file
+                    ? `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(reply.current_file)}</span>` : '';
+            }
+        }
+
+        // CLAUDE CODE: Why the form cannot be saved or has to be, above the form; '' hides it.
+        function showConfigError(error, problems = []) {
+            const el = document.getElementById('config-error');
+            el.classList.toggle('d-none', !error);
+            el.innerHTML = !problems.length
+                ? escapeHtml(`Your settings could not be loaded, so this form does not show them and cannot be saved. Reload the page once the reason is fixed: ${error}`)
+                : `${escapeHtml(error)} Until then nothing that needs the settings runs. This form shows the file's valid settings, and the defaults instead of these:
+                   <ul class="mb-0">${problems.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul>`;
         }
 
         // Reset prompts and generation settings to factory defaults
         window.resetPrompts = async () => {
             try {
-                const defaults = await API.get('/api/default_prompts');
-                document.getElementById('system-prompt').value = defaults.system_prompt;
-                document.getElementById('user-prompt').value = defaults.user_prompt;
-                if (defaults.review_system_prompt) {
-                    document.getElementById('review-system-prompt').value = defaults.review_system_prompt;
-                }
-                if (defaults.review_user_prompt) {
-                    document.getElementById('review-user-prompt').value = defaults.review_user_prompt;
-                }
-                if (defaults.persona_system_prompt) {
-                    document.getElementById('persona-system-prompt').value = defaults.persona_system_prompt;
-                }
-                if (defaults.persona_user_prompt) {
-                    document.getElementById('persona-user-prompt').value = defaults.persona_user_prompt;
-                }
-                if (defaults.persona_advanced_prompt) {
-                    document.getElementById('persona-advanced-prompt').value = defaults.persona_advanced_prompt;
-                }
+                const { generation, ...prompts } = await API.get('/api/default_prompts');
+                showSettings(CONFIG_FIELDS.prompts, prompts);
+                showSettings(CONFIG_FIELDS.generation, generation);
             } catch (e) {
-                console.error("Failed to fetch default prompts", e);
-                showToast("Failed to load default prompts from server.", 'error');
+                console.error("Failed to fetch the defaults", e);
+                showToast('The defaults could not be loaded: ' + e.message, 'error');
             }
-            document.getElementById('chunk-size').value = 3000;
-            document.getElementById('max-tokens').value = 8192;
-            document.getElementById('character-guide-section-chars').value = 110000;
-            document.getElementById('review-batch-size').value = 25;
-            document.getElementById('narrator-voice-description').value = '';
-            document.getElementById('persona-voice-takes').value = 3;
-            document.getElementById('temperature').value = 0.6;
-            document.getElementById('top-p').value = 0.8;
-            document.getElementById('top-k').value = 0;
-            document.getElementById('min-p').value = 0;
-            document.getElementById('presence-penalty').value = 0;
-            document.getElementById('banned-tokens').value = '';
-            document.getElementById('merge-narrators').checked = false;
         };
 
         // Toggle chevron on collapse
@@ -1658,78 +1567,13 @@
                 return;
             }
 
-            let chunkSize = parseInt(document.getElementById('chunk-size').value) || 3000;
-            const guideSection = parseInt(document.getElementById('character-guide-section-chars').value);
-            const guideSectionChars = Number.isNaN(guideSection) ? 110000 : Math.max(0, guideSection);
-
-            // Validate parallel workers
-            let parallelWorkers = parseInt(document.getElementById('parallel-workers').value) || 2;
-            parallelWorkers = Math.max(1, parallelWorkers);
-            document.getElementById('parallel-workers').value = parallelWorkers;
-
-            const config = {
-                llm: {
-                    base_url: document.getElementById('llm-url').value,
-                    api_key: document.getElementById('llm-key').value,
-                    model_name: document.getElementById('llm-model').value
-                },
-                tts: {
-                    mode: document.getElementById('tts-mode').value,
-                    url: document.getElementById('tts-url').value,
-                    device: document.getElementById('tts-device').value,
-                    language: document.getElementById('tts-language').value,
-                    russian_clone_engine: document.getElementById('tts-russian-clone-engine').value,
-                    drama3_url: document.getElementById('tts-drama3-url').value.trim() || 'http://127.0.0.1:8035',
-                    voice_design_engine: document.getElementById('tts-voice-design-engine').value,
-                    voice_design_url: document.getElementById('tts-voice-design-url').value.trim() || 'http://127.0.0.1:8036',
-                    parallel_workers: parallelWorkers,
-                    batch_seed: document.getElementById('batch-seed').value ? parseInt(document.getElementById('batch-seed').value) : null,
-                    compile_codec: document.getElementById('compile-codec').checked,
-                    batch_group_by_type: document.getElementById('batch-group-by-type').checked,
-                    sub_batch_enabled: document.getElementById('sub-batch-enabled').checked,
-                    sub_batch_min_size: parseInt(document.getElementById('sub-batch-min-size').value) || 4,
-                    sub_batch_ratio: parseFloat(document.getElementById('sub-batch-ratio').value) || 5,
-                    sub_batch_max_items: parseInt(document.getElementById('sub-batch-max-items').value) || 0,
-                    clone_instruct_mode: document.getElementById('clone-instruct-mode').value,
-                    max_chunk_chars: Math.min(2000, Math.max(50, parseInt(document.getElementById('max-chunk-chars').value) || 500)),
-                    max_new_tokens: Math.min(8192, Math.max(256, parseInt(document.getElementById('max-new-tokens').value) || 2048)),
-                    check_clips: document.getElementById('check-clips').checked,
-                    check_retry_passes: (() => { const v = parseInt(document.getElementById('check-retry-passes').value); return isNaN(v) ? 3 : Math.min(10, Math.max(0, v)); })(),
-                    check_threads: Math.min(64, Math.max(0, parseInt(document.getElementById('check-threads').value) || 0)),
-                    pause_between_speakers_ms: parseInt(document.getElementById('pause-between-speakers').value) || 500,
-                    pause_same_speaker_ms: parseInt(document.getElementById('pause-same-speaker').value) || 250,
-                    pause_scene_break_ms: (() => { const v = parseInt(document.getElementById('pause-scene-break').value); return isNaN(v) ? 1500 : Math.max(0, v); })()
-                },
-                prompts: {
-                    system_prompt: document.getElementById('system-prompt').value,
-                    user_prompt: document.getElementById('user-prompt').value,
-                    review_system_prompt: document.getElementById('review-system-prompt').value,
-                    review_user_prompt: document.getElementById('review-user-prompt').value,
-                    persona_system_prompt: document.getElementById('persona-system-prompt').value,
-                    persona_user_prompt: document.getElementById('persona-user-prompt').value,
-                    persona_advanced_prompt: document.getElementById('persona-advanced-prompt').value
-                },
-                generation: {
-                    chunk_size: chunkSize,
-                    max_tokens: parseInt(document.getElementById('max-tokens').value) || 8192,
-                    character_guide_section_chars: guideSectionChars,
-                    narrator_voice_description: document.getElementById('narrator-voice-description').value.trim(),
-                    persona_voice_takes: Math.max(1, parseInt(document.getElementById('persona-voice-takes').value) || 3),
-                    temperature: parseFloat(document.getElementById('temperature').value),
-                    top_p: parseFloat(document.getElementById('top-p').value),
-                    top_k: parseInt(document.getElementById('top-k').value),
-                    min_p: parseFloat(document.getElementById('min-p').value),
-                    presence_penalty: parseFloat(document.getElementById('presence-penalty').value),
-                    banned_tokens: document.getElementById('banned-tokens').value
-                        ? document.getElementById('banned-tokens').value.split(',').map(t => t.trim()).filter(t => t)
-                        : [],
-                    merge_narrators: document.getElementById('merge-narrators').checked,
-                    review_batch_size: Math.min(200, Math.max(1, parseInt(document.getElementById('review-batch-size').value) || 25))
-                }
-            };
+            const { app, ...sections } = CONFIG_FIELDS;
+            const config = readSettings(app);
+            for (const [section, fields] of Object.entries(sections)) config[section] = readSettings(fields);
             try {
                 if (!await confirmStaleLines(config)) return;
                 await API.post('/api/config', config);
+                showConfigError('');
                 showToast('Configuration Saved!', 'success');
             } catch (e) {
                 showToast('Error saving config: ' + e.message, 'error');

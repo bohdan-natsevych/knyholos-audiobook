@@ -14,9 +14,10 @@ import openai
 from openai import OpenAI
 import soundfile as sf
 
+import config_store
 from tts import TTSEngine, sanitize_filename
-from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines, read_config,
-                   read_json_object, read_or_exit)
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines, read_json_object,
+                   read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
@@ -1552,7 +1553,7 @@ def main():
 
     root = data_dir()
     voice_config_path = os.path.join(root, "voice_config.json")
-    config = read_or_exit(read_config, config_path())
+    config = read_or_exit(config_store.effective, config_path())
     read_or_exit(read_json_object, voice_config_path)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
@@ -1581,18 +1582,14 @@ def main():
     for speaker in samples.keys():
         narrator_context[speaker] = _collect_narrator_context(script, speaker, window)
 
-    llm_cfg = config.get("llm", {})
-    base_url = llm_cfg.get("base_url", "http://127.0.0.1:8080/v1")
-    api_key = llm_cfg.get("api_key", "local")
-    model_name = llm_cfg.get("model_name", "qwen3.6-35b-a3b")
-
-    client = OpenAI(base_url=base_url, api_key=api_key)
+    model_name = config["llm"]["model_name"]
+    client = OpenAI(base_url=config["llm"]["base_url"], api_key=config["llm"]["api_key"])
 
     # Load persona prompts from config, fall back to defaults
-    prompts_cfg = config.get("prompts", {})
-    persona_system = prompts_cfg.get("persona_system_prompt") or PERSONA_SYSTEM_PROMPT
-    persona_user = prompts_cfg.get("persona_user_prompt") or PERSONA_USER_PROMPT
-    persona_advanced = prompts_cfg.get("persona_advanced_prompt") or PERSONA_ADVANCED_PROMPT
+    prompts_cfg = config["prompts"]
+    persona_system = prompts_cfg["persona_system_prompt"] or PERSONA_SYSTEM_PROMPT
+    persona_user = prompts_cfg["persona_user_prompt"] or PERSONA_USER_PROMPT
+    persona_advanced = prompts_cfg["persona_advanced_prompt"] or PERSONA_ADVANCED_PROMPT
 
     # Load existing voice_config (preserve other fields)
     voice_saver = VoiceConfigSaver(voice_config_path)
@@ -1601,9 +1598,8 @@ def main():
     # Disable compile_codec for persona previews: compilation overhead
     # outweighs benefit for single generations, and subprocess context
     # can trigger HIP kernel errors on ROCm.
-    tts_cfg = dict(config.get("tts", {}))
-    tts_cfg["compile_codec"] = False
-    engine = TTSEngine({"tts": tts_cfg})
+    config["tts"]["compile_codec"] = False
+    engine = TTSEngine(config)
 
     selected_speakers = list(samples.keys())
     if args.new_only:
@@ -1639,14 +1635,14 @@ def main():
         print(f"ERROR: {e}")
         sys.exit(1)
 
-    max_tokens = int(config.get("generation", {}).get("max_tokens", 8192))
+    max_tokens = config["generation"]["max_tokens"]
     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
     # LLM-written description is vague and voice design varies run to run.
-    narrator_description = str(config.get("generation", {}).get("narrator_voice_description") or "").strip()
+    narrator_description = config["generation"]["narrator_voice_description"].strip()
     from ref_check import whisper_language
     design_opts = {
-        "takes": max(1, int(config.get("generation", {}).get("persona_voice_takes", 3) or 1)),
-        "language": whisper_language(tts_cfg.get("language")),
+        "takes": config["generation"]["persona_voice_takes"],
+        "language": whisper_language(config["language"]),
     }
     progress_path = os.path.join(root, PERSONA_PROGRESS_FILE)
     fingerprint = hashlib.sha256(json.dumps({

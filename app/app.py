@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-from typing import Annotated, List, Literal, Optional, Dict
+from typing import Annotated, Any, List, Literal, Optional, Dict
 from urllib.parse import quote
 import re
 import time
@@ -22,10 +22,11 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ProjectFileError, atomic_json_write, keep_unsent, load_speaker_lines, read_config, read_json_list,
-                   read_json_object, source_id)
+from utils import (ProjectFileError, atomic_json_write, load_speaker_lines, read_json_list, read_json_object,
+                   source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
+import config_store
 import paths
 import project_store
 import text_integrity
@@ -102,6 +103,10 @@ project_manager = ProjectManager(DATA_DIR)
 @app.exception_handler(ProjectFileError)
 async def project_file_error(request: Request, e: ProjectFileError):
     return JSONResponse({"detail": str(e), "file": os.path.basename(e.path)}, status_code=409)
+
+@app.exception_handler(config_store.InvalidSettings)
+async def invalid_settings(request: Request, e: config_store.InvalidSettings):
+    return JSONResponse({"detail": str(e), "problems": e.problems}, status_code=422)
 
 @app.exception_handler(project_store.RevisionError)
 async def revision_error(request: Request, e: project_store.RevisionError):
@@ -308,91 +313,6 @@ async def get_system_stats():
     }
 
 # Data Models
-class LLMConfig(BaseModel):
-    base_url: str
-    api_key: str
-    model_name: str
-
-class TTSConfig(BaseModel):
-    mode: str = "local"  # "local" or "external"
-    url: str = "http://127.0.0.1:7860"  # external mode only
-    device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
-    language: str = "Russian"  # TTS language passed to Qwen3-TTS
-    # CLAUDE CODE: Engine for clone voices when language is Russian. "drama3": Fish Audio Drama 3
-    # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
-    # line's instruct as a "[direction]"; the server renders one line at a time. "espeech": F5-TTS +
-    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen_stress": the Qwen
-    # Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
-    # (ru_stress.py). "qwen": Qwen3-TTS Base. Both Qwen options follow each line's instruct.
-    # Other languages always use Qwen Base.
-    russian_clone_engine: Literal["drama3", "espeech", "qwen_stress", "qwen"] = "drama3"
-    drama3_url: str = "http://127.0.0.1:8035"
-    drama3_model: str = "drama-3"
-    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):
-    # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
-    voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
-    voice_design_url: str = "http://127.0.0.1:8036"
-    voice_design_model: str = "qwen3-tts-voicedesign"
-    parallel_workers: int = 16  # concurrent TTS workers
-    batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
-    compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
-    sub_batch_enabled: bool = True  # split batch by text length to reduce padding waste
-    sub_batch_min_size: int = 4  # minimum chunks per sub-batch before allowing a split
-    sub_batch_ratio: float = 5.0  # max longest/shortest length ratio before splitting
-    sub_batch_max_items: int = 12  # hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
-    # CLAUDE CODE: How local Qwen and Drama 3 clone voices use instructs: the line's instruct plus the voice's
-    # stable traits, the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
-    clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_only"
-    max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
-    # CLAUDE CODE: The Drama 3 server's characters per generation pass (its text_chunk_size); chunks are
-    # built so each line's input, direction included, fits one pass. Applies when chunks are rebuilt.
-    drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)
-    max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
-    # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
-    # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).
-    check_clips: bool = True
-    check_retry_passes: int = Field(default=3, ge=0, le=10)
-    # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
-    # the CPU to a TTS server that keeps part of its model in RAM. PyTorch also applies it to threads
-    # started later, so it limits local TTS running on the CPU too.
-    check_threads: int = Field(default=0, ge=0, le=64)
-    batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
-    pause_between_speakers_ms: int = 500  # silence (ms) between different speakers during merge
-    pause_same_speaker_ms: int = 250  # silence (ms) when same speaker continues during merge
-    pause_scene_break_ms: int = 1500  # silence (ms) at a scene break ("***" in the book) during merge
-
-class GenerationConfig(BaseModel):
-    chunk_size: int = 3000
-    max_tokens: int = 8192  # must stay below the llama-server context
-    character_guide_section_chars: int = 110000  # whole-book character guide section size; 0 = off
-    narrator_voice_description: str = ""  # persona generation uses it for NARRATOR instead of asking the LLM; "" = LLM
-    persona_voice_takes: int = 3  # reference clips designed per persona; the one whose speech matches its text best is kept
-    temperature: float = 0.6
-    top_p: float = 0.8
-    top_k: int = 20
-    min_p: float = 0
-    presence_penalty: float = 0.0
-    banned_tokens: List[str] = []
-    merge_narrators: bool = False
-    review_batch_size: int = Field(default=25, ge=1, le=200)  # script entries per review LLM call
-    # CLAUDE CODE: review batches sent to the LLM at once (contextual review only); llama-server needs as many slots (-np)
-    review_parallel: int = Field(default=1, ge=1, le=8)
-
-class PromptConfig(BaseModel):
-    system_prompt: Optional[str] = None
-    user_prompt: Optional[str] = None
-    review_system_prompt: Optional[str] = None
-    review_user_prompt: Optional[str] = None
-    persona_system_prompt: Optional[str] = None
-    persona_user_prompt: Optional[str] = None
-    persona_advanced_prompt: Optional[str] = None
-
-class AppConfig(BaseModel):
-    llm: LLMConfig
-    tts: TTSConfig
-    prompts: Optional[PromptConfig] = None
-    generation: Optional[GenerationConfig] = None
-
 class VoiceConfigItem(BaseModel):
     type: str = "custom"
     voice: Optional[str] = "Ryan"
@@ -597,9 +517,9 @@ def _require_project_ready():
 
 
 def _require_settings():
-    """409 (ProjectFileError) while config.json or voice_config.json is damaged. Call it before
+    """409 (ProjectFileError) while config.json or voice_config.json cannot be used. Call it before
     work that reads them starts, and before its backup: one with damaged voices cannot be opened."""
-    read_config(CONFIG_PATH)
+    config_store.load(CONFIG_PATH)
     read_json_object(VOICE_CONFIG_PATH)
 
 
@@ -836,169 +756,68 @@ def _current_source() -> tuple[str, str] | None:
         return None
 
 
+def _default_prompts() -> dict:
+    """The prompts of the prompt files; a missing review or persona file is left out."""
+    system_prompt, user_prompt = load_default_prompts()
+    prompts = {"system_prompt": system_prompt, "user_prompt": user_prompt}
+    try:
+        prompts["review_system_prompt"], prompts["review_user_prompt"] = load_review_prompts()
+    except RuntimeError:
+        pass
+    try:
+        (prompts["persona_system_prompt"], prompts["persona_user_prompt"],
+         prompts["persona_advanced_prompt"]) = load_persona_prompts()
+    except RuntimeError:
+        pass
+    return prompts
+
+def _with_prompt_texts(config: dict) -> dict:
+    """`config` with the prompts it leaves empty taken from the prompt files."""
+    prompts = config["prompts"]
+    if not all(prompts.values()):
+        prompts.update({name: text for name, text in _default_prompts().items() if not prompts[name]})
+    return config
+
 @app.get("/api/config")
 async def get_config():
-    default_config = {
-        "llm": {
-            "base_url": "http://127.0.0.1:8080/v1",
-            "api_key": "local",
-            "model_name": "qwen3.6-35b-a3b"
-        },
-        "tts": {
-            "mode": "local",
-            "url": "http://127.0.0.1:7860",
-            "device": "auto",
-            "language": "Russian",
-            "russian_clone_engine": "drama3",
-            "drama3_url": "http://127.0.0.1:8035",
-            "voice_design_engine": "audiocpp",
-            "voice_design_url": "http://127.0.0.1:8036",
-            "parallel_workers": 16,
-            "compile_codec": False,
-            "sub_batch_enabled": True,
-            "sub_batch_min_size": 4,
-            "sub_batch_ratio": 5,
-            "sub_batch_max_items": 12,
-            "batch_group_by_type": True,
-            "pause_scene_break_ms": 1500,
-            "clone_instruct_mode": "line_only",
-            "max_chunk_chars": 500,
-            "max_new_tokens": 2048,
-            "check_clips": True,
-            "check_retry_passes": 3
-        },
-        "generation": {
-            "chunk_size": 3000,
-            "max_tokens": 8192,
-            "character_guide_section_chars": 110000,
-            "narrator_voice_description": "",
-            "persona_voice_takes": 3,
-            "temperature": 0.6,
-            "top_p": 0.8,
-            "top_k": 20,
-            "min_p": 0,
-            "presence_penalty": 0.0,
-            "review_batch_size": 25
-        },
-        "prompts": {
-            "system_prompt": "",
-            "user_prompt": ""
-        }
-    }
-
-    if not os.path.exists(CONFIG_PATH):
-        sys_prompt, usr_prompt = load_default_prompts()
-        default_config["prompts"]["system_prompt"] = sys_prompt
-        default_config["prompts"]["user_prompt"] = usr_prompt
-        try:
-            rev_sys, rev_usr = load_review_prompts()
-            default_config["prompts"]["review_system_prompt"] = rev_sys
-            default_config["prompts"]["review_user_prompt"] = rev_usr
-        except RuntimeError:
-            pass
-        try:
-            per_sys, per_usr, per_adv = load_persona_prompts()
-            default_config["prompts"]["persona_system_prompt"] = per_sys
-            default_config["prompts"]["persona_user_prompt"] = per_usr
-            default_config["prompts"]["persona_advanced_prompt"] = per_adv
-        except RuntimeError:
-            pass
-        config = default_config
-    else:
-        config = read_config(CONFIG_PATH)
-
-    # Ensure prompts section exists with defaults from file
-    if "prompts" not in config:
-        sys_prompt, usr_prompt = load_default_prompts()
-        prompts = {"system_prompt": sys_prompt, "user_prompt": usr_prompt}
-        try:
-            rev_sys, rev_usr = load_review_prompts()
-            prompts["review_system_prompt"] = rev_sys
-            prompts["review_user_prompt"] = rev_usr
-        except RuntimeError:
-            pass
-        try:
-            per_sys, per_usr, per_adv = load_persona_prompts()
-            prompts["persona_system_prompt"] = per_sys
-            prompts["persona_user_prompt"] = per_usr
-            prompts["persona_advanced_prompt"] = per_adv
-        except RuntimeError:
-            pass
-        config["prompts"] = prompts
-    else:
-        if not config["prompts"].get("system_prompt") or not config["prompts"].get("user_prompt"):
-            sys_prompt, usr_prompt = load_default_prompts()
-            if not config["prompts"].get("system_prompt"):
-                config["prompts"]["system_prompt"] = sys_prompt
-            if not config["prompts"].get("user_prompt"):
-                config["prompts"]["user_prompt"] = usr_prompt
-        if not config["prompts"].get("review_system_prompt") or not config["prompts"].get("review_user_prompt"):
-            try:
-                rev_sys, rev_usr = load_review_prompts()
-                if not config["prompts"].get("review_system_prompt"):
-                    config["prompts"]["review_system_prompt"] = rev_sys
-                if not config["prompts"].get("review_user_prompt"):
-                    config["prompts"]["review_user_prompt"] = rev_usr
-            except RuntimeError:
-                pass  # review_prompts.txt missing or malformed — leave fields empty
-        if not config["prompts"].get("persona_system_prompt") or not config["prompts"].get("persona_user_prompt") or not config["prompts"].get("persona_advanced_prompt"):
-            try:
-                per_sys, per_usr, per_adv = load_persona_prompts()
-                if not config["prompts"].get("persona_system_prompt"):
-                    config["prompts"]["persona_system_prompt"] = per_sys
-                if not config["prompts"].get("persona_user_prompt"):
-                    config["prompts"]["persona_user_prompt"] = per_usr
-                if not config["prompts"].get("persona_advanced_prompt"):
-                    config["prompts"]["persona_advanced_prompt"] = per_adv
-            except RuntimeError:
-                pass
-
-    # Include current input file info if available
+    """The settings and the current book. 409 for an invalid config.json, with `config`: the
+    settings that a save starts from."""
     source = _current_source()
-    config["current_file"] = os.path.basename(source[0]) if source else None
-    config["source_id"] = source[1] if source else None
-
-    return config
+    book = {"current_file": os.path.basename(source[0]) if source else None,
+            "source_id": source[1] if source else None}
+    try:
+        return {**_with_prompt_texts(config_store.effective(CONFIG_PATH)), **book}
+    except config_store.ConfigError as e:
+        if e.usable is None:
+            raise
+        return JSONResponse({"detail": "config.json is invalid: save Settings again.", "problems": e.problems,
+                             "config": _with_prompt_texts(e.usable.model_dump()), **book}, status_code=409)
 
 @app.get("/api/default_prompts")
 async def get_default_prompts():
-    system_prompt, user_prompt = load_default_prompts()
-    result = {
-        "system_prompt": system_prompt,
-        "user_prompt": user_prompt
-    }
-    try:
-        review_sys, review_usr = load_review_prompts()
-        result["review_system_prompt"] = review_sys
-        result["review_user_prompt"] = review_usr
-    except RuntimeError:
-        pass
-    try:
-        persona_sys, persona_usr, persona_adv = load_persona_prompts()
-        result["persona_system_prompt"] = persona_sys
-        result["persona_user_prompt"] = persona_usr
-        result["persona_advanced_prompt"] = persona_adv
-    except RuntimeError:
-        pass
-    return result
-
-def _config_to_save(config: AppConfig) -> dict:
-    """The content of config.json after saving `config`: settings the request leaves out keep
-    their value in the file (keep_unsent). Raises ProjectFileError for a damaged file."""
-    return keep_unsent(config.model_dump(), config.model_dump(exclude_unset=True), read_config(CONFIG_PATH))
+    """What Reset to Defaults shows: the prompts of the prompt files and the default generation settings."""
+    return {**_default_prompts(), "generation": config_store.GenerationConfig().model_dump()}
 
 @app.post("/api/config")
-async def save_config(config: AppConfig):
-    os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
-    atomic_json_write(_config_to_save(config), CONFIG_PATH)
+async def save_config(partial: Dict[str, Any]):
+    """Save the settings in the request; those it leaves out keep their values."""
+    try:
+        config_store.load(CONFIG_PATH)
+        was_unusable = False
+    except config_store.ConfigError:
+        was_unusable = True
+    config_store.save(CONFIG_PATH, partial)
     # Reset engine so it picks up new TTS settings on next use
     project_manager.engine = None
+    # CLAUDE CODE: Without usable settings no clip check can be queued again at startup or after an open.
+    if was_unusable and not _project_busy():
+        _resume_lines("Settings saved")
     return {"status": "saved"}
 
 @app.post("/api/config/impact")
-async def config_impact(config: AppConfig):
-    """How many rendered lines saving this config would make stale. Saves nothing."""
-    return project_manager.lines_made_stale(_config_to_save(config)["tts"])
+async def config_impact(partial: Dict[str, Any]):
+    """How many rendered lines POST /api/config with this body would make stale. Saves nothing."""
+    return project_manager.lines_made_stale(config_store.after_save(CONFIG_PATH, partial).model_dump())
 
 class _HTMLTextExtractor(HTMLParser):
     """Strip HTML tags from EPUB content, preserving block-level structure."""
@@ -1243,11 +1062,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
         script_entries = []
     total_entries = len(script_entries)
 
-    try:
-        review_batch_size = max(1, int(read_config(CONFIG_PATH).get("generation", {}).get("review_batch_size", 25)))
-    except (ValueError, TypeError):
-        review_batch_size = 25
-
+    review_batch_size = config_store.load(CONFIG_PATH).generation.review_batch_size
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     backup = _backup_before("before reviewing the script")
@@ -1675,7 +1490,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     _require_settings()
     _require_text_integrity()
 
-    workers = max(1, read_config(CONFIG_PATH).get("tts", {}).get("parallel_workers", 16))
+    workers = config_store.load(CONFIG_PATH).tts.parallel_workers
 
     indices, skipped = _without_fallback_rows(request.indices)
     total = len(indices)
@@ -1734,13 +1549,10 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     _require_settings()
     _require_text_integrity()
 
-    tts_cfg = read_config(CONFIG_PATH).get("tts", {})
-    try:
-        batch_seed = int(tts_cfg.get("batch_seed"))
-    except (TypeError, ValueError):  # not set: random
-        batch_seed = -1
-    batch_size = max(1, tts_cfg.get("parallel_workers", 16))
-    batch_group_by_type = tts_cfg.get("batch_group_by_type", True)
+    tts = config_store.load(CONFIG_PATH).tts
+    batch_seed = -1 if tts.batch_seed is None else tts.batch_seed  # not set: random
+    batch_size = tts.parallel_workers
+    batch_group_by_type = tts.batch_group_by_type
 
     indices, skipped = _without_fallback_rows(request.indices)
     total = len(indices)
@@ -2004,7 +1816,7 @@ async def get_project_status():
         lines = len(load_speaker_lines(DATA_DIR))
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
-    for read, path in ((read_config, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
+    for read, path in ((config_store.load, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
                        (read_json_object, project_manager.text_check_path)):
         try:
             read(path)

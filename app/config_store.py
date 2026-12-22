@@ -1,0 +1,205 @@
+"""config.json: every setting with its default, and the only code that reads or writes them.
+
+The app, the TTS engine and the stage scripts take their settings from effective(), which has
+every field, so a reader never needs a default of its own.
+"""
+import copy
+import json
+import os
+from typing import List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from utils import ProjectFileError, atomic_json_write, read_config
+
+
+class _Settings(BaseModel):
+    # CLAUDE CODE: JSON replies cannot hold NaN or infinity, which Python reads from a file.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class LLMConfig(_Settings):
+    base_url: str = "http://127.0.0.1:8080/v1"
+    api_key: str = "local"
+    model_name: str = "qwen3.6-35b-a3b"
+
+
+class TTSConfig(_Settings):
+    mode: Literal["local", "external"] = "local"
+    url: str = "http://127.0.0.1:7860"  # external mode only
+    device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
+    # CLAUDE CODE: Engine for clone voices when language is Russian. "drama3": Fish Audio Drama 3
+    # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
+    # line's instruct as a "[direction]"; the server renders one line at a time. "espeech": F5-TTS +
+    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen_stress": the Qwen
+    # Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
+    # (ru_stress.py). "qwen": Qwen3-TTS Base. Both Qwen options follow each line's instruct.
+    # Other languages always use Qwen Base.
+    russian_clone_engine: Literal["drama3", "espeech", "qwen_stress", "qwen"] = "drama3"
+    drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
+    drama3_model: str = Field(default="drama-3", min_length=1)
+    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):
+    # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
+    voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
+    voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
+    voice_design_model: str = Field(default="qwen3-tts-voicedesign", min_length=1)
+    parallel_workers: int = Field(default=16, ge=1)  # concurrent TTS workers
+    batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
+    compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
+    sub_batch_enabled: bool = True  # split batch by text length to reduce padding waste
+    sub_batch_min_size: int = Field(default=4, ge=1)  # minimum chunks per sub-batch before allowing a split
+    sub_batch_ratio: float = Field(default=5.0, ge=1)  # max longest/shortest length ratio before splitting
+    # Hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
+    sub_batch_max_items: int = Field(default=12, ge=0)
+    # CLAUDE CODE: How local Qwen and Drama 3 clone voices use instructs: the line's instruct plus the voice's
+    # stable traits, the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
+    clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_only"
+    max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
+    # CLAUDE CODE: The Drama 3 server's characters per generation pass (its text_chunk_size request option;
+    # the notebook's start_tts() sets 300); chunks are built so each line's input, direction included, fits
+    # one pass. Applies when chunks are rebuilt. Longer input is rendered in several passes: in example1.txt,
+    # lines over 350 characters failed their clip check 8-11% of the time, against about 2% up to 300.
+    drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)
+    max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
+    # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
+    # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).
+    check_clips: bool = True
+    check_retry_passes: int = Field(default=3, ge=0, le=10)
+    # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
+    # the CPU to a TTS server that keeps part of its model in RAM. PyTorch also applies it to threads
+    # started later, so it limits local TTS running on the CPU too.
+    check_threads: int = Field(default=0, ge=0, le=64)
+    batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
+    pause_between_speakers_ms: int = Field(default=500, ge=0)  # silence (ms) between different speakers during merge
+    pause_same_speaker_ms: int = Field(default=250, ge=0)  # silence (ms) when same speaker continues during merge
+    pause_scene_break_ms: int = Field(default=1500, ge=0)  # silence (ms) at a scene break ("***" in the book) during merge
+
+
+class GenerationConfig(_Settings):
+    chunk_size: int = Field(default=3000, ge=1)
+    max_tokens: int = Field(default=8192, ge=1)  # must stay below the llama-server context
+    character_guide_section_chars: int = Field(default=110000, ge=0)  # whole-book character guide section size; 0 = off
+    narrator_voice_description: str = ""  # persona generation uses it for NARRATOR instead of asking the LLM; "" = LLM
+    # Reference clips designed per persona; the one whose speech matches its text best is kept
+    persona_voice_takes: int = Field(default=3, ge=1, le=10)
+    temperature: float = Field(default=0.6, ge=0, le=2)
+    top_p: float = Field(default=0.8, ge=0, le=1)
+    top_k: int = Field(default=20, ge=0)
+    min_p: float = Field(default=0.0, ge=0, le=1)
+    presence_penalty: float = Field(default=0.0, ge=-2, le=2)
+    banned_tokens: List[str] = []
+    merge_narrators: bool = False
+    review_batch_size: int = Field(default=25, ge=1, le=200)  # script entries per review LLM call
+    # CLAUDE CODE: review batches sent to the LLM at once (contextual review only); llama-server needs as many slots (-np)
+    review_parallel: int = Field(default=1, ge=1, le=8)
+
+
+# The settings of an LLM request, the same for the script and its review.
+SAMPLING_SETTINGS = ("max_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "banned_tokens")
+
+
+class PromptConfig(_Settings):
+    """An empty prompt means the one in the prompt file."""
+    system_prompt: Optional[str] = None
+    user_prompt: Optional[str] = None
+    review_system_prompt: Optional[str] = None
+    review_user_prompt: Optional[str] = None
+    persona_system_prompt: Optional[str] = None
+    persona_user_prompt: Optional[str] = None
+    persona_advanced_prompt: Optional[str] = None
+
+
+class AppConfig(_Settings):
+    language: str = "Russian"  # the book's: for speech, speech recognition and the comparison with the book
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    prompts: PromptConfig = Field(default_factory=PromptConfig)
+
+
+class ConfigError(ProjectFileError):
+    """config.json cannot be used. `problems` names each reason. `usable` is the AppConfig that
+    a save starts from, or None for a damaged file, which no save replaces."""
+
+    def __init__(self, path: str, message: str, problems: list[str], usable: AppConfig | None = None):
+        Exception.__init__(self, message)
+        self.path, self.problems, self.usable = path, problems, usable
+
+
+class InvalidSettings(ConfigError):
+    """The settings given to a save are invalid; the file was not touched."""
+
+
+def load(path: str) -> AppConfig:
+    """The settings in config.json, with defaults for those it does not have (all of them
+    without a file). Raises ConfigError for a file that cannot be used."""
+    try:
+        stored = read_config(path)
+    except ProjectFileError as e:
+        raise ConfigError(path, str(e), [str(e)]) from e
+    try:
+        return AppConfig.model_validate(stored)
+    except ValidationError as e:
+        problems = _problems(e)
+        raise ConfigError(path, f"{os.path.basename(path)} is invalid: {'; '.join(problems)}. Save Settings again.",
+                          problems, _usable_part(stored, e)) from e
+
+
+def effective(path: str) -> dict:
+    """load(path) as a dict that has every setting."""
+    return load(path).model_dump()
+
+
+def after_save(path: str, partial: dict) -> AppConfig:
+    """What save(path, partial) would write; raises as it does."""
+    try:
+        current = load(path)
+    except ConfigError as e:
+        if e.usable is None:
+            raise
+        current = e.usable
+    try:
+        return AppConfig.model_validate(_merge(current.model_dump(), partial))
+    except ValidationError as e:
+        problems = _problems(e)
+        raise InvalidSettings(path, f"The settings are invalid: {'; '.join(problems)}.", problems) from e
+
+
+def save(path: str, partial: dict) -> AppConfig:
+    """Write config.json with the settings in `partial` (sections may be partial too); the
+    others keep their values. Over an invalid file these are its valid ones. Raises
+    InvalidSettings for `partial` and ConfigError for a damaged file, and then writes nothing."""
+    config = after_save(path, partial)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    atomic_json_write(config.model_dump(), path)
+    return config
+
+
+def _merge(current: dict, partial: dict) -> dict:
+    merged = dict(current)
+    for name, value in partial.items():
+        both_sections = isinstance(value, dict) and isinstance(merged.get(name), dict)
+        merged[name] = _merge(merged[name], value) if both_sections else value
+    return merged
+
+
+def _problems(error: ValidationError) -> list[str]:
+    """One line for each invalid setting: `tts.check_threads: <reason> (value: 99)`."""
+    problems = []
+    for e in error.errors():
+        name = ".".join(map(str, e["loc"]))
+        reason = "unknown setting" if e["type"] == "extra_forbidden" else e["msg"]
+        value = json.dumps(e["input"], ensure_ascii=False, default=str)
+        # CLAUDE CODE: The value of an LLM setting can be an API key, and problems go to the log files.
+        shown = "" if e["loc"][0] == "llm" else f" (value: {value if len(value) <= 60 else value[:60] + '...'})"
+        problems.append(f"{name}: {reason}{shown}")
+    return problems
+
+
+def _usable_part(stored: dict, error: ValidationError) -> AppConfig:
+    """AppConfig of the settings in `stored` that are known and valid on their own."""
+    kept = copy.deepcopy(stored)
+    for e in error.errors():
+        *section, name = e["loc"][:2]
+        (kept[section[0]] if section else kept).pop(name, None)
+    return AppConfig.model_validate(kept)

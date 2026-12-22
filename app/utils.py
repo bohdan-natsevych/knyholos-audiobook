@@ -14,20 +14,6 @@ def is_gemini_model(model_name):
     return "gemini" in str(model_name or "").lower()
 
 
-def keep_unsent(saved, sent, existing):
-    """CLAUDE CODE: `saved` (a config about to be written, defaults filled in) with each
-    setting that is not in `sent` (what the request set) taken from `existing` (the
-    config file) where it has one, section by section. The Setup page sends only the
-    settings it shows, so the others (e.g. tts.drama3_model) keep their values."""
-    for key, value in saved.items():
-        if key not in sent:
-            if key in existing:
-                saved[key] = existing[key]
-        elif isinstance(value, dict) and isinstance(sent[key], dict) and isinstance(existing.get(key), dict):
-            keep_unsent(value, sent[key], existing[key])
-    return saved
-
-
 def file_sha256(path: str) -> str:
     """Hex SHA-256 of the file's bytes."""
     digest = hashlib.sha256()

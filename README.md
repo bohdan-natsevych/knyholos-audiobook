@@ -155,7 +155,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
-- With TTS Language **Russian**, clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker select another Russian Clone Engine). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch. Qwen Russian Stress downloads ~4.6 GB and RUAccent (first load ~30 s)
+- With Language **Russian** (the default), clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker select another Russian Clone Engine). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch. Qwen Russian Stress downloads ~4.6 GB and RUAccent (first load ~30 s)
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -243,12 +243,12 @@ These tabs are for power users who want more control over voice creation:
 ## Web Interface
 
 ### Setup Tab
-Configure connections to your LLM and TTS engine.
+Configure connections to your LLM and TTS engine. If `config.json` has settings that are unknown or invalid, the tab names them and shows the valid ones, with defaults in place of the rest; check them and click **Save Configuration**. Until then everything that needs the settings is refused.
 
 **TTS Settings:**
 - **Mode** - `local` (built-in engine) or `external` (connect to Gradio server)
 - **Device** - `auto` (recommended), `cuda`, `cpu`, or `mps`
-- **Language** - TTS synthesis language: English (default), Chinese, French, German, Italian, Japanese, Korean, Portuguese, Russian, Spanish, or Auto (let the model detect)
+- **Language** - The book's language, for speech, the clip checks and the comparison with the book: Russian (default), English, Chinese, French, German, Italian, Japanese, Korean, Portuguese, Spanish, or Auto (let the model detect)
 - **Parallel Workers** - Batch size for fast batch rendering (higher = more VRAM usage)
 - **Batch Seed** - Fixed seed for reproducible batch output (leave empty for random)
 - **Compile Codec** - Enable `torch.compile` for 3-4x faster batch decoding (adds ~30-60s warmup on first generation)
@@ -534,21 +534,25 @@ Alexandria exposes a REST API for programmatic access:
 
 ### Configuration
 ```bash
-# Get current config (empty prompts fall through to file defaults)
+# Get every setting, with its default when config.json does not have it (empty prompts fall
+# through to file defaults). 409 for an invalid config.json, with "problems" and "config": the
+# settings a save starts from
 curl http://127.0.0.1:4200/api/config
 
-# Get file-based default prompts (hot-reloads from default_prompts.txt)
+# Get file-based default prompts (hot-reloads from default_prompts.txt) and the default
+# "generation" settings
 curl http://127.0.0.1:4200/api/default_prompts
 
-# Save config
+# Save settings; those left out keep their values. 422 with "problems" when one is unknown or
+# invalid, and then nothing is saved
 curl -X POST http://127.0.0.1:4200/api/config \
   -H "Content-Type: application/json" \
   -d '{
+    "language": "English",
     "llm": {"base_url": "...", "api_key": "...", "model_name": "..."},
     "tts": {
       "mode": "local",
       "device": "auto",
-      "language": "English",
       "parallel_workers": 25,
       "batch_seed": 12345,
       "compile_codec": true,
@@ -559,6 +563,11 @@ curl -X POST http://127.0.0.1:4200/api/config \
       "pause_same_speaker_ms": 250
     }
   }'
+
+# How many rendered lines a save with this body would make stale; saves nothing
+curl -X POST http://127.0.0.1:4200/api/config/impact \
+  -H "Content-Type: application/json" \
+  -d '{"tts": {"clone_instruct_mode": "reference_only"}}'
 ```
 
 ### Script Generation
@@ -986,7 +995,7 @@ LLM prompts are stored in plain-text files at the project root, split into syste
 1. **Temporary (per-session):** Edit generation prompts directly in the Setup tab's Prompt Customization section
 2. **Permanent (all sessions):** Edit `default_prompts.txt` or `review_prompts.txt` directly — changes are picked up on the next request
 
-**Non-English books:** The default LLM prompts are written for English text and reference English-specific conventions (attribution tags like "said he", quotation marks, etc.). When processing books in other languages, you'll get better results by editing the prompts to match that language's dialogue conventions — for example, French guillemets (« »), Japanese brackets (「」), or language-appropriate attribution patterns. Set the TTS **Language** dropdown to match as well.
+**Non-English books:** The default LLM prompts are written for English text and reference English-specific conventions (attribution tags like "said he", quotation marks, etc.). When processing books in other languages, you'll get better results by editing the prompts to match that language's dialogue conventions — for example, French guillemets (« »), Japanese brackets (「」), or language-appropriate attribution patterns. Set the **Language** dropdown to match as well.
 
 ## Project Structure
 
@@ -1006,6 +1015,7 @@ Alexandria/
 │   ├── review_script.py       # LLM script review (second pass)
 │   ├── espeech_tts.py         # ESpeech (F5-TTS) engine for Russian clone voices
 │   ├── ru_stress.py           # RUAccent stress copy for Qwen Russian Stress
+│   ├── config_store.py        # Every setting with its default; reads, checks and writes config.json
 │   ├── utils.py               # Shared utilities (atomic JSON writes)
 │   ├── default_prompts.py     # Generation prompt loader (reads default_prompts.txt)
 │   ├── review_prompts.py      # Review prompt loader (reads review_prompts.txt)

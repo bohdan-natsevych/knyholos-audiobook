@@ -4,14 +4,14 @@ import json
 import re
 import argparse
 import hashlib
+import config_store
 import text_integrity
 from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
 from character_guide import guide_label_fixes
 from paths import config_path, data_path
-from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_book, read_config,
-                   read_or_exit)
+from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_book, read_or_exit
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -760,7 +760,7 @@ def main():
     args = parser.parse_args()
 
     app_config_path = config_path()
-    config = read_or_exit(read_config, app_config_path)
+    config = read_or_exit(config_store.effective, app_config_path)
 
     input_file_path = args.input_file_path
     print(f"Processing book from: {input_file_path}")
@@ -773,7 +773,7 @@ def main():
 
     print(f"Read {len(book_content)} characters")
 
-    language = config.get("tts", {}).get("language", "Russian")
+    language = config["language"]
     if args.single_speaker:
         print(f"Single-speaker mode: attributing all narration to '{args.speaker_name}'")
         run_single_speaker(book_content, args.speaker_name, args.instruct, language)
@@ -782,28 +782,20 @@ def main():
     if not os.path.exists(app_config_path):
         print("Warning: config.json not found. Using defaults.")
 
-    llm_config = config.get("llm", {})
-    base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
-    api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
+    llm_config = config["llm"]
+    base_url = llm_config["base_url"]
+    api_key = llm_config["api_key"]
+    model_name = llm_config["model_name"]
 
     # Load custom prompts or use defaults
-    prompts_config = config.get("prompts", {})
-    system_prompt = prompts_config.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
-    user_prompt_template = prompts_config.get("user_prompt") or DEFAULT_USER_PROMPT
+    prompts_config = config["prompts"]
+    system_prompt = prompts_config["system_prompt"] or DEFAULT_SYSTEM_PROMPT
+    user_prompt_template = prompts_config["user_prompt"] or DEFAULT_USER_PROMPT
 
     # Load generation settings
-    generation_config = config.get("generation", {})
-    chunk_size = generation_config.get("chunk_size", 3000)
-    sampling = {
-        "max_tokens": generation_config.get("max_tokens", 8192),
-        "temperature": generation_config.get("temperature", 0.6),
-        "top_p": generation_config.get("top_p", 0.8),
-        "top_k": generation_config.get("top_k", 20),
-        "min_p": generation_config.get("min_p", 0),
-        "presence_penalty": generation_config.get("presence_penalty", 0.0),
-        "banned_tokens": generation_config.get("banned_tokens", []),
-    }
+    generation_config = config["generation"]
+    chunk_size = generation_config["chunk_size"]
+    sampling = {name: generation_config[name] for name in config_store.SAMPLING_SETTINGS}
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
@@ -825,7 +817,7 @@ def main():
           f"and {len(items) - total_chunks} scene breaks/headings")
 
     character_guide = None
-    guide_section_chars = int(generation_config.get("character_guide_section_chars", 110000) or 0)
+    guide_section_chars = generation_config["character_guide_section_chars"]
     if guide_section_chars > 0:
         from character_guide import GuideSectionFailed, build_character_guide
         try:
