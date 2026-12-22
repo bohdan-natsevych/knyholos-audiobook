@@ -1754,12 +1754,14 @@ class ReviewTests(unittest.TestCase):
         entries, stats, _ = self.review_reply(batch, reply, None)
         self.assertEqual(" ".join(script_check.words(" ".join(e["text"] for e in entries))).count("да да"), 2)
 
+    # 110 words, one entry.
+    LONG = _entries(" ".join(["Ветер гнал по улицам пепел, а над крышами медленно поднимался дым."] * 10))[0]
+
     def test_short_entry_dropped_by_the_review_is_restored(self):
-        book = "Он вошёл в зал. – Где Ясарик? – Погиб в бою. Ветер стих."
         batch = [{"speaker": "NARRATOR", "text": "Он вошёл в зал.", "instruct": "n"},
                  {"speaker": "ВАЛЬДОР", "text": "Где Ясарик?", "instruct": "Urgent."},
-                 {"speaker": "ЗЕФОН", "text": "Погиб в бою.", "instruct": "Grim."},
-                 {"speaker": "NARRATOR", "text": "Ветер стих.", "instruct": "n"}]
+                 {"speaker": "ЗЕФОН", "text": "Погиб в бою.", "instruct": "Grim."}, self.LONG]
+        book = " ".join(e["text"] for e in batch)
         entries, stats, out = self.review_reply(batch, [batch[0], batch[3]], book)
         self.assertEqual(entries, batch)
         # Two entries, one run.
@@ -1769,6 +1771,49 @@ class ReviewTests(unittest.TestCase):
         batch[2]["text"] = "Погиб давно в бою."
         entries, stats, _ = self.review_reply(batch, [batch[0], batch[1], batch[3]], book)
         self.assertEqual((entries, stats["corrections"]), (batch, 0))
+        # One entry under 4 words, whatever its share of the batch.
+        for dropped in (0, 1):
+            pair = [{"speaker": "ВАЛЬДОР", "text": "Где Ясарик?", "instruct": "Urgent."},
+                    {"speaker": "ЗЕФОН", "text": "Погиб в бою.", "instruct": "Grim."}]
+            entries, stats, _ = self.review_reply(pair, [pair[1 - dropped]], "Где Ясарик? Погиб в бою.")
+            self.assertEqual((entries, stats["restored_runs"], stats["replies"]), (pair, 1, 1))
+
+    def test_reply_that_leaves_out_much_of_the_batch_is_retried(self):
+        batch = [dict(e, speaker=s) for e, s in zip(_entries(
+            "Он вошёл в зал.", "Где Ясарик и остальные?", "Все погибли в бою.", "Ветер стих к утру."), "АБВГ")]
+        book = " ".join(e["text"] for e in batch)
+        _fresh_data_dir(self)
+        for passage in (book, None):
+            with self.subTest(passage=passage is not None):
+                seen, stats = [], review_script.new_stats()
+
+                def reply(messages):
+                    seen.append(messages)
+                    return json.dumps(batch[:2] if len(seen) == 1 else batch, ensure_ascii=False), "stop"
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    entries = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, book_passage=passage,
+                                                         language="Russian", stats=stats)
+                self.assertEqual(entries, batch)
+                self.assertEqual(stats, {**review_script.new_stats(), "replies": 2, "retries": 1, "rejected_text": 1})
+                problem = ("missing entries or parts of them: 2 (8 of the batch's 16 words), the first: "
+                           "'Все погибли в бою.'")
+                self.assertIn(f"- {problem}\n", seen[1][3]["content"])
+                self.assertIn(problem, out.getvalue())
+                self.assertNotIn("restored", out.getvalue())
+
+    def test_limit_of_what_a_review_reply_may_leave_out(self):
+        five = "Он вошёл в тёмный зал."
+        for words_kept, dropped, accepted in ((95, [five], True), (94, [five], False), (50, ["Где он?", "Здесь."], False),
+                                              (50, ["Где же он?"], True)):
+            with self.subTest(words_kept=words_kept, dropped=dropped):
+                kept = _entries(" ".join(script_check.words(self.LONG["text"])[:words_kept]))
+                batch = kept + _entries(*dropped)
+                entries, stats, _ = self.review_reply(batch, kept, " ".join(e["text"] for e in batch))
+                self.assertEqual((entries, stats["replies"]), (batch, 1) if accepted else (None, 3))
+        # What the book does not have there was left out rightly and does not count.
+        batch = _entries("Где он?", self.LONG["text"], self.LONG["text"])
+        entries, stats, _ = self.review_reply(batch, batch[:2], " ".join(e["text"] for e in batch[:2]))
+        self.assertEqual((entries, stats["corrections"], stats["restored_runs"]), (batch[:2], 1, 0))
 
     def test_dropped_entry_that_begins_or_ends_like_its_neighbour_is_restored(self):
         batch = [dict(e, speaker=s) for e, s in zip(
@@ -1954,6 +1999,22 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertEqual(self.stats(output), {
                     "replies": 5, "accepted_first_try": 2, "retries": 2, "rejected_text": 3, "rejected_format": 0,
                     "cut_off": 0, "restored_runs": 0, "failed_batches": 1, "corrections": 1})
+
+    def test_a_batch_whose_replies_stop_early_is_recorded_for_the_next_review(self):
+        self.LINES = [line.replace("Строка", "Следующая длинная строка") for line in self.LINES]
+        script = [dict(e, src=0) for e in _entries(*self.LINES)]
+        self.write("annotated_script.json", script)
+        self.write("script_sources.json", {"chunks": [" ".join(self.LINES)]})
+        code, output = self.review(lambda batch: self.lines(batch)[:1] if batch == 2 else self.lines(batch))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.script(), script)
+        stats = self.stats(output)
+        self.assertEqual((stats["failed_batches"], stats["rejected_text"], stats["restored_runs"]), (1, 3, 0))
+        with open(os.path.join(self.root, "review_failed.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["ranges"], [[2, 4]])
+        asked = []
+        code, _ = self.review(lambda batch: asked.append(batch) or self.lines(2))
+        self.assertEqual((code, asked), (0, [1]))
 
     def test_validation_stats_go_on_after_a_resume(self):
         self.write("annotated_script.json",

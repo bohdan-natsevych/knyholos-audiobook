@@ -29,6 +29,11 @@ GUIDE_PATH = data_path("character_guide.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
+# CLAUDE CODE: The entries a reply left out were not reviewed. They go back as they were while
+# they are at most this share of the batch's words, or one entry of fewer words than
+# MIN_LIMITED_WORDS; a reply that left out more is rejected.
+MAX_RESTORED_SHARE = 0.05
+MIN_LIMITED_WORDS = 4
 _FAILED_MARK = "_review_failed"
 # CLAUDE CODE: What a run counts about the LLM's replies; kept in the review checkpoint. The
 # first group counts every LLM call, the second only batches that are in the checkpoint.
@@ -135,8 +140,9 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     """Send a batch of script entries through the LLM for review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
-    unreadable, missing a field or changed the batch's words other than towards
-    `book_passage` (see review_problems). Raises LLMUnavailableError when the API
+    unreadable, missing a field, left out too much of the batch (see
+    left_out_problems) or changed its words other than towards `book_passage`
+    (see review_problems). Raises LLMUnavailableError when the API
     keeps failing. `stats` (new_stats) counts the replies; `language` is the TTS
     language setting.
     """
@@ -224,6 +230,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                                                          reply_entries, language, source_entries=batch_entries,
                                                          book_passage=book_passage)
                 problems, corrections = review_problems(batch_entries, entries, book_passage, language)
+                problems = (left_out_problems(batch_entries, restored) + problems)[:MAX_FEEDBACK_PROBLEMS]
                 if not problems:
                     stats["restored_runs"] += count_restored_runs(reply_entries, entries)
                     stats["corrections"] += corrections
@@ -384,6 +391,20 @@ def _load_review_sources():
     for old, new in merge_name_forms(guide).items():
         print(f"Character guide: {old} is {new} (another form of the same name)")
     return list(sources.get("chunks", [])), guide
+
+
+def left_out_problems(batch_entries, restored):
+    """[message] when a reply left out more of the batch than may go back unreviewed, else [].
+
+    `restored` are the texts restore_missing_text put back. One entry under
+    MIN_LIMITED_WORDS words may always go back: in a small batch it is a large share.
+    """
+    missing = [len(words(text)) for text in restored]
+    total = sum(len(words(e.get("text", ""))) for e in batch_entries)
+    if sum(missing) <= MAX_RESTORED_SHARE * total or (len(missing) == 1 and missing[0] < MIN_LIMITED_WORDS):
+        return []
+    return [f"missing entries or parts of them: {len(restored)} ({sum(missing)} of the batch's {total} words), "
+            f"the first: {restored[0][:80]!r}"]
 
 
 def review_problems(original_entries, corrected_entries, book_passage, language):
