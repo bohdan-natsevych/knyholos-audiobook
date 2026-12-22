@@ -12,7 +12,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/alexandria-audiobook) (branch `my-branch`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from upstream:
 
-- **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a rejected script chunk is retried as halves, and a cut-off reply is never accepted. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
+- **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
 - **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
@@ -275,12 +275,12 @@ Configure connections to your LLM and TTS engine.
 - **Prompt Customization** - System and user prompts used for script generation. Defaults are loaded from `default_prompts.txt` and can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults (picks up edits without restarting the app)
 
 ### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload; a .txt file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
+Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
 - Speaker identification (NARRATOR vs character names), including Russian dash-led dialogue. The default annotation and review prompts separate intervening narration from the same character's resumed speech; persona matching keeps Cyrillic names in their original script.
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
-Every script reply must reproduce its part of the book word for word; a reply that drops, adds or cuts off text is rejected and the part is retried as halves. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+Every script reply must reproduce its part of the book word for word. Up to three words in a row that a reply changed inside a line are put back as the book has them, and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
 **Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
 1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
@@ -290,7 +290,7 @@ Every script reply must reproduce its part of the book word for word; a reply th
 5. Invalid instruct fields (physical actions instead of voice directions) are corrected
 6. The speaker of every character entry is checked against the book passage and the character guide
 
-Each review batch is checked the same way as the script. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_failed.json`, and the next review with the same settings reviews only those.
+Each review reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_failed.json`, and the next review with the same settings reviews only those.
 
 Review prompts are customizable in `review_prompts.txt` (same format as `default_prompts.txt`).
 
@@ -381,6 +381,8 @@ Fine-tune your audiobook before export:
 - **Batch render** - Process all pending chunks (see Render Modes below)
 - **Play sequence** - Preview audio playback in order
 - **Merge all** - Combine chunks into final audiobook
+
+**Text check** above the table compares the words of the lines with the whole book and lists every difference with its place in both: missing, moved, extra, repeated and changed words. Rendering, merging and exporting wait until each one is fixed in its line or approved with a note. It also lists the lines that lost their speakers in a failed script chunk; they are not rendered until you give them a character or mark **Speaker is fine**.
 
 Every clip records the text, voice and engine settings that produced it. A line whose text, voice, reference clip or engine changed shows as pending again. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
 
@@ -597,7 +599,7 @@ curl -X POST http://127.0.0.1:4200/api/save_voice_config \
 ### Chunk Management
 Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; generating or reviewing the script makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
 
-A script chunk that the LLM could not script keeps its text as NARRATOR lines (`fallback_rows` in the text check, only in a book with several voices or when every chunk failed). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again retries the failed chunks.
+The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again retries the failed chunks.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
@@ -642,7 +644,7 @@ curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file.
+A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export; a project is saved without it.
 
 ```bash
 # List saved projects
@@ -996,6 +998,7 @@ Alexandria/
 │   ├── train_lora.py          # LoRA training subprocess script
 │   ├── generate_script.py     # LLM script annotation
 │   ├── script_check.py        # Word-for-word checks of LLM replies
+│   ├── text_integrity.py      # Comparison of the whole book with the lines
 │   ├── book_structure.py      # Scene breaks and headings
 │   ├── character_guide.py     # Whole-book character guide
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
