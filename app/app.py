@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import gc
@@ -11,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from fastapi.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from typing import List, Literal, Optional, Dict
 from urllib.parse import quote
 import re
@@ -136,6 +138,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+class FileSends:
+    """The GET responses that are being sent.
+
+    CLAUDE CODE: The response of a file keeps it open, and Windows does not replace an open
+    file. Starlette reads a file to its end even when the client has gone (a stopped
+    player), so a response without a client is ended here."""
+    active = 0
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "GET":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_to_client(message):
+            if message.get("more_body") and await Request(scope, receive).is_disconnected():
+                raise ClientDisconnect()
+            await send(message)
+
+        FileSends.active += 1
+        try:
+            await self.app(scope, receive, send_to_client)
+        except ClientDisconnect:
+            pass
+        finally:
+            FileSends.active -= 1
+
+    @classmethod
+    async def finished(cls):
+        """Wait until there are none, for about a second at most."""
+        for _ in range(20):
+            if not cls.active:
+                return
+            await asyncio.sleep(0.05)
+
+app.add_middleware(FileSends)
 
 # --- System Helpers ---
 
@@ -1837,6 +1878,7 @@ async def open_project(name: str):
     loop from the busy check to the reset without an await, and so must every endpoint that
     touches the project (declared with `async def`, no await between its reads and writes).
     The work that runs in threads and child processes is what _project_busy() reports."""
+    await FileSends.finished()
     _require_project_idle()
     try:
         project_store.validate_revision(DATA_DIR, name)

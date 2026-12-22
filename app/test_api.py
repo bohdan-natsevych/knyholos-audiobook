@@ -1311,6 +1311,26 @@ def test_project_open_resets_editor_versions():
         raise TestFailure(f"The saved line did not come back: {chunks[0]}")
 
 
+def test_open_after_a_stopped_player():
+    require_chunks()
+    require_local()
+    name = f"{TEST_PREFIX}no_mp3"
+    assert_status(save_project(name), 200)
+    # CLAUDE CODE: A new file, as every writer of the merged output makes, and too long for the
+    # connection's buffers, so the server is still sending it when the player stops.
+    path = os.path.join(shared["data_dir"], "cloned_audiobook.mp3")
+    if os.path.exists(path):
+        os.remove(path)
+    with open(path, "wb") as f:
+        f.truncate(256 * 1024 * 1024)
+    with requests.get(f"{BASE_URL}/api/audiobook", stream=True, timeout=30) as player:
+        next(player.iter_content(1))
+    r = post(f"/api/projects/{name}/open")
+    assert_status(r, 200)
+    if r.json()["left_files"]:
+        raise TestFailure(f"Files of a stopped player are still in use: {r.json()['left_files']}")
+
+
 def test_generate_script_saves_a_backup():
     source = current_source_id()
     if not source:
@@ -2071,6 +2091,7 @@ def run_all_tests():
     run_test("project_open_unknown_404", test_project_open_unknown_404)
     run_test("project_open_damaged_422", test_project_open_damaged_422)
     run_test("project_open_resets_editor_versions", test_project_open_resets_editor_versions)
+    run_test("open_after_a_stopped_player", test_open_after_a_stopped_player)
     run_test("interrupted_open_blocks_work", test_interrupted_open_blocks_work)
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
     run_test("script_export", test_script_export)

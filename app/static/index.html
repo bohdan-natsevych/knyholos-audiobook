@@ -422,6 +422,16 @@
 
         <!-- Script Tab -->
         <div id="script-tab" class="tab-content" style="display:none;">
+            <div id="project-open-interrupted" class="alert alert-warning d-none" role="alert">
+                <div id="project-open-interrupted-text"></div>
+                <button class="btn btn-sm btn-warning mt-2 me-2" id="btn-open-again" onclick="openProject(this.dataset.name)"></button>
+                <button class="btn btn-sm btn-outline-dark mt-2" id="btn-open-backup" onclick="openProject(this.dataset.name)"></button>
+            </div>
+            <div id="project-status-error" class="alert alert-danger d-none" role="alert"></div>
+            <div id="project-open-notes" class="alert alert-warning alert-dismissible d-none" role="alert">
+                <div id="project-open-notes-text"></div>
+                <button type="button" class="btn-close" onclick="this.parentElement.classList.add('d-none')" title="Close"></button>
+            </div>
             <div class="card">
                 <div class="card-header">
                     <h4><span class="step-indicator step-active">2</span>Generate Script</h4>
@@ -477,15 +487,19 @@
 
             <div class="card">
                 <div class="card-header">
-                    <h5 class="m-0">Saved Scripts</h5>
+                    <h5 class="m-0">Projects</h5>
                 </div>
                 <div class="card-body">
-                    <div class="input-group mb-3">
-                        <input type="text" class="form-control" id="save-script-name" placeholder="Script name (e.g. The Great Gatsby)">
-                        <button class="btn btn-outline-primary" onclick="saveScript()"><i class="fas fa-save me-1"></i>Save Current</button>
+                    <p class="small text-muted">A project holds the book, script, voices, rendered clips, merged audiobook and settings. Backups marked <span class="badge bg-secondary">auto</span> are saved before work is replaced; the 10 newest are kept.</p>
+                    <div class="d-flex gap-2 mb-3">
+                        <div class="input-group">
+                            <input type="text" class="form-control" id="project-name" placeholder="Project name (e.g. The Great Gatsby)">
+                            <button class="btn btn-outline-primary" id="btn-save-project" onclick="saveProject()"><i class="fas fa-save me-1"></i>Save Project</button>
+                        </div>
+                        <a class="btn btn-outline-secondary text-nowrap" href="/api/script/export" onclick="event.preventDefault(); downloadScript()"><i class="fas fa-download me-1"></i>Download Script</a>
                     </div>
-                    <div id="saved-scripts-list">
-                        <p class="text-muted mb-0">No saved scripts yet.</p>
+                    <div id="projects-list">
+                        <p class="text-muted mb-0">No saved projects yet.</p>
                     </div>
                 </div>
             </div>
@@ -1143,6 +1157,18 @@
         </div>
     </div>
 
+    <!-- CLAUDE CODE: Covers the page while a project is opened. Without "fade": Bootstrap ignores hide() during the fade-in. -->
+    <div class="modal" id="projectBusyModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-body">
+                    <div class="fs-6"><i class="fas fa-spinner fa-spin me-2"></i><span id="projectBusyText"></span></div>
+                    <div class="small text-muted mt-1">A long book takes several seconds. Alexandria answers nothing else until then.</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- CLAUDE CODE: Clip review: the line next to what the clip check heard at the clip's end -->
     <div class="modal fade" id="clipReviewModal" tabindex="-1">
         <div class="modal-dialog modal-lg modal-dialog-centered">
@@ -1228,16 +1254,15 @@
             const bgClass = type === 'success' ? 'bg-success' :
                            type === 'error' ? 'bg-danger' :
                            type === 'warning' ? 'bg-warning text-dark' : 'bg-info';
-            const id = 'toast-' + Date.now();
             const html = `
-                <div id="${id}" class="toast align-items-center text-white ${bgClass} border-0" role="alert">
+                <div class="toast align-items-center text-white ${bgClass} border-0" role="alert">
                     <div class="d-flex">
-                        <div class="toast-body">${escapeHtml(message)}</div>
+                        <div class="toast-body text-break">${escapeHtml(message)}</div>
                         <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
                     </div>
                 </div>`;
             container.insertAdjacentHTML('beforeend', html);
-            const el = document.getElementById(id);
+            const el = container.lastElementChild;
             const toast = new bootstrap.Toast(el, { delay: duration });
             toast.show();
             el.addEventListener('hidden.bs.toast', () => el.remove());
@@ -1294,7 +1319,10 @@
                 reviewNavRefresh();
 
                 // Trigger tab specific loads
-                if (e.target.dataset.tab === 'editor') {
+                if (e.target.dataset.tab === 'script') {
+                    loadProjects();
+                    showProjectStatus();
+                } else if (e.target.dataset.tab === 'editor') {
                     loadChunks();
                     loadSpeakerChecks();
                 } else if (e.target.dataset.tab === 'voices') {
@@ -1348,6 +1376,14 @@
             }
         };
 
+        // CLAUDE CODE: True while a project is being opened: the server answers nothing else then.
+        let openingProject = false;
+
+        // CLAUDE CODE: setInterval for requests to the server; pauses while a project is being opened.
+        function setPoll(poll, ms) {
+            return setInterval(() => { if (!openingProject) poll(); }, ms);
+        }
+
         // --- Setup Tab ---
 
         function toggleTTSMode() {
@@ -1364,11 +1400,12 @@
 
         async function loadConfig() {
             const uploadsBefore = uploadCount;
-            document.getElementById('chunk-size').value = 3000;
-            document.getElementById('max-tokens').value = 8192;
 
             try {
                 const config = await API.get('/api/config');
+                // CLAUDE CODE: A setting this config does not have gets its default, not the
+                // value of the project that was open before.
+                document.getElementById('config-form').reset();
                 document.getElementById('llm-url').value = config.llm.base_url;
                 document.getElementById('llm-key').value = config.llm.api_key;
                 document.getElementById('llm-model').value = config.llm.model_name;
@@ -1509,10 +1546,10 @@
                 }
 
                 // Show previously loaded file, unless the user has selected one since
-                if (config.current_file && uploadCount === uploadsBefore) {
+                if (uploadCount === uploadsBefore) {
                     currentSourceId = config.source_id;
-                    document.getElementById('upload-status').innerHTML =
-                        `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${config.current_file}</span>`;
+                    document.getElementById('upload-status').innerHTML = config.current_file
+                        ? `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(config.current_file)}</span>` : '';
                 }
             } catch (e) {
                 console.error("Failed to load config", e);
@@ -1566,6 +1603,19 @@
         document.getElementById('promptSettings')?.addEventListener('hide.bs.collapse', () => {
             document.getElementById('prompt-chevron').classList.replace('fa-chevron-down', 'fa-chevron-right');
         });
+
+        // CLAUDE CODE: Asks before a configuration that makes rendered lines pending is saved.
+        async function confirmStaleLines(config) {
+            let question;
+            try {
+                const { stale_lines, rendered_lines } = await API.post('/api/config/impact', config);
+                if (!stale_lines) return true;
+                question = `This change makes ${stale_lines} of ${rendered_lines} rendered lines pending: they will be rendered again. Save anyway?`;
+            } catch (e) {
+                question = `Save anyway? It is not known which rendered lines this change makes pending: ${e.message}`;
+            }
+            return showConfirm(question);
+        }
 
         document.getElementById('config-form').addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -1640,6 +1690,7 @@
                 }
             };
             try {
+                if (!await confirmStaleLines(config)) return;
                 await API.post('/api/config', config);
                 showToast('Configuration Saved!', 'success');
             } catch (e) {
@@ -1662,6 +1713,7 @@
             uploadQueue = request.catch(() => {});
             try {
                 const res = await request;
+                showBackup(res);
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -1697,7 +1749,8 @@
             }
 
             try {
-                await API.post('/api/generate_script', body);
+                if (!await confirmReplacingLines('Generate Script')) return;
+                showBackup(await API.post('/api/generate_script', body));
                 pollLogs('script', 'script-logs');
             } catch (e) {
                 const detail = e.message || 'Unknown error';
@@ -1712,7 +1765,8 @@
 
         document.getElementById('btn-review-script').addEventListener('click', async () => {
             try {
-                await API.post('/api/review_script', {});
+                if (!await confirmReplacingLines('Review')) return;
+                showBackup(await API.post('/api/review_script', {}));
                 pollLogs('review', 'script-logs');
             } catch (e) {
                 showToast("Failed to start review: " + e.message, 'error');
@@ -1723,7 +1777,9 @@
             try {
                 const rawWindow = parseInt(document.getElementById('review-context-window').value, 10);
                 const windowSize = Number.isFinite(rawWindow) ? Math.max(1, Math.min(rawWindow, 12)) : 4;
+                if (!await confirmReplacingLines('Review')) return;
                 const result = await API.post('/api/review_script_contextual', { window_size: windowSize });
+                showBackup(result);
                 const estimateEl = document.getElementById('review-context-estimate');
                 if (estimateEl) {
                     estimateEl.innerText = result.estimated_calls
@@ -1758,7 +1814,7 @@
                 if (cancelButton) {
                     cancelButton.style.display = '';
                 }
-                await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers });
+                showBackup(await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers }));
                 pollPersonaStatus();
             } catch (e) {
                 showToast('Failed to start persona generation: ' + e.message, 'error');
@@ -1785,7 +1841,7 @@
             const logEl = document.getElementById('voices-logs');
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
-            const interval = setInterval(async () => {
+            const interval = setPoll(async () => {
                 try {
                     const status = await API.get('/api/status/persona');
                     const advanced = !!(document.getElementById('advanced-persona-toggle')?.checked);
@@ -1996,16 +2052,24 @@
                 window._loraModelsCache = await API.get('/api/lora/models');
             } catch (e) { /* ignore if no adapters */ }
 
-            const voices = await API.get('/api/voices');
+            const container = document.getElementById('voices-list');
+            let voices = [];
+            let error = null;
+            try {
+                voices = await API.get('/api/voices');
+            } catch (e) {
+                error = e.message;
+            }
             window._voicesData = voices;
             // Cache simple names for alias dropdowns
             window._voicesNames = voices.map(v => v.name);
             // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
             window._personaPicks = new Set([...(window._personaPicks || [])].filter(n => window._voicesNames.includes(n)));
             updatePersonaPickCount();
-            const container = document.getElementById('voices-list');
             if (voices.length === 0) {
-                container.innerHTML = '<div class="alert alert-info">No voices found. Generate a script first.</div>';
+                container.innerHTML = error
+                    ? `<div class="alert alert-danger">${escapeHtml(error)}</div>`
+                    : '<div class="alert alert-info">No voices found. Generate a script first.</div>';
                 reviewNavRefresh();
                 return;
             }
@@ -2079,18 +2143,27 @@
             const statusEl = document.getElementById('voice-save-status');
             statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
-            _voiceSaveTimer = setTimeout(async () => {
-                const cards = document.querySelectorAll('.voice-card');
-                if (cards.length === 0) return;
-                try {
-                    const config = collectVoiceConfig();
-                    await API.post('/api/save_voice_config', config);
-                    statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
-                    setTimeout(() => { statusEl.innerHTML = ''; }, 2000);
-                } catch (e) {
-                    statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
-                }
-            }, 800);
+            _voiceSaveTimer = setTimeout(savePendingVoices, 800);
+        }
+
+        // CLAUDE CODE: Saves a change of the voice cards that still waits for its save. Save Project
+        // and Open call it, so that the change gets into the project it belongs to.
+        async function savePendingVoices() {
+            if (!_voiceSaveTimer) return;
+            clearTimeout(_voiceSaveTimer);
+            _voiceSaveTimer = null;
+            const statusEl = document.getElementById('voice-save-status');
+            const cards = document.querySelectorAll('.voice-card');
+            if (cards.length === 0) return;
+            try {
+                const config = collectVoiceConfig();
+                await API.post('/api/save_voice_config', config);
+                statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
+                setTimeout(() => { statusEl.innerHTML = ''; }, 2000);
+            } catch (e) {
+                statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
+                showToast('Voice settings were not saved: ' + e.message, 'error');
+            }
         }
 
         function updatePersonaPickCount() {
@@ -2364,6 +2437,20 @@
             return chunks.every(Boolean) ? chunks : null;
         }
 
+        // CLAUDE CODE: The Editor without lines: the table's single row says why.
+        function showNoChunks(message, isError = false) {
+            document.getElementById('chunks-table-body').innerHTML =
+                `<tr><td colspan="6" class="text-center${isError ? ' text-danger' : ''}">${escapeHtml(message)}</td></tr>`;
+            const progressBar = document.getElementById('full-progress-bar');
+            progressBar.style.width = '0%';
+            progressBar.innerText = '0%';
+            cachedChunks = [];
+            chunksEtag = null;
+            chunksVersion = null;
+            refreshRegenSpeakerOptions([]);
+            reviewNavRefresh();
+        }
+
         async function loadChunks(forceFullRedraw = false) {
             const tbody = document.getElementById('chunks-table-body');
 
@@ -2386,6 +2473,10 @@
                     if (chunkPollNeeded(cachedChunks)) scheduleChunkPoll();
                     return;
                 }
+                if (res.status === 409) {
+                    showNoChunks((await res.json()).detail, true);
+                    return;
+                }
                 await API._handleError(res);
                 const data = await res.json();
                 const etag = res.headers.get('ETag');
@@ -2396,11 +2487,7 @@
                     : data.since === since ? applyChunkChanges(sinceChunks, data) : null;
                 if (!chunks) return loadChunks(forceFullRedraw);  // asks for the whole list
                 if (chunks.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="6" class="text-center">No chunks found. Please generate script first.</td></tr>';
-                    cachedChunks = [];
-                    chunksEtag = etag;
-                    chunksVersion = version;
-                    reviewNavRefresh();
+                    showNoChunks('No chunks found. Please generate script first.');
                     return;
                 }
 
@@ -2717,7 +2804,7 @@
                 }
             } catch (e) {
                 console.error("Update failed", e);
-                showToast("Failed to update chunk", 'error');
+                showToast('Failed to update chunk: ' + e.message, 'error');
             }
         };
 
@@ -2807,7 +2894,9 @@
                 try {
                     await API.post('/api/cancel_audio', {});
                     await loadChunks(false);
-                } catch (e) { console.error('Cancel error:', e); }
+                } catch (e) {
+                    showToast('Cancel failed: ' + e.message, 'error');
+                }
             }
         };
 
@@ -2921,7 +3010,7 @@
             }
             btn.disabled = true;
             showToast('Checking rendered clips with speech recognition...', 'info');
-            const poll = setInterval(async () => {
+            const poll = setPoll(async () => {
                 try {
                     const status = await API.get('/api/status/audio');
                     await loadChunks(false);
@@ -2979,7 +3068,7 @@
                 console.log(`Batch generation started: ${response.total_chunks} chunks with ${response.workers} workers`);
 
                 // Poll for completion
-                const pollInterval = setInterval(async () => {
+                const pollInterval = setPoll(async () => {
                     if (!isRenderingAll) {
                         clearInterval(pollInterval);
                         return;
@@ -3018,6 +3107,8 @@
                 console.error("Render All error:", e);
                 showToast("Error during batch rendering: " + e.message, 'error');
                 cancelRender(true);
+                // CLAUDE CODE: The rows may already be marked as generating.
+                loadChunks(true);
             }
         };
 
@@ -3058,7 +3149,7 @@
                 console.log(`Fast batch started: ${response.total_chunks} chunks (batch_size=${response.batch_size}, seed=${response.batch_seed})`);
 
                 // Poll for completion
-                const pollInterval = setInterval(async () => {
+                const pollInterval = setPoll(async () => {
                     if (!isRenderingAll) {
                         clearInterval(pollInterval);
                         return;
@@ -3095,6 +3186,8 @@
                 console.error("Batch Fast error:", e);
                 showToast("Error during batch rendering: " + e.message, 'error');
                 cancelRender(true);
+                // CLAUDE CODE: The rows may already be marked as generating.
+                loadChunks(true);
             }
         };
 
@@ -3105,7 +3198,8 @@
                  const current = await API.get('/api/chunks');
                  missing = current.filter(c => (c.text || '').trim() && c.status !== 'done').length;
              } catch (e) {
-                 console.error("Could not check chunk status", e);
+                 showToast('Merge failed: ' + e.message, 'error');
+                 return;
              }
              const question = missing
                  ? `${missing} line(s) are not rendered or are out of date. Merge a PARTIAL PREVIEW without them? (Use Render Pending first for the final audiobook.)`
@@ -3131,7 +3225,7 @@
             try {
                 await API.post('/api/export_audacity', {});
 
-                const poll = setInterval(async () => {
+                const poll = setPoll(async () => {
                     try {
                         const status = await API.get('/api/status/audacity_export');
                         if (!status.running) {
@@ -3194,7 +3288,7 @@
                     description: document.getElementById('m4b-description').value
                 });
 
-                const poll = setInterval(async () => {
+                const poll = setPoll(async () => {
                     try {
                         const status = await API.get('/api/status/m4b_export');
                         if (!status.running) {
@@ -3230,7 +3324,7 @@
             // drop single requests, so only give up after a sustained outage.
             const maxConsecutiveErrors = 60;
             let consecutiveErrors = 0;
-            const interval = setInterval(async () => {
+            const interval = setPoll(async () => {
                 try {
                     const status = await API.get(`/api/status/${taskName}`);
                     consecutiveErrors = 0;
@@ -3246,6 +3340,7 @@
                             document.getElementById('audio-player-container').style.display = 'block';
                             document.getElementById('download-link').href = audio.src;
                         }
+                        if (taskName === 'script' || taskName === 'review') showProjectStatus();
                         // Refresh editor chunks when script generation or review completes
                         if ((taskName === 'script' || taskName === 'review') && status.logs.some(l => l.includes("completed successfully"))) {
                             // Clear cached chunks table so next load shows fresh data
@@ -3267,105 +3362,230 @@
             }, 1000);
         }
 
-        // ── Saved Scripts ──────────────────────────────────────
+        // ── Projects ───────────────────────────────────────────
 
-        async function loadSavedScripts() {
+        // CLAUDE CODE: For the reply of every request that replaces work: names the backup taken before.
+        function showBackup(result) {
+            if (!result.backup) return;
+            showToast(`Backup saved as "${result.backup}".`, 'success');
+            loadProjects();
+        }
+
+        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
+        async function confirmReplacingLines(action) {
+            const { lines, error } = await API.get('/api/project/status');
+            if (lines === 0) return true;
+            // CLAUDE CODE: lines is null when they cannot be read.
+            return showConfirm(lines === null
+                ? `${error} ${action} replaces the Editor's lines. The current project is saved as a backup revision first. Continue?`
+                : `${action} replaces the Editor's ${lines} lines. The current project is saved as a backup revision first. Continue?`);
+        }
+
+        async function loadProjects() {
+            const container = document.getElementById('projects-list');
             try {
-                const res = await fetch('/api/scripts');
-                const scripts = await res.json();
-                const container = document.getElementById('saved-scripts-list');
-
-                if (!scripts.length) {
-                    container.innerHTML = '<p class="text-muted mb-0">No saved scripts yet.</p>';
+                const projects = await API.get('/api/projects');
+                if (!projects.length) {
+                    container.innerHTML = '<p class="text-muted mb-0">No saved projects yet.</p>';
                     return;
                 }
-
-                container.innerHTML = scripts.map(s => {
-                    const date = new Date(s.created * 1000).toLocaleDateString('en-US', {
-                        month: 'short', day: 'numeric', year: 'numeric'
-                    });
-                    const voiceBadge = s.has_voice_config
-                        ? '<span class="badge bg-info ms-2" title="Includes voice configuration">voices</span>'
-                        : '';
+                container.innerHTML = projects.map(p => {
+                    const badge = p.damaged ? '<span class="badge bg-danger ms-2">damaged</span>'
+                        : p.kind === 'auto' ? '<span class="badge bg-secondary ms-2">auto</span>' : '';
+                    const details = p.damaged || [
+                        new Date(p.saved_at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }),
+                        `${p.lines} lines`, `${p.clips} clips`, p.reason,
+                    ].filter(Boolean).join(' · ');
                     return `
                         <div class="d-flex align-items-center justify-content-between py-2 border-bottom">
                             <div>
-                                <strong>${escapeHtml(s.name)}</strong>${voiceBadge}
-                                <small class="text-muted ms-2">${date}</small>
+                                <strong>${escapeHtml(p.name)}</strong>${badge}
+                                <small class="text-muted ms-2">${escapeHtml(details)}</small>
                             </div>
-                            <div>
-                                <button class="btn btn-sm btn-outline-success me-1" onclick='loadScript(${JSON.stringify(s.name)})'><i class="fas fa-upload me-1"></i>Load</button>
-                                <button class="btn btn-sm btn-outline-danger" onclick='deleteScript(${JSON.stringify(s.name)})'><i class="fas fa-trash"></i></button>
+                            <div class="text-nowrap ms-3">
+                                <button class="btn btn-sm btn-outline-success me-1" data-name="${escapeHtml(p.name)}" onclick="openProject(this.dataset.name)"${p.damaged ? ' disabled' : ''}><i class="fas fa-folder-open me-1"></i>Open</button>
+                                <button class="btn btn-sm btn-outline-danger" data-name="${escapeHtml(p.name)}" onclick="deleteProject(this.dataset.name)" title="Delete"><i class="fas fa-trash me-1"></i>Delete</button>
                             </div>
                         </div>`;
                 }).join('');
             } catch (e) {
-                console.error('Failed to load saved scripts:', e);
+                container.innerHTML = `<p class="text-danger mb-0">The saved projects could not be listed: ${escapeHtml(e.message)}</p>`;
             }
         }
 
-        async function saveScript() {
-            const nameInput = document.getElementById('save-script-name');
+        async function saveProject() {
+            const nameInput = document.getElementById('project-name');
             const name = nameInput.value.trim();
             if (!name) {
-                showToast('Please enter a name for the script.', 'warning');
+                showToast('Please enter a name for the project.', 'warning');
                 return;
             }
+            const btn = document.getElementById('btn-save-project');
+            const save = (overwrite) => API.post('/api/projects/save', { name, overwrite });
+            btn.disabled = true;
             try {
-                const res = await fetch('/api/scripts/save', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({name})
-                });
-                if (!res.ok) {
-                    const err = await res.json();
-                    showToast(err.detail || 'Failed to save script.', 'error');
-                    return;
+                await savePendingVoices();
+                let saved;
+                try {
+                    saved = await save(false);
+                } catch (e) {
+                    if (!e.message.startsWith('There is already a project')) throw e;
+                    if (!await showConfirm(`${e.message} Replace it with the current project?`)) return;
+                    saved = await save(true);
                 }
                 nameInput.value = '';
-                loadSavedScripts();
+                showToast(`Project "${saved.name}" saved: ${saved.lines} lines, ${saved.clips} clips.`, 'success');
+                loadProjects();
             } catch (e) {
-                showToast('Error saving script: ' + e.message, 'error');
+                showToast('The project was not saved: ' + e.message, 'error', 10000);
+            } finally {
+                btn.disabled = false;
             }
         }
 
-        async function loadScript(name) {
-            if (!await showConfirm(`Load "${name}"? This will replace your current script and chunks.`)) return;
+        async function deleteProject(name) {
+            if (!await showConfirm(`Delete project "${name}"? This cannot be undone.`)) return;
             try {
-                const res = await fetch('/api/scripts/load', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({name})
+                await API._handleError(await fetch(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE' }));
+            } catch (e) {
+                showToast('The project was not deleted: ' + e.message, 'error');
+            }
+            loadProjects();
+        }
+
+        // CLAUDE CODE: Asks for the script first, so that a refusal is shown, not a failed download.
+        async function downloadScript() {
+            try {
+                await API.get('/api/script/export');
+                const a = document.createElement('a');
+                a.href = '/api/script/export';
+                a.download = '';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+            } catch (e) {
+                showToast('The script was not downloaded: ' + e.message, 'error');
+            }
+        }
+
+        // CLAUDE CODE: Shows on the Script tab whether the last open was interrupted, and which
+        // project file cannot be read. Returns the status.
+        async function showProjectStatus() {
+            let status;
+            try {
+                status = await API.get('/api/project/status');
+            } catch (e) {
+                status = { interrupted_open: null, error: `The state of the project is not known: ${e.message}` };
+            }
+            const { interrupted_open: open, error } = status;
+            document.getElementById('project-open-interrupted').classList.toggle('d-none', !open);
+            if (open) {
+                document.getElementById('project-open-interrupted-text').textContent = open.revision
+                    ? `Opening "${open.revision}" was interrupted, so the current project is a mix of two. Open one of them:`
+                    : 'The last opened project may be incomplete. Open a saved project from the list below.';
+                [['btn-open-again', open.revision, `Open ${open.revision} again`],
+                 ['btn-open-backup', open.backup, `Open backup ${open.backup}`]].forEach(([id, name, label]) => {
+                    const btn = document.getElementById(id);
+                    btn.classList.toggle('d-none', !name);
+                    btn.dataset.name = name || '';
+                    btn.textContent = label;
                 });
-                if (!res.ok) {
-                    const err = await res.json();
-                    showToast(err.detail || 'Failed to load script.', 'error');
-                    return;
-                }
-                showToast(`Script "${name}" loaded.`, 'success');
-                await loadChunks(true);
-                await loadVoices();
-                loadSavedScripts();
-                resetDesignerForm();
-                loadDesignedVoices();
-            } catch (e) {
-                showToast('Error loading script: ' + e.message, 'error');
             }
+            const errorEl = document.getElementById('project-status-error');
+            errorEl.classList.toggle('d-none', !error);
+            errorEl.textContent = error || '';
+            return status;
         }
 
-        async function deleteScript(name) {
-            if (!await showConfirm(`Delete saved script "${name}"? This cannot be undone.`)) return;
-            try {
-                const res = await fetch(`/api/scripts/${encodeURIComponent(name)}`, {method: 'DELETE'});
-                if (!res.ok) {
-                    const err = await res.json();
-                    showToast(err.detail || 'Failed to delete script.', 'error');
-                    return;
-                }
-                loadSavedScripts();
-            } catch (e) {
-                showToast('Error deleting script: ' + e.message, 'error');
+        // CLAUDE CODE: Players started with playDetached: they are not in the document.
+        const detachedPlayers = new Set();
+
+        function playDetached(src) {
+            const audio = new Audio(src);
+            detachedPlayers.add(audio);
+            audio.onended = () => detachedPlayers.delete(audio);
+            audio.play();
+        }
+
+        // CLAUDE CODE: Stops every player and takes its file away: Windows does not replace a file
+        // that the server is still sending to a player. Returns [player, src] of the players in
+        // the document, for restorePlayers.
+        function releasePlayers() {
+            if (isPlayingSequence) stopSequence();
+            const players = [...document.querySelectorAll('audio[src]')].map(audio => [audio, audio.getAttribute('src')]);
+            [...detachedPlayers, ...players.map(([audio]) => audio)].forEach(audio => {
+                audio.pause();
+                audio.autoplay = false;
+                audio.removeAttribute('src');
+                audio.load();
+            });
+            detachedPlayers.clear();
+            return players;
+        }
+
+        function restorePlayers(players) {
+            players.filter(([audio]) => audio.isConnected).forEach(([audio, src]) => { audio.src = src; });
+        }
+
+        // CLAUDE CODE: What an open did not restore or replace (skipped_outputs, left_files of its reply).
+        function showOpenNotes({ skipped_outputs: skipped, left_files: left }) {
+            const names = files => files.slice(0, 5).join(', ') + (files.length > 5 ? ` and ${files.length - 5} more` : '');
+            const notes = [];
+            if (skipped.length) {
+                notes.push(`Not restored, because the saved copy is missing or changed: ${names(skipped)}. Merge or export again to get a new one.`);
             }
+            if (left.length) {
+                notes.push(`In use, so still from the project that was open before: ${names(left)}. Close what uses it, then merge or export again.`);
+            }
+            document.getElementById('project-open-notes').classList.toggle('d-none', !notes.length);
+            document.getElementById('project-open-notes-text').innerHTML = notes.map(n => `<div>${escapeHtml(n)}</div>`).join('');
+        }
+
+        // CLAUDE CODE: Replaces everything the page shows of the project that was open before.
+        async function loadOpenedProject() {
+            _lastDeleted = null;
+            document.getElementById('audio-player-container').style.display = 'none';
+            document.getElementById('file-upload').value = '';
+            await loadConfig();
+            // CLAUDE CODE: The voices first: the lines' speaker lists are made from them.
+            await loadVoices();
+            await loadChunks(true);
+            await loadProjects();
+            resetDesignerForm();
+            await loadDesignedVoices();
+        }
+
+        async function openProject(name) {
+            if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
+            if (openingProject) return;
+            openingProject = true;
+            const busyModal = bootstrap.Modal.getOrCreateInstance(document.getElementById('projectBusyModal'));
+            document.getElementById('projectBusyText').textContent = `Opening "${name}"...`;
+            busyModal.show();
+            const players = releasePlayers();
+            let opened = null;
+            try {
+                await uploadQueue;
+                await savePendingVoices();
+                opened = await API.post(`/api/projects/${encodeURIComponent(name)}/open`, {});
+                showToast(`Project "${name}" opened.`, 'success');
+                showBackup(opened);
+                showOpenNotes(opened);
+            } catch (e) {
+                showToast(`"${name}" was not opened: ${e.message}`, 'error', 10000);
+            }
+            try {
+                const status = await showProjectStatus();
+                // CLAUDE CODE: An open that stopped part way has replaced files too.
+                const replaced = opened || status.interrupted_open;
+                if (replaced) await loadOpenedProject();
+                // CLAUDE CODE: These two play files of the project that was open before.
+                restorePlayers(players.filter(([audio]) => !replaced || !['main-audio', 'design-preview-audio'].includes(audio.id)));
+            } finally {
+                openingProject = false;
+                busyModal.hide();
+            }
+            document.querySelector('#script-tab > .alert:not(.d-none)')?.scrollIntoView({ block: 'center' });
         }
 
         // --- Voice Designer ---
@@ -3499,8 +3719,7 @@
         };
 
         window.playDesignedVoice = (filename) => {
-            const audio = new Audio(`/designed_voices/${filename}?t=${Date.now()}`);
-            audio.play();
+            playDetached(`/designed_voices/${filename}?t=${Date.now()}`);
         };
 
         window.deleteDesignedVoice = async (voiceId) => {
@@ -3808,8 +4027,7 @@
             const card = btn.closest('.card-body');
             const refAudio = card.querySelector('.ref-audio').value;
             if (refAudio) {
-                const audio = new Audio(`/${refAudio}?t=${Date.now()}`);
-                audio.play();
+                playDetached(`/${refAudio}?t=${Date.now()}`);
             }
         };
 
@@ -3942,7 +4160,7 @@
             const epochDisplay = document.getElementById('lora-epoch-display');
             const lossDisplay = document.getElementById('lora-loss-display');
 
-            const interval = setInterval(async () => {
+            const interval = setPoll(async () => {
                 try {
                     const status = await API.get('/api/status/lora_training');
                     logsEl.innerText = status.logs.join('\n');
@@ -4066,8 +4284,7 @@
 
             try {
                 const result = await API.post(`/api/lora/preview/${encodeURIComponent(adapterId)}`, {});
-                const audio = new Audio(`${result.audio_url}?t=${Date.now()}`);
-                audio.play();
+                playDetached(`${result.audio_url}?t=${Date.now()}`);
                 // Update button now that preview is cached
                 btn.title = 'Play preview';
                 btn.classList.replace('btn-outline-secondary', 'btn-outline-success');
@@ -4106,7 +4323,7 @@
                 const audioDiv = document.getElementById('lora-test-audio');
                 audioDiv.innerHTML = `<audio controls autoplay src="${result.audio_url}?t=${Date.now()}"></audio>`;
             } catch (e) {
-                statusEl.innerHTML = `<span class="text-danger">Failed: ${e.message}</span>`;
+                statusEl.innerHTML = `<span class="text-danger">Failed: ${escapeHtml(e.message)}</span>`;
             }
         };
 
@@ -4475,7 +4692,7 @@
 
         function dsbStartPolling(name) {
             if (dsbPolling) clearInterval(dsbPolling);
-            dsbPolling = setInterval(() => dsbPollStatus(name), 2000);
+            dsbPolling = setPoll(() => dsbPollStatus(name), 2000);
         }
 
         async function dsbPollStatus(name, silent = false) {
@@ -4696,12 +4913,13 @@
         // Init
         loadConfig();
         loadVoices();
-        loadSavedScripts();
+        loadProjects();
+        showProjectStatus();
         loadDesignedVoices();
         dsbLoadProjects();
         initOptionalFeatures();
         updateSystemStats();
-        setInterval(updateSystemStats, 10000); // Update every 10s
+        setPoll(updateSystemStats, 10000); // Update every 10s
 
         // ── Preparer ──────────────────────────────────────────────
         let prepBatchQueue = [];
@@ -4814,7 +5032,7 @@
             const logEl = document.getElementById('preparer-logs');
             let offset = 0;
 
-            prepPoller = setInterval(async () => {
+            prepPoller = setPoll(async () => {
                 try {
                     const state = await API.get(`/api/status/${taskName}`);
                     const newLines = state.logs.slice(offset);

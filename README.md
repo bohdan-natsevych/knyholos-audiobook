@@ -212,7 +212,7 @@ Configure your LLM connection and TTS engine. At minimum you need:
 - Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
 - Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
 - *(Optional)* Click **Review Script** if the generated script has issues — this runs a second LLM pass to fix speaker misattributions or formatting problems
-- You can save the script for later use with the Save feature below
+- **Save Project** under **Projects** keeps the whole book (script, voices, clips and settings) to open later; **Download Script** saves the lines as JSON
 
 **Step 3 — Voices**
 Each character detected in the script gets a voice card. For each speaker:
