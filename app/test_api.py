@@ -1325,6 +1325,30 @@ def test_generate_script_saves_a_backup():
         raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
 
 
+def test_generate_personas_saves_a_backup():
+    require_chunks()
+    config = get("/api/config").json()
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    # CLAUDE CODE: Without a voice design server the run ends before any LLM request.
+    offline = {**config["tts"], "voice_design_engine": "audiocpp", "voice_design_url": "http://127.0.0.1:9"}
+    assert_status(post("/api/config", json={**body, "tts": offline}), 200)
+    try:
+        r = post("/api/generate_personas", json={})
+        assert_status(r, 200)
+        second = post("/api/generate_personas", json={})
+        if not wait_for_task("persona", 120, poll_interval=0.2):
+            raise TestFailure("generate_personas did not end within 120s")
+    finally:
+        assert_status(post("/api/config", json=body), 200)
+    assert_status(second, 409)
+    if second.json()["detail"] != "persona generation is running: wait until it has finished.":
+        raise TestFailure(f"Unexpected reason: {second.json()}")
+    backup = r.json().get("backup")
+    listed = listed_project(backup)
+    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before generating personas":
+        raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
+
+
 def test_interrupted_open_blocks_work():
     require_chunks()
     require_local()
@@ -1335,6 +1359,14 @@ def test_interrupted_open_blocks_work():
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
+            ("/api/save_voice_config", {"json": {f"{TEST_PREFIX}voice": {"type": "custom"}}}),
+            (f"/api/voices/{TEST_PREFIX}voice/ref_check", {"json": {"use": "script"}}),
+            ("/api/chunks/0", {"json": {"text": f"{TEST_PREFIX}edited"}}),
+            ("/api/chunks/0/insert", {}),
+            ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "at_index": 0}}),
+            ("/api/chunks/0/accept", {}),
+            ("/api/chunks/0/speaker_ok", {"json": {"ok": True}}),
+            ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/chunks/0/generate", {}),
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
@@ -1344,6 +1376,7 @@ def test_interrupted_open_blocks_work():
             ("/api/check_clips", {"json": {"indices": []}}),
             ("/api/projects/save", {"json": {"name": f"{TEST_PREFIX}mixed"}}),
             ("/api/upload", {"files": {"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}})]
+    chunks = get("/api/chunks").json()
     with open(path, "w", encoding="utf-8") as f:
         json.dump(journal, f)
     try:
@@ -1359,6 +1392,9 @@ def test_interrupted_open_blocks_work():
                 raise TestFailure(f"{endpoint}: {r.json()['detail']!r}")
         for name in ("r", "b"):
             assert_status(delete(f"/api/projects/{name}"), 409, "a project the open needs")
+        assert_status(delete("/api/chunks/0"), 409, "deleting a line")
+        if get("/api/chunks").json() != chunks:
+            raise TestFailure("A refused request changed the lines")
     finally:
         os.remove(path)
     if current_source_id() != source:
@@ -2039,6 +2075,7 @@ def run_all_tests():
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
     run_test("script_export", test_script_export)
     run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
+    run_test("generate_personas_saves_a_backup", test_generate_personas_saves_a_backup)
     run_test("project_delete", test_project_delete)
 
     section("Status Polling")

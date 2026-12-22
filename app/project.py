@@ -289,6 +289,12 @@ class ProjectManager:
         return {"status": "checking" if check else "done", "audio_path": audio_path,
                 "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
 
+    @staticmethod
+    def _check_job(chunk):
+        """The line's clip as _submit_checks takes it."""
+        return (chunk["uid"], chunk.get("audio_path"), chunk.get("render_sig"), chunk.get("text", ""),
+                chunk.get("clip_version"))
+
     def _submit_checks(self, jobs):
         """Queue (uid, audio_path, render_sig, text, clip_version) clips for the clip check."""
         tts_cfg = self._load_tts_config()
@@ -401,8 +407,7 @@ class ProjectManager:
             stuck = [c for c in chunks if c.get("status") == "checking"]
             for chunk in stuck:
                 if enabled:
-                    jobs.append((chunk["uid"], chunk.get("audio_path"), chunk.get("render_sig"),
-                                 chunk.get("text", ""), chunk.get("clip_version")))
+                    jobs.append(self._check_job(chunk))
                 else:
                     chunk["status"] = "done"
             if stuck and not enabled:
@@ -555,8 +560,7 @@ class ProjectManager:
                         or (check.get("audio") == path and "ok" in check)):
                     continue
                 chunk["status"] = "checking"
-                jobs.append((chunk["uid"], path, chunk.get("render_sig"), chunk.get("text", ""),
-                             chunk.get("clip_version")))
+                jobs.append(self._check_job(chunk))
             if jobs:
                 atomic_json_write(chunks, self.chunks_path)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
@@ -743,7 +747,11 @@ class ProjectManager:
             return deleted, chunks
 
     def restore_chunk(self, at_index, chunk_data):
-        """Re-insert a chunk at a specific index. Returns the updated chunk list."""
+        """Re-insert a deleted chunk at a specific index. Returns the updated chunk list.
+
+        CLAUDE CODE: The render or clip check that a line waits for may have ended while the
+        line was deleted: it comes back pending, or its clip is checked again."""
+        checks = []
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return None
@@ -753,6 +761,13 @@ class ProjectManager:
             chunk_data = dict(chunk_data)
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
                 chunk_data["uid"] = _new_uid()
+            if chunk_data.get("status") == "generating":
+                chunk_data["status"] = "pending"
+            elif chunk_data.get("status") == "checking":
+                if self._checks_enabled():
+                    checks = [self._check_job(chunk_data)]
+                else:
+                    chunk_data["status"] = "done"
             chunks.insert(at_index, chunk_data)
 
             # Re-number all IDs
@@ -760,7 +775,8 @@ class ProjectManager:
                 chunk["id"] = i
 
             atomic_json_write(chunks, self.chunks_path)
-            return chunks
+        self._submit_checks(checks)
+        return chunks
 
     def update_chunk(self, index, data):
         chunks = self.load_chunks()
@@ -1685,6 +1701,28 @@ class ProjectManager:
         # Editor during the render shift row positions, not uids.
         chunks = self.load_chunks()
         uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
+        try:
+            return self._render_and_retry(uids, indices, first_pass, batch_size, progress_callback, cancel_check, log)
+        finally:
+            self._release_generating(uids)
+
+    def _release_generating(self, uids):
+        """Lines that a render which has ended, maybe with an error, left "generating" go back
+        to pending: they would count as being rendered (app._project_busy)."""
+        try:
+            with self._chunks_lock:
+                chunks = self._read_chunks()
+                left = [c for c in chunks if c["uid"] in uids and c.get("status") == "generating"]
+                for chunk in left:
+                    chunk["status"] = "pending"
+                if left:
+                    atomic_json_write(chunks, self.chunks_path, max_retries=8)
+        except Exception as e:
+            # CLAUDE CODE: Must not hide the error that ended the render.
+            print(f"Lines that were not rendered still show as generating: {e}")
+
+    def _render_and_retry(self, uids, indices, first_pass, batch_size, progress_callback, cancel_check, log):
+        """render_with_checks for the lines `uids`."""
         results = first_pass(indices)
         results["check_failed"] = []
         if not self._checks_enabled():

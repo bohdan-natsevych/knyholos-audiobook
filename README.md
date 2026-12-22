@@ -629,7 +629,7 @@ curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept).
+A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them.
 
 ```bash
 # List saved projects

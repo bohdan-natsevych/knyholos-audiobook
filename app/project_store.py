@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -123,19 +122,6 @@ def _working_clips(data_dir):
     folder = os.path.join(data_dir, CLIPS_DIR)
     return [f"{CLIPS_DIR}/{name}" for name in (os.listdir(folder) if os.path.isdir(folder) else [])
             if name.lower().endswith(".wav") and os.path.isfile(os.path.join(folder, name))]
-
-
-def _read_json(path):
-    """The JSON in `path`. On Windows another process may hold a file for a moment, so a
-    PermissionError is raised only when it lasts."""
-    for wait in (0.05, 0.1, 0.2, 0.4, None):
-        try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        except PermissionError:
-            if wait is None:
-                raise
-            time.sleep(wait)
 
 
 def _parse(rel, data):
@@ -472,7 +458,7 @@ def save_auto_revision(data_dir: str, config_file: str, reason: str, protect: st
 def _read_manifest(folder):
     """The manifest of a revision; raises RevisionError when it cannot be used."""
     try:
-        manifest = _read_json(os.path.join(folder, MANIFEST))
+        manifest = utils.read_json(os.path.join(folder, MANIFEST))
         if (not isinstance(manifest, dict) or manifest.get("format") != FORMAT
                 or not all(isinstance(manifest.get(key), kind) for key, kind in _MANIFEST_FIELDS.items())):
             problem = f"{MANIFEST}: not a project of format {FORMAT}"
@@ -604,7 +590,7 @@ def interrupted_open(data_dir: str) -> dict | None:
     None; all three are None when the journal's content is invalid. Raises OSError when the
     journal cannot be read."""
     try:
-        journal = _read_json(os.path.join(data_dir, OPEN_JOURNAL))
+        journal = utils.read_json(os.path.join(data_dir, OPEN_JOURNAL))
     except FileNotFoundError:
         return None
     except ValueError:
@@ -617,9 +603,10 @@ def interrupted_open(data_dir: str) -> dict | None:
 
 def open_revision(data_dir: str, config_file: str, name: str, backup: str | None = None) -> dict:
     """Make the revision the working project and return its manifest, with "left_files":
-    working clips and outputs it does not have that could not be deleted, and
-    "skipped_outputs": its merged outputs that are missing or changed. Those are not
-    restored, and the working files of that name go like others the revision lacks.
+    working clips and outputs it does not have that could not be deleted, and outputs that
+    could not be replaced by its own, and "skipped_outputs": its merged outputs that are
+    missing or changed. Those are not restored, and the working files of that name go like
+    others the revision lacks.
 
     `backup` is the revision that holds the working project being replaced. Nothing changes
     when the revision is damaged (RevisionError) or unknown (FileNotFoundError). Any error
@@ -648,13 +635,21 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
             if _file_id(_path(data_dir, rel)) not in restored:
                 os.remove(_path(data_dir, rel))
 
+    left_files = []
     for rel, entry in files.items():
         if entry["link"]:
             source, target = _path(saved, rel), _path(data_dir, rel)
             if not (os.path.exists(target) and os.path.samefile(source, target)):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                _link_into_place(source, target)
-    left_files = _remove_other_audio(data_dir, files)
+                try:
+                    _link_into_place(source, target)
+                except OSError:
+                    # CLAUDE CODE: A player or browser can hold a merged output for hours, and
+                    # it can be made again from the clips, so it does not stop the open.
+                    if rel not in LINKED_OUTPUTS:
+                        raise
+                    left_files.append(rel)
+    left_files += _remove_other_audio(data_dir, files)
 
     if manifest["state"] is not None:
         state = dict(manifest["state"])

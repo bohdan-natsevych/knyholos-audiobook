@@ -49,14 +49,26 @@ class ProjectFileError(Exception):
         self.path = path
 
 
+def read_json(path):
+    """The JSON in `path`. On Windows another process may hold a file for a moment, so a
+    PermissionError is raised only when it lasts."""
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def read_json_list(path):
     """The list a project file holds. Raises ProjectFileError when the file does not parse
-    or holds something else, and OSError (missing, locked) as open() does."""
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = json.load(f)
-        except ValueError as e:
-            raise ProjectFileError(path, str(e)) from e
+    or holds something else, and OSError (missing, locked) as read_json does."""
+    try:
+        data = read_json(path)
+    except ValueError as e:
+        raise ProjectFileError(path, str(e)) from e
     if not isinstance(data, list):
         raise ProjectFileError(path, "not a list")
     return data

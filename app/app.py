@@ -552,6 +552,16 @@ def _require_project_ready():
     raise HTTPException(status_code=409, detail=detail)
 
 
+def _require_lines_kept():
+    """409 while a change of the lines or their clips would be lost: a script or review run
+    replaces chunks.json when it ends, and the backup it took does not have the change."""
+    _require_project_ready()
+    for task_name in ("script", "review"):
+        if process_state[task_name]["running"]:
+            raise HTTPException(status_code=409, detail=f"{_PROJECT_TASKS[task_name]} is running and will replace "
+                                                        "the lines: wait until it has finished.")
+
+
 def _backup_before(reason: str, protect: str | None = None) -> str | None:
     """Save the working project as an automatic revision before it is replaced; returns its
     name, or None without any work. Raises RevisionError when that fails: the caller must
@@ -1214,8 +1224,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     - updates `voice_config.json` with a clone-style reference for each character.
     """
     _require_project_ready()
-    if process_state["persona"]["running"]:
-        raise HTTPException(status_code=400, detail="Persona generation already running")
+    _require_project_idle()
     if request.discovery_only and not request.advanced:
         raise HTTPException(status_code=400, detail="discovery_only needs advanced")
     if request.compile_only and not request.advanced:
@@ -1229,6 +1238,10 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     unknown = [s for s in request.speakers if s not in known or "," in s]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
+
+    # CLAUDE CODE: Only a run that designs voices replaces the speakers' old ones and their clips.
+    partial = request.discovery_only or request.compile_only
+    backup = None if partial else _backup_before("before generating personas")
 
     # Unload TTS engine to free GPU for the subprocess
     if project_manager.engine is not None:
@@ -1248,7 +1261,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.extend(["--speakers", ",".join(request.speakers)])
     _start_task(background_tasks, "persona", run_process, command, "persona")
     return {"status": "started", "advanced": request.advanced, "speakers": request.speakers,
-            "discovery_only": request.discovery_only, "compile_only": request.compile_only}
+            "discovery_only": request.discovery_only, "compile_only": request.compile_only, "backup": backup}
 
 
 @app.post("/api/cancel_persona")
@@ -1270,6 +1283,7 @@ async def cancel_persona():
 
 @app.post("/api/save_voice_config")
 async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
+    _require_project_ready()
     current_config = {}
     if os.path.exists(VOICE_CONFIG_PATH):
         with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -1303,6 +1317,7 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
     clip and the chosen text its reference text."""
     from generate_personas import resolve_ref_check
 
+    _require_project_ready()
     voice_config = {}
     if os.path.exists(VOICE_CONFIG_PATH):
         with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -1350,6 +1365,7 @@ class ChunkRestoreRequest(BaseModel):
 @app.post("/api/chunks/restore")
 async def restore_chunk(request: ChunkRestoreRequest):
     """Re-insert a previously deleted chunk at a specific index."""
+    _require_lines_kept()
     chunks = project_manager.restore_chunk(request.at_index, request.chunk)
     if chunks is None:
         raise HTTPException(status_code=400, detail="Failed to restore chunk")
@@ -1357,6 +1373,7 @@ async def restore_chunk(request: ChunkRestoreRequest):
 
 @app.post("/api/chunks/{index}")
 async def update_chunk(index: int, update: ChunkUpdate):
+    _require_lines_kept()
     data = update.model_dump(exclude_unset=True)
     logger.info(f"Updating chunk {index} with data: {data}")
     chunk = project_manager.update_chunk(index, data)
@@ -1368,6 +1385,7 @@ async def update_chunk(index: int, update: ChunkUpdate):
 @app.post("/api/chunks/{index}/insert")
 async def insert_chunk(index: int):
     """Insert an empty chunk after the given index."""
+    _require_lines_kept()
     chunks = project_manager.insert_chunk(index)
     if chunks is None:
         raise HTTPException(status_code=404, detail="Invalid chunk index")
@@ -1376,6 +1394,7 @@ async def insert_chunk(index: int):
 @app.delete("/api/chunks/{index}")
 async def delete_chunk(index: int):
     """Delete a chunk at the given index."""
+    _require_lines_kept()
     result = project_manager.delete_chunk(index)
     if result is None:
         raise HTTPException(status_code=400, detail="Cannot delete chunk (invalid index or last remaining chunk)")
@@ -1384,7 +1403,7 @@ async def delete_chunk(index: int):
 
 @app.post("/api/chunks/{index}/generate")
 async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks):
-    _require_project_ready()
+    _require_lines_kept()
     chunks = project_manager.load_chunks()
     if not (0 <= index < len(chunks)):
         raise HTTPException(status_code=404, detail="Invalid chunk index")
@@ -1551,7 +1570,7 @@ def _log_check_failures(failed_ids):
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks in parallel using configured worker count."""
-    _require_project_ready()
+    _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
@@ -1614,7 +1633,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks using batch TTS API with single seed. Faster but less flexible.
     Requires custom Qwen3-TTS with /generate_batch endpoint."""
-    _require_project_ready()
+    _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
@@ -1686,7 +1705,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
     or request.indices). Lines that fail the check become "error"; Render Pending re-renders them."""
-    _require_project_ready()
+    _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     if not project_manager.load_chunks():
@@ -1724,6 +1743,7 @@ async def chunk_check_review(index: int):
 @app.post("/api/chunks/{index}/accept")
 async def accept_chunk_clip(index: int):
     """CLAUDE CODE: Keep a clip that failed the clip check (e.g. Whisper misheard a name)."""
+    _require_lines_kept()
     chunk, error = project_manager.accept_clip(index)
     if chunk is None:
         raise HTTPException(status_code=400, detail=error)
@@ -1744,6 +1764,7 @@ class SpeakerOkRequest(BaseModel):
 @app.post("/api/chunks/{index}/speaker_ok")
 async def set_chunk_speaker_ok(index: int, request: SpeakerOkRequest):
     """CLAUDE CODE: Mark a line's speaker as checked and fine (ok=false clears the mark)."""
+    _require_lines_kept()
     chunk, error = project_manager.set_speaker_ok(index, request.ok)
     if chunk is None:
         raise HTTPException(status_code=400, detail=error)
@@ -1756,6 +1777,7 @@ class RelabelRequest(BaseModel):
 @app.post("/api/speakers/relabel")
 async def relabel_speaker(request: RelabelRequest):
     """CLAUDE CODE: Give every Editor line labelled `old` the label `new`."""
+    _require_lines_kept()
     try:
         changed = project_manager.relabel_speaker(request.old, request.new)
     except ValueError as e:

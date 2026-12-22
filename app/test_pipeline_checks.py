@@ -2265,6 +2265,24 @@ class ProjectTests(unittest.TestCase):
         with open(self.pm.chunks_path, encoding="utf-8") as f:
             self.assertEqual(f.read(), "{broken")
 
+    def test_chunks_file_in_use_for_a_moment_is_read_again(self):
+        lines = self.pm.load_chunks()
+        for failures, expected in ((2, lines), (10 ** 6, None)):
+            left = [failures]
+
+            def opener(path, *args, **kwargs):
+                if path == self.pm.chunks_path and left[0]:
+                    left[0] -= 1
+                    raise PermissionError(13, "in use")
+                return open(path, *args, **kwargs)
+
+            with mock.patch.object(utils, "open", opener, create=True), mock.patch("time.sleep") as sleep:
+                if expected is None:
+                    self.assertRaises(PermissionError, self.pm.load_chunks)
+                else:
+                    self.assertEqual(self.pm.load_chunks(), expected)
+            self.assertLess(sum(call.args[0] for call in sleep.call_args_list), 2)
+
     def test_unreadable_script_is_reported(self):
         with open(self.pm.script_path, "w", encoding="utf-8") as f:
             f.write("{broken")
@@ -2282,6 +2300,14 @@ class ProjectTests(unittest.TestCase):
         self.pm.generate_chunk_audio(1)
         paths = [c["audio_path"] for c in self.pm.load_chunks()]
         self.assertEqual(len(set(paths)), 4)
+
+    def test_line_deleted_while_it_renders_comes_back_pending(self):
+        uid = self.pm.load_chunks()[1]["uid"]
+        self.pm._update_chunks_by_uid({uid: {"status": "generating"}})
+        deleted, _ = self.pm.delete_chunk(1)
+        restored = self.pm.restore_chunk(1, deleted)[1]
+        self.assertEqual((restored["uid"], restored["status"]), (uid, "pending"))
+        self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
 
     def test_drama3_lines_are_built_to_fit_one_generation_pass(self):
         sentence = "Это довольно длинное предложение для проверки. "
@@ -2690,6 +2716,56 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(busy, ["lines are rendering or being checked"])
         self.assertIsNone(self.app._project_busy())
 
+    def test_failed_batch_leaves_no_line_generating(self):
+        app, real = self.app, project.atomic_json_write
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1}}, self.config)
+
+        def locked_from(first, last):
+            """Writes number first..last of chunks.json fail."""
+            writes = []
+
+            def write(data, path, *args, **kwargs):
+                if path == self.pm.chunks_path:
+                    writes.append(path)
+                    if first <= len(writes) <= last:
+                        raise PermissionError(13, "in use")
+                return real(data, path, *args, **kwargs)
+            return mock.patch.object(project, "atomic_json_write", write)
+
+        # Write 1 marks both lines, 2 and 3 store their clips; each line is a batch.
+        for name, failure, statuses in (
+                ("first clip", locked_from(2, 2), ["pending", "pending"]),
+                ("second clip", locked_from(3, 3), ["done", "pending"]),
+                ("engine", mock.patch.object(self.pm.engine, "generate_batch", side_effect=MemoryError("in use")),
+                 ["pending", "pending"])):
+            with self.subTest(name):
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                tasks = app.BackgroundTasks()
+                asyncio.run(app.generate_batch_fast_endpoint(app.BatchGenerateRequest(indices=[0, 1]), tasks))
+                logging.disable(logging.ERROR)
+                with failure, contextlib.redirect_stdout(io.StringIO()):
+                    asyncio.run(tasks())
+                self.assertRegex(app.process_state["audio"]["logs"][-1], "^Batch generation error: .*in use")
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], statuses)
+                self.assertIsNone(app._project_busy())
+
+    def test_failed_batch_reports_its_error_when_its_lines_cannot_be_released(self):
+        real = project.atomic_json_write
+        writes = []
+
+        def write(data, path, *args, **kwargs):
+            writes.append(path)
+            if len(writes) > 2:   # the lines are marked, the batch's finished clips are stored
+                raise PermissionError(13, "in use")
+            return real(data, path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(out), \
+                mock.patch.object(self.pm.engine, "generate_batch", side_effect=ValueError("the engine's error")), \
+                self.assertRaisesRegex(ValueError, "the engine's error"):
+            self.pm.render_with_checks([0, 1], lambda idx: self.pm.generate_chunks_batch(idx, -1, 2), 2)
+        self.assertIn("in use", out.getvalue())
+
     def test_merge_is_refused_during_a_render(self):
         # The end of the merge would mark the render as finished.
         self.app.process_state["audio"]["running"] = True
@@ -2708,6 +2784,96 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertEqual(self.refused(409, call),
                                  "lines are rendering or being checked: wait until it has finished.")
         self.assertEqual((self.revisions(), self.tasks.tasks), (["a"], []))
+
+    def line_changes(self):
+        """{name: call} of every endpoint that changes lines or clips."""
+        app, tasks = self.app, self.tasks
+        batch = app.BatchGenerateRequest(indices=[0])
+        return {name: lambda call=call: asyncio.run(call()) for name, call in {
+            "edit": lambda: app.update_chunk(0, app.ChunkUpdate(text="Edited.")),
+            "insert": lambda: app.insert_chunk(0),
+            "delete": lambda: app.delete_chunk(0),
+            "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, at_index=0)),
+            "accept": lambda: app.accept_chunk_clip(0),
+            "speaker ok": lambda: app.set_chunk_speaker_ok(0, app.SpeakerOkRequest()),
+            "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
+            "render": lambda: app.generate_chunk_endpoint(0, tasks),
+            "batch": lambda: app.generate_batch_endpoint(batch, tasks),
+            "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
+            "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}
+
+    def voice_changes(self):
+        app = self.app
+        return {"voices": lambda: asyncio.run(app.save_voice_config({"A": app.VoiceConfigItem(type="clone")})),
+                "ref check": lambda: asyncio.run(app.resolve_voice_ref_check("A", app.RefCheckChoice(use="script")))}
+
+    def test_lines_do_not_change_while_a_run_will_replace_them(self):
+        before = self.pm.load_chunks()
+        for task, description in (("script", "script generation"), ("review", "script review")):
+            self.app.process_state[task]["running"] = True
+            for name, call in self.line_changes().items():
+                with self.subTest(task=task, call=name):
+                    self.assertEqual(self.refused(409, call), f"{description} is running and will replace the lines: "
+                                                              "wait until it has finished.")
+            self.assertEqual(len(asyncio.run(self.app.get_voices())), 2)
+            self.app.process_state[task]["running"] = False
+        self.assertEqual((self.pm.load_chunks(), self.tasks.tasks), (before, []))
+
+    def test_voices_can_be_changed_during_a_script_run(self):
+        utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
+        self.app.process_state["script"]["running"] = True
+        changes = self.voice_changes()
+        self.assertEqual(changes["voices"](), {"status": "saved"})
+        self.assertNotIn("interrupted", self.refused(400, changes["ref check"]))
+
+    def test_nothing_changes_while_an_open_is_interrupted(self):
+        utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
+        before = self.pm.load_chunks()
+        utils.atomic_json_write({"revision": "r", "backup": "b", "started_at": "x"},
+                                os.path.join(self.root, project_store.OPEN_JOURNAL))
+        for name, call in {**self.line_changes(), **self.voice_changes()}.items():
+            with self.subTest(name):
+                self.assertEqual(self.refused(409, call), "Opening project r was interrupted: open it again, "
+                                                          "or open the backup b.")
+        self.assertEqual((self.pm.load_chunks(), self.tasks.tasks), (before, []))
+
+    def personas(self, **fields):
+        return asyncio.run(self.app.generate_personas(self.tasks, self.app.GeneratePersonasRequest(**fields)))
+
+    def test_personas_that_design_voices_back_up_the_old_ones(self):
+        clip = os.path.join(self.root, "designed_voices", "A.wav")
+        os.makedirs(os.path.dirname(clip))
+        sf.write(clip, np.full(2400, 1000, dtype=np.int16), 24000)
+        utils.atomic_json_write({"A": {"type": "clone", "ref_audio": "designed_voices/A.wav"}},
+                                self.app.VOICE_CONFIG_PATH)
+        saved = {}
+        for fields in ({}, {"advanced": True}, {"speakers": ["A"]}):
+            with self.subTest(fields=fields):
+                backup = self.personas(**fields)["backup"]
+                saved[backup] = True
+                self.assertEqual(project_store.list_revisions(self.root)[0]["reason"], "before generating personas")
+                files = os.path.join(self.root, "projects", backup, "files")
+                self.assertTrue(os.path.isfile(os.path.join(files, "designed_voices", "A.wav")))
+                self.assertTrue(os.path.isfile(os.path.join(files, "voice_config.json")))
+                self.app.process_state["persona"]["running"] = False
+        self.assertEqual(sorted(saved), sorted(self.revisions()))
+        for partial in ("discovery_only", "compile_only"):
+            self.assertIsNone(self.personas(advanced=True, **{partial: True})["backup"])
+            self.app.process_state["persona"]["running"] = False
+        self.assertEqual((len(self.revisions()), len(self.tasks.tasks)), (3, 5))
+
+    def test_refused_personas_change_nothing(self):
+        for task in ("persona", "audio", "review"):
+            self.app.process_state[task]["running"] = True
+            self.assertIn("wait until it has finished", self.refused(409, self.personas))
+            self.app.process_state[task]["running"] = False
+        self.assertIn("nobody", self.refused(400, lambda: self.personas(speakers=["nobody"])))
+        self.refused(400, lambda: self.personas(discovery_only=True))
+        with mock.patch.object(project_store, "save_auto_revision", side_effect=OSError(errno.ENOSPC, "No space")), \
+                self.assertRaisesRegex(project_store.RevisionError, "could not be backed up"):
+            self.personas()
+        self.assertIsNotNone(self.pm.engine)
+        self.assertEqual((self.revisions(), self.tasks.tasks, self.app._project_busy()), ([], [], None))
 
     def test_work_started_during_an_upload_refuses_it(self):
         upload = self.app.UploadFile(io.BytesIO(b"Another book."), filename="new.txt")
@@ -3200,7 +3366,7 @@ class ProjectRevisionTests(unittest.TestCase):
             return open(path, *args, **kwargs)
 
         patches = contextlib.ExitStack()
-        patches.enter_context(mock.patch.object(project_store, "open", opener, create=True))
+        patches.enter_context(mock.patch.object(utils, "open", opener, create=True))
         patches.enter_context(mock.patch("time.sleep"))
         return patches
 
@@ -3383,6 +3549,32 @@ class ProjectRevisionTests(unittest.TestCase):
             self.assertEqual(self._open()["left_files"], [extra])
         self.assertIsNone(project_store.interrupted_open(self.root))
         self.assertTrue(os.path.exists(self._path(extra)))
+
+    def test_output_in_use_does_not_stop_an_open(self):
+        self._write("audiobook.m4b", b"m4b")
+        before = self._project()
+        self._save()
+        self._change_everything()
+        self._write("cloned_audiobook.mp3", b"another book")
+        self._write("audacity_export.zip", b"another book")
+        held = [self._path(rel) for rel in ("cloned_audiobook.mp3", "audacity_export.zip")]
+        link, remove = project_store._link_into_place, os.remove
+
+        def refuse_held(real):
+            def call(*args, **kwargs):
+                if args[-1] in held:
+                    raise PermissionError(13, "in use")
+                return real(*args, **kwargs)
+            return call
+
+        with mock.patch.object(project_store, "_link_into_place", refuse_held(link)), \
+                mock.patch.object(project_store.os, "remove", refuse_held(remove)):
+            self.assertEqual(sorted(self._open()["left_files"]), ["audacity_export.zip", "cloned_audiobook.mp3"])
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual(self._project(), {**before, "cloned_audiobook.mp3": b"another book",
+                                            "audacity_export.zip": b"another book"})
+        self.assertEqual(self._open()["left_files"], [])
+        self.assertEqual(self._project(), before)
 
     def test_failed_save_leaves_no_revision(self):
         with mock.patch.object(project_store.os, "link", side_effect=OSError(1, "not supported")), \
@@ -3969,6 +4161,17 @@ class ClipCheckRenderTests(unittest.TestCase):
         pm.clip_checker.wait()
         self.assertEqual([c["status"] for c in pm.load_chunks()], ["done", "error", "done"])
         self.assertEqual(len(self.wholes), 2)
+
+    def test_line_deleted_while_it_is_checked_is_checked_when_it_comes_back(self):
+        for enabled, checks in ((True, 1), (False, 0)):
+            with self.subTest(enabled=enabled):
+                pm = self._restart_with_unfinished_checks([0])
+                self._config(check_clips=enabled)
+                deleted, _ = pm.delete_chunk(0)
+                pm.restore_chunk(0, deleted)
+                pm.clip_checker.wait()
+                self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * 3)
+                self.assertEqual(len(self.wholes), checks)
 
     def test_unfinished_checks_are_dropped_when_checks_are_off(self):
         pm = self._restart_with_unfinished_checks([0])
