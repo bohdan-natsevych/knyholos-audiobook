@@ -1370,7 +1370,10 @@ def test_project_save_and_open_round_trip():
 
 def test_project_save_existing_name_409():
     require_chunks()
-    assert_status(save_project(PROJECT), 409)
+    r = save_project(PROJECT)
+    assert_status(r, 409)
+    if r.json().get("name_taken") is not True or not isinstance(r.json().get("detail"), str):
+        raise TestFailure(f"Expected name_taken and the reason, got {r.json()}")
     assert_status(save_project(PROJECT, overwrite=True), 200)
 
 

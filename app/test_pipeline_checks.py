@@ -1653,6 +1653,39 @@ class TaskLogTests(unittest.TestCase):
         self.assertEqual(state["logs"], lines[1:])
         self.assertFalse(state["running"])
 
+    def test_log_that_cannot_be_written_ends_the_task(self):
+        import sys
+        import app as app_module
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        not_a_folder, alive = os.path.join(root, "file"), os.path.join(root, "alive")
+        open(not_a_folder, "w").close()
+        real_line, full = app_module._log_line, OSError(28, "No space left on device")
+
+        def line(entry):
+            if entry == "first":
+                raise full
+            return real_line(entry)
+
+        # The child would write `alive` after its first line, whose log entry fails.
+        child = [sys.executable, "-u", "-c",
+                 f"import time; print('first'); time.sleep(1); open({alive!r}, 'w')"]
+        for name, reason, broken in (
+                ("folder", "file", mock.patch.object(app_module, "TASK_LOGS_DIR", not_a_folder)),
+                ("file", "No space left", mock.patch.object(app_module, "open", side_effect=full, create=True)),
+                ("line", "No space left", mock.patch.object(app_module, "_log_line", line))):
+            state = {"running": False, "logs": [], "process": None}
+            with self.subTest(name), mock.patch.object(app_module, "TASK_LOGS_DIR", os.path.join(root, "logs")), \
+                    mock.patch.dict(app_module.process_state, {"_test_task": state}), broken:
+                logging.disable(logging.ERROR)
+                self.addCleanup(logging.disable, logging.NOTSET)
+                app_module.run_process(child, "_test_task")
+                self.assertTrue(state["logs"][-1].startswith("Error: "), state["logs"])
+                self.assertIn(reason, state["logs"][-1])
+                self.assertEqual((state["running"], state["process"]), (False, None))
+        time.sleep(1.5)
+        self.assertFalse(os.path.exists(alive), "the child went on after its task had ended")
+
 
 class EpubTextTests(unittest.TestCase):
     def test_document_title_is_not_book_text(self):
@@ -4561,6 +4594,36 @@ class ClipCheckRenderTests(unittest.TestCase):
                     self.pm.clip_checker.wait()
                     repairs.pop()()
             self._assert_all_done()
+
+    def test_failed_batch_leaves_the_line_that_another_render_works_on(self):
+        rendering, finish, real = threading.Event(), threading.Event(), _Engine.generate_voice
+
+        def generate_voice(engine, *args):
+            rendering.set()
+            finish.wait(5)
+            return real(engine, *args)
+
+        def failing_batch(indices):
+            self.pm._update_chunks_by_uid({self.pm.load_chunks()[i]["uid"]: {"status": "generating"} for i in indices})
+            raise MemoryError("in use")
+
+        self._config(check_clips=False)
+        with mock.patch.object(_Engine, "generate_voice", generate_voice), \
+                contextlib.redirect_stdout(io.StringIO()):
+            single = threading.Thread(target=self.pm.generate_chunk_audio, args=(1,))
+            single.start()
+            self.assertTrue(rendering.wait(5))
+            with self.assertRaises(MemoryError):
+                self.pm.render_with_checks([0, 1, 2], failing_batch, 3, log=lambda msg: None)
+            during = [c["status"] for c in self.pm.load_chunks()]
+            finish.set()
+            single.join()
+            self.assertEqual(during, ["pending", "generating", "pending"])
+            self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["pending", "done", "pending"])
+            # Once that render has ended, the line is free again.
+            with self.assertRaises(MemoryError):
+                self.pm.render_with_checks([0, 1, 2], failing_batch, 3, log=lambda msg: None)
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["pending"] * 3)
 
     def test_settings_damaged_before_a_retry_end_the_render(self):
         self.bad_checks_left = 99

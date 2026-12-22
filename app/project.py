@@ -220,6 +220,8 @@ class ProjectManager:
         # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
         # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
         self._unsaved_clips = {}
+        # CLAUDE CODE: The uid of each line that generate_chunk_audio is rendering, once per render.
+        self._rendering = []
         # CLAUDE CODE: Check results for clips already in chunks.json: {uid: [job, ok, heard,
         # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
@@ -1004,8 +1006,16 @@ class ProjectManager:
             # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
             print(f"Chunk {index} was not rendered: {e}")
             return False, str(e)
-        self._update_chunks_by_uid({uid: {"status": "generating"}})
+        self._rendering.append(uid)
+        try:
+            self._update_chunks_by_uid({uid: {"status": "generating"}})
+            return self._render_line(index, chunk, engine, voice_config, tts_cfg)
+        finally:
+            self._rendering.remove(uid)
 
+    def _render_line(self, index, chunk, engine, voice_config, tts_cfg):
+        """generate_chunk_audio for a line that is marked "generating"."""
+        uid = chunk["uid"]
         try:
             if not engine:
                 self._update_chunks_by_uid({uid: {"status": "error"}})
@@ -1720,11 +1730,13 @@ class ProjectManager:
 
     def _release_generating(self, uids):
         """Lines that a render which has ended, maybe with an error, left "generating" go back
-        to pending: they would count as being rendered (app._project_busy)."""
+        to pending: the Editor would show them as being rendered. A line that
+        generate_chunk_audio renders meanwhile keeps its status."""
         try:
             with self._chunks_lock:
                 chunks = self._read_chunks()
-                left = [c for c in chunks if c["uid"] in uids and c.get("status") == "generating"]
+                left = [c for c in chunks if c["uid"] in uids and c.get("status") == "generating"
+                        and c["uid"] not in self._rendering]
                 for chunk in left:
                     chunk["status"] = "pending"
                 if left:

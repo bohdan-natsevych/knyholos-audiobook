@@ -634,32 +634,37 @@ def run_process(command: List[str], task_name: str):
     state["logs"] = []
 
     logger.info(f"Starting task {task_name}: {' '.join(command)}")
-    os.makedirs(TASK_LOGS_DIR, exist_ok=True)
-    log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
+    try:
+        os.makedirs(TASK_LOGS_DIR, exist_ok=True)
+        log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
 
-    with open(log_path, "a", encoding="utf-8") as log_file:
-        log_file.write(_log_line(f"$ {' '.join(command)}"))
+        with open(log_path, "a", encoding="utf-8") as log_file:
+            log_file.write(_log_line(f"$ {' '.join(command)}"))
 
-        def finish(message):
-            state["logs"].append(message)
-            log_file.write(_log_line(message))
+            def finish(message):
+                state["logs"].append(message)
+                log_file.write(_log_line(message))
 
-        try:
-            return_code = _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
+            try:
+                return_code = _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
 
-            if state.get("cancel"):
-                finish(f"Task {task_name} cancelled.")
-            elif return_code == 0:
-                finish(f"Task {task_name} completed successfully.")
-            else:
-                finish(f"Task {task_name} failed with return code {return_code}.")
+                if state.get("cancel"):
+                    finish(f"Task {task_name} cancelled.")
+                elif return_code == 0:
+                    finish(f"Task {task_name} completed successfully.")
+                else:
+                    finish(f"Task {task_name} failed with return code {return_code}.")
 
-        except Exception as e:
-            logger.error(f"Error running {task_name}: {e}")
-            finish(f"Error: {str(e)}")
-        finally:
-            state["process"] = None
-            state["running"] = False
+            except Exception as e:
+                logger.error(f"Error running {task_name}: {e}")
+                finish(f"Error: {str(e)}")
+
+    except OSError as e:
+        logger.error(f"The log of {task_name} cannot be written: {e}")
+        state["logs"].append(f"Error: the task's log file cannot be written: {e}")
+    finally:
+        state["process"] = None
+        state["running"] = False
 
 
 
@@ -704,27 +709,33 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
     reader = threading.Thread(target=_reader, args=(process.stdout, log_queue), daemon=True)
     reader.start()
 
-    while True:
-        try:
-            line = log_queue.get(timeout=0.05)
-        except queue.Empty:
-            if state.get("cancel"):
-                process.terminate()
-            continue
-        if line is None:
-            break
-        log_line = line.strip()
-        if log_line:
-            entry = f"{log_prefix}{log_line}" if log_prefix else log_line
-            state["logs"].append(entry)
-            if log_file is not None:
-                log_file.write(_log_line(entry))
-                log_file.flush()
-            if len(state["logs"]) > max_logs:
-                state["logs"].pop(0)
-
-    reader.join()
-    process.wait()
+    try:
+        while True:
+            try:
+                line = log_queue.get(timeout=0.05)
+            except queue.Empty:
+                if state.get("cancel"):
+                    process.terminate()
+                continue
+            if line is None:
+                break
+            log_line = line.strip()
+            if log_line:
+                entry = f"{log_prefix}{log_line}" if log_prefix else log_line
+                state["logs"].append(entry)
+                if log_file is not None:
+                    log_file.write(_log_line(entry))
+                    log_file.flush()
+                if len(state["logs"]) > max_logs:
+                    state["logs"].pop(0)
+    except Exception:
+        # CLAUDE CODE: The task ends here (its log cannot be written), so its process must
+        # not go on changing the project's files.
+        process.terminate()
+        raise
+    finally:
+        reader.join()
+        process.wait()
     return process.returncode
 
 
@@ -1823,7 +1834,8 @@ async def save_project(request: ProjectSaveRequest):
         project_manager.save_check_results()
         manifest = project_store.save_revision(DATA_DIR, CONFIG_PATH, request.name, overwrite=request.overwrite)
     except FileExistsError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        # CLAUDE CODE: name_taken tells the page to ask about overwriting; other 409s have no such field.
+        return JSONResponse({"detail": str(e), "name_taken": True}, status_code=409)
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"The project could not be saved: {e}")
     logger.info(f"Project saved as '{manifest['name']}'")

@@ -97,6 +97,7 @@
                     <h4><span class="step-indicator step-active">1</span>Configuration</h4>
                 </div>
                 <div class="card-body">
+                    <div id="config-error" class="alert alert-danger d-none" role="alert"></div>
                     <form id="config-form">
                         <h5 class="mb-3">LLM Settings (Script Generation)</h5>
                         <div class="mb-3">
@@ -1268,27 +1269,38 @@
             el.addEventListener('hidden.bs.toast', () => el.remove());
         }
 
+        // CLAUDE CODE: One question at a time: the next one opens when the window has closed.
+        let lastConfirm = Promise.resolve();
         function showConfirm(message) {
+            lastConfirm = lastConfirm.then(() => askConfirm(message));
+            return lastConfirm;
+        }
+
+        function askConfirm(message) {
             return new Promise((resolve) => {
-                const body = document.getElementById('confirmModalBody');
-                body.textContent = message;
-                const modal = new bootstrap.Modal(document.getElementById('confirmModal'));
+                const modalEl = document.getElementById('confirmModal');
+                const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
                 const okBtn = document.getElementById('confirmModalOk');
                 const cancelBtn = document.getElementById('confirmModalCancel');
+                document.getElementById('confirmModalBody').textContent = message;
 
-                function cleanup() {
+                let answer = null;
+                function onOk() { answer = true; modal.hide(); }
+                function onCancel() { answer = false; modal.hide(); }
+                // CLAUDE CODE: Bootstrap ignores hide() during the fade-in.
+                function onShown() { if (answer !== null) modal.hide(); }
+                function onHidden() {
                     okBtn.removeEventListener('click', onOk);
                     cancelBtn.removeEventListener('click', onCancel);
-                    document.getElementById('confirmModal').removeEventListener('hidden.bs.modal', onHidden);
+                    modalEl.removeEventListener('shown.bs.modal', onShown);
+                    modalEl.removeEventListener('hidden.bs.modal', onHidden);
+                    resolve(answer === true);
                 }
-                let resolved = false;
-                function onOk() { resolved = true; cleanup(); modal.hide(); resolve(true); }
-                function onCancel() { resolved = true; cleanup(); modal.hide(); resolve(false); }
-                function onHidden() { if (!resolved) { cleanup(); resolve(false); } }
 
                 okBtn.addEventListener('click', onOk);
                 cancelBtn.addEventListener('click', onCancel);
-                document.getElementById('confirmModal').addEventListener('hidden.bs.modal', onHidden);
+                modalEl.addEventListener('shown.bs.modal', onShown);
+                modalEl.addEventListener('hidden.bs.modal', onHidden);
                 modal.show();
             });
         }
@@ -1344,7 +1356,8 @@
                 if (res.ok) return;
                 try {
                     const body = await res.json();
-                    throw new Error(body.detail || res.statusText);
+                    // CLAUDE CODE: `reply` holds the fields that some errors add to `detail`.
+                    throw Object.assign(new Error(body.detail || res.statusText), { reply: body });
                 } catch (e) {
                     if (e.message) throw e;
                     throw new Error(res.statusText);
@@ -1397,9 +1410,18 @@
         let currentSourceId = null;
         let uploadCount = 0;
         let uploadQueue = Promise.resolve();
+        // CLAUDE CODE: Counts the files the user selects, also those not uploaded (yet).
+        let selectionCount = 0;
+        // CLAUDE CODE: Selected files whose question (or whether there is one) is still open.
+        let openSelections = 0;
+
+        // CLAUDE CODE: True while the form shows the saved configuration. Until then it holds
+        // defaults, and saving it would replace the user's settings with them.
+        let configLoaded = false;
 
         async function loadConfig() {
             const uploadsBefore = uploadCount;
+            configLoaded = false;
 
             try {
                 const config = await API.get('/api/config');
@@ -1551,9 +1573,17 @@
                     document.getElementById('upload-status').innerHTML = config.current_file
                         ? `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(config.current_file)}</span>` : '';
                 }
+                configLoaded = true;
             } catch (e) {
                 console.error("Failed to load config", e);
+                document.getElementById('config-error').textContent =
+                    `Your settings could not be loaded, so this form does not show them and cannot be saved. Reload the page once the reason is fixed: ${e.message}`;
+                if (uploadCount === uploadsBefore) {
+                    currentSourceId = null;
+                    document.getElementById('upload-status').innerHTML = '';
+                }
             }
+            document.getElementById('config-error').classList.toggle('d-none', configLoaded);
         }
 
         // Reset prompts and generation settings to factory defaults
@@ -1606,19 +1636,17 @@
 
         // CLAUDE CODE: Asks before a configuration that makes rendered lines pending is saved.
         async function confirmStaleLines(config) {
-            let question;
-            try {
-                const { stale_lines, rendered_lines } = await API.post('/api/config/impact', config);
-                if (!stale_lines) return true;
-                question = `This change makes ${stale_lines} of ${rendered_lines} rendered lines pending: they will be rendered again. Save anyway?`;
-            } catch (e) {
-                question = `Save anyway? It is not known which rendered lines this change makes pending: ${e.message}`;
-            }
-            return showConfirm(question);
+            const { stale_lines, rendered_lines } = await API.post('/api/config/impact', config);
+            if (!stale_lines) return true;
+            return showConfirm(`This change makes ${stale_lines} of ${rendered_lines} rendered lines pending: they will be rendered again. Save anyway?`);
         }
 
         document.getElementById('config-form').addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (!configLoaded) {
+                showToast('The configuration was not saved: this form does not show the saved settings yet.', 'error');
+                return;
+            }
 
             let chunkSize = parseInt(document.getElementById('chunk-size').value) || 3000;
             const guideSection = parseInt(document.getElementById('character-guide-section-chars').value);
@@ -1705,6 +1733,25 @@
             if (fileInput.files.length === 0) return;
 
             const file = fileInput.files[0];
+            const selection = ++selectionCount;
+            openSelections++;
+            try {
+                const question = await replacingBookQuestion(file.name);
+                if (selection !== selectionCount) return;  // a file selected later asks instead
+                const agreed = !question || await showConfirm(question);
+                if (selection !== selectionCount) return;
+                if (!agreed) {
+                    fileInput.value = '';
+                    return;
+                }
+            } catch (e) {
+                if (selection === selectionCount) fileInput.value = '';
+                showToast(`"${file.name}" was not uploaded: ${e.message}`, 'error');
+                return;
+            } finally {
+                openSelections--;
+            }
+
             const upload = ++uploadCount;
             currentSourceId = null;
             statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Loading file...</span>';
@@ -1719,7 +1766,7 @@
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
             } catch (e) {
                 if (upload !== uploadCount) return;
-                fileInput.value = '';  // so that selecting the same file again uploads it
+                if (selection === selectionCount) fileInput.value = '';  // so that selecting the same file again uploads it
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed to load file: ${escapeHtml(e.message)}</span>`;
             }
         });
@@ -1736,6 +1783,7 @@
             const fileInput = document.getElementById('file-upload');
             const statusEl = document.getElementById('upload-status');
 
+            if (openSelections) return;  // the question about the selected file opens first
             if (!currentSourceId) {
                 statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>Select a book and wait until it has loaded.</span>';
                 return;
@@ -2061,6 +2109,11 @@
                 error = e.message;
             }
             window._voicesData = voices;
+            // CLAUDE CODE: The cards are drawn anew from the saved settings.
+            if (savedVoiceChange !== voiceChange) {
+                savedVoiceChange = voiceChange;
+                document.getElementById('voice-save-status').innerHTML = '';
+            }
             // Cache simple names for alias dropdowns
             window._voicesNames = voices.map(v => v.name);
             // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
@@ -2139,30 +2192,37 @@
         }
 
         let _voiceSaveTimer = null;
+        // CLAUDE CODE: The number of the last change of the voice cards, and of the last one saved.
+        let voiceChange = 0;
+        let savedVoiceChange = 0;
         function debouncedSaveVoices() {
+            voiceChange++;
             const statusEl = document.getElementById('voice-save-status');
             statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
-            _voiceSaveTimer = setTimeout(savePendingVoices, 800);
+            _voiceSaveTimer = setTimeout(() => {
+                savePendingVoices().catch(e => showToast('Voice settings were not saved: ' + e.message, 'error'));
+            }, 800);
         }
 
-        // CLAUDE CODE: Saves a change of the voice cards that still waits for its save. Save Project
-        // and Open call it, so that the change gets into the project it belongs to.
+        // CLAUDE CODE: Saves the changes of the voice cards that are not saved yet, also after a
+        // save that failed; throws when they cannot be saved. Save Project and Open call it, so
+        // that the changes get into the project they belong to.
         async function savePendingVoices() {
-            if (!_voiceSaveTimer) return;
-            clearTimeout(_voiceSaveTimer);
-            _voiceSaveTimer = null;
             const statusEl = document.getElementById('voice-save-status');
-            const cards = document.querySelectorAll('.voice-card');
-            if (cards.length === 0) return;
-            try {
-                const config = collectVoiceConfig();
-                await API.post('/api/save_voice_config', config);
+            while (savedVoiceChange !== voiceChange) {
+                clearTimeout(_voiceSaveTimer);
+                if (!document.querySelector('.voice-card')) return;
+                const change = voiceChange;
+                try {
+                    await API.post('/api/save_voice_config', collectVoiceConfig());
+                } catch (e) {
+                    statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
+                    throw e;
+                }
+                savedVoiceChange = Math.max(savedVoiceChange, change);
                 statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
-                setTimeout(() => { statusEl.innerHTML = ''; }, 2000);
-            } catch (e) {
-                statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
-                showToast('Voice settings were not saved: ' + e.message, 'error');
+                setTimeout(() => { if (savedVoiceChange === voiceChange) statusEl.innerHTML = ''; }, 2000);
             }
         }
 
@@ -2650,7 +2710,7 @@
                     <div id="${toastId}" class="toast align-items-center text-white bg-warning border-0" role="alert">
                         <div class="d-flex">
                             <div class="toast-body text-dark">
-                                Line deleted (${data.deleted.speaker}: "${(data.deleted.text || '').substring(0, 40)}...")
+                                Line deleted (${escapeHtml(data.deleted.speaker)}: "${escapeHtml((data.deleted.text || '').substring(0, 40))}...")
                                 <a href="#" class="ms-2 fw-bold text-dark" onclick="event.preventDefault(); undoDeleteChunk('${toastId}');">Undo</a>
                             </div>
                             <button type="button" class="btn-close me-2 m-auto" data-bs-dismiss="toast"></button>
@@ -2797,16 +2857,31 @@
                 await API.post(`/api/chunks/${id}`, data);
                 // Don't reload entire table to preserve focus, but maybe update status badge if needed
                 // For now, next loadChunks will show updated status (pending)
-                if (field === 'speaker' || field === 'text') {
-                    const chunk = cachedChunks.find(c => c.id === id);
-                    if (chunk) chunk[field] = value;
-                    loadSpeakerChecks();
-                }
+                const chunk = cachedChunks.find(c => c.id === id);
+                if (chunk) chunk[field] = value;
+                if (field === 'speaker' || field === 'text') loadSpeakerChecks();
             } catch (e) {
                 console.error("Update failed", e);
                 showToast('Failed to update chunk: ' + e.message, 'error');
+                showSavedValue(id, field, value);
             }
         };
+
+        const CHUNK_FIELDS = { speaker: 'td:nth-child(2) > select', text: '.chunk-text',
+                               instruct: '.chunk-instruct', pause_after: '.chunk-pause-after' };
+
+        // CLAUDE CODE: Puts the saved value of a field back into its row, unless the user has
+        // changed it again since `refused` was sent.
+        function showSavedValue(id, field, refused) {
+            const chunk = cachedChunks.find(c => c.id === id);
+            const input = document.querySelector(`#chunks-table-body > tr[data-id="${id}"]`)?.querySelector(CHUNK_FIELDS[field]);
+            if (!chunk || !input) return;
+            const shown = field !== 'pause_after' ? input.value : input.value === '' ? null : parseInt(input.value);
+            if (shown !== refused) return;
+            // CLAUDE CODE: The saved speaker may be missing from the list that is shown.
+            if (field === 'speaker') input.outerHTML = buildSpeakerSelect(chunk);
+            else input.value = chunk[field] ?? '';
+        }
 
         // Save all pending edits from a row before generation
         async function saveRowEdits(id) {
@@ -3371,14 +3446,26 @@
             loadProjects();
         }
 
+        const BACKUP_FIRST = 'The current project is saved as a backup first. Only the 10 newest automatic backups are kept; Save Project keeps the current book for good. Continue?';
+
         // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
         async function confirmReplacingLines(action) {
             const { lines, error } = await API.get('/api/project/status');
             if (lines === 0) return true;
             // CLAUDE CODE: lines is null when they cannot be read.
             return showConfirm(lines === null
-                ? `${error} ${action} replaces the Editor's lines. The current project is saved as a backup revision first. Continue?`
-                : `${action} replaces the Editor's ${lines} lines. The current project is saved as a backup revision first. Continue?`);
+                ? `${error} ${action} replaces the Editor's lines. ${BACKUP_FIRST}`
+                : `${action} replaces the Editor's ${lines} lines. ${BACKUP_FIRST}`);
+        }
+
+        // CLAUDE CODE: What to ask before a selected file becomes the project's book; null when
+        // the project has no lines.
+        async function replacingBookQuestion(filename) {
+            const { lines, error } = await API.get('/api/project/status');
+            if (lines === 0 && !error) return null;
+            return [error, `"${filename}" becomes the project's book.`,
+                    lines !== 0 && `The Editor keeps its ${lines === null ? '' : `${lines} `}lines from the current book until Generate Script runs.`,
+                    BACKUP_FIRST].filter(Boolean).join(' ');
         }
 
         async function loadProjects() {
@@ -3424,12 +3511,16 @@
             const save = (overwrite) => API.post('/api/projects/save', { name, overwrite });
             btn.disabled = true;
             try {
-                await savePendingVoices();
+                try {
+                    await savePendingVoices();
+                } catch (e) {
+                    throw new Error(`the voice settings cannot be saved: ${e.message}`);
+                }
                 let saved;
                 try {
                     saved = await save(false);
                 } catch (e) {
-                    if (!e.message.startsWith('There is already a project')) throw e;
+                    if (!e.reply?.name_taken) throw e;
                     if (!await showConfirm(`${e.message} Replace it with the current project?`)) return;
                     saved = await save(true);
                 }
@@ -3527,15 +3618,26 @@
             players.filter(([audio]) => audio.isConnected).forEach(([audio, src]) => { audio.src = src; });
         }
 
-        // CLAUDE CODE: What an open did not restore or replace (skipped_outputs, left_files of its reply).
-        function showOpenNotes({ skipped_outputs: skipped, left_files: left }) {
+        const MERGED_OUTPUTS = ['cloned_audiobook.mp3', 'audiobook.m4b', 'audacity_export.zip'];
+
+        // CLAUDE CODE: What an open did not restore or replace (config_damaged, skipped_outputs and
+        // left_files of its reply).
+        function showOpenNotes({ config_damaged: configDamaged, skipped_outputs: skipped, left_files: left }) {
             const names = files => files.slice(0, 5).join(', ') + (files.length > 5 ? ` and ${files.length - 5} more` : '');
+            const leftOutputs = left.filter(file => MERGED_OUTPUTS.includes(file));
+            const leftClips = left.filter(file => !MERGED_OUTPUTS.includes(file));
             const notes = [];
+            if (configDamaged) {
+                notes.push("The settings were not restored, because the backup's copy of config.json is damaged. The settings of the project that was open before stay.");
+            }
             if (skipped.length) {
                 notes.push(`Not restored, because the saved copy is missing or changed: ${names(skipped)}. Merge or export again to get a new one.`);
             }
-            if (left.length) {
-                notes.push(`In use, so still from the project that was open before: ${names(left)}. Close what uses it, then merge or export again.`);
+            if (leftOutputs.length) {
+                notes.push(`In use, so still from the project that was open before: ${names(leftOutputs)}. Close what uses it, then merge or export again.`);
+            }
+            if (leftClips.length) {
+                notes.push(`In use, so not deleted with the project that was open before: ${names(leftClips)}. Close what uses them.`);
             }
             document.getElementById('project-open-notes').classList.toggle('d-none', !notes.length);
             document.getElementById('project-open-notes-text').innerHTML = notes.map(n => `<div>${escapeHtml(n)}</div>`).join('');
@@ -3546,6 +3648,7 @@
             _lastDeleted = null;
             document.getElementById('audio-player-container').style.display = 'none';
             document.getElementById('file-upload').value = '';
+            selectionCount++;  // a file that still waits for its question is not selected any more
             await loadConfig();
             // CLAUDE CODE: The voices first: the lines' speaker lists are made from them.
             await loadVoices();
@@ -3557,6 +3660,12 @@
 
         async function openProject(name) {
             if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
+            try {
+                await savePendingVoices();
+            } catch (e) {
+                // CLAUDE CODE: An open repairs what refuses the save, so it must stay possible.
+                if (!await showConfirm(`The last change of the voice settings cannot be saved: ${e.message} Open "${name}" without that change?`)) return;
+            }
             if (openingProject) return;
             openingProject = true;
             const busyModal = bootstrap.Modal.getOrCreateInstance(document.getElementById('projectBusyModal'));
@@ -3566,7 +3675,6 @@
             let opened = null;
             try {
                 await uploadQueue;
-                await savePendingVoices();
                 opened = await API.post(`/api/projects/${encodeURIComponent(name)}/open`, {});
                 showToast(`Project "${name}" opened.`, 'success');
                 showBackup(opened);
