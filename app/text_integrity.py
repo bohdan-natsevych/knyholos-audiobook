@@ -13,10 +13,14 @@ from collections import Counter
 from script_check import _CLOSING_PUNCTUATION, located_words, word_differences
 
 # CLAUDE CODE: Version of the content of CHECK_FILE (ProjectManager._compare_with_book).
-FORMAT = 2
+FORMAT = 3
 CHECK_FILE = "text_check.json"
 # Characters of the book quoted on each side of a discrepancy.
 CONTEXT_CHARS = 60
+# A discrepancy quotes longer words by their start and end.
+QUOTED_CHARS = 300
+OTHER_BOOK = ("The lines were made from another book: generate the script again, or open the project of "
+              "these lines.")
 KINDS = ("missing", "moved", "extra", "repeated", "changed")
 
 # CLAUDE CODE: Missing words that the lines have elsewhere were moved there, but a phrase of fewer
@@ -75,6 +79,14 @@ class _Text:
 
     def quote(self, start, end):
         return " ".join(self.texts[row][first:last] for row, first, last in self.spans(start, end))
+
+
+def _shortened(text):
+    """`text`, or its start and end when it has more than QUOTED_CHARS characters."""
+    if len(text) <= QUOTED_CHARS:
+        return text
+    half = (QUOTED_CHARS - len(" … ")) // 2
+    return f"{text[:half]} … {text[-half:]}"
 
 
 def _places(text, other, start, end, at, before, after):
@@ -172,8 +184,10 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
     `kind`: "missing"; "extra"; "changed"; "repeated", extra words that equal those right before
     or after them; "moved", missing words that the lines have at another place (MOVED_WITHIN_WORDS).
     `book`: the character range of the words in book_text with their closing punctuation, None for
-    extra and repeated words; `book_text` and `line_text`: the words as written; `context`: the
-    book from CONTEXT_CHARS before the place to CONTEXT_CHARS after it.
+    extra and repeated words; `book_text` and `line_text`: the words as written (_shortened);
+    `context`: `book_text` with CONTEXT_CHARS characters of the book on each side;
+    `context_range`: the character range of `book_text` in it, for extra and repeated words the
+    empty range where they stand.
     `rows` and `uids`: the lines with the words; for missing words the line that lacks them, or
     the two lines they are missing between. A script entry has no uid.
     `id` depends on the kind, the place in the book and the words only.
@@ -194,18 +208,20 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
             if other_book:
                 end, line_text = min(end, start + CONTEXT_CHARS), line_text[:CONTEXT_CHARS]
         else:
-            start = end = book.places[i1][1] if i1 < len(book.words) else len(book_text)
+            start = end = book.spans(i1 - 1, i1)[0][2] if i1 else 0
         # CLAUDE CODE: Without a word in any line, the first line stands for all of them.
         rows = read.rows(j1, j2) or read.rows(max(0, j1 - 1), j1 + 1) or [0][:len(lines)]
+        before, words = book_text[max(0, start - CONTEXT_CHARS):start], _shortened(book_text[start:end])
         identity = json.dumps([kind, [i1, i2], book.words[i1:i2], read.words[j1:j2]], ensure_ascii=False)
         discrepancies.append({
             "id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16],
             "kind": kind,
             **({"other_book": True} if other_book else {}),
             "book": [start, end] if i2 > i1 else None,
-            "book_text": book_text[start:end],
-            "line_text": line_text,
-            "context": book_text[max(0, start - CONTEXT_CHARS):end + CONTEXT_CHARS],
+            "book_text": words,
+            "line_text": _shortened(line_text),
+            "context": before + words + book_text[end:end + CONTEXT_CHARS],
+            "context_range": [len(before), len(before) + len(words)],
             "rows": rows,
             "uids": [lines[row]["uid"] for row in rows if lines[row].get("uid")],
         })

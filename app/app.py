@@ -28,6 +28,7 @@ from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import paths
 import project_store
+import text_integrity
 
 # Import ProjectManager
 from project import ProjectManager, get_speaker, throughput_text
@@ -614,16 +615,22 @@ def _require_lines_kept():
                                                         "the lines: wait until it has finished.")
 
 
-def _require_text_integrity():
+def _require_text_integrity() -> str:
     """409 while a difference between the book and the Editor's lines is neither fixed nor
     approved. Call it for every render and export, a preview included, after the checks that
-    the project is complete and idle, and without an await before the work starts."""
+    the project is complete and idle, and without an await before the work starts. Returns the
+    lines_digest of the checked lines. An export must hand it to its job, which reads the lines
+    again."""
     project_manager.load_chunks()
     check = project_manager.text_check()
-    if check and check["unresolved"]:
-        raise LinesNotReady(f"{check['unresolved']} text discrepancies are unresolved: fix or approve them in the "
-                            "Editor (Text check).",
-                            discrepancies=[d for d in check["discrepancies"] if not d["approved"]][:5])
+    if check is None:
+        return text_integrity.lines_digest([])
+    unresolved = [d for d in check["discrepancies"] if not d["approved"]]
+    if unresolved:
+        raise LinesNotReady(text_integrity.OTHER_BOOK if unresolved[0].get("other_book") else
+                            f"{len(unresolved)} text discrepancies are unresolved: fix or approve them in the "
+                            "Editor (Text check).", discrepancies=unresolved[:5])
+    return check["lines_digest"]
 
 
 def _require_speakers(allow_partial: bool):
@@ -1509,13 +1516,13 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
     # CLAUDE CODE: A merge shares the render's process state: its end would mark a running render as finished.
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
-    _require_text_integrity()
+    lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
     def task():
         process_state["audio"]["logs"] = ["Starting merge..."]
         try:
-            success, msg = project_manager.merge_audio(allow_partial=request.allow_partial)
+            success, msg = project_manager.merge_audio(lines_digest, allow_partial=request.allow_partial)
             if success:
                 process_state["audio"]["logs"].append(f"Merge complete: {msg}")
             else:
@@ -1549,13 +1556,13 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
     _require_project_ready()
     if process_state["audacity_export"]["running"]:
         raise HTTPException(status_code=400, detail="Audacity export already running")
-    _require_text_integrity()
+    lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
     def task():
         process_state["audacity_export"]["logs"] = ["Starting Audacity export..."]
         try:
-            success, msg = project_manager.export_audacity(allow_partial=request.allow_partial)
+            success, msg = project_manager.export_audacity(lines_digest, allow_partial=request.allow_partial)
             if success:
                 process_state["audacity_export"]["logs"].append(f"Export complete: {msg}")
             else:
@@ -1589,7 +1596,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
     _require_project_ready()
     if process_state["m4b_export"]["running"]:
         raise HTTPException(status_code=400, detail="M4B export already running")
-    _require_text_integrity()
+    lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
     def task():
@@ -1603,8 +1610,8 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
                 "description": request.description,
                 "cover_path": os.path.join(DATA_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(DATA_DIR, "m4b_cover.jpg")) else "",
             }
-            success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
-                                                     allow_partial=request.allow_partial)
+            success, msg = project_manager.merge_m4b(lines_digest, per_chunk_chapters=request.per_chunk_chapters,
+                                                     metadata=meta, allow_partial=request.allow_partial)
             if success:
                 process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
             else:

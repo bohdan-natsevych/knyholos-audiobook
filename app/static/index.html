@@ -2390,7 +2390,6 @@
         let textCheckRequest = 0;
         let rowDiscrepancies = new Map(); // chunk uid -> [unresolved discrepancy], at the first line it names
         let fallbackRows = new Set(); // chunk uids
-        const TEXT_CHECK_CONTEXT = 60; // text_integrity.CONTEXT_CHARS
         const TEXT_CHECK_LINKS = 20; // line links shown per list
 
         async function loadTextCheck() {
@@ -2408,17 +2407,21 @@
 
         // `result`: a reply of /api/text_check, {error} when there was none, null without lines.
         function showTextCheck(result) {
-            const unresolved = (result?.discrepancies || []).filter(d => !d.approved);
+            const discrepancies = result?.discrepancies || [];
+            const unresolved = discrepancies.filter(d => !d.approved);
             fallbackRows = new Set(result?.fallback_rows || []);
             rowDiscrepancies = new Map();
             unresolved.forEach(d => {
                 if (!rowDiscrepancies.has(d.uids[0])) rowDiscrepancies.set(d.uids[0], []);
                 rowDiscrepancies.get(d.uids[0]).push(d);
             });
+            const approved = discrepancies.length - unresolved.length;
+            const counts = [discrepancies.length ? `${unresolved.length} unresolved` : 'all words present',
+                            approved ? `${approved} approved` : '',
+                            fallbackRows.size ? `${fallbackRows.size} without a speaker` : ''].filter(Boolean).join(', ');
             const [state, color] = !result ? ['', 'outline-secondary']
                 : result.error ? [': not possible', 'danger']
-                : unresolved.length ? [`: ${unresolved.length} unresolved`, 'warning']
-                : [': all words present', 'success'];
+                : [`: ${counts}`, unresolved.length || fallbackRows.size ? 'warning' : 'success'];
             const btn = document.getElementById('btn-text-check');
             btn.textContent = `Text check${state}`;
             btn.className = `btn btn-${color} btn-sm w-100`;
@@ -2428,22 +2431,26 @@
             refreshTextCheckCells();
         }
 
-        function lineLinksHtml(uids) {
-            const rows = new Map(cachedChunks.map(c => [c.uid, c.id]));
+        // `rows`: chunk uid -> id
+        function lineLinksHtml(uids, rows) {
             const links = uids.filter(uid => rows.has(uid)).slice(0, TEXT_CHECK_LINKS).map(uid =>
                 `<a href="#" data-uid="${escapeHtml(uid)}" onclick="event.preventDefault(); goToLine(this.dataset.uid)">#${rows.get(uid) + 1}</a>`);
             return links.join(', ') + (uids.length > links.length ? ` and ${uids.length - links.length} more` : '');
         }
 
-        // CLAUDE CODE: The book around a discrepancy with its own words marked. Offsets are in
-        // code points, which a JS string index is not.
-        function bookContextHtml(d) {
+        function lineWordsHtml(d, text) {
+            return `<span class="review-word review-${d.kind === 'moved' ? 'similar' : 'extra'}">${escapeHtml(text)}</span>`;
+        }
+
+        // CLAUDE CODE: The book around a discrepancy with its own words marked, or with `placeHtml`
+        // where the words stand that the book does not have. context_range counts code points,
+        // which a JS string index does not.
+        function bookContextHtml(d, placeHtml) {
             const context = Array.from(d.context);
-            if (!d.book) return escapeHtml(d.context);  // extra words: the book has nothing to mark
-            const start = Math.min(d.book[0], TEXT_CHECK_CONTEXT);
-            const end = start + d.book[1] - d.book[0];
+            const [start, end] = d.context_range;
             const part = (from, to) => escapeHtml(context.slice(from, to).join(''));
-            return `${part(0, start)}<span class="review-word review-${d.kind === 'moved' ? 'similar' : 'missing'}">${part(start, end)}</span>${part(end)}`;
+            const words = d.book ? `<span class="review-word review-${d.kind === 'moved' ? 'similar' : 'missing'}">${part(start, end)}</span>` : placeHtml;
+            return part(0, start) + words + part(end);
         }
 
         function approveButtonHtml(d) {
@@ -2455,26 +2462,32 @@
         function textCheckHtml(result) {
             if (!result) return '';
             if (result.error) return `<div class="text-danger">${escapeHtml(result.error)}</div>`;
+            const rows = new Map(cachedChunks.map(c => [c.uid, c.id]));
+            const place = '<span class="text-danger fw-bold" title="The words of the lines stand here">&#9662;</span>';
             const lost = result.fallback_rows.length ? `
-                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again tries that part of the book again. Lines ${lineLinksHtml(result.fallback_rows)}</div>` : '';
+                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again tries that part of the book again. Lines ${lineLinksHtml(result.fallback_rows, rows)}</div>` : '';
             return lost + (result.discrepancies.map(d => `
                 <div class="border-bottom pb-2 mb-2">
                     <div>
                         <span class="badge ${d.approved ? 'bg-secondary' : 'bg-warning text-dark'} me-1">${escapeHtml(d.kind)}</span>
-                        ${d.uids.length > 1 ? 'lines' : 'line'} ${lineLinksHtml(d.uids)}
+                        ${d.uids.length > 1 ? 'lines' : 'line'} ${lineLinksHtml(d.uids, rows)}
                         <span class="ms-2">${d.approved ? `<span class="text-success">approved: ${escapeHtml(d.note)}</span>` : approveButtonHtml(d)}</span>
                     </div>
                     ${d.other_book ? `<div class="text-danger">${OTHER_BOOK}</div>` : ''}
-                    <div class="review-text"><span class="text-muted">Book:</span> ${bookContextHtml(d)}</div>
-                    ${d.line_text ? `<div class="review-text"><span class="text-muted">Lines:</span> <span class="review-word review-${d.kind === 'moved' ? 'similar' : 'extra'}">${escapeHtml(d.line_text)}</span></div>` : ''}
+                    <div class="review-text"><span class="text-muted">Book:</span> ${bookContextHtml(d, place)}</div>
+                    ${d.line_text ? `<div class="review-text"><span class="text-muted">Lines:</span> ${lineWordsHtml(d, d.line_text)}</div>` : ''}
                 </div>`).join('') || '<div class="text-success">The lines have every word of the book.</div>');
         }
 
         // CLAUDE CODE: Without .badge or .d-flex, which mark the status and the actions of a row.
+        // Words that the book does not have are shown at their place in it: the line may have the
+        // same words at another place too.
         function textCheckRowHtml(chunk) {
             return (rowDiscrepancies.get(chunk.uid) || []).map(d => {
-                const words = [d.book_text, d.line_text].filter(Boolean).map(text => `«${escapeHtml(clipText(text))}»`);
-                return `<div class="small text-danger mt-1">${d.other_book ? OTHER_BOOK : `${escapeHtml(d.kind)}: ${words.join(d.kind === 'moved' ? ' / ' : ' &rarr; ')} ${approveButtonHtml(d)}`}</div>`;
+                const words = d.book
+                    ? [d.book_text, d.line_text].filter(Boolean).map(text => `«${escapeHtml(clipText(text))}»`).join(d.kind === 'moved' ? ' / ' : ' &rarr; ')
+                    : `<span class="text-body">${bookContextHtml(d, ` ${lineWordsHtml(d, clipText(d.line_text))} `)}</span>`;
+                return `<div class="small text-danger mt-1">${d.other_book ? OTHER_BOOK : `${escapeHtml(d.kind)}: ${words} ${approveButtonHtml(d)}`}</div>`;
             }).join('');
         }
 

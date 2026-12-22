@@ -519,8 +519,7 @@ class ProjectManager:
         found = {d["id"]: d for d in check["discrepancies"]}
         for discrepancy in [found[i] for i in ids]:
             if discrepancy.get("other_book"):
-                raise ValueError("The lines were made from another book, so this cannot be approved: "
-                                 "generate the script again, or open the project of these lines.")
+                raise ValueError(text_integrity.OTHER_BOOK)
             check["approvals"][discrepancy["id"]] = {
                 "rows_digest": self._rows_digest(lines, discrepancy), "note": note,
                 "approved_at": datetime.now().isoformat(timespec="microseconds")}
@@ -560,11 +559,16 @@ class ProjectManager:
 
     @staticmethod
     def _rows_digest(lines, discrepancy):
-        return text_integrity.lines_digest([lines[row] for row in discrepancy["rows"]])
+        """The lines_digest of the rows an approval of `discrepancy` is about: those it names. Moved
+        words are approved at the place where they stand, so the rows beside theirs belong to it."""
+        rows = set(discrepancy["rows"])
+        if discrepancy["kind"] == "moved":
+            rows.update(n for row in discrepancy["rows"] for n in (row - 1, row + 1) if 0 <= n < len(lines))
+        return text_integrity.lines_digest([lines[row] for row in sorted(rows)])
 
     def _text_check_result(self, lines, check):
         """text_check of what _compare_with_book returned. An approval applies only while its
-        discrepancy is there and the rows it names are those that were approved."""
+        discrepancy is there and its rows (_rows_digest) are those that were approved."""
         discrepancies = []
         for d in check["discrepancies"]:
             approval = check["approvals"].get(d["id"])
@@ -1190,10 +1194,11 @@ class ProjectManager:
         )
 
     def export_plan(self):
-        """(spoken_chunks, problems) for an export.
+        """(spoken_chunks, problems, lines_digest) for an export.
 
         Spoken chunks are all chunks with text. A problem is (chunk, reason) for
-        a spoken chunk without an up-to-date, existing clip.
+        a spoken chunk without an up-to-date, existing clip. The digest
+        (text_integrity.lines_digest) is that of all chunks.
         """
         chunks = self.refresh_stale()
         spoken = [c for c in chunks if (c.get("text") or "").strip()]
@@ -1209,7 +1214,7 @@ class ProjectManager:
                                  else chunk.get("status") or "not rendered"))
             elif not path or not os.path.exists(os.path.join(self.root_dir, path)):
                 problems.append((chunk, "audio file missing"))
-        return spoken, problems
+        return spoken, problems, text_integrity.lines_digest(chunks)
 
     @staticmethod
     def _problem_summary(problems, total):
@@ -1291,11 +1296,15 @@ class ProjectManager:
             raise ExportBlocked("No decodable audio clips found")
         return timeline, problems, {speaker: t[2] for speaker, t in tracks.items()}
 
-    def _prepare_export(self, allow_partial):
+    def _prepare_export(self, lines_digest, allow_partial):
         """Chunks to export, or ExportBlocked when audio is missing and not allow_partial.
+        `lines_digest` (text_integrity.lines_digest) is that of the lines the caller compared
+        with the book: other lines are not exported.
 
         Returns (chunks, problems, total_spoken)."""
-        spoken, problems = self.export_plan()
+        spoken, problems, digest = self.export_plan()
+        if digest != lines_digest:
+            raise ExportBlocked("The lines changed while the export was starting: start it again.")
         if not spoken:
             raise ExportBlocked("The script has no lines")
         if problems and not allow_partial:
@@ -1309,13 +1318,14 @@ class ProjectManager:
             return ""
         return " PARTIAL PREVIEW: " + self._problem_summary(problems, total) + "."
 
-    def merge_audio(self, allow_partial=False):
+    def merge_audio(self, lines_digest, allow_partial=False):
         """Write cloned_audiobook.mp3. Returns (success, message).
 
-        Fails unless every line with text has an up-to-date clip, except with
-        allow_partial, which merges what exists and says what is missing."""
+        Fails when the lines are not those of `lines_digest` (_prepare_export), and unless
+        every line with text has an up-to-date clip, except with allow_partial, which
+        merges what exists and says what is missing."""
         try:
-            chunks, problems, total = self._prepare_export(allow_partial)
+            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
             output_filename = "cloned_audiobook.mp3"
             output_path = os.path.join(self.root_dir, output_filename)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
@@ -1329,11 +1339,12 @@ class ProjectManager:
             return False, str(e)
         return True, output_filename + self._partial_note(problems, total)
 
-    def export_audacity(self, allow_partial=False):
+    def export_audacity(self, lines_digest, allow_partial=False):
         """Export project as an Audacity-compatible zip with per-speaker WAV tracks,
-        a LOF file for auto-import, and a labels file for chunk annotations."""
+        a LOF file for auto-import, and a labels file for chunk annotations.
+        `lines_digest`: see _prepare_export."""
         try:
-            chunks, problems, total = self._prepare_export(allow_partial)
+            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
             zip_path = os.path.join(self.root_dir, "audacity_export.zip")
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 timeline, decode_problems, track_files = self._write_timeline(
@@ -1358,10 +1369,11 @@ class ProjectManager:
             return False, str(e)
         return True, zip_path + self._partial_note(problems, total)
 
-    def merge_m4b(self, per_chunk_chapters=False, metadata=None, allow_partial=False):
+    def merge_m4b(self, lines_digest, per_chunk_chapters=False, metadata=None, allow_partial=False):
         """Merge audio chunks into an M4B audiobook with chapter markers.
 
         Args:
+            lines_digest: See _prepare_export.
             per_chunk_chapters: If True, each chunk is a chapter. If False,
                 chapters start at heading chunks (or at scene breaks when the
                 book has no headings).
@@ -1375,7 +1387,7 @@ class ProjectManager:
         metadata = metadata or {}
         output_path = os.path.join(self.root_dir, "audiobook.m4b")
         try:
-            chunks, problems, total = self._prepare_export(allow_partial)
+            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 wav_path = os.path.join(tmp, "book.wav")
                 timeline, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial)

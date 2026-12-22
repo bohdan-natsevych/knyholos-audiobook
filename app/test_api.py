@@ -1353,6 +1353,16 @@ def test_text_check_of_the_seeded_book():
         found = cut["discrepancies"][0]
         if found["book_text"] != first["text"].split()[-1] or first["uid"] not in found["uids"] or found["approved"]:
             raise TestFailure(f"The missing word is not named: {found}")
+        start, end = found["context_range"]
+        if found["context"][start:end] != found["book_text"]:
+            raise TestFailure(f"The missing word is not marked in the book: {found}")
+        assert_status(post("/api/chunks/0", json={"text": f"{first['text']} Surplus."}), 200)
+        extra = text_check()["discrepancies"]
+        if [(d["kind"], d["line_text"]) for d in extra] != [("extra", "Surplus.")]:
+            raise TestFailure(f"Expected one extra word, got {extra}")
+        start, end = extra[0]["context_range"]
+        if start != end or not extra[0]["context"][:start].rstrip().endswith(first["text"]):
+            raise TestFailure(f"The place of the extra word is not known: {extra}")
     finally:
         post("/api/chunks/0", json={"text": first["text"]})
     restored = text_check(force="true")

@@ -4180,7 +4180,7 @@ class ProjectTests(unittest.TestCase):
             json.dump({"NARRATOR": {"type": "custom", "voice": "Other"}}, f)
         problems = self.pm.export_plan()[1]
         self.assertEqual(sorted(c["id"] for c, _ in problems), [0, 1, 2])
-        ok, message = self.pm.merge_audio()
+        ok, message = self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()))
         self.assertFalse(ok)
         self.assertIn("3 of 3 lines", message)
 
@@ -4365,13 +4365,13 @@ class ProjectTests(unittest.TestCase):
     def test_audacity_export_replaces_its_zip(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        self.assertTrue(self.pm.export_audacity()[0])
+        self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
         first, kept = os.path.join(self.root, "audacity_export.zip"), os.path.join(self.root, "keep.zip")
         with open(first, "rb") as f:
             before = f.read()
         os.link(first, kept)
         self.pm.update_chunk(0, {"pause_after": 3000})
-        self.assertTrue(self.pm.export_audacity()[0])
+        self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
         with open(kept, "rb") as f:
             self.assertEqual(f.read(), before)
         with open(first, "rb") as f:
@@ -4452,6 +4452,8 @@ class TextIntegrityTests(unittest.TestCase):
                 self.assertEqual([(d["kind"], d["book_text"], d["line_text"], d["rows"]) for d in found],
                                  [(kind, book_text, line_text, rows)])
                 self.assertEqual(found[0]["uids"], [str(row) for row in rows])
+                start, end = found[0]["context_range"]
+                self.assertEqual(found[0]["context"][start:end], book_text)
                 if book_text:
                     start, end = found[0]["book"]
                     self.assertEqual(self.BOOK[start:end], book_text)
@@ -4460,6 +4462,56 @@ class TextIntegrityTests(unittest.TestCase):
                     self.assertIsNone(found[0]["book"])
                     self.assertIn(found[0]["context"], self.BOOK)
                 self.assertRegex(found[0]["id"], "^[0-9a-f]{16}$")
+
+    def test_words_the_book_does_not_have_are_placed_in_it(self):
+        for texts, words, before, after in (
+                (self.texts(r5=["Никто так и не ответил ему."]), "так и", "Никто", " не ответил ему."),
+                (self.texts(r5=["Никто не не ответил ему."]), "не", "Никто не", " ответил ему."),
+                (self.texts(r5=["Никто не ответил ему."] * 2), "Никто не ответил ему.", "ответил ему.", " Огни погасли"),
+                (self.texts(r1=["Вечер был холодным. Ветер стих. Совсем."]), "Совсем.", "Ветер стих.", "\n\n– Где"),
+                (self.texts(r0=["Вот Глава 1"]), "Вот", "", "Глава 1"),
+                (self.texts(r6=["Огни погасли один за другим. Совсем."]), "Совсем.", "один за другим.", "\n")):
+            with self.subTest(words=words, before=before):
+                [found] = self.check(self.BOOK, *texts)
+                start, end = found["context_range"]
+                self.assertEqual((found["line_text"], start), (words, end))
+                self.assertTrue(found["context"][:start].endswith(before), found)
+                self.assertTrue(found["context"][start:].startswith(after), found)
+
+    def test_long_quotations_are_cut_in_the_middle(self):
+        limit = text_integrity.QUOTED_CHARS
+        lines = self.long_book()[:60]
+        book = "\n".join(lines)
+        lost, extra = "\n".join(lines[20:40]), re.sub(r"(\w)\b", r"\1щ", " ".join(lines[:20]))   # words of no line
+        for texts, kind, book_text, line_text in (
+                (lines[:20] + lines[40:], "missing", lost, ""),
+                (lines[:40] + [extra] + lines[40:], "extra", "", extra),
+                (lines[:20] + [extra] + lines[40:], "changed", lost, extra)):
+            with self.subTest(kind):
+                [found] = self.check(book, *texts)
+                self.assertEqual(found["kind"], kind)
+                for quoted, whole in ((found["book_text"], book_text), (found["line_text"], line_text)):
+                    if whole:
+                        start, end = quoted.split(" … ")
+                        self.assertTrue(whole.startswith(start) and whole.endswith(end), quoted)
+                        self.assertTrue(abs(len(start) - len(end)) <= 1 and limit - 2 <= len(quoted) <= limit, quoted)
+                    else:
+                        self.assertEqual(quoted, "")
+                start, end = found["context_range"]
+                self.assertEqual(found["context"][start:end], found["book_text"])
+                at = book.index(lines[20]) if book_text else book.index(lines[40]) - 1
+                self.assertEqual((found["context"][:start], found["context"][end:]),
+                                 (book[at - 60:at], book[at + len(book_text):][:60]))
+                if book_text:   # the record is still of all words
+                    self.assertEqual(found["book"], [at, at + len(lost)])
+        # Records that differ only in the part that is not quoted are different ones.
+        other = lines[:30] + ["Другие слова."] + lines[31:]
+        ids = {self.check("\n".join(b), *b[:20], *b[40:])[0]["id"] for b in (lines, other)}
+        self.assertEqual(len(ids), 2)
+        # A text of just the limit is whole.
+        for size, whole in ((limit, True), (limit + 1, False)):
+            sentence = "х" * (size - 1) + "."
+            self.assertEqual(self.check(sentence + " Конец.", "Конец.")[0]["book_text"] == sentence, whole)
 
     def test_structure_entries_are_part_of_the_book(self):
         self.assertEqual(text_integrity.book_discrepancies(self.BOOK, self.LINES, "Russian"), [])
@@ -4538,7 +4590,7 @@ class TextIntegrityTests(unittest.TestCase):
         # Only the starts of the two texts are quoted.
         self.assertEqual([{k: v for k, v in d.items() if k not in ("id", "rows", "uids")} for d in found],
                          [{"kind": "changed", "other_book": True, "book": [0, 60], "book_text": book[:60],
-                           "line_text": " ".join(lines)[:60], "context": book[:120]}])
+                           "line_text": " ".join(lines)[:60], "context": book[:120], "context_range": [0, 60]}])
         self.assertEqual((found[0]["rows"], len(found[0]["uids"])), (list(range(1500)), 1500))
         self.assertNotEqual(self.check(book, *lines[:-1])[0]["id"], found[0]["id"])
 
@@ -4801,6 +4853,34 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
         pm.approve_text_discrepancies([cut], "still fine")
         self.assertEqual(self.approvals(pm.text_check()), (0, {cut: (True, "still fine")}))
+
+    def test_moved_words_are_approved_at_their_place(self):
+        pm = self.project([{"speaker": "NARRATOR", "text": text, "instruct": str(k)}
+                           for k, text in enumerate(self.long_book()[:12])], "\n".join(self.long_book()[:12]))
+        rows = pm.load_chunks()
+
+        def order(*places):
+            pm.save_chunks([dict(rows[k], id=n) for n, k in enumerate(places)])
+            check = pm.text_check()
+            self.assertEqual([(d["kind"], d["uids"]) for d in check["discrepancies"]], [("moved", [rows[2]["uid"]])])
+            return check["unresolved"]
+        there = (0, 1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 11)
+        self.assertEqual(order(*there), 1)
+        [found] = pm.text_check()["discrepancies"]
+        self.assertEqual(pm.approve_text_discrepancies([found["id"]], "fine")["unresolved"], 0)
+        # The same words of the same row at other places, the last one between no two rows.
+        for other in ((0, 1, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11), (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2)):
+            self.assertEqual(order(*other), 1)
+            self.assertEqual(pm.text_check()["discrepancies"][0]["id"], found["id"])
+            self.assertEqual(order(*there), 0)
+        for beside in (4, 6):
+            text = pm.load_chunks()[beside]["text"]
+            pm.update_chunk(beside, {"text": text + "!"})
+            self.assertEqual(pm.text_check()["unresolved"], 1, "a changed row beside it")
+            pm.update_chunk(beside, {"text": text})
+            self.assertEqual(pm.text_check()["unresolved"], 0)
+        pm.update_chunk(8, {"text": pm.load_chunks()[8]["text"] + "!"})
+        self.assertEqual(pm.text_check()["unresolved"], 0, "a changed row elsewhere")
 
     def test_approval_survives_a_restart(self):
         pm, cut = self.project_with_a_cut()
@@ -5161,6 +5241,16 @@ class ProjectApiTests(unittest.TestCase):
                     state["running"] = False
                 self.app._line_renders.clear()
 
+    def test_lines_of_another_book_are_refused_with_what_helps(self):
+        self.pm.update_chunk(0, {"text": "Completely different words of another book."})
+        with mock.patch.object(text_integrity, "ALIGNED_WORDS", 1):
+            for name, call in {**self.renders(), **self.exports(True)}.items():
+                with self.subTest(name):
+                    reply = self.refused_reply(call)
+                    self.assertEqual(reply["detail"], "The lines were made from another book: generate the script again, "
+                                                      "or open the project of these lines.")
+                    self.assertEqual([d["other_book"] for d in reply["discrepancies"]], [True])
+
     def test_only_the_first_discrepancies_are_named(self):
         with mock.patch.object(self.pm, "text_check", return_value={
                 "unresolved": 7, "discrepancies": [{"id": str(n), "approved": n == 1} for n in range(8)]}):
@@ -5237,6 +5327,37 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertEqual(call()["status"], "started")
         self.run_tasks(tasks)
         self.assertRegex(" ".join(self.app.process_state["audio"]["logs"]), "Merge complete: .*PARTIAL PREVIEW: 1 of 2")
+
+    def test_an_export_is_of_the_lines_that_were_checked(self):
+        tasks = self.app.BackgroundTasks()
+        self.renders(tasks)["batch"]()
+        self.run_tasks(tasks)
+        logs = {"merge": ("audio", "Merge failed: ", "cloned_audiobook.mp3"),
+                "audacity": ("audacity_export", "Export failed: ", "audacity_export.zip"),
+                "m4b": ("m4b_export", "Export failed: ", "audiobook.m4b")}
+        for allow_partial in (False, True):
+            for name, (task, failed, output) in logs.items():
+                with self.subTest(name, allow_partial=allow_partial):
+                    tasks = self.app.BackgroundTasks()
+                    self.assertEqual(self.exports(allow_partial, tasks)[name]()["status"], "started")
+                    deleted = asyncio.run(self.app.delete_chunk(1))["deleted"]
+                    self.run_tasks(tasks)
+                    asyncio.run(self.app.restore_chunk(self.app.ChunkRestoreRequest(chunk=deleted, at_index=1)))
+                    self.assertIn(failed + "The lines changed while the export was starting: start it again.",
+                                  self.app.process_state[task]["logs"])
+                    self.assertFalse(os.path.exists(os.path.join(self.root, output)))
+        for name, (task, _, output) in logs.items():
+            with self.subTest(name, unchanged=True):
+                tasks = self.app.BackgroundTasks()
+                self.exports(False, tasks)[name]()
+                self.run_tasks(tasks)
+                self.assertTrue(os.path.exists(os.path.join(self.root, output)), self.app.process_state[task]["logs"])
+        for path in (self.app.CHUNKS_PATH, self.app.SCRIPT_PATH):
+            os.remove(path)
+        tasks = self.app.BackgroundTasks()
+        self.exports(False, tasks)["m4b"]()
+        self.run_tasks(tasks)
+        self.assertEqual(self.app.process_state["m4b_export"]["logs"][-1], "Export failed: The script has no lines")
 
     def test_speaker_ok_or_relabel_clears_a_fallback(self):
         for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(1, self.app.SpeakerOkRequest())),
