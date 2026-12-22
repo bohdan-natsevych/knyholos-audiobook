@@ -50,7 +50,8 @@ Before submitting a PR, run the API test suite to make sure nothing is broken:
 ```bash
 cd app
 python test_api.py              # Quick tests (~37) — no TTS/LLM needed
-python test_api.py --full       # Full tests (~49) — requires running TTS + LLM
+# Full tests (~49) — requires running TTS + LLM, and a config with their settings
+python test_api.py --full --config config.json
 ```
 
 Quick mode tests config, upload, scripts CRUD, voice config, chunks, status polling, voice design listing, LoRA models/datasets listing, dataset builder CRUD, and error handling — all without loading TTS models. If quick tests pass, your changes are unlikely to break existing functionality.
