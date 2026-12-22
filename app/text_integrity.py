@@ -12,8 +12,8 @@ from collections import Counter
 
 from script_check import _CLOSING_PUNCTUATION, located_words, word_differences
 
-# CLAUDE CODE: Version of the discrepancy records in CHECK_FILE.
-FORMAT = 1
+# CLAUDE CODE: Version of the content of CHECK_FILE (ProjectManager._compare_with_book).
+FORMAT = 2
 CHECK_FILE = "text_check.json"
 # Characters of the book quoted on each side of a discrepancy.
 CONTEXT_CHARS = 60

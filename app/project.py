@@ -504,10 +504,35 @@ class ProjectManager:
         "discrepancies": those of text_integrity.book_discrepancies, each with "approved" and
         "note", "unresolved": how many are not approved, "fallback_rows"}.
 
-        The comparison is kept in text_check.json and made again when `force`, or when the
-        book, the lines, the language or the comparison itself has changed. Raises
-        ProjectFileError for a missing book or a project file that cannot be used, and
-        writes nothing then."""
+        The comparison is made again when `force`, or when the book, the lines, the language or
+        the comparison itself has changed. Raises ProjectFileError for a missing book or a
+        project file that cannot be used, and writes nothing then."""
+        compared = self._compare_with_book(force)
+        return self._text_check_result(*compared) if compared else None
+
+    def approve_text_discrepancies(self, ids, note):
+        """Approve the discrepancies `ids` of the Editor's lines as they are now, with `note`;
+        returns the new text_check. Raises KeyError for an id that the check does not have (any
+        more) and ValueError for lines made from another book, and stores nothing then."""
+        self.load_chunks()
+        lines, check = self._compare_with_book() or ([], {"discrepancies": []})
+        found = {d["id"]: d for d in check["discrepancies"]}
+        for discrepancy in [found[i] for i in ids]:
+            if discrepancy.get("other_book"):
+                raise ValueError("The lines were made from another book, so this cannot be approved: "
+                                 "generate the script again, or open the project of these lines.")
+            check["approvals"][discrepancy["id"]] = {
+                "rows_digest": self._rows_digest(lines, discrepancy), "note": note,
+                "approved_at": datetime.now().isoformat(timespec="microseconds")}
+        atomic_json_write(check, self.text_check_path)
+        return self._text_check_result(lines, check)
+
+    def _compare_with_book(self, force=False):
+        """(lines, content of text_check.json) for text_check; None without lines. The file keeps
+        the last comparison and the approvals: {discrepancy id: {"rows_digest", "note",
+        "approved_at"}}.
+        CLAUDE CODE: An approval stays in the file while the book does, also when it does not
+        apply (_text_check_result), so that undoing an edit brings it back."""
         started = time.perf_counter()
         lines = self._lines_to_read()
         if not lines:
@@ -526,13 +551,32 @@ class ProjectManager:
             except ValueError as e:
                 raise ProjectFileError(book_path, str(e)) from e
             found = text_integrity.book_discrepancies(book_text, lines, basis["language"])
+            approvals = check.get("approvals", {}) if check.get("source_id") == basis["source_id"] else {}
             check = {**basis, "checked_at": datetime.now().isoformat(timespec="microseconds"),
-                     "seconds": round(time.perf_counter() - started, 3), "discrepancies": found}
+                     "seconds": round(time.perf_counter() - started, 3), "discrepancies": found,
+                     "approvals": approvals}
             atomic_json_write(check, self.text_check_path)
-        discrepancies = [{**d, "approved": False, "note": ""} for d in check["discrepancies"]]
+        return lines, check
+
+    @staticmethod
+    def _rows_digest(lines, discrepancy):
+        return text_integrity.lines_digest([lines[row] for row in discrepancy["rows"]])
+
+    def _text_check_result(self, lines, check):
+        """text_check of what _compare_with_book returned. An approval applies only while its
+        discrepancy is there and the rows it names are those that were approved."""
+        discrepancies = []
+        for d in check["discrepancies"]:
+            approval = check["approvals"].get(d["id"])
+            approved = approval is not None and approval["rows_digest"] == self._rows_digest(lines, d)
+            discrepancies.append({**d, "approved": approved, "note": approval["note"] if approved else ""})
         return {**{key: check[key] for key in ("source_id", "lines_digest", "checked_at", "seconds")},
                 "discrepancies": discrepancies, "unresolved": sum(not d["approved"] for d in discrepancies),
                 "fallback_rows": self._fallback_rows(lines)}
+
+    def fallback_rows(self):
+        """The "fallback_rows" of text_check for the Editor's rows, without the comparison."""
+        return self._fallback_rows(self.load_chunks())
 
     def _lines_to_read(self):
         """The rows of chunks.json, or the entries of annotated_script.json while there are none."""

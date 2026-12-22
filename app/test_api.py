@@ -1360,6 +1360,68 @@ def test_text_check_of_the_seeded_book():
         raise TestFailure(f"The restored line still differs: {restored}")
 
 
+@contextlib.contextmanager
+def cut_first_line():
+    """The first line without its last word; yields the discrepancy, and the line gets its text back."""
+    require_chunks()
+    text = get("/api/chunks").json()[0]["text"]
+    try:
+        assert_status(post("/api/chunks/0", json={"text": text.rsplit(None, 1)[0]}), 200)
+        yield text_check()["discrepancies"][0]
+    finally:
+        post("/api/chunks/0", json={"text": text})
+
+
+def test_render_and_export_are_blocked_by_open_discrepancies():
+    audio = get("/api/status/audio").json()
+    work = [("/api/chunks/0/generate", {}),
+            ("/api/generate_batch", {"json": {"indices": [0]}}),
+            ("/api/generate_batch_fast", {"json": {"indices": [0]}}),
+            ("/api/merge", {}),
+            ("/api/merge", {"json": {"allow_partial": True}}),
+            ("/api/merge_m4b", {"json": {}}),
+            ("/api/merge_m4b", {"json": {"allow_partial": True}}),
+            ("/api/export_audacity", {})]
+    with cut_first_line() as cut:
+        for endpoint, body in work:
+            r = post(endpoint, **body)
+            assert_status(r, 409, endpoint)
+            reply = r.json()
+            if reply["discrepancies"] != [cut] or not reply["detail"].startswith("1 text discrepancies are unresolved"):
+                raise TestFailure(f"{endpoint}: unexpected refusal {reply}")
+        if get("/api/status/audio").json() != audio or audio["running"]:
+            raise TestFailure("A refused render or export must not start a task")
+        for task in ("audacity_export", "m4b_export"):
+            if get(f"/api/status/{task}").json()["running"]:
+                raise TestFailure(f"A refused export started {task}")
+
+
+def test_approved_discrepancy_unblocks():
+    with cut_first_line() as cut:
+        for note in ("", "   "):
+            assert_status(post("/api/text_check/approve", json={"ids": [cut["id"]], "note": note}), 422)
+        assert_status(post("/api/text_check/approve", json={"ids": [cut["id"]]}), 422)
+        if text_check()["unresolved"] != 1:
+            raise TestFailure("An approval without a note was stored")
+        r = post("/api/text_check/approve", json={"ids": [cut["id"]], "note": f"{TEST_PREFIX}note"})
+        assert_status(r, 200)
+        check = text_check()
+        if check != r.json() or check["unresolved"] != 0:
+            raise TestFailure(f"The approval did not resolve the discrepancy: {check}")
+        if [(d["approved"], d["note"]) for d in check["discrepancies"]] != [(True, f"{TEST_PREFIX}note")]:
+            raise TestFailure(f"The approval is not shown: {check}")
+    if text_check()["discrepancies"]:
+        raise TestFailure("The restored line still differs")
+
+
+def test_approve_unknown_id_404():
+    require_chunks()
+    r = post("/api/text_check/approve", json={"ids": ["0" * 16], "note": "x"})
+    assert_status(r, 404)
+    if "text discrepancy" not in r.json()["detail"]:
+        raise TestFailure(f"The refusal does not say what was not found: {r.text}")
+
+
 # ── Section: Projects ───────────────────────────────────────
 
 PROJECT = f"{TEST_PREFIX}project"
@@ -1559,6 +1621,7 @@ def test_interrupted_open_blocks_work():
             ("/api/chunks/0/accept", {}),
             ("/api/chunks/0/speaker_ok", {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
+            ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
             ("/api/chunks/0/generate", {}),
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
@@ -2371,6 +2434,10 @@ def run_all_tests():
 
     section("Text check")
     run_test("text_check_of_the_seeded_book", test_text_check_of_the_seeded_book)
+    run_test("render_and_export_are_blocked_by_open_discrepancies",
+             test_render_and_export_are_blocked_by_open_discrepancies)
+    run_test("approved_discrepancy_unblocks", test_approved_discrepancy_unblocks)
+    run_test("approve_unknown_id_404", test_approve_unknown_id_404)
 
     section("Projects")
     run_test("projects_list", test_projects_list)

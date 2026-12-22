@@ -128,7 +128,7 @@ def _working_clips(data_dir):
 
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
-    can_delete = rel not in ("voice_config.json", "text_check.json")
+    can_delete = rel != "voice_config.json"
     try:
         value = json.loads(data.decode("utf-8"))
     except ValueError as e:

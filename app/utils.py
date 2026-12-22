@@ -65,13 +65,20 @@ def read_book(path: str) -> str:
     return text
 
 
+# CLAUDE CODE: What is lost with a damaged project file that the user deletes and the app makes again.
+_LOST_WITH_FILE = {"text_check.json": "the approvals of text differences"}
+
+
 class ProjectFileError(Exception):
     """A project file exists but its content cannot be used. `can_delete` is False for a file
     whose loss would cost the user more than its repair."""
 
     def __init__(self, path: str, reason: str, can_delete: bool = True):
-        super().__init__(f"{os.path.basename(path)} is unreadable ({reason}). It was left as it is: "
-                         f"open a saved project, or fix {'or delete ' if can_delete else ''}the file.")
+        name = os.path.basename(path)
+        lost = _LOST_WITH_FILE.get(name)
+        super().__init__(f"{name} is unreadable ({reason}). It was left as it is: "
+                         f"open a saved project, or fix {'or delete ' if can_delete or lost else ''}the file"
+                         f"{f' (deleting it loses only {lost})' if lost else ''}.")
         self.path = path
 
 

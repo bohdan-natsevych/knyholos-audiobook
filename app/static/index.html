@@ -1004,7 +1004,7 @@
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button><button class="btn btn-outline-secondary btn-sm" onclick="relabelSpeaker()" title="Give every line of this speaker another label"><i class="fas fa-tag me-1"></i>Relabel</button></div></td>
                             <td class="align-middle text-muted px-1">|</td>
-                            <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-outline-info btn-sm w-100" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
+                            <td class="text-center align-top" style="min-width:130px;"><button class="btn btn-outline-secondary btn-sm w-100" id="btn-text-check" onclick="toggleTextCheck()" title="Differences between the book and the lines: rendering and export wait until each is fixed or approved" disabled>Text check</button><button class="btn btn-outline-info btn-sm w-100 mt-1" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-warning btn-sm w-100" id="btn-merge"><i class="fas fa-file-audio me-1"></i>Merge All</button></td>
                         </tr>
@@ -1018,13 +1018,22 @@
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Re-render every line voiced by one speaker, or relabel its lines</td>
                             <td></td>
-                            <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that fail the clip check</td>
+                            <td class="text-center text-muted" style="font-size:0.7rem;">Compare the lines with the book; find rendered lines that fail the clip check</td>
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Combine all chunks into final audiobook</td>
                         </tr>
                      </table>
                 </div>
                 <div class="card-body">
+                     <!-- CLAUDE CODE: Filled by showTextCheck -->
+                     <div id="text-check-panel" class="border rounded mb-3 d-none">
+                         <div class="d-flex align-items-center border-bottom bg-light px-3 py-2">
+                             <span class="fw-semibold me-auto">Text check: the lines compared with the book</span>
+                             <button type="button" class="btn-close" onclick="toggleTextCheck(false)" title="Close"></button>
+                         </div>
+                         <div id="text-check-list" class="px-3 py-2 small" style="max-height: 45vh; overflow-y: auto;"></div>
+                     </div>
+
                      <!-- Full Progress Bar -->
                      <div class="progress mb-3" style="height: 25px;">
                          <div id="full-progress-bar" class="progress-bar progress-bar-striped bg-success" role="progressbar" style="width: 0%">0%</div>
@@ -1337,6 +1346,7 @@
                 } else if (e.target.dataset.tab === 'editor') {
                     loadChunks();
                     loadSpeakerChecks();
+                    loadTextCheck();
                 } else if (e.target.dataset.tab === 'voices') {
                     loadVoices();
                 } else if (e.target.dataset.tab === 'designer') {
@@ -2324,8 +2334,10 @@
 
         function speakerCheckHtml(chunk) {
             const flags = speakerFlags.get(chunk.uid) || [];
-            if (!flags.length) return '';
-            const items = flags.map(f => {
+            const lost = fallbackRows.has(chunk.uid);
+            if (!flags.length && !lost) return '';
+            const lostItem = lost ? '<div><i class="fas fa-exclamation-triangle me-1"></i>speaker not known: the LLM could not script this part of the book. Not rendered until you choose a speaker or mark this one fine.</div>' : '';
+            const items = lostItem + flags.map(f => {
                 let html = `<div><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(f.reason)}`;
                 if (f.speaker && f.speaker !== chunk.speaker) {
                     html += ` <button class="btn btn-outline-warning btn-sm py-0 px-1" data-speaker="${escapeHtml(f.speaker)}" onclick="useSuggestedSpeaker(${chunk.id}, this.dataset.speaker)" title="Set the speaker to ${escapeHtml(f.speaker)}">${escapeHtml(f.speaker)}</button>`;
@@ -2362,11 +2374,165 @@
             try {
                 const chunk = await API.post(`/api/chunks/${id}/speaker_ok`, { ok: true });
                 speakerFlags.delete(chunk.uid);
+                fallbackRows.delete(chunk.uid);
                 refreshSpeakerCheckCells();
+                loadTextCheck();
             } catch (e) {
                 showToast('Failed to mark the speaker as fine: ' + e.message, 'error');
             }
         };
+
+        // CLAUDE CODE: The text check (/api/text_check): the places where the lines do not have the
+        // words of the book, and the lines that lost their speakers in a failed script chunk
+        // (fallback_rows). The server renders and exports only when every place is fixed or
+        // approved. Loaded with the speaker checks, but only once the lines are there: before
+        // that the server has no rows to name.
+        let textCheckRequest = 0;
+        let rowDiscrepancies = new Map(); // chunk uid -> [unresolved discrepancy], at the first line it names
+        let fallbackRows = new Set(); // chunk uids
+        const TEXT_CHECK_CONTEXT = 60; // text_integrity.CONTEXT_CHARS
+        const TEXT_CHECK_LINKS = 20; // line links shown per list
+
+        async function loadTextCheck() {
+            const request = ++textCheckRequest;
+            let result = null;
+            if (cachedChunks.length) {
+                try {
+                    result = await API.get('/api/text_check');
+                } catch (e) {
+                    result = { error: e.message };
+                }
+            }
+            if (request === textCheckRequest) showTextCheck(result);
+        }
+
+        // `result`: a reply of /api/text_check, {error} when there was none, null without lines.
+        function showTextCheck(result) {
+            const unresolved = (result?.discrepancies || []).filter(d => !d.approved);
+            fallbackRows = new Set(result?.fallback_rows || []);
+            rowDiscrepancies = new Map();
+            unresolved.forEach(d => {
+                if (!rowDiscrepancies.has(d.uids[0])) rowDiscrepancies.set(d.uids[0], []);
+                rowDiscrepancies.get(d.uids[0]).push(d);
+            });
+            const [state, color] = !result ? ['', 'outline-secondary']
+                : result.error ? [': not possible', 'danger']
+                : unresolved.length ? [`: ${unresolved.length} unresolved`, 'warning']
+                : [': all words present', 'success'];
+            const btn = document.getElementById('btn-text-check');
+            btn.textContent = `Text check${state}`;
+            btn.className = `btn btn-${color} btn-sm w-100`;
+            btn.disabled = !result;
+            if (!result) toggleTextCheck(false);
+            document.getElementById('text-check-list').innerHTML = textCheckHtml(result);
+            refreshTextCheckCells();
+        }
+
+        function lineLinksHtml(uids) {
+            const rows = new Map(cachedChunks.map(c => [c.uid, c.id]));
+            const links = uids.filter(uid => rows.has(uid)).slice(0, TEXT_CHECK_LINKS).map(uid =>
+                `<a href="#" data-uid="${escapeHtml(uid)}" onclick="event.preventDefault(); goToLine(this.dataset.uid)">#${rows.get(uid) + 1}</a>`);
+            return links.join(', ') + (uids.length > links.length ? ` and ${uids.length - links.length} more` : '');
+        }
+
+        // CLAUDE CODE: The book around a discrepancy with its own words marked. Offsets are in
+        // code points, which a JS string index is not.
+        function bookContextHtml(d) {
+            const context = Array.from(d.context);
+            if (!d.book) return escapeHtml(d.context);  // extra words: the book has nothing to mark
+            const start = Math.min(d.book[0], TEXT_CHECK_CONTEXT);
+            const end = start + d.book[1] - d.book[0];
+            const part = (from, to) => escapeHtml(context.slice(from, to).join(''));
+            return `${part(0, start)}<span class="review-word review-${d.kind === 'moved' ? 'similar' : 'missing'}">${part(start, end)}</span>${part(end)}`;
+        }
+
+        function approveButtonHtml(d) {
+            return d.other_book ? '' : `<button class="btn btn-outline-success btn-sm py-0" data-id="${escapeHtml(d.id)}" onclick="approveDiscrepancy(this.dataset.id)" title="Keep the lines as they are here; asks for a note">Approve</button>`;
+        }
+
+        const OTHER_BOOK = 'These lines were made from another book: generate the script again, or open the project of these lines.';
+
+        function textCheckHtml(result) {
+            if (!result) return '';
+            if (result.error) return `<div class="text-danger">${escapeHtml(result.error)}</div>`;
+            const lost = result.fallback_rows.length ? `
+                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again tries that part of the book again. Lines ${lineLinksHtml(result.fallback_rows)}</div>` : '';
+            return lost + (result.discrepancies.map(d => `
+                <div class="border-bottom pb-2 mb-2">
+                    <div>
+                        <span class="badge ${d.approved ? 'bg-secondary' : 'bg-warning text-dark'} me-1">${escapeHtml(d.kind)}</span>
+                        ${d.uids.length > 1 ? 'lines' : 'line'} ${lineLinksHtml(d.uids)}
+                        <span class="ms-2">${d.approved ? `<span class="text-success">approved: ${escapeHtml(d.note)}</span>` : approveButtonHtml(d)}</span>
+                    </div>
+                    ${d.other_book ? `<div class="text-danger">${OTHER_BOOK}</div>` : ''}
+                    <div class="review-text"><span class="text-muted">Book:</span> ${bookContextHtml(d)}</div>
+                    ${d.line_text ? `<div class="review-text"><span class="text-muted">Lines:</span> <span class="review-word review-${d.kind === 'moved' ? 'similar' : 'extra'}">${escapeHtml(d.line_text)}</span></div>` : ''}
+                </div>`).join('') || '<div class="text-success">The lines have every word of the book.</div>');
+        }
+
+        // CLAUDE CODE: Without .badge or .d-flex, which mark the status and the actions of a row.
+        function textCheckRowHtml(chunk) {
+            return (rowDiscrepancies.get(chunk.uid) || []).map(d => {
+                const words = [d.book_text, d.line_text].filter(Boolean).map(text => `«${escapeHtml(clipText(text))}»`);
+                return `<div class="small text-danger mt-1">${d.other_book ? OTHER_BOOK : `${escapeHtml(d.kind)}: ${words.join(d.kind === 'moved' ? ' / ' : ' &rarr; ')} ${approveButtonHtml(d)}`}</div>`;
+            }).join('');
+        }
+
+        function refreshTextCheckCells() {
+            const byId = new Map(cachedChunks.map(c => [String(c.id), c]));
+            document.querySelectorAll('#chunks-table-body > tr[data-id]').forEach(tr => {
+                const chunk = byId.get(tr.dataset.id);
+                const cell = tr.querySelector('.text-check-cell');
+                if (chunk && cell) cell.innerHTML = textCheckRowHtml(chunk);
+            });
+            refreshSpeakerCheckCells();
+        }
+
+        window.toggleTextCheck = (open) => {
+            const panel = document.getElementById('text-check-panel');
+            const show = open ?? panel.classList.contains('d-none');
+            panel.classList.toggle('d-none', !show);
+            if (show) panel.scrollIntoView({ block: 'nearest' });
+        };
+
+        window.approveDiscrepancy = async (id) => {
+            const note = (prompt('Why may the lines differ from the book here?') || '').trim();
+            if (!note) return;
+            try {
+                await API.post('/api/text_check/approve', { ids: [id], note });
+            } catch (e) {
+                showToast('Not approved: ' + e.message, 'error');
+            }
+            loadTextCheck();
+        };
+
+        window.goToLine = (uid) => {
+            const order = cachedChunks.findIndex(c => c.uid === uid);
+            const row = order >= 0 && document.querySelector(`#chunks-table-body > tr[data-id="${cachedChunks[order].id}"]`);
+            if (!row) return;
+            reviewNavCurrent.editor = { key: uid, order };
+            showReviewItem(row);
+            reviewNavRefresh();
+        };
+
+        // CLAUDE CODE: For the error of a refused render or export: when the text check is the
+        // reason, opens it in the Editor.
+        function showTextCheckRefusal(error) {
+            if (!error.reply?.discrepancies && !error.reply?.fallback_rows) return;
+            if (reviewNavTab() === 'editor') loadTextCheck();
+            else document.querySelector('[data-tab="editor"]').click();
+            toggleTextCheck(true);
+        }
+
+        // CLAUDE CODE: Lines of `chunks` that a render left out (skipped_fallback of its reply)
+        // show their own status again instead of "generating".
+        function showSkippedLines(chunks, skipped) {
+            chunks.filter(c => skipped.includes(c.uid)).forEach(c => {
+                updateChunkRow(c, c);
+                document.querySelector(`#chunks-table-body > tr[data-id="${c.id}"]`)?.classList.remove('table-info');
+            });
+            if (skipped.length) showToast(`${skipped.length} line(s) without a known speaker are not rendered: choose a speaker or mark Speaker is fine.`, 'warning', 8000);
+        }
 
         function reviewWordsHtml(words) {
             return words.map(([word, state]) =>
@@ -2508,7 +2674,7 @@
             chunksEtag = null;
             chunksVersion = null;
             refreshRegenSpeakerOptions([]);
-            reviewNavRefresh();
+            loadTextCheck();
         }
 
         async function loadChunks(forceFullRedraw = false) {
@@ -2614,7 +2780,7 @@
                                     <button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="Expand/collapse"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(${chunk.id})" title="Insert line below"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(${chunk.id})" title="Delete line"><i class="fas fa-trash" style="color:#dc3545;"></i></button>
                                 </td>
                                 <td>${buildSpeakerSelect(chunk)}<div class="speaker-check-cell">${speakerCheckHtml(chunk)}</div></td>
-                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(${chunk.id}, 'text', this.value)">${escapeHtml(chunk.text)}</textarea></td>
+                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(${chunk.id}, 'text', this.value)">${escapeHtml(chunk.text)}</textarea><div class="text-check-cell">${textCheckRowHtml(chunk)}</div></td>
                                 <td>
                                     <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(${chunk.id}, 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
                                     <div class="chunk-pause-row d-none mt-1 align-items-center gap-1">
@@ -2639,7 +2805,10 @@
                 chunksVersion = version;
                 refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
-                if (redrawn) loadSpeakerChecks();
+                if (redrawn) {
+                    loadSpeakerChecks();
+                    loadTextCheck();
+                }
 
                 // If any chunk is generating or being checked, poll (without full redraw)
                 if (chunkPollNeeded(chunks)) {
@@ -2859,7 +3028,10 @@
                 // For now, next loadChunks will show updated status (pending)
                 const chunk = cachedChunks.find(c => c.id === id);
                 if (chunk) chunk[field] = value;
-                if (field === 'speaker' || field === 'text') loadSpeakerChecks();
+                if (field === 'speaker' || field === 'text') {
+                    loadSpeakerChecks();
+                    loadTextCheck();
+                }
             } catch (e) {
                 console.error("Update failed", e);
                 showToast('Failed to update chunk: ' + e.message, 'error');
@@ -2956,6 +3128,7 @@
             } catch (e) {
                 showToast("Failed to start generation: " + e.message, 'error');
                 loadChunks(true); // Revert UI with full redraw
+                showTextCheckRefusal(e);
             }
         };
 
@@ -3141,6 +3314,7 @@
                 // Call batch endpoint for parallel processing
                 const response = await API.post('/api/generate_batch', { indices });
                 console.log(`Batch generation started: ${response.total_chunks} chunks with ${response.workers} workers`);
+                showSkippedLines(toProcess, response.skipped_fallback);
 
                 // Poll for completion
                 const pollInterval = setPoll(async () => {
@@ -3184,6 +3358,7 @@
                 cancelRender(true);
                 // CLAUDE CODE: The rows may already be marked as generating.
                 loadChunks(true);
+                showTextCheckRefusal(e);
             }
         };
 
@@ -3222,6 +3397,7 @@
                 // Call fast batch endpoint (requires custom Qwen3-TTS)
                 const response = await API.post('/api/generate_batch_fast', { indices });
                 console.log(`Fast batch started: ${response.total_chunks} chunks (batch_size=${response.batch_size}, seed=${response.batch_seed})`);
+                showSkippedLines(toProcess, response.skipped_fallback);
 
                 // Poll for completion
                 const pollInterval = setPoll(async () => {
@@ -3263,6 +3439,7 @@
                 cancelRender(true);
                 // CLAUDE CODE: The rows may already be marked as generating.
                 loadChunks(true);
+                showTextCheckRefusal(e);
             }
         };
 
@@ -3288,6 +3465,7 @@
                  pollLogs('audio', 'audio-logs');
              } catch (e) {
                  showToast("Merge failed: " + e.message, 'error');
+                 showTextCheckRefusal(e);
              }
         });
 
@@ -3327,6 +3505,8 @@
                 }, 1000);
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(e.message)}</span>`;
+                showToast('Export failed: ' + e.message, 'error');
+                showTextCheckRefusal(e);
             }
         };
 
@@ -3389,6 +3569,8 @@
                 }, 1000);
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(e.message)}</span>`;
+                showToast('Export failed: ' + e.message, 'error');
+                showTextCheckRefusal(e);
             }
         };
 
@@ -4056,7 +4238,8 @@
         };
 
         // CLAUDE CODE: Steps through what needs the user, like merge conflicts: Editor lines with
-        // status "error" (failed clip check or failed render) or a speaker check, and Voices
+        // status "error" (failed clip check or failed render), a speaker check, a difference from
+        // the book (at the first line it names) or a lost speaker, and Voices
         // cards with an open reference check. The current item is kept per tab as {key, order} (chunk uid / speaker,
         // position in the list), so a step after the item was accepted or fixed continues from
         // where it was; with no current item the step starts from the top of the screen.
@@ -4072,7 +4255,8 @@
             if (tab === 'editor') {
                 const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-id]')].map(tr => [tr.dataset.id, tr]));
                 return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(String(c.id)), status: c.status }))
-                    .filter(item => (item.status === 'error' || speakerFlags.has(item.key)) && item.el);
+                    .filter(item => (item.status === 'error' || speakerFlags.has(item.key)
+                                     || rowDiscrepancies.has(item.key) || fallbackRows.has(item.key)) && item.el);
             }
             if (tab === 'voices') {
                 const cards = new Map([...document.querySelectorAll('#voices-list .voice-card')].map(card => [card.dataset.voice, card]));
@@ -4093,6 +4277,19 @@
             document.getElementById('review-nav-count').textContent = `${pos >= 0 ? pos + 1 : '–'} / ${items.length} to check`;
         }
 
+        // Scrolls to a line or card and highlights it for a moment
+        function showReviewItem(el) {
+            // Keys typed next must not land in a text box that scrolled out of view
+            if (document.activeElement && document.activeElement !== document.body && !el.contains(document.activeElement)) {
+                document.activeElement.blur();
+            }
+            el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            document.querySelectorAll('.review-nav-flash').forEach(other => other.classList.remove('review-nav-flash'));
+            el.classList.add('review-nav-flash');
+            clearTimeout(reviewNavFlashTimer);
+            reviewNavFlashTimer = setTimeout(() => el.classList.remove('review-nav-flash'), 1500);
+        }
+
         window.reviewNavGo = (step) => {
             const tab = reviewNavTab();
             const items = tab ? reviewNavItems(tab) : [];
@@ -4110,15 +4307,7 @@
             }
             const item = items[index];
             reviewNavCurrent[tab] = { key: item.key, order: item.order };
-            // Keys typed next must not land in a text box that scrolled out of view
-            if (document.activeElement && document.activeElement !== document.body && !item.el.contains(document.activeElement)) {
-                document.activeElement.blur();
-            }
-            item.el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-            document.querySelectorAll('.review-nav-flash').forEach(el => el.classList.remove('review-nav-flash'));
-            item.el.classList.add('review-nav-flash');
-            clearTimeout(reviewNavFlashTimer);
-            reviewNavFlashTimer = setTimeout(() => item.el.classList.remove('review-nav-flash'), 1500);
+            showReviewItem(item.el);
             reviewNavRefresh();
         };
 

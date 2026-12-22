@@ -505,6 +505,7 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 - `character_guide.json` - whole-book character guide
 - `script_sources.json` - the book passage behind each script entry (used by the review)
 - `review_failed.json` - ranges a partial review could not fix
+- `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
 - `pronunciations.json` - your approved Russian stresses (you create it)
 
 **Audacity Export (per-speaker tracks):**
@@ -594,7 +595,19 @@ curl -X POST http://127.0.0.1:4200/api/save_voice_config \
 ```
 
 ### Chunk Management
+Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes (undoing the change brings it back) and when the book changes; generating or reviewing the script makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check.
+
+A script chunk that the LLM could not script keeps its text as NARRATOR lines (`fallback_rows` in the text check, only in a book with several voices or when every chunk failed). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again retries the failed chunks.
+
 ```bash
+# Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
+curl http://127.0.0.1:4200/api/text_check
+
+# Approve differences by their id in the text check; the note is required
+curl -X POST http://127.0.0.1:4200/api/text_check/approve \
+  -H "Content-Type: application/json" \
+  -d '{"ids": ["<id>"], "note": "typo in the book"}'
+
 # Get all chunks
 curl http://127.0.0.1:4200/api/chunks
 

@@ -4751,6 +4751,117 @@ class TextIntegrityTests(unittest.TestCase):
         pm.insert_chunk(0)
         self.assertNotIn("fallback", pm.load_chunks()[1])
 
+    # --- Approvals --------------------------------------------------------------
+
+    def project_with_a_cut(self):
+        """(ProjectManager, the id of its only discrepancy): row 1 lacks its second sentence."""
+        pm = self.project()
+        pm.update_chunk(1, {"text": "Вечер был холодным."})
+        [found] = pm.text_check()["discrepancies"]
+        return pm, found["id"]
+
+    @staticmethod
+    def approvals(check):
+        """(how many are unresolved, {id: (approved, note)}) of a text_check."""
+        return check["unresolved"], {d["id"]: (d["approved"], d["note"]) for d in check["discrepancies"]}
+
+    def test_approval_resolves_a_discrepancy(self):
+        pm, cut = self.project_with_a_cut()
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+        approved = pm.approve_text_discrepancies([cut], "a repeated sentence")
+        self.assertEqual(self.approvals(approved), (0, {cut: (True, "a repeated sentence")}))
+        self.assertEqual(pm.text_check(), approved)
+        stored = json.loads(self.stored())["approvals"][cut]
+        self.assertEqual((stored["note"], stored["rows_digest"]),
+                         ("a repeated sentence", text_integrity.lines_digest(pm.load_chunks()[1:3])))
+        self.assertGreaterEqual(stored["approved_at"], approved["checked_at"])
+        # Another discrepancy is not approved with it, and a new comparison keeps the approval.
+        pm.update_chunk(4, {"text": "Никто не ответил ей."})
+        unresolved, notes = self.approvals(pm.text_check())
+        self.assertEqual((unresolved, len(notes), notes[cut]), (1, 2, (True, "a repeated sentence")))
+        self.assertEqual(self.approvals(pm.text_check(force=True)), (unresolved, notes))
+
+    def test_editing_an_approved_line_voids_the_approval(self):
+        for checked in (False, True):
+            with self.subTest(checked_in_between=checked):
+                pm, cut = self.project_with_a_cut()
+                pm.approve_text_discrepancies([cut], "fine")
+                pm.update_chunk(1, {"text": "Вечер стал холодным."})
+                if checked:
+                    unresolved, notes = self.approvals(pm.text_check())
+                    self.assertEqual((unresolved, len(notes), notes[cut]), (2, 2, (False, "")))
+                pm.update_chunk(1, {"text": "Вечер был холодным."})
+                self.assertEqual(self.approvals(pm.text_check()), (0, {cut: (True, "fine")}))
+        # The words are the same, but it is another text than the one that was approved.
+        pm.update_chunk(1, {"text": "Вечер был холодным!"})
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+        # The row after the missing words belongs to the discrepancy too.
+        pm.update_chunk(1, {"text": "Вечер был холодным."})
+        pm.update_chunk(2, {"text": "– Где Ясарик?!"})
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+        pm.approve_text_discrepancies([cut], "still fine")
+        self.assertEqual(self.approvals(pm.text_check()), (0, {cut: (True, "still fine")}))
+
+    def test_approval_survives_a_restart(self):
+        pm, cut = self.project_with_a_cut()
+        approved = pm.approve_text_discrepancies([cut], "fine")
+        self.assertEqual(project.ProjectManager(self.root).text_check(), approved)
+
+    def test_approvals_end_with_their_book(self):
+        pm, cut = self.project_with_a_cut()
+        pm.approve_text_discrepancies([cut], "fine")
+        with open(self.book_path, "a", encoding="utf-8") as f:
+            f.write(" ")    # the same words, but another source_id
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+        with open(self.book_path, "w", encoding="utf-8") as f:
+            f.write(self.BOOK)
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+
+    def test_only_a_current_discrepancy_can_be_approved(self):
+        pm, cut = self.project_with_a_cut()
+        before = self.stored()
+        with self.assertRaises(KeyError):
+            pm.approve_text_discrepancies([cut, "0" * 16], "fine")
+        self.assertEqual(self.stored(), before)
+        pm.update_chunk(1, {"text": "Вечер был холодным. Ветер стих."})
+        with self.assertRaises(KeyError):
+            pm.approve_text_discrepancies([cut], "fine")
+        with self.assertRaises(KeyError):
+            self.project([]).approve_text_discrepancies([cut], "fine")
+
+    def test_lines_of_another_book_cannot_be_approved(self):
+        pm = self.project([{"speaker": "NARRATOR", "text": "Совсем другая книга о другом городе.", "instruct": ""}])
+        with mock.patch.object(text_integrity, "ALIGNED_WORDS", 2):
+            [found] = pm.text_check()["discrepancies"]
+            self.assertTrue(found["other_book"])
+            with self.assertRaisesRegex(ValueError, "made from another book.*generate the script again"):
+                pm.approve_text_discrepancies([found["id"]], "fine")
+            self.assertEqual(pm.text_check()["unresolved"], 1)
+
+    def test_approval_is_of_the_editors_rows(self):
+        lines = [dict(line) for line in self.LINES]
+        lines[1]["text"] = "Вечер был холодным."
+        pm = self.project(lines)
+        [found] = pm.text_check()["discrepancies"]
+        self.assertEqual((found["uids"], os.path.exists(pm.chunks_path)), ([], False))
+        self.assertEqual(self.approvals(pm.approve_text_discrepancies([found["id"]], "fine")),
+                         (0, {found["id"]: (True, "fine")}))
+        pm.load_chunks()
+        self.assertEqual(pm.text_check()["unresolved"], 0)
+
+    def test_a_damaged_check_can_be_deleted(self):
+        pm, cut = self.project_with_a_cut()
+        pm.approve_text_discrepancies([cut], "fine")
+        path = os.path.join(self.root, "text_check.json")
+        for content in ("{broken", "[]"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            with self.assertRaisesRegex(utils.ProjectFileError, r"or fix or delete the file "
+                                                                r"\(deleting it loses only the approvals of text differences\)\.$"):
+                pm.text_check()
+        os.remove(path)
+        self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
+
 
 class ProjectApiTests(unittest.TestCase):
     """The endpoints that save, open or replace the project, called as the event loop calls them:
@@ -5002,6 +5113,156 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(self.refused(404, check), "No lines to check.")
         self.assertFalse(os.path.exists(os.path.join(self.root, "text_check.json")))
 
+    def renders(self, tasks=None):
+        """{name: call} of every endpoint that renders lines."""
+        app, tasks = self.app, tasks or self.tasks
+        batch = app.BatchGenerateRequest(indices=[0, 1])
+        return {name: lambda call=call: asyncio.run(call()) for name, call in {
+            "line": lambda: app.generate_chunk_endpoint(1, tasks),
+            "batch": lambda: app.generate_batch_endpoint(batch, tasks),
+            "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks)}.items()}
+
+    def exports(self, allow_partial, tasks=None):
+        """{name: call} of every endpoint that merges or exports the clips."""
+        app, tasks = self.app, tasks or self.tasks
+        request = app.ExportRequest(allow_partial=allow_partial)
+        return {name: lambda call=call: asyncio.run(call()) for name, call in {
+            "merge": lambda: app.merge_audio_endpoint(tasks, request),
+            "audacity": lambda: app.export_audacity_endpoint(tasks, request),
+            "m4b": lambda: app.merge_m4b_endpoint(app.M4bExportRequest(allow_partial=allow_partial), tasks)}.items()}
+
+    def refused_reply(self, call):
+        """The JSON reply of a request that rendering or exporting the lines refuses."""
+        with self.assertRaises(self.app.LinesNotReady) as caught:
+            call()
+        reply = asyncio.run(self.app.lines_not_ready(None, caught.exception))
+        self.assertEqual(reply.status_code, 409)
+        return json.loads(reply.body)
+
+    def test_open_discrepancies_stop_renders_and_exports(self):
+        calls = {**self.renders(), **self.exports(False),
+                 **{f"{name} preview": call for name, call in self.exports(True).items()}}
+        self.pm.update_chunk(1, {"text": "Three."})
+        for name, call in calls.items():
+            with self.subTest(name):
+                reply = self.refused_reply(call)
+                self.assertEqual(reply["detail"], "1 text discrepancies are unresolved: fix or approve them in the "
+                                                  "Editor (Text check).")
+                self.assertEqual([(d["kind"], d["book_text"], d["line_text"]) for d in reply["discrepancies"]],
+                                 [("changed", "Two.", "Three.")])
+        self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
+        found = self.pm.text_check()["discrepancies"][0]["id"]
+        checked = asyncio.run(self.app.approve_text_discrepancies(self.app.TextApprovalRequest(ids=[found], note="fine")))
+        self.assertEqual(checked["unresolved"], 0)
+        for name, call in calls.items():
+            with self.subTest(name, approved=True):
+                self.assertEqual(call()["status"], "started")
+                for state in self.app.process_state.values():
+                    state["running"] = False
+                self.app._line_renders.clear()
+
+    def test_only_the_first_discrepancies_are_named(self):
+        with mock.patch.object(self.pm, "text_check", return_value={
+                "unresolved": 7, "discrepancies": [{"id": str(n), "approved": n == 1} for n in range(8)]}):
+            reply = self.refused_reply(self.exports(False)["merge"])
+        self.assertTrue(reply["detail"].startswith("7 text discrepancies are unresolved"))
+        self.assertEqual([d["id"] for d in reply["discrepancies"]], ["0", "2", "3", "4", "5"])
+
+    def test_the_gate_checks_the_editors_rows_of_a_new_script(self):
+        os.remove(self.app.CHUNKS_PATH)
+        utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""}], self.app.SCRIPT_PATH)
+        reply = self.refused_reply(self.exports(False)["merge"])
+        self.assertEqual([d["uids"] for d in reply["discrepancies"]], [[self.pm.load_chunks()[0]["uid"]]])
+
+    def test_a_project_without_its_book_is_not_rendered_or_exported(self):
+        os.remove(self.app._current_source()[0])
+        for name, call in {**self.renders(), **self.exports(True)}.items():
+            with self.subTest(name), self.assertRaisesRegex(utils.ProjectFileError, "the book of this project is missing"):
+                call()
+        self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
+
+    def test_approve_refuses_what_it_cannot_approve(self):
+        app = self.app
+
+        def approve(ids, note="fine"):
+            return asyncio.run(app.approve_text_discrepancies(app.TextApprovalRequest(ids=ids, note=note)))
+        self.assertIn("text discrepancy", self.refused(404, approve, ["0" * 16]))
+        self.pm.update_chunk(1, {"text": "Three."})
+        found = self.pm.text_check()["discrepancies"][0]["id"]
+        for note in ("", "  \n"):
+            with self.subTest(note=note), self.assertRaises(ValueError):
+                approve([found], note)
+        with self.assertRaises(ValueError):
+            approve([])
+        with mock.patch.object(self.pm, "approve_text_discrepancies", side_effect=ValueError("another book")):
+            self.assertEqual(self.refused(409, approve, [found]), "another book")
+        self.assertEqual(self.pm.text_check()["unresolved"], 1)
+        self.assertEqual(approve([found], " fine ")["discrepancies"][0]["note"], "fine")
+
+    def fallback_root(self):
+        """Lines of two voices; the second was not scripted by the LLM. Returns its uid."""
+        os.remove(self.app.CHUNKS_PATH)
+        utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""},
+                                 {"speaker": "NARRATOR", "text": "Two.", "instruct": "", "fallback": True}],
+                                self.app.SCRIPT_PATH)
+        return self.pm.load_chunks()[1]["uid"]
+
+    def run_tasks(self, tasks):
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(tasks())
+
+    def test_fallback_rows_block_their_render_and_the_final(self):
+        uid = self.fallback_root()
+        for name in ("batch", "fast batch"):
+            with self.subTest(name):
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                tasks = self.app.BackgroundTasks()
+                reply = self.renders(tasks)[name]()
+                self.assertEqual((reply["status"], reply["total_chunks"], reply["skipped_fallback"]), ("started", 1, [uid]))
+                self.run_tasks(tasks)
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "pending"])
+                self.assertIn("1 line(s) are not rendered", " ".join(self.app.process_state["audio"]["logs"]))
+        reply = self.refused_reply(self.renders()["line"])
+        self.assertEqual(reply["fallback_rows"], [uid])
+        self.assertIn("Speaker is fine", reply["detail"])
+        for name, call in self.exports(False).items():
+            with self.subTest(name):
+                self.assertEqual(self.refused_reply(call), {
+                    "detail": "1 lines lost their speakers in a failed script chunk: relabel them or mark Speaker is fine, "
+                              "or generate the script again.", "fallback_rows": [uid]})
+        self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
+        tasks = self.app.BackgroundTasks()
+        for name, call in self.exports(True, tasks).items():
+            with self.subTest(name, preview=True):
+                self.assertEqual(call()["status"], "started")
+        self.run_tasks(tasks)
+        self.assertRegex(" ".join(self.app.process_state["audio"]["logs"]), "Merge complete: .*PARTIAL PREVIEW: 1 of 2")
+
+    def test_speaker_ok_or_relabel_clears_a_fallback(self):
+        for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(1, self.app.SpeakerOkRequest())),
+                            ("relabel", lambda: self.app.relabel_speaker(
+                                self.app.RelabelRequest(old="NARRATOR", new="B")))):
+            with self.subTest(name):
+                uid = self.fallback_root()
+                self.assertEqual(self.pm.text_check()["fallback_rows"], [uid])
+                asyncio.run(clear())
+                self.assertEqual(self.pm.text_check()["fallback_rows"], [])
+                tasks = self.app.BackgroundTasks()
+                self.assertEqual(self.renders(tasks)["batch"]()["skipped_fallback"], [])
+                self.run_tasks(tasks)
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done"])
+                tasks = self.app.BackgroundTasks()
+                self.assertEqual(self.exports(False, tasks)["merge"]()["status"], "started")
+                self.run_tasks(tasks)
+                self.assertIn("Merge complete: cloned_audiobook.mp3", self.app.process_state["audio"]["logs"])
+
+    def test_at_most_five_fallback_rows_are_named(self):
+        uids = [str(n) for n in range(7)]
+        with mock.patch.object(self.pm, "fallback_rows", return_value=uids):
+            reply = self.refused_reply(self.exports(False)["m4b"])
+        self.assertTrue(reply["detail"].startswith("7 lines lost their speakers"))
+        self.assertEqual(reply["fallback_rows"], uids[:5])
+
     def test_work_does_not_start_with_damaged_settings(self):
         app, tasks = self.app, self.tasks
         batch = app.BatchGenerateRequest(indices=[0])
@@ -5117,6 +5378,7 @@ class ProjectApiTests(unittest.TestCase):
             "accept": lambda: app.accept_chunk_clip(0),
             "speaker ok": lambda: app.set_chunk_speaker_ok(0, app.SpeakerOkRequest()),
             "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
+            "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
             "render": lambda: app.generate_chunk_endpoint(0, tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
             "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
@@ -6173,7 +6435,7 @@ class ProjectRevisionTests(unittest.TestCase):
             with self.subTest(content=content):
                 self._write("text_check.json", content)
                 with self.assertRaisesRegex(project_store.RevisionError,
-                                            "text_check.json is unreadable.*or fix the file\\.$"):
+                                            "text_check.json is unreadable.*or fix or delete the file \\(deleting it loses only"):
                     self._save("b")
                 self._open()
                 self.assertEqual(self._snapshot(), before)

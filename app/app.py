@@ -10,10 +10,10 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTa
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-from typing import List, Literal, Optional, Dict
+from typing import Annotated, List, Literal, Optional, Dict
 from urllib.parse import quote
 import re
 import time
@@ -105,6 +105,16 @@ async def project_file_error(request: Request, e: ProjectFileError):
 @app.exception_handler(project_store.RevisionError)
 async def revision_error(request: Request, e: project_store.RevisionError):
     return JSONResponse({"detail": str(e), "problems": e.problems}, status_code=422)
+
+class LinesNotReady(HTTPException):
+    """409: the lines may not be rendered or exported yet; `named` joins the detail in the reply."""
+    def __init__(self, detail: str, **named):
+        super().__init__(status_code=409, detail=detail)
+        self.named = named
+
+@app.exception_handler(LinesNotReady)
+async def lines_not_ready(request: Request, e: LinesNotReady):
+    return JSONResponse({"detail": e.detail, **e.named}, status_code=e.status_code)
 
 for _restored in project_store.recover_interrupted_saves(DATA_DIR):
     print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
@@ -602,6 +612,41 @@ def _require_lines_kept():
         if process_state[task_name]["running"]:
             raise HTTPException(status_code=409, detail=f"{_PROJECT_TASKS[task_name]} is running and will replace "
                                                         "the lines: wait until it has finished.")
+
+
+def _require_text_integrity():
+    """409 while a difference between the book and the Editor's lines is neither fixed nor
+    approved. Call it for every render and export, a preview included, after the checks that
+    the project is complete and idle, and without an await before the work starts."""
+    project_manager.load_chunks()
+    check = project_manager.text_check()
+    if check and check["unresolved"]:
+        raise LinesNotReady(f"{check['unresolved']} text discrepancies are unresolved: fix or approve them in the "
+                            "Editor (Text check).",
+                            discrepancies=[d for d in check["discrepancies"] if not d["approved"]][:5])
+
+
+def _require_speakers(allow_partial: bool):
+    """409 for a final merge or export while lines have lost their speakers
+    (ProjectManager.fallback_rows): renders skip them, so only a preview can do without them."""
+    rows = project_manager.fallback_rows()
+    if rows and not allow_partial:
+        raise LinesNotReady(f"{len(rows)} lines lost their speakers in a failed script chunk: relabel them or mark "
+                            "Speaker is fine, or generate the script again.", fallback_rows=rows[:5])
+
+
+def _without_fallback_rows(indices: List[int]) -> tuple[List[int], List[str]]:
+    """(the rows of `indices` to render, the uids of those that have lost their speakers)."""
+    lost, chunks = set(project_manager.fallback_rows()), project_manager.load_chunks()
+    skipped = {i: chunks[i]["uid"] for i in indices if 0 <= i < len(chunks) and chunks[i]["uid"] in lost}
+    return [i for i in indices if i not in skipped], list(skipped.values())
+
+
+def _log_skipped_rows(skipped: List[str]):
+    if skipped:
+        process_state["audio"]["logs"].append(
+            f"{len(skipped)} line(s) are not rendered, because they lost their speakers in a failed script chunk: "
+            "relabel them or mark Speaker is fine in the Editor.")
 
 
 def _backup_before(reason: str, protect: str | None = None) -> str | None:
@@ -1436,6 +1481,11 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks)
     if not chunks[index].get("text", "").strip():
         raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
     _require_settings()
+    _require_text_integrity()
+    _, skipped = _without_fallback_rows([index])
+    if skipped:
+        raise LinesNotReady("This line lost its speaker in a failed script chunk: relabel it or mark Speaker is fine, "
+                            "or generate the script again.", fallback_rows=skipped)
 
     render = object()
 
@@ -1459,6 +1509,8 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
     # CLAUDE CODE: A merge shares the render's process state: its end would mark a running render as finished.
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
+    _require_text_integrity()
+    _require_speakers(request.allow_partial)
 
     def task():
         process_state["audio"]["logs"] = ["Starting merge..."]
@@ -1497,6 +1549,8 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
     _require_project_ready()
     if process_state["audacity_export"]["running"]:
         raise HTTPException(status_code=400, detail="Audacity export already running")
+    _require_text_integrity()
+    _require_speakers(request.allow_partial)
 
     def task():
         process_state["audacity_export"]["logs"] = ["Starting Audacity export..."]
@@ -1535,6 +1589,8 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
     _require_project_ready()
     if process_state["m4b_export"]["running"]:
         raise HTTPException(status_code=400, detail="M4B export already running")
+    _require_text_integrity()
+    _require_speakers(request.allow_partial)
 
     def task():
         process_state["m4b_export"]["logs"] = ["Starting M4B export..."]
@@ -1596,15 +1652,17 @@ def _log_check_failures(failed_ids):
 
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
-    """Generate multiple chunks in parallel using configured worker count."""
+    """Generate multiple chunks in parallel using configured worker count.
+    `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
     _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     _require_settings()
+    _require_text_integrity()
 
     workers = max(1, read_config(CONFIG_PATH).get("tts", {}).get("parallel_workers", 16))
 
-    indices = request.indices
+    indices, skipped = _without_fallback_rows(request.indices)
     total = len(indices)
 
     def progress_callback(completed, failed, total):
@@ -1620,6 +1678,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
         process_state["audio"]["logs"] = [
             f"Starting parallel generation of {total} chunks with {workers} workers..."
         ]
+        _log_skipped_rows(skipped)
         try:
             results = project_manager.render_with_checks(
                 indices,
@@ -1647,16 +1706,18 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
             process_state["audio"]["cancel"] = False
 
     _start_task(background_tasks, "audio", task)
-    return {"status": "started", "workers": workers, "total_chunks": total}
+    return {"status": "started", "workers": workers, "total_chunks": total, "skipped_fallback": skipped}
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks using batch TTS API with single seed. Faster but less flexible.
-    Requires custom Qwen3-TTS with /generate_batch endpoint."""
+    Requires custom Qwen3-TTS with /generate_batch endpoint.
+    `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
     _require_lines_kept()
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     _require_settings()
+    _require_text_integrity()
 
     tts_cfg = read_config(CONFIG_PATH).get("tts", {})
     try:
@@ -1666,7 +1727,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     batch_size = max(1, tts_cfg.get("parallel_workers", 16))
     batch_group_by_type = tts_cfg.get("batch_group_by_type", True)
 
-    indices = request.indices
+    indices, skipped = _without_fallback_rows(request.indices)
     total = len(indices)
 
     def progress_callback(completed, failed, total):
@@ -1681,6 +1742,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
         process_state["audio"]["logs"] = [
             f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})..."
         ]
+        _log_skipped_rows(skipped)
         try:
             results = project_manager.render_with_checks(
                 indices,
@@ -1711,7 +1773,8 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             process_state["audio"]["cancel"] = False
 
     _start_task(background_tasks, "audio", task)
-    return {"status": "started", "batch_seed": batch_seed, "batch_size": batch_size, "total_chunks": total}
+    return {"status": "started", "batch_seed": batch_seed, "batch_size": batch_size, "total_chunks": total,
+            "skipped_fallback": skipped}
 
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
@@ -1780,6 +1843,23 @@ async def get_text_check(force: bool = False):
     if result is None:
         raise HTTPException(status_code=404, detail="No lines to check.")
     return result
+
+class TextApprovalRequest(BaseModel):
+    ids: List[str] = Field(min_length=1)
+    note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+@app.post("/api/text_check/approve")
+async def approve_text_discrepancies(request: TextApprovalRequest):
+    """CLAUDE CODE: Accept differences between the book and the lines, by their id in the text
+    check; an approval ends when a line it is about changes. Returns the new text check."""
+    _require_lines_kept()
+    try:
+        return project_manager.approve_text_discrepancies(request.ids, request.note)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=f"There is no text discrepancy {e.args[0]} (any more): "
+                                                    "load the text check again.")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 class SpeakerOkRequest(BaseModel):
     ok: bool = True
