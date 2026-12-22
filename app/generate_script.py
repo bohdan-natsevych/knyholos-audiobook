@@ -189,7 +189,7 @@ def salvage_json_entries(json_text):
     return entries if entries else None
 
 
-def split_into_chunks(text, max_size=3000):
+def split_into_chunks(text, max_size):
     """Split text into chunks at paragraph/sentence boundaries."""
     paragraphs = re.split(r'\n\s*\n', text)
 
@@ -322,11 +322,11 @@ def parse_script_reply(text):
 
 
 def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
-                  system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8,
-                  top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None, label=None,
-                  previous_source=None, *, language, stats=None, marks=None, part=False, accepted=None):
+                  system_prompt=None, user_prompt_template=None, character_guide=None, label=None,
+                  previous_source=None, *, language, max_tokens, temperature, top_p, top_k, min_p,
+                  presence_penalty, banned_tokens, stats=None, marks=None, part=False, accepted=None):
     """Return script entries for `chunk` that have every word of it (script_check.text_problems,
-    `language` = the TTS language setting). `stats` (new_stats) counts the replies. `marks`
+    `language` = the `language` setting). `stats` (new_stats) counts the replies. `marks`
     are the chunk's (chunk_marks). `part` says `chunk` is a part of a book chunk. `accepted`
     (new_stats) gets the restored runs and repaired words of an accepted reply: they count
     only once the whole book chunk is accepted.
@@ -671,16 +671,10 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                     previous_entries=spoken or None,
                     system_prompt=system_prompt,
                     user_prompt_template=user_prompt_template,
-                    max_tokens=sampling["max_tokens"],
-                    temperature=sampling["temperature"],
-                    top_p=sampling["top_p"],
-                    top_k=sampling["top_k"],
-                    min_p=sampling["min_p"],
-                    presence_penalty=sampling["presence_penalty"],
-                    banned_tokens=sampling["banned_tokens"],
                     character_guide=character_guide,
                     previous_source=previous_source,
                     language=language,
+                    **sampling,
                     stats=stats,
                     marks=marks[chunk_num - 1] if marks else None,
                     accepted=accepted,
@@ -823,7 +817,7 @@ def main():
         try:
             character_guide = build_character_guide(
                 client, model_name, book_content, split_into_chunks, clean_json_string,
-                section_chars=guide_section_chars,
+                section_chars=guide_section_chars, max_tokens=sampling["max_tokens"],
             )
         except GuideSectionFailed as e:
             print(f"Error: {e}")

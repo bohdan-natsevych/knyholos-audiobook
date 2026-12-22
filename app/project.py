@@ -238,12 +238,23 @@ class ProjectManager:
     def get_engine(self):
         """The shared TTS engine, created on first use; None when that fails. Raises
         ConfigError for a config.json that cannot be used.
-        CLAUDE CODE: The lock keeps an engine made from the previous project's config.json
-        from appearing after reset_after_open dropped it."""
+        CLAUDE CODE: The lock keeps an engine made from the settings of before from appearing
+        after reset_engine. It is held for milliseconds: an engine loads its models on first use."""
         with self._engine_lock:
             if not self.engine:
                 self.engine = self._create_engine()
             return self.engine
+
+    def reset_engine(self, change_settings=None):
+        """Drop the shared TTS engine, so the next get_engine makes one from the current settings.
+        True when there was one. `change_settings` is called first and may write config.json.
+        CLAUDE CODE: Both in one step, else a render that reads the new settings in between
+        gets the old engine and stores its clips as rendered with the new ones."""
+        with self._engine_lock:
+            if change_settings:
+                change_settings()
+            had_engine, self.engine = self.engine is not None, None
+            return had_engine
 
     def _create_engine(self):
         config = self._load_config()
@@ -435,8 +446,7 @@ class ProjectManager:
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
         # CLAUDE CODE: The opened project has its own config.json.
-        with self._engine_lock:
-            self.engine = None
+        self.reset_engine()
 
     def _wait_for_checks(self, cancel_check):
         """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
@@ -1467,7 +1477,7 @@ class ProjectManager:
 
     # --- Rendering many chunks ---------------------------------------------
 
-    def generate_chunks_parallel(self, indices, max_workers=2, progress_callback=None,
+    def generate_chunks_parallel(self, indices, max_workers, progress_callback=None,
                                   cancel_check=None):
         """Generate multiple chunks in parallel using ThreadPoolExecutor.
 
@@ -1594,17 +1604,16 @@ class ProjectManager:
 
         return reordered
 
-    def generate_chunks_batch(self, indices, batch_seed=-1, batch_size=4, progress_callback=None,
-                               batch_group_by_type=True, cancel_check=None, split_halves=False):
-        """Generate multiple chunks using batch TTS API with a single seed.
+    def generate_chunks_batch(self, indices, batch_seed, batch_size, progress_callback=None,
+                               cancel_check=None, split_halves=False):
+        """Generate multiple chunks using batch TTS API with a single seed. With tts.batch_group_by_type
+        the chunks are grouped by voice type before batching (GPU efficiency), else batched in order.
 
         Args:
             indices: List of chunk indices to generate
             batch_seed: Single seed for all generations (-1 for random)
             batch_size: Number of chunks per batch request
             progress_callback: Optional callback(completed, failed, total) for progress updates
-            batch_group_by_type: Group indices by voice type before batching for
-                GPU efficiency. When False, indices are batched in sequential order.
             cancel_check: Optional callable returning True when cancellation is requested
             split_halves: Render each line as two halves (split_in_two) joined into one clip
 
@@ -1627,10 +1636,11 @@ class ProjectManager:
         if total == 0:
             return results
 
-        print(f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed}, "
-              f"group_by_type={batch_group_by_type})...")
         voice_config = self._load_voice_config()
         config = self._load_config()
+        group_by_type = config["tts"]["batch_group_by_type"]
+        print(f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed}, "
+              f"group_by_type={group_by_type})...")
 
         # Get TTS engine
         engine = self.get_engine()
@@ -1648,7 +1658,7 @@ class ProjectManager:
         # Optionally reorder indices so same voice-type chunks are contiguous.
         # This produces larger homogeneous batches (e.g. all custom voices
         # together) instead of fragmenting each batch across voice types.
-        if batch_group_by_type:
+        if group_by_type:
             indices = self._group_indices_by_voice_type(indices, chunks, voice_config)
 
         # Split indices into batches

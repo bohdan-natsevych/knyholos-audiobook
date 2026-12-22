@@ -65,9 +65,9 @@ def set_cpu_threads(threads):
         torch.set_num_threads(threads)
 
 
-def whisper_language(tts_language):
-    """Whisper language name for the TTS language setting, or None to auto-detect."""
-    lang = str(tts_language or "").strip().lower()
+def whisper_language(language):
+    """Whisper language name for the `language` setting, or None to auto-detect."""
+    lang = str(language or "").strip().lower()
     return None if lang in ("", "auto") else lang
 
 

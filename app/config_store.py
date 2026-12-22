@@ -14,8 +14,9 @@ from utils import ProjectFileError, atomic_json_write, read_config
 
 
 class _Settings(BaseModel):
-    # CLAUDE CODE: JSON replies cannot hold NaN or infinity, which Python reads from a file.
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    # CLAUDE CODE: JSON replies cannot hold NaN or infinity, which Python reads from a file. The input
+    # of a ValidationError can hold an API key (see _problems).
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
 
 
 class LLMConfig(_Settings):
@@ -76,15 +77,15 @@ class TTSConfig(_Settings):
 
 
 class GenerationConfig(_Settings):
-    chunk_size: int = Field(default=3000, ge=1)
-    max_tokens: int = Field(default=8192, ge=1)  # must stay below the llama-server context
+    chunk_size: int = Field(default=3000, ge=500)
+    max_tokens: int = Field(default=8192, ge=256)  # must stay below the llama-server context
     character_guide_section_chars: int = Field(default=110000, ge=0)  # whole-book character guide section size; 0 = off
     narrator_voice_description: str = ""  # persona generation uses it for NARRATOR instead of asking the LLM; "" = LLM
     # Reference clips designed per persona; the one whose speech matches its text best is kept
     persona_voice_takes: int = Field(default=3, ge=1, le=10)
     temperature: float = Field(default=0.6, ge=0, le=2)
     top_p: float = Field(default=0.8, ge=0, le=1)
-    top_k: int = Field(default=20, ge=0)
+    top_k: int = Field(default=20, ge=0, le=200)
     min_p: float = Field(default=0.0, ge=0, le=1)
     presence_penalty: float = Field(default=0.0, ge=-2, le=2)
     banned_tokens: List[str] = []
@@ -94,7 +95,7 @@ class GenerationConfig(_Settings):
     review_parallel: int = Field(default=1, ge=1, le=8)
 
 
-# The settings of an LLM request, the same for the script and its review.
+# CLAUDE CODE: The settings of an LLM request, the same for the script and its review.
 SAMPLING_SETTINGS = ("max_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "banned_tokens")
 
 
@@ -184,15 +185,20 @@ def _merge(current: dict, partial: dict) -> dict:
 
 
 def _problems(error: ValidationError) -> list[str]:
-    """One line for each invalid setting: `tts.check_threads: <reason> (value: 99)`."""
+    """One line for each invalid setting: `tts.check_threads: <reason> (value: 99)`.
+
+    CLAUDE CODE: Problems go to the log files and to every client, so a value that can be or hold an
+    API key is left out: that of an unknown setting, of an LLM setting, and an object or a list."""
     problems = []
     for e in error.errors():
-        name = ".".join(map(str, e["loc"]))
-        reason = "unknown setting" if e["type"] == "extra_forbidden" else e["msg"]
-        value = json.dumps(e["input"], ensure_ascii=False, default=str)
-        # CLAUDE CODE: The value of an LLM setting can be an API key, and problems go to the log files.
-        shown = "" if e["loc"][0] == "llm" else f" (value: {value if len(value) <= 60 else value[:60] + '...'})"
-        problems.append(f"{name}: {reason}{shown}")
+        name, value = ".".join(map(str, e["loc"])), e["input"]
+        if e["type"] == "extra_forbidden":
+            problems.append(f"{name}: unknown setting")
+        elif e["loc"][0] == "llm" or e["type"] == "model_type" or isinstance(value, (dict, list)):
+            problems.append(f"{name}: {e['msg']}")
+        else:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+            problems.append(f"{name}: {e['msg']} (value: {text if len(text) <= 60 else text[:60] + '...'})")
     return problems
 
 

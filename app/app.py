@@ -806,9 +806,7 @@ async def save_config(partial: Dict[str, Any]):
         was_unusable = False
     except config_store.ConfigError:
         was_unusable = True
-    config_store.save(CONFIG_PATH, partial)
-    # Reset engine so it picks up new TTS settings on next use
-    project_manager.engine = None
+    project_manager.reset_engine(lambda: config_store.save(CONFIG_PATH, partial))
     # CLAUDE CODE: Without usable settings no clip check can be queued again at startup or after an open.
     if was_unusable and not _project_busy():
         _resume_lines("Settings saved")
@@ -1154,9 +1152,8 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     backup = None if partial else _backup_before("before generating personas")
 
     # Unload TTS engine to free GPU for the subprocess
-    if project_manager.engine is not None:
+    if project_manager.reset_engine():
         logger.info("Unloading TTS engine for persona generation...")
-        project_manager.engine = None
         gc.collect()
 
     command = [sys.executable, "-u", "generate_personas.py"]
@@ -1552,7 +1549,6 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     tts = config_store.load(CONFIG_PATH).tts
     batch_seed = -1 if tts.batch_seed is None else tts.batch_seed  # not set: random
     batch_size = tts.parallel_workers
-    batch_group_by_type = tts.batch_group_by_type
 
     indices, skipped = _without_fallback_rows(request.indices)
     total = len(indices)
@@ -1574,10 +1570,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             results = project_manager.render_with_checks(
                 indices,
                 lambda idx: project_manager.generate_chunks_batch(
-                    idx, batch_seed, batch_size, progress_callback,
-                    batch_group_by_type=batch_group_by_type,
-                    cancel_check=cancel_check,
-                ),
+                    idx, batch_seed, batch_size, progress_callback, cancel_check=cancel_check),
                 batch_size, progress_callback, cancel_check, log=process_state["audio"]["logs"].append,
             )
             completed = len(results["completed"])
@@ -2252,9 +2245,8 @@ async def lora_start_training(request: LoraTrainingRequest, background_tasks: Ba
     output_dir = os.path.join(LORA_MODELS_DIR, adapter_id)
 
     # Unload TTS engine to free GPU
-    if project_manager.engine is not None:
+    if project_manager.reset_engine():
         logger.info("Unloading TTS engine for LoRA training...")
-        project_manager.engine = None
         gc.collect()
 
     # Build subprocess command

@@ -1475,12 +1475,16 @@
         }
 
         // CLAUDE CODE: The settings as they stand in the form; the server checks them and names
-        // the wrong ones. A number field without a number is null.
+        // the wrong ones. An empty number field is null.
         function readSettings(fields) {
             return Object.fromEntries(Object.entries(fields).map(([name, id]) => {
                 const field = document.getElementById(id);
                 if (field.type === 'checkbox') return [name, field.checked];
-                if (field.type === 'number') return [name, field.value === '' ? null : Number(field.value)];
+                if (field.type === 'number') {
+                    // CLAUDE CODE: The value of a field that holds no number, such as "-" or "1e", is '' too.
+                    if (field.validity.badInput) throw new Error(`${field.previousElementSibling.textContent} is not a number.`);
+                    return [name, field.value === '' ? null : Number(field.value)];
+                }
                 if (name === 'banned_tokens') return [name, field.value.split(',').map(t => t.trim()).filter(t => t)];
                 return [name, field.type === 'text' ? field.value.trim() : field.value];
             }));
@@ -1501,7 +1505,7 @@
                 console.error("Failed to load config", e);
                 error = e.message;
                 if (e.reply?.config) {
-                    // An invalid config.json: `config` has its valid settings.
+                    // CLAUDE CODE: An invalid config.json: `config` has its valid settings.
                     reply = { ...e.reply.config, current_file: e.reply.current_file, source_id: e.reply.source_id };
                     problems = e.reply.problems;
                 }
@@ -1567,10 +1571,10 @@
                 return;
             }
 
-            const { app, ...sections } = CONFIG_FIELDS;
-            const config = readSettings(app);
-            for (const [section, fields] of Object.entries(sections)) config[section] = readSettings(fields);
             try {
+                const { app, ...sections } = CONFIG_FIELDS;
+                const config = readSettings(app);
+                for (const [section, fields] of Object.entries(sections)) config[section] = readSettings(fields);
                 if (!await confirmStaleLines(config)) return;
                 await API.post('/api/config', config);
                 showConfigError('');

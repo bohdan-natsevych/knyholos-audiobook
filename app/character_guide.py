@@ -185,7 +185,7 @@ def _merge_changes(guide, changes):
 
 
 def build_character_guide(client, model_name, book_content, split_into_chunks, clean_json_string,
-                          section_chars=110000, max_tokens=8192, max_retries=2):
+                          section_chars, max_tokens, max_retries=2):
     """Return the character guide (list of dicts), building or resuming it as needed."""
     guide = _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
                            section_chars, max_tokens, max_retries)

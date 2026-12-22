@@ -137,9 +137,8 @@ def merge_consecutive_narrators(entries, max_merged_length=800):
 
 def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
-                 system_prompt=None, user_prompt_template=None,
-                 max_tokens=8000, temperature=0.4, top_p=0.8, top_k=0,
-                 min_p=0, presence_penalty=0.0, banned_tokens=None, book_passage=None, *, language, stats=None):
+                 system_prompt=None, user_prompt_template=None, book_passage=None, *, language,
+                 max_tokens, temperature, top_p, top_k, min_p, presence_penalty, banned_tokens, stats=None):
     """Send a batch of script entries through the LLM for review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
@@ -147,7 +146,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     left_out_problems) or changed its words to others than those of
     `book_passage` (see review_problems). Raises LLMUnavailableError when the
     API keeps failing. `stats` (new_stats) counts the replies; `language` is the
-    TTS language setting.
+    `language` setting.
     """
     stats = new_stats() if stats is None else stats
     sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
@@ -744,16 +743,10 @@ def main():
             source_context=source_context,
             system_prompt=review_sys,
             user_prompt_template=review_usr,
-            max_tokens=sampling["max_tokens"],
-            temperature=sampling["temperature"],
-            top_p=sampling["top_p"],
-            top_k=sampling["top_k"],
-            min_p=sampling["min_p"],
-            presence_penalty=sampling["presence_penalty"],
-            banned_tokens=sampling["banned_tokens"],
             book_passage=book_passage,
             language=language,
             stats=batch_stats,
+            **sampling,
         )
         if corrected is None:
             _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")

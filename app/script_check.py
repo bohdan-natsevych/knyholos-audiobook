@@ -576,7 +576,7 @@ def word_differences(source_words, out_words, language):
     Not differences: the same letters split into words differently (never joining or
     splitting digits), the same digit groups split into numbers differently ("40 000" as
     "40", "000"), and a number in digits on one side read on the other as
-    ref_check.spell_numbers writes it in `language` (the TTS language setting).
+    ref_check.spell_numbers writes it in `language` (the `language` setting).
     """
     return [{"op": "extra" if i1 == i2 else "missing" if j1 == j2 else "changed", "src": [i1, i2], "out": [j1, j2]}
             for i1, i2, j1, j2, differs in _unequal_parts(source_words, out_words, language) if differs]

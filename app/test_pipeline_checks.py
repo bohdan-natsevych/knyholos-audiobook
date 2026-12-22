@@ -13,6 +13,7 @@ import errno
 import functools
 import hashlib
 import http.server
+import inspect
 import io
 import json
 import logging
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import types
 import unicodedata
 import unittest
@@ -65,13 +67,19 @@ class FakeClient:
     def __init__(self, reply):
         self.reply = reply
         self.calls = 0
+        self.max_tokens = []    # of each request
         self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
 
     def _create(self, **kw):
         self.calls += 1
+        self.max_tokens.append(kw["max_tokens"])
         content, finish = self.reply(kw["messages"])
         choice = types.SimpleNamespace(message=types.SimpleNamespace(content=content), finish_reason=finish)
         return types.SimpleNamespace(choices=[choice], usage=None)
+
+
+SAMPLING = {"max_tokens": 100, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+            "presence_penalty": 0, "banned_tokens": []}
 
 
 def _entries(*texts):
@@ -1138,7 +1146,8 @@ class ScriptGenerationTests(unittest.TestCase):
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
         with self.assertRaises(generate_script.ChunkRejected):
-            generate_script.process_chunk(client, "m", "One. Two.", 1, 1, max_retries=1, language="English")
+            generate_script.process_chunk(client, "m", "One. Two.", 1, 1, max_retries=1, language="English",
+                                          **SAMPLING)
         self.assertEqual(client.calls, 2)
 
     def test_retry_gets_the_rejected_reply_and_its_problems(self):
@@ -1150,7 +1159,7 @@ class ScriptGenerationTests(unittest.TestCase):
                 "First sentence is here.", "Second sentence is there."]
             return json.dumps(_entries(*texts)), "stop"
         generate_script.process_chunk(FakeClient(reply), "m", "First sentence is here. Second sentence is there.",
-                                      1, 1, max_retries=1, language="English")
+                                      1, 1, max_retries=1, language="English", **SAMPLING)
         self.assertEqual(len(seen[0]), 2)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("First sentence is here.", seen[1][2]["content"])
@@ -1169,7 +1178,7 @@ class ScriptGenerationTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             out = generate_script.process_chunk(FakeClient(reply), "m",
                                                 "First sentence is here. Second sentence is there.", 1, 1,
-                                                max_retries=2, language="English")
+                                                max_retries=2, language="English", **SAMPLING)
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(len(out), 2)
 
@@ -1185,7 +1194,7 @@ class ScriptGenerationTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             entries = generate_script.process_chunk(
                 FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", source, 1, 1,
-                language="Russian")
+                language="Russian", **SAMPLING)
         self.assertEqual(entries[1], {"speaker": "NARRATOR", "text": "сразу спросил Вальдор.",
                                       "instruct": "Somber narration."})
         self.assertEqual([e["speaker"] for e in entries], ["ВАЛЬДОР", "NARRATOR", "ЗЕФОН", "NARRATOR"])
@@ -1232,7 +1241,7 @@ class ScriptGenerationTests(unittest.TestCase):
             prompts.append(messages[-1]["content"])
             return json.dumps(_entries(_source(messages))), "stop"
         generate_script.process_chunk(FakeClient(reply), "m", "Next part.", 2, 3,
-                                      previous_source="Earlier dialogue line.", language="English")
+                                      previous_source="Earlier dialogue line.", language="English", **SAMPLING)
         self.assertIn("SOURCE TEXT JUST BEFORE THIS PART", prompts[0])
         self.assertIn("Earlier dialogue line.", prompts[0].split("SOURCE TEXT:")[0])
 
@@ -1252,12 +1261,10 @@ class ScriptGenerationTests(unittest.TestCase):
                 paras[1] = paras[1].replace("several ", "")
             return json.dumps(_entries(*paras)), "stop"
         client = FakeClient(reply)
-        out = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, max_retries=0, language="English")
+        out = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, max_retries=0, language="English",
+                                                     **SAMPLING)
         self.assertEqual(client.calls, 3)   # the whole chunk, then its halves
         self.assertEqual(" ".join(e["text"] for e in out).split(), chunk.split())
-
-    SAMPLING = {"max_tokens": 100, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
-                "presence_penalty": 0, "banned_tokens": []}
 
     def script_run(self, client, items, fingerprint="fingerprint"):
         """(entries, output) of script_items with its checkpoint in self.progress_path; entries
@@ -1267,7 +1274,7 @@ class ScriptGenerationTests(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
             entries = generate_script.script_items(
                 client, "m", items, fingerprint, None, generate_script.DEFAULT_SYSTEM_PROMPT,
-                generate_script.DEFAULT_USER_PROMPT, self.SAMPLING, "Russian")
+                generate_script.DEFAULT_USER_PROMPT, SAMPLING, "Russian")
         return entries, out.getvalue()
 
     def stats(self, output):
@@ -1280,7 +1287,7 @@ class ScriptGenerationTests(unittest.TestCase):
         replies = ["Он знал, что ответить.", chunk]
         client = FakeClient(lambda m: (json.dumps(_entries(replies.pop(0)), ensure_ascii=False), "stop"))
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            entries = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, language="Russian")
+            entries = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, language="Russian", **SAMPLING)
         self.assertEqual(entries, _entries(chunk))
         self.assertEqual(out.getvalue().count("rejected (attempt"), 1)
         self.assertIn("    - missing words: 'не'", out.getvalue())
@@ -1312,12 +1319,12 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(self.stats(output), {**first, "replies": 4, "accepted_first_try": 1})
 
     def test_checkpoint_of_the_old_check_is_ignored(self):
-        arguments = ("Alpha one.", 100, "m", "s", "u", self.SAMPLING, None, "Russian")
+        arguments = ("Alpha one.", 100, "m", "s", "u", SAMPLING, None, "Russian")
         self.assertNotEqual(generate_script._script_fingerprint(*arguments),
                             generate_script._script_fingerprint(*arguments[:-1], "English"))
         old = hashlib.sha256(json.dumps({
             "format": generate_script.SCRIPT_FORMAT_VERSION, "chunk_size": 100, "model": "m", "system_prompt": "s",
-            "user_prompt": "u", "sampling": self.SAMPLING, "guide": [], "book": "Alpha one.",
+            "user_prompt": "u", "sampling": SAMPLING, "guide": [], "book": "Alpha one.",
         }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         with open(self.progress_path, "w", encoding="utf-8") as f:
             json.dump({"fingerprint": old, "completed_items": 1, "entries": _entries("Stale entry.")}, f)
@@ -1614,7 +1621,7 @@ class BookMarkTests(unittest.TestCase):
 
                     with contextlib.redirect_stdout(io.StringIO()):
                         entries = generate_script.generate_chunk_entries(
-                            client, "m", chunk, 1, 2, language="Russian", marks=marks, max_retries=0)
+                            client, "m", chunk, 1, 2, language="Russian", marks=marks, max_retries=0, **SAMPLING)
                     failed = [e["text"] for e in entries if e.get("_script_failed")]
                     self.assertEqual(bool(failed), not restored)
                     self.assertEqual(script_check.text_problems(chunk, entries, "Russian"), [])
@@ -1637,20 +1644,20 @@ class BookMarkTests(unittest.TestCase):
                 client = FakeClient(lambda messages: (json.dumps(
                     _entries(_source(messages).replace(words, others)), ensure_ascii=False), "stop"))
                 entries = generate_script.generate_chunk_entries(
-                    client, "m", chunk, 1, 1, language="Russian", marks=marks, max_retries=0)
+                    client, "m", chunk, 1, 1, language="Russian", marks=marks, max_retries=0, **SAMPLING)
                 failed = [e["text"] for e in entries if e.get("_script_failed")]
                 self.assertEqual([words in text for text in failed], [] if put_back else [True])
 
     def test_the_script_stage_judges_by_the_book(self):
-        book_path, config_path = os.path.join(self.tmp, "book.txt"), os.path.join(self.tmp, "config.json")
+        book_path = os.path.join(self.tmp, "book.txt")
         with open(book_path, "w", encoding="utf-8") as f:
             f.write(self.BOOK)
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump({"generation": {"chunk_size": self.CHUNK_SIZE, "character_guide_section_chars": 0}}, f)
+        settings = _settings()
+        settings["generation"].update(chunk_size=self.CHUNK_SIZE, character_guide_section_chars=0)
         for name, dropped, restored in self.DROPS:
             with self.subTest(name):
                 out, code = io.StringIO(), 0
-                with mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config_path}), \
+                with mock.patch.object(config_store, "effective", return_value=settings), \
                         mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH",
                                           os.path.join(self.tmp, f"{len(dropped)}.progress.json")), \
                         mock.patch.object(generate_script, "SCRIPT_SOURCES_PATH",
@@ -1691,7 +1698,6 @@ class BookMarkTests(unittest.TestCase):
         items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE)
         marks = generate_script.chunk_marks(self.BOOK, items)
         chunks = [value for _, value in items]
-        sampling = ScriptGenerationTests.SAMPLING
         progress = os.path.join(self.tmp, "progress.json")
 
         def run(client):
@@ -1699,7 +1705,7 @@ class BookMarkTests(unittest.TestCase):
             with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", progress), \
                     contextlib.redirect_stdout(out):
                 entries = generate_script.script_items(
-                    client, "m", items, "fingerprint", None, "s", "SOURCE TEXT:\n{chunk}", sampling, "Russian",
+                    client, "m", items, "fingerprint", None, "s", "SOURCE TEXT:\n{chunk}", SAMPLING, "Russian",
                     marks=marks)
             return entries, out.getvalue()
 
@@ -1723,7 +1729,7 @@ class CharacterGuideTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
         book = "Some text. " * 20
-        args = (book, generate_script.split_into_chunks, generate_script.clean_json_string)
+        args = (book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
         with mock.patch.object(character_guide, "GUIDE_PATH", path):
             with self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: ("not json", "stop")), "m", *args)
@@ -1731,6 +1737,26 @@ class CharacterGuideTests(unittest.TestCase):
             good = FakeClient(lambda m: ('[{"label": "ANNA", "gender": "female"}]', "stop"))
             guide = character_guide.build_character_guide(good, "m", *args)
         self.assertEqual((good.calls, [g["label"] for g in guide]), (1, ["ANNA"]))
+
+    def test_the_guide_is_read_with_the_settings_of_the_script(self):
+        root = _fresh_data_dir(self)
+        book, config = os.path.join(root, "book.txt"), os.path.join(root, "config.json")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("Anna came in. ")
+        utils.atomic_json_write({"generation": {"max_tokens": 4000}}, config)
+
+        def reply(messages):
+            return '[{"label": "ANNA"}]' if "SOURCE TEXT:" not in messages[1]["content"] \
+                else json.dumps(_entries(_source(messages))), "stop"
+        client = FakeClient(reply)
+        with mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config}), \
+                mock.patch.multiple(generate_script, SCRIPT_PROGRESS_PATH=os.path.join(root, "progress.json"),
+                                    SCRIPT_SOURCES_PATH=os.path.join(root, "script_sources.json"),
+                                    OpenAI=lambda **kw: client), \
+                mock.patch.object(character_guide, "GUIDE_PATH", os.path.join(root, "character_guide.json")), \
+                mock.patch.object(sys, "argv", ["generate_script.py", book]), contextlib.redirect_stdout(io.StringIO()):
+            generate_script.main()
+        self.assertEqual(client.max_tokens, [4000, 4000])   # the guide and the only chunk
 
     def test_other_forms_of_a_guide_name_get_the_guide_label(self):
         guide = [{"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор", "капитан-генерал", "кустодий"]},
@@ -1770,7 +1796,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ЛЭНД"])
@@ -1821,7 +1847,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "Деврам Севик пришёл.",
-                generate_script.split_into_chunks, generate_script.clean_json_string)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
@@ -1840,7 +1866,7 @@ class CharacterGuideTests(unittest.TestCase):
                                            len(sections), len(sections), guide)
             built = character_guide.build_character_guide(
                 FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
@@ -1861,7 +1887,7 @@ class ReviewTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             entries = review_script.review_batch(
                 FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", batch, 1, 1,
-                language="Russian")
+                language="Russian", **SAMPLING)
         self.assertEqual([(e["speaker"], e["text"], e["instruct"]) for e in entries], [
             ("ВАЛЬДОР", "– Где Ясарик?", "Urgent."), ("NARRATOR", reply[0]["text"], "Somber."),
             ("ЗЕФОН", "– Погиб.", "Grim.")])
@@ -2257,7 +2283,7 @@ class ReviewTests(unittest.TestCase):
         client = FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop"))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             entries = review_script.review_batch(client, "m", batch, 1, 1, book_passage=book, language="Russian",
-                                                 stats=stats)
+                                                 stats=stats, **SAMPLING)
         return entries, stats, out.getvalue()
 
     def test_duplicate_removed_by_the_review_is_not_restored(self):
@@ -2393,7 +2419,7 @@ class ReviewTests(unittest.TestCase):
                     return json.dumps(batch[:2] if len(seen) == 1 else batch, ensure_ascii=False), "stop"
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     entries = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, book_passage=passage,
-                                                         language="Russian", stats=stats)
+                                                         language="Russian", stats=stats, **SAMPLING)
                 self.assertEqual(entries, batch)
                 self.assertEqual(stats, {**review_script.new_stats(), "replies": 2, "retries": 1, "rejected_text": 1})
                 problem = ("missing entries or parts of them: 2 (8 of the batch's 16 words), the first: "
@@ -2514,7 +2540,8 @@ class ReviewTests(unittest.TestCase):
                     return json.dumps(next(replies), ensure_ascii=False), "stop"
                 with contextlib.redirect_stdout(io.StringIO()):
                     out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2,
-                                                     book_passage=passage, language="Russian", stats=stats)
+                                                     book_passage=passage, language="Russian", stats=stats,
+                                                     **SAMPLING)
                 self.assertEqual((out, stats["replies"], stats["corrections"]), (batch, 3, 0))
                 self.assertIn(f"- missing words: '{place}\n", seen[1])
                 self.assertIn(f"- words not in the source: '{place}\n", seen[1])
@@ -2595,7 +2622,8 @@ class ReviewTests(unittest.TestCase):
             seen.append(messages)
             return json.dumps(repeated if len(seen) == 1 else batch, ensure_ascii=False), "stop"
         with contextlib.redirect_stdout(io.StringIO()):
-            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=1, language="Russian")
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=1, language="Russian",
+                                             **SAMPLING)
         self.assertEqual(out, batch)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("КЕННЕТ", seen[1][2]["content"])
@@ -2614,7 +2642,8 @@ class ReviewTests(unittest.TestCase):
                                       httpx.Request("POST", "http://llm"), body=None)
             return json.dumps(repeated if len(sizes) == 1 else batch, ensure_ascii=False), "stop"
         with contextlib.redirect_stdout(io.StringIO()):
-            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2, language="Russian")
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2, language="Russian",
+                                             **SAMPLING)
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(out, batch)
 
@@ -2993,6 +3022,11 @@ class ConfigStoreTests(unittest.TestCase):
                    "pause_same_speaker_ms": 0},
            "prompts": {"system_prompt": "Mine."}, "generation": {"temperature": 0.3, "review_parallel": 2}}
 
+    # An API key that is not in its place, llm.api_key.
+    MISPLACED_KEYS = ({"LLM": {"api_key": "sk-SECRET"}, "tts": {"language": "English"}}, {"api_key": "sk-SECRET"},
+                      {"llm_config": {"api_key": "sk-SECRET"}}, {"tts": {"api_key": "sk-SECRET"}},
+                      {"language": {"api_key": "sk-SECRET"}}, {"llm": {"api_key": ["sk-SECRET"]}})
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -3070,15 +3104,54 @@ class ConfigStoreTests(unittest.TestCase):
                          ["language", "tts.parallel_workers", "tts.russian_clone_engine", "tts.url"])
         for problem in error.problems:
             self.assertIn(problem, str(error))
+        self.assertIn("tts.parallel_workers: Input should be greater than or equal to 1 (value: 0)", error.problems)
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as stop:
             utils.read_or_exit(config_store.effective, self.path)
         self.assertEqual((stop.exception.code, out.getvalue()), (1, f"Error: {error}\n"))
 
-    def test_unknown_settings_are_named_with_their_value(self):
-        self._write({**self.OLD, "extra": 1, "llm": {"apikey": "secret"}})
+    def test_unknown_settings_are_named(self):
+        self._write({**self.OLD, "extra": 1, "llm": {"apikey": "k"}})
         error = self._refused(config_store.load, self.path)
-        self.assertEqual(sorted(error.problems), ["extra: unknown setting (value: 1)", "llm.apikey: unknown setting",
-                                                  'tts.language: unknown setting (value: "English")'])
+        self.assertEqual(sorted(error.problems), ["extra: unknown setting", "llm.apikey: unknown setting",
+                                                  "tts.language: unknown setting"])
+
+    def test_an_error_has_no_api_key(self):
+        for content in self.MISPLACED_KEYS + ({"tts": "sk-SECRET"},):
+            for call in ("load", "save"):
+                with self.subTest(content=content, call=call):
+                    self._write(content if call == "load" else {})
+                    error = self._refused(*((config_store.load, self.path) if call == "load"
+                                            else (config_store.save, self.path, content)))
+                    # As a log shows it, with the errors it came from.
+                    self.assertNotIn("sk-SECRET", "".join(traceback.format_exception(error)))
+                    self.assertNotIn("sk-SECRET", str(error.problems))
+
+    def test_the_form_has_the_limits_of_the_settings(self):
+        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        inputs = {tag["id"]: tag for tag in (dict(re.findall(r'([\w-]+)="([^"]*)"', text))
+                                             for text in re.findall(r"<input ([^>]*)>", page)) if "id" in tag}
+        fields = re.search(r"const CONFIG_FIELDS = \{\n(.*?)\n {8}\};", page, re.S)[1]
+        compared = 0
+        for section, names in re.findall(r"(\w+): \{(.*?)\}", fields, re.S):
+            model = config_store.AppConfig if section == "app" else type(getattr(config_store.AppConfig(), section))
+            for name, field_id in re.findall(r"(\w+): '([\w-]+)'", names):
+                tag = inputs.get(field_id, {})
+                if tag.get("type") != "number":
+                    continue
+                compared += 1
+                with self.subTest(setting=f"{section}.{name}"):
+                    limits = {k: getattr(m, k) for m in model.model_fields[name].metadata
+                              for k in ("ge", "le") if hasattr(m, k)}
+                    self.assertEqual({k: float(tag[k]) for k in ("min", "max") if k in tag},
+                                     {k: limits[limit] for k, limit in (("min", "ge"), ("max", "le")) if limit in limits})
+        self.assertEqual(compared, page.split('id="config-form"')[1].split("</form>")[0].count('type="number"'))
+
+    def test_the_stages_have_no_llm_settings_of_their_own(self):
+        for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
+            defaults = [name for name, p in inspect.signature(call).parameters.items()
+                        if name in (*config_store.SAMPLING_SETTINGS, "section_chars") and p.default is not p.empty]
+            self.assertEqual(defaults, [], call.__name__)
 
     def test_save_over_an_invalid_file_keeps_its_valid_fields(self):
         self._write({**self.OLD, "generation": {"temperature": "warm", "review_parallel": 2, "banned_tokens": ["a", 5]}})
@@ -3102,7 +3175,9 @@ class ConfigStoreTests(unittest.TestCase):
                                   ({"tts": {"mode": "remote"}}, "tts.mode"), ({"tts": {"drama3_url": ""}}, "tts.drama3_url"),
                                   ({"tts": {"voice_design_engine": "gpu"}}, "tts.voice_design_engine"),
                                   ({"tts": {"pause_same_speaker_ms": -1}}, "tts.pause_same_speaker_ms"),
-                                  ({"generation": {"chunk_size": 0}}, "generation.chunk_size"),
+                                  ({"generation": {"chunk_size": 499}}, "generation.chunk_size"),
+                                  ({"generation": {"max_tokens": 255}}, "generation.max_tokens"),
+                                  ({"generation": {"top_k": 201}}, "generation.top_k"),
                                   ({"generation": {"temperature": None}}, "generation.temperature"),
                                   ({"generation": {"top_p": float("nan")}}, "generation.top_p"), ({"tts": 5}, "tts")):
                 with self.subTest(content=content, partial=partial):
@@ -5691,7 +5766,7 @@ class ProjectApiTests(unittest.TestCase):
         self.pm._update_chunks_by_uid({uid: {"status": "checking", "audio_path": "voicelines/x.wav"}})
         stored = {"language": "English", "tts": {"check_clips": False, "language": "English", "batch_seed": 7}}
         utils.atomic_json_write(stored, self.config)
-        problems = ['tts.language: unknown setting (value: "English")']
+        problems = ["tts.language: unknown setting"]
         reply = asyncio.run(app.get_config())
         shown = json.loads(reply.body)
         self.assertEqual((reply.status_code, shown["detail"], shown["problems"]),
@@ -5712,6 +5787,69 @@ class ProjectApiTests(unittest.TestCase):
         self.assertIsNone(asyncio.run(app.get_project_status())["error"])
         # Its clip check could not be queued again with the invalid file; checks are off, so it is done.
         self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
+
+    def test_an_api_key_is_neither_logged_nor_sent(self):
+        app = self.app
+        for content in ConfigStoreTests.MISPLACED_KEYS:
+            with self.subTest(content=content):
+                utils.atomic_json_write(content, self.config)
+                with contextlib.redirect_stdout(io.StringIO()) as log:
+                    app._resume_lines("Startup")
+                shown = [log.getvalue(), json.dumps(asyncio.run(app.get_project_status())),
+                         asyncio.run(app.get_config()).body.decode()]
+                with self.assertRaises(config_store.ConfigError) as caught:
+                    asyncio.run(app.get_text_check())
+                shown.append(asyncio.run(app.project_file_error(None, caught.exception)).body.decode())
+                with self.assertRaises(config_store.InvalidSettings) as caught:
+                    asyncio.run(app.save_config(content))
+                shown.append(asyncio.run(app.invalid_settings(None, caught.exception)).body.decode())
+                for text in shown:
+                    self.assertIn(next(iter(content)), text)    # the setting is named
+                    self.assertNotIn("sk-SECRET", text)
+
+    def test_a_reset_drops_an_engine_that_is_being_made(self):
+        app = self.app
+        os.makedirs(os.path.join(self.root, "datasets", "d"))
+        with mock.patch.multiple(app, LORA_DATASETS_DIR=os.path.join(self.root, "datasets"),
+                                 LORA_MODELS_DIR=os.path.join(self.root, "lora")):
+            for name, call in {
+                    "save": lambda: asyncio.run(app.save_config({"language": "English"})),
+                    "personas": self.personas,
+                    "LoRA training": lambda: asyncio.run(app.lora_start_training(
+                        app.LoraTrainingRequest(name="x", dataset_id="d"), self.tasks))}.items():
+                making, go_on = threading.Event(), threading.Event()
+
+                def engine(config):
+                    making.set()
+                    go_on.wait(5)
+                    return _Engine()
+                self.pm.engine = None
+                with self.subTest(name), mock.patch.object(project, "TTSEngine", engine), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    render = threading.Thread(target=self.pm.get_engine)
+                    render.start()
+                    self.assertTrue(making.wait(5))
+                    threading.Timer(0.2, go_on.set).start()
+                    call()
+                    render.join(5)
+                    self.assertIsNone(self.pm.engine)
+
+    def test_a_render_has_the_engine_of_the_settings_it_read(self):
+        """A render that starts while a save writes config.json."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.engine = tts.TTSEngine(_settings("Russian"))
+            render_settings = []
+            render = threading.Thread(target=lambda: render_settings.extend(
+                (self.pm._load_config()["language"], self.pm.get_engine()._language)))
+
+            def save(*args, write=config_store.save):
+                write(*args)
+                render.start()
+                render.join(0.3)
+            with mock.patch.object(config_store, "save", save):
+                asyncio.run(self.app.save_config({"language": "English"}))
+            render.join(5)
+        self.assertEqual(render_settings, ["English", "English"])
 
     def test_a_project_saved_with_settings_that_are_invalid_now_opens(self):
         utils.atomic_json_write({"tts": {"language": "English", "check_clips": False}}, self.config)
@@ -7322,6 +7460,20 @@ class ClipCheckRenderTests(unittest.TestCase):
         chunks = self.pm.load_chunks()
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
+
+    def test_retries_batch_the_lines_as_the_settings_say(self):
+        utils.atomic_json_write({"A": {"type": "custom"}, "B": {"type": "design"}, "C": {"type": "custom"}},
+                                self.pm.voice_config_path)
+        first, second, third = self.LINES
+        for grouped, order in ((True, [first, third, second]), (False, [first, second, third])):
+            with self.subTest(grouped=grouped):
+                self._config(batch_group_by_type=grouped)
+                self.pm.engine = _RecordingEngine()
+                results = iter([(False, "Something else.", "ends early")] * 3 + [(True, "", "")] * 3)
+                self.pm.clip_checker = clip_check.ClipChecker(
+                    self.pm._apply_check_result, check_fn=lambda path, text, language, whole: next(results))
+                self._render()
+                self.assertEqual([texts for texts, _ in self.pm.engine.calls], [order, order])
 
     def test_check_results_reach_readers_at_once_and_the_file_in_one_write(self):
         release = threading.Event()
