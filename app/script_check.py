@@ -10,6 +10,11 @@ import difflib
 import html
 import re
 
+from ref_check import spell_numbers
+
+# CLAUDE CODE: Version of the word comparison (word_differences).
+CHECK_VERSION = 2
+
 # CLAUDE CODE: Thresholds for the word alignment. A faithful reply differs from
 # its source only by dropped dialogue dashes and quotes (not words) and by the
 # TTS spelling rules of the script prompt ("Dr." -> "Doctor", digits -> words),
@@ -299,6 +304,156 @@ def carry_field(original_entries, new_entries, field):
         else:
             entry[field] = value
     return new_entries
+
+
+# CLAUDE CODE: Differing parts with at most this many equal words between them are aligned
+# together: difflib can pair a word of a number's reading with the same word next to the
+# number ("40! Сорок?" read "Сорок! Сорок?"), which leaves the number without its reading.
+_REJOIN_EQUAL_WORDS = 4
+
+
+def word_differences(source_words, out_words, language):
+    """Where `out_words` differ from `source_words` (both from words()), in source order:
+    [{"op": "missing" | "extra" | "changed", "src": [i1, i2], "out": [j1, j2]}], with
+    half-open word index ranges.
+
+    Not differences: the same letters split into words differently (never joining or
+    splitting digits), and a number in digits on one side read on the other as
+    ref_check.spell_numbers writes it in `language` (the TTS language setting).
+    """
+    if source_words == out_words:
+        return []
+    regions = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, source_words, out_words, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if regions and i1 - regions[-1][1] <= _REJOIN_EQUAL_WORDS:
+            regions[-1][1], regions[-1][3] = i2, j2
+        else:
+            regions.append([i1, i2, j1, j2])
+    found = []
+    for i1, i2, j1, j2 in regions:
+        for a1, a2, b1, b2 in _differing_ranges(source_words[i1:i2], out_words[j1:j2], language):
+            op = "extra" if a1 == a2 else "missing" if b1 == b2 else "changed"
+            found.append({"op": op, "src": [i1 + a1, i1 + a2], "out": [j1 + b1, j1 + b2]})
+    return found
+
+
+def _is_number(word):
+    return word[:1].isdecimal()
+
+
+def _number_readings(side, language):
+    """{start: [(end, words)]}: how each run side[start:end] of numbers reads in words."""
+    def inside_group(k):
+        # "000" of "40,000" is no number of its own.
+        return 0 < k < len(side) and len(side[k]) == 3 and side[k][0] == "0" and _is_number(side[k - 1])
+
+    readings = {}
+    for start, word in enumerate(side):
+        if not _is_number(word) or inside_group(start):
+            continue
+        end = start
+        while end < len(side) and _is_number(side[end]):
+            end += 1
+            if inside_group(end):
+                continue
+            spoken = words(spell_numbers(" ".join(side[start:end]), language))
+            if not any(map(_is_number, spoken)):
+                readings.setdefault(start, []).append((end, spoken))
+    return readings
+
+
+def _same_letters_end(a, b, x, y):
+    """(i, j) of the shortest a[x:i] and b[y:j] that join into the same letters, or None."""
+    i, j, left, right = x + 1, y + 1, a[x], b[y]
+    while not (_is_number(a[i - 1]) or _is_number(b[j - 1])):
+        if left == right:
+            return i, j
+        if len(left) < len(right) and right.startswith(left) and i < len(a):
+            left += a[i]
+            i += 1
+        elif len(right) < len(left) and left.startswith(right) and j < len(b):
+            right += b[j]
+            j += 1
+        else:
+            break
+    return None
+
+
+def _differing_ranges(a, b, language):
+    """[(i1, i2, j1, j2)]: the parts of word lists a and b that stay different when they are
+    aligned with the fewest words missing, extra or changed."""
+    n, m = len(a), len(b)
+    if not n or not m:
+        return [(0, n, 0, m)]
+    a_readings, b_readings = _number_readings(a, language), _number_readings(b, language)
+    cost = [[n + m] * (m + 1) for _ in range(n + 1)]
+    back = [[None] * (m + 1) for _ in range(n + 1)]   # (previous x, previous y, it differs)
+    cost[0][0] = 0
+
+    def step(x, y, i, j, differs):
+        if cost[x][y] + differs < cost[i][j]:
+            cost[i][j] = cost[x][y] + differs
+            back[i][j] = x, y, differs
+
+    for x in range(n + 1):
+        for y in range(m + 1):
+            if x < n and y < m:
+                if a[x] == b[y]:
+                    step(x, y, x + 1, y + 1, False)
+                end = _same_letters_end(a, b, x, y)
+                if end:
+                    step(x, y, *end, False)
+            for i, spoken in a_readings.get(x, ()):
+                if b[y:y + len(spoken)] == spoken:
+                    step(x, y, i, y + len(spoken), False)
+            for j, spoken in b_readings.get(y, ()):
+                if a[x:x + len(spoken)] == spoken:
+                    step(x, y, x + len(spoken), j, False)
+            if x < n and y < m:
+                step(x, y, x + 1, y + 1, True)
+            if x < n:
+                step(x, y, x + 1, y, True)
+            if y < m:
+                step(x, y, x, y + 1, True)
+
+    ranges, i, j, open_end = [], n, m, None
+    while i or j:
+        x, y, differs = back[i][j]
+        if differs:
+            open_end = open_end or (i, j)
+        elif open_end:
+            ranges.append((i, open_end[0], j, open_end[1]))
+            open_end = None
+        i, j = x, y
+    if open_end:
+        ranges.append((0, open_end[0], 0, open_end[1]))
+    return ranges[::-1]
+
+
+def text_problems(source_text, entries, language):
+    """One message per difference (word_differences) between `source_text` and the text of
+    `entries`, quoting both as written; at most MAX_FEEDBACK_PROBLEMS (empty list = the
+    same words)."""
+    source_text = str(source_text or "")
+    spans = word_spans(source_text)
+    texts = [str(e.get("text", "")) for e in entries]
+    written = [strip_markup(t[a:b]) for t in texts for a, b in word_spans(t)]
+
+    problems = []
+    for difference in word_differences(words(source_text), [w for t in texts for w in words(t)],
+                                       language)[:MAX_FEEDBACK_PROBLEMS]:
+        (i1, i2), (j1, j2) = difference["src"], difference["out"]
+        book = " ".join(strip_markup(source_text[spans[i1][0]:spans[i2 - 1][1]]).split())[:80] if i2 > i1 else ""
+        reply = " ".join(written[j1:j2])[:80]
+        if difference["op"] == "missing":
+            problems.append(f"missing words: '{book}'")
+        elif difference["op"] == "extra":
+            problems.append(f"words not in the source: '{reply}'")
+        else:
+            problems.append(f"changed words: '{book}' -> '{reply}'")
+    return problems
 
 
 def _concat(word_lists):

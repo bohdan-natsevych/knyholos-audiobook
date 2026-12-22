@@ -259,6 +259,117 @@ class SourceIdTests(unittest.TestCase):
 class ScriptCheckTests(unittest.TestCase):
     SRC = "The first sentence is here. The second sentence is there."
 
+    # CLAUDE CODE: Passages long enough that one changed word is under 5% of their words.
+    RU_SRC = ("Он не знал, что ответить, и долго смотрел на тёмные волны за бортом, пока капитан терпеливо ждал "
+              "рядом. На горизонте стояли сорок два корабля, и ни один из них не двигался. Матросы молча курили "
+              "у мачты, а ветер понемногу стихал над холодной водой.")
+    EN_SRC = ("He did not know what to answer, and for a long while he watched the dark waves beyond the rail "
+              "while the captain waited patiently beside him. The sailors smoked in silence by the mast, and the "
+              "wind slowly died away over the cold water.")
+
+    def differences(self, source, *texts, language=None):
+        """(op, source words, reply words) of each difference."""
+        src = script_check.words(source)
+        out = [w for t in texts for w in script_check.words(t)]
+        return [(d["op"], " ".join(src[slice(*d["src"])]), " ".join(out[slice(*d["out"])]))
+                for d in script_check.word_differences(src, out, language)]
+
+    def test_one_missing_negation_is_a_difference(self):
+        self.assertEqual(self.differences(self.RU_SRC, self.RU_SRC.replace("Он не знал", "Он знал")),
+                         [("missing", "не", "")])
+        self.assertEqual(self.differences(self.EN_SRC, self.EN_SRC.replace("did not", "did")),
+                         [("missing", "not", "")])
+
+    def test_changed_number_and_word_are_differences(self):
+        self.assertEqual(self.differences(self.RU_SRC, self.RU_SRC.replace("сорок два", "сорок три")),
+                         [("changed", "два", "три")])
+        self.assertEqual(self.differences(self.EN_SRC, self.EN_SRC.replace("did not", "did now")),
+                         [("changed", "not", "now")])
+
+    def test_repeated_and_reordered_passages_are_differences(self):
+        first, second = "На горизонте стояли сорок два корабля, и ни один из них не двигался.", \
+            "Матросы молча курили у мачты, а ветер понемногу стихал над холодной водой."
+        repeated = self.differences(self.RU_SRC, self.RU_SRC.replace(first, f"{first} {first}"))
+        self.assertEqual([op for op, _, _ in repeated], ["extra"])
+        swapped = self.RU_SRC.replace(first, "@").replace(second, first).replace("@", second)
+        self.assertIn([op for op, _, _ in self.differences(self.RU_SRC, swapped)],
+                      (["missing", "extra"], ["extra", "missing"], ["changed", "changed"]))
+
+    def test_short_entries_count(self):
+        src = "– Где Ясарик? – сразу спросил Вальдор."
+        self.assertEqual(self.differences(src, "Где Ясарик?"), [("missing", "сразу спросил вальдор", "")])
+        self.assertEqual(script_check.text_problems(src, _entries("Где Ясарик?"), "Russian"),
+                         ["missing words: 'сразу спросил Вальдор'"])
+
+    def test_word_boundaries_are_not_differences(self):
+        self.assertEqual(self.differences("Он делился с людьмилекарствами.", "Он делился с людьми лекарствами."), [])
+        self.assertEqual(self.differences("Он делился с людьми лекарствами.", "Он делился с людьмилекарствами."), [])
+        self.assertEqual(self.differences("Главный посылWarhammer 40,000всегда ясен.",
+                                          "Главный посыл Warhammer 40,000 всегда ясен."), [])
+
+    def test_digits_read_as_words(self):
+        src = "– 40! – крикнул он."
+        self.assertEqual(self.differences(src, "Сорок! крикнул он.", language="Russian"), [])
+        self.assertEqual(self.differences("Сорок! крикнул он.", src, language="Russian"), [])
+        self.assertEqual(self.differences(src, "Сорока! крикнул он.", language="Russian"),
+                         [("changed", "40", "сорока")])
+        self.assertEqual(self.differences(src, "Сорок! крикнул он."), [("changed", "40", "сорок")])
+        self.assertEqual(self.differences("It cost 40,000 credits.", "It cost forty thousand credits.",
+                                          language="English"), [])
+        self.assertEqual(self.differences("Их было 40,000 тогда.", "Их было сорок ноль ноль ноль тогда.",
+                                          language="Russian"), [("changed", "40 000", "сорок ноль ноль ноль")])
+
+    def test_a_change_beside_an_allowed_part_is_reported_alone(self):
+        self.assertEqual(self.differences("Он с людьмилекарствами шёл домой.", "Он с людьми лекарствами пошёл домой.",
+                                          language="Russian"), [("changed", "шел", "пошел")])
+        self.assertEqual(self.differences("Он шёл людьмилекарствами.", "Он пошёл людьми лекарствами."),
+                         [("changed", "шел", "пошел")])
+        self.assertEqual(self.differences("Там было 40 боевых кораблей.", "Там было сорок кораблей.",
+                                          language="Russian"), [("missing", "боевых", "")])
+        self.assertEqual(self.differences("Там было 40 кораблей.", "Там было целых сорок кораблей.",
+                                          language="Russian"), [("extra", "", "целых")])
+        self.assertEqual(script_check.text_problems("Там было 40 боевых кораблей.",
+                                                    _entries("Там было сорок кораблей."), "Russian"),
+                         ["missing words: 'боевых'"])
+
+    def test_a_number_and_its_reading_side_by_side(self):
+        # The words of the reading equal the book's next words, which the alignment matches first.
+        src = "– 40! Сорок? – переспросил он."
+        self.assertEqual(self.differences(src, "Сорок! Сорок? переспросил он.", language="Russian"), [])
+        self.assertEqual(self.differences("– 100 000! Сто тысяч? – переспросил он.",
+                                          "Сто тысяч! Сто тысяч? переспросил он.", language="Russian"), [])
+
+    def test_repetition_the_book_has(self):
+        src = "– Дом! Дом! – Ему было много лет, и он помнил каждый из этих долгих лет службы на Марсе."
+        rest = "Ему было много лет, и он помнил каждый из этих долгих лет службы на Марсе."
+        self.assertEqual(script_check.text_problems(src, _entries("Дом!", "Дом!", rest), "Russian"), [])
+        self.assertEqual(self.differences(src, "Дом!", rest), [("missing", "дом", "")])
+
+    def test_numbers_keep_their_punctuation(self):
+        for number, reply in (("1.5", "15"), ("1,5", "15"), ("10-12", "1012")):
+            with self.subTest(number=number):
+                differences = self.differences(f"Длина была {number} метра.", f"Длина была {reply} метра.",
+                                               language="Russian")
+                self.assertEqual(len(differences), 1, differences)
+
+    def test_markup_and_punctuation_are_not_differences(self):
+        self.assertEqual(script_check.text_problems(self.MARKUP_SRC, _entries(
+            "«Дом», произнёс голос.", "«Дом», произнёс голос.",
+            "Керия и Вароника Сюлат разговаривают на языке жестов."), "Russian"), [])
+        self.assertEqual(script_check.text_problems('Он сказал "да" — и ушёл.',
+                                                    _entries("Он сказал «да» – и ушел."), "Russian"), [])
+
+    def test_problems_quote_the_book_and_are_bounded(self):
+        src = "&lt;Дом,&gt;произнёс Голос. Конец."
+        self.assertEqual(script_check.text_problems(src, _entries("Дом, сказал голос. Конец."), "Russian"),
+                         ["changed words: 'произнёс' -> 'сказал'"])
+        long = " ".join(["Слово"] * 50)
+        self.assertEqual(script_check.text_problems("Начало.", _entries("Начало.", long), None),
+                         [f"words not in the source: '{long[:80]}'"])
+        src = " ".join(f"начало{i} лишнее конец{i} а б в г д" for i in range(15))
+        self.assertEqual(len(script_check.text_problems(src, _entries(src.replace("лишнее ", "")), None)),
+                         script_check.MAX_FEEDBACK_PROBLEMS)
+
     def test_faithful_split_is_accepted(self):
         self.assertEqual(coverage_problems(self.SRC, _entries("The first sentence is here.",
                                                               "The second sentence is there.")), [])
@@ -314,7 +425,7 @@ class ScriptCheckTests(unittest.TestCase):
                   "происходят утечки природного газа. Даже устойчивые сервиторы могут пострадать.")
 
     def test_speech_read_twice_as_a_short_entry_is_rejected(self):
-        problems = coverage_problems(self.REPEAT_SRC, [
+        entries = [
             {"speaker": "NARRATOR", "text": "Он вспомнил, как Император провёл рукой в перчатке по развеваемым "
                                             "ветром волосам, убирая их со Своего смуглого лица. Ветер теребил "
                                             "гребни на шлемах Громовых Воинов. – Сагиттар, – произнёс Император "
@@ -325,9 +436,12 @@ class ScriptCheckTests(unittest.TestCase):
             {"speaker": "NARRATOR", "text": "Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать."},
             {"speaker": "ЛЭНД", "text": "Да, да,"},
             {"speaker": "ЛЭНД", "text": "Шахты – опасные места, где часто происходят утечки природного газа. "
-                                        "Даже устойчивые сервиторы могут пострадать."}])
+                                        "Даже устойчивые сервиторы могут пострадать."}]
+        problems = coverage_problems(self.REPEAT_SRC, entries)
         self.assertEqual(problems, ["words read twice (the source has them once): 'Сагиттар,'",
                                     "words read twice (the source has them once): 'Да, да,'"])
+        self.assertEqual(script_check.text_problems(self.REPEAT_SRC, entries, "Russian"),
+                         ["words not in the source: 'Сагиттар'", "words not in the source: 'Да да'"])
 
     def test_repetition_the_source_has_and_changed_short_entries_pass(self):
         src = ("– Дом! Дом! – Ему было много лет, и он помнил каждый из этих долгих лет службы на Марсе. "
