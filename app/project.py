@@ -546,11 +546,13 @@ class ProjectManager:
     @staticmethod
     def _fallback_rows(lines):
         """The uids of the lines of a script chunk that the LLM could not script ("fallback") while
-        their speaker is still the narrator and not marked fine. A book read by one voice has
-        no speakers to lose, and the entries of the script have no uids."""
-        rows = [line["uid"] for line in lines if line.get("fallback") and line.get("uid")
+        their speaker is still the narrator and not marked fine; the entries of the script have
+        no uids. A book read by one voice has no speakers to lose, unless every line is such a
+        line: then the one voice is only that of the failed chunks."""
+        texts = [line for line in lines if (line.get("text") or "").strip() and not line.get("heading")]
+        rows = [line["uid"] for line in texts if line.get("fallback") and line.get("uid")
                 and not line.get("speaker_ok") and line.get("speaker") == "NARRATOR"]
-        if rows:
+        if rows and not all(line.get("fallback") for line in texts):
             from speaker_checks import single_voice
             if single_voice(lines):
                 return []
@@ -779,7 +781,7 @@ class ProjectManager:
             if not (0 <= after_index < len(chunks)):
                 return None
 
-            # Copy speaker from the row we're splitting from
+            # Copy speaker (and the mark that it is unsure) from the row we're splitting from
             source = chunks[after_index]
             new_chunk = {
                 "uid": _new_uid(),
@@ -790,6 +792,8 @@ class ProjectManager:
                 "status": "pending",
                 "audio_path": None
             }
+            if source.get("fallback"):
+                new_chunk["fallback"] = True
             chunks.insert(after_index + 1, new_chunk)
 
             # Re-number all IDs

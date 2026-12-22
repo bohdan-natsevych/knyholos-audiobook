@@ -17,7 +17,7 @@ from typing import NamedTuple
 from ref_check import DIGIT_GROUPS, spell_numbers
 
 # CLAUDE CODE: Version of the word comparison (word_differences).
-CHECK_VERSION = 2
+CHECK_VERSION = 3
 
 # CLAUDE CODE: A word is a run of digits, of Cyrillic letters or of other letters, so a
 # word glued to the next one where the alphabet changes (plain-text exports drop the
@@ -29,30 +29,49 @@ _WORD = re.compile(r"\d+|[Ѐ-ӿ]+|[^\W\d_Ѐ-ӿ]+")
 # ("[Картинка: _4.jpg]"). The LLM writes the decoded text without the markers, so
 # the word comparison sees what the markup stands for.
 _MARKUP = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);|\[(?:Картинка|Image)\s*:[^\]\n]*\]")
+# CLAUDE CODE: Characters that are read as nothing, also inside a word: the soft hyphen (EPUBs
+# have it at every syllable), zero-width characters and BOMs.
+_INVISIBLE = "\u00ad\u200b\u200c\u200d\u2060\ufeff"
+
+
+def _visible(text):
+    """`text` without its _INVISIBLE characters."""
+    for char in _INVISIBLE:
+        text = text.replace(char, "")
+    return text
+
+
+def _visible_places(text):
+    """The place in `text` of each character of _visible(text)."""
+    return [i for i, char in enumerate(text) if char not in _INVISIBLE]
+
+
+def _read_as(markup):
+    """The text that a match of _MARKUP stands for."""
+    decoded = html.unescape(markup) if markup.startswith("&") else ""
+    return " " if decoded == markup else _visible(decoded)
 
 
 def _plain_chars(text):
-    """`text` with its markup replaced (strip_markup), plus for each character of the
-    result the (start, end) range of `text` it comes from."""
+    """`text` with its markup replaced and without its invisible characters (strip_markup),
+    plus for each character of the result the (start, end) range of `text` it comes from."""
+    places, text = _visible_places(text), _visible(text)
     out, ranges, pos = [], [], 0
     for m in _MARKUP.finditer(text):
         out.extend(text[pos:m.start()])
-        ranges.extend((i, i + 1) for i in range(pos, m.start()))
-        token = m.group()
-        decoded = html.unescape(token) if token.startswith("&") else ""
-        if decoded == token:
-            decoded = " "
+        ranges.extend((i, i + 1) for i in places[pos:m.start()])
+        decoded = _read_as(m.group())
         out.extend(decoded)
-        ranges.extend([(m.start(), m.end())] * len(decoded))
+        ranges.extend([(places[m.start()], places[m.end() - 1] + 1)] * len(decoded))
         pos = m.end()
     out.extend(text[pos:])
-    ranges.extend((i, i + 1) for i in range(pos, len(text)))
+    ranges.extend((i, i + 1) for i in places[pos:])
     return "".join(out), ranges
 
 
 def strip_markup(text):
-    """`text` with HTML entities decoded (a malformed one becomes a space) and image
-    markers removed."""
+    """`text` with HTML entities decoded (a malformed one becomes a space), and image
+    markers and invisible characters (_INVISIBLE) removed."""
     return _plain_chars(str(text or ""))[0]
 
 
@@ -84,6 +103,16 @@ def words(text):
 def located_words(text):
     """[(start, end, word)]: the words(text), each with its characters in `text`."""
     text = str(text or "")
+    visible = _visible(text)
+    located = _located_in_visible(visible)
+    if len(visible) == len(text):
+        return located
+    places = _visible_places(text)
+    return [(places[start], places[end - 1] + 1, word) for start, end, word in located]
+
+
+def _located_in_visible(text):
+    """located_words of a text without invisible characters."""
     if not _MARKUP.search(text):
         return _tokens(text)
     # CLAUDE CODE: Offsets are mapped per part (a markup, or the text between two), since the
@@ -91,7 +120,7 @@ def located_words(text):
     # parts: (first character in the plain text, its place in `text`, end of the markup or None)
     plain, parts, length, pos = [], [], 0, 0
     for m in _MARKUP.finditer(text):
-        decoded = strip_markup(m.group())
+        decoded = _read_as(m.group())
         parts += [(length, pos, None), (length + m.start() - pos, m.start(), m.end())]
         plain += [text[pos:m.start()], decoded]
         length += m.start() - pos + len(decoded)
@@ -208,8 +237,7 @@ _QUOTE_CLOSERS = {"«": "»", "„": "“”", "“": "”", '"': '"'}
 
 # CLAUDE CODE: The restore fails closed: it takes a paragraph for narration only when it
 # knows every dash and quotation mark in it, since speech_codes reads an unknown one as
-# narration. Zero-width characters and BOMs are dropped before judging.
-_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
+# narration.
 _DASHES = "-‐‑‒–—―⸺⸻﹘﹣－−─"
 _QUOTE_MARKS = "\"'`´«»‘’‚‛“”„‟‹›「」『』《》〈〉｢｣〝〞＂＇"
 _BEFORE_A_DASH = ".,!?…:;»”“\")]"
@@ -282,8 +310,7 @@ def book_marks(text):
     from speaker_checks import NARRATION, speech_codes
     text = str(text or "")
     plain, ranges = _plain_chars(text)
-    kept = [i for i, char in enumerate(plain) if char not in _ZERO_WIDTH]
-    paragraphs = _paragraphs("".join(plain[i] for i in kept))
+    paragraphs = _paragraphs(plain)
     marks = [None] * len(text)
     if paragraphs is not None:
         judged, several = paragraphs
@@ -293,7 +320,7 @@ def book_marks(text):
             if quoted is not None:
                 for k, inside in enumerate(quoted, start):
                     if codes[k] == NARRATION and not inside:
-                        first, end = ranges[kept[k]]
+                        first, end = ranges[k]
                         marks[first:end] = [paragraph] * (end - first)
             start += len(line) + 1
     return [mark for char, mark in zip(text, marks) if not char.isspace()]

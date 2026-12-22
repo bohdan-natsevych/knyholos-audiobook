@@ -443,6 +443,25 @@ class ScriptCheckTests(unittest.TestCase):
                 self.assertEqual(self.restored(f"{mark}– Погиб, – сказал он тихо.", "сказал он тихо."),
                                  ["сказал он тихо."])
 
+    def test_invisible_characters_do_not_change_the_marks(self):
+        clean = ("Он вошёл в дом.\n– Где он? – спросил он тихо. – Уходи прочь.\n"
+                 "Он подумал: «Никто не уйдёт». Солнце село.")
+        for mark in ("\u00ad", "\u200b", "&shy;"):
+            with self.subTest(mark=ascii(mark)):
+                # Inside every longer word, before and after a dash and a quotation mark.
+                source = re.sub(r"(\w\w)(?=\w\w)", rf"\1{mark}", clean)
+                source = re.sub("[–«»]", rf"{mark}\g<0>{mark}", source)
+                self.assertIn(f"во{mark}шёл", source)
+                marks, values = script_check.book_marks(source), []
+                chars = [i for i, char in enumerate(source) if not char.isspace()]
+                self.assertEqual(len(marks), len(chars))
+                hidden = {i for m in re.finditer(mark, source) for i in range(*m.span())}
+                self.assertEqual([value for i, value in zip(chars, marks) if i not in hidden],
+                                 script_check.book_marks(clean))
+                dropped = source[source.index(f"сп{mark}ро"):source.index(f" {mark}–{mark} Ух")]
+                self.assertEqual(self.restored(source, dropped), ["спросил он тихо."])
+                self.assertEqual(self.restored(source, source[source.index("Ух"):source.index("\nОн по")]), [])
+
     def test_speech_in_an_unknown_quotation_style_is_not_restored(self):
         cases = (
             ("single quotes", "He said, ‘Go now. Do not look back. Run.’", "Do not look back."),
@@ -631,6 +650,19 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertEqual([self.MARKUP_SRC[a:b] for a, b in spans[:4]], ["Дом", "произнёс", "голос", "Дом"])
         self.assertEqual(len(spans), len(script_check.words(self.MARKUP_SRC)))
         self.assertEqual(self.MARKUP_SRC[spans[6][0]:spans[6][1]], "Керия")
+
+    def test_invisible_characters_are_read_as_nothing(self):
+        for mark in (*"\u00ad\u200b\u200c\u200d\u2060\ufeff", "&shy;", "&#8203;", "\u00ad&zwj;\u200b"):
+            with self.subTest(mark=ascii(mark)):
+                src = f"{mark}Он не{mark}ве{mark}роятно тих{mark}, 4{mark}2 &lt;До{mark}м&gt;"
+                self.assertEqual(script_check.words(src), ["он", "невероятно", "тих", "42", "дом"])
+                self.assertEqual([src[a:b] for a, b in script_check.word_spans(src)],
+                                 ["Он", f"не{mark}ве{mark}роятно", "тих", f"4{mark}2", f"До{mark}м"])
+                self.assertEqual(script_check.strip_markup(src), "Он невероятно тих, 42 <Дом>")
+                self.assertEqual(text_problems(src, _entries("Он невероятно тих, 42 «Дом»"), "Russian"), [])
+        # Also inside markup.
+        src = "[Кар\u00adтин\u00adка: _1.jpg] Дом &a\u00admp; сад"
+        self.assertEqual([src[a:b] for a, b in script_check.word_spans(src)], ["Дом", "сад"])
 
     def test_words_glued_across_scripts_or_digits_are_split(self):
         # Real line of a RuLit .txt book: italics were dropped with the spaces around them.
@@ -4473,13 +4505,42 @@ class TextIntegrityTests(unittest.TestCase):
         both = self.check(self.BOOK, *self.texts(r1=["Ветер стих."], r5=["Никто ответил ему."]))
         self.assertEqual([d["id"] for d in both[1:]], [d["id"] for d in alone])
 
+    @staticmethod
+    def long_book(seed=1):
+        """1,500 paragraphs of 8 words."""
+        words = [f"{a}{b}{c}{d}" for a in "бвгджзк" for b in "аеиоу" for c in "лмнрст" for d in ("а", "ом", "ели")]
+        chosen = random.Random(seed).choices(words, k=12_000)
+        return [" ".join(chosen[k:k + 8]).capitalize() + "." for k in range(0, len(chosen), 8)]
+
+    def test_soft_hyphens_in_the_book_are_no_discrepancies(self):
+        lines = self.long_book()
+        book = "\n".join(re.sub(r"(\w\w)(?=\w\w)", "\\1\u00ad", line) for line in lines)
+        self.assertGreater(book.count("\u00ad"), 10_000)
+        self.assertEqual(self.check(book, *lines), [])
+        found = self.check(book, *lines[:700], *lines[701:])
+        self.assertEqual([(d["kind"], d["book_text"], d["rows"], "other_book" in d) for d in found],
+                         [("missing", book.split("\n")[700], [699, 700], False)])
+
+    def test_words_cut_differently_are_not_another_book(self):
+        text = " ".join(self.long_book())
+        cut = re.sub(r"(\w\w)(?=\w)", r"\1 ", text)
+        glued = re.sub(r"(\w) (\w+) ", r"\1\2 ", text)
+        for book, lines in ((text, cut), (cut, text), (text, glued), (glued, cut)):
+            with mock.patch.object(text_integrity, "word_differences", return_value=[]) as compare:
+                self.assertEqual(self.check(book, lines), [])
+            compare.assert_called_once()
+
     def test_lines_of_another_book_are_one_discrepancy(self):
-        words = [f"{a}{b}{c}" for a in "бвгджзк" for b in "аеиоу" for c in "лмнрст"]
-        texts = [" ".join(random.Random(seed).choices(words, k=12_000)) for seed in (1, 2)]
+        book, lines = "\n".join(self.long_book(1)), self.long_book(2)
         with mock.patch.object(text_integrity, "word_differences") as compare:
-            found = self.check(texts[0], texts[1])
+            found = self.check(book, *lines)
         compare.assert_not_called()
-        self.assertEqual([(d["kind"], d["book"], d["rows"]) for d in found], [("changed", [0, len(texts[0])], [0])])
+        # Only the starts of the two texts are quoted.
+        self.assertEqual([{k: v for k, v in d.items() if k not in ("id", "rows", "uids")} for d in found],
+                         [{"kind": "changed", "other_book": True, "book": [0, 60], "book_text": book[:60],
+                           "line_text": " ".join(lines)[:60], "context": book[:120]}])
+        self.assertEqual((found[0]["rows"], len(found[0]["uids"])), (list(range(1500)), 1500))
+        self.assertNotEqual(self.check(book, *lines[:-1])[0]["id"], found[0]["id"])
 
     def test_digest_is_that_of_the_texts_and_ids_in_order(self):
         digest = text_integrity.lines_digest(self.LINES)
@@ -4644,12 +4705,38 @@ class TextIntegrityTests(unittest.TestCase):
         pm.relabel_speaker("РАССКАЗЧИК", "NARRATOR")
         self.assertEqual(pm.text_check()["fallback_rows"], [])
 
-    def test_a_one_voice_book_has_no_fallback_rows(self):
-        lines = [dict(line, speaker=line["speaker"] and "NARRATOR", fallback=True) for line in self.LINES]
-        pm = self.project(lines)
+    def test_a_one_voice_book_has_fallback_rows_only_when_every_line_is_one(self):
+        marked = [dict(line, **({} if "structure" in line else {"speaker": "NARRATOR", "fallback": True}))
+                  for line in self.LINES]
+        one_read = [dict(line) for line in marked]
+        del one_read[2]["fallback"]
+        one_read[2]["instruct"] = "other"   # its own row
+        pm = self.project(one_read)
+        self.assertEqual([bool(c.get("fallback")) for c in pm.load_chunks()], [False, True, False, True, True])
         self.assertEqual(pm.text_check()["fallback_rows"], [])
-        pm.load_chunks()
-        self.assertEqual(pm.text_check()["fallback_rows"], [])
+
+        pm = self.project(marked)
+        self.assertEqual(pm.text_check()["fallback_rows"], [])     # script entries have no uids
+        rows = pm.load_chunks()
+        self.assertEqual([bool(c.get("heading")) for c in rows], [True, False, False])
+        self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
+        pm.insert_chunk(0)      # a row without text is no line
+        self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
+        pm.set_speaker_ok(2, True)
+        self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
+
+    def test_a_row_inserted_after_a_fallback_row_has_its_mark(self):
+        pm = self.project([dict(line, **({"fallback": True} if k == 1 else {})) for k, line in enumerate(self.LINES)])
+        row = pm.load_chunks()[1]
+        pm.insert_chunk(1)
+        self.assertEqual(pm.text_check()["fallback_rows"], [row["uid"]])    # nothing to read in the new row yet
+        pm.update_chunk(1, {"text": "Вечер был холодным."})
+        pm.update_chunk(2, {"text": "Ветер стих."})
+        check = pm.text_check()
+        self.assertEqual((check["discrepancies"], check["fallback_rows"]),
+                         ([], [c["uid"] for c in pm.load_chunks()[1:3]]))
+        pm.insert_chunk(0)
+        self.assertNotIn("fallback", pm.load_chunks()[1])
 
 
 class ProjectApiTests(unittest.TestCase):
@@ -4835,7 +4922,7 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual((self.revisions(), self.tasks.tasks), (["a"], []))
 
     def damage(self, name, content="{broken"):
-        """Damage config.json or voice_config.json (created when missing); returns a function that repairs it."""
+        """Damage a JSON file of the project (created when missing); returns a function that repairs it."""
         path = os.path.join(self.root, name)
         if not os.path.exists(path):
             utils.atomic_json_write({"A": {"type": "custom"}}, path)
@@ -4915,7 +5002,7 @@ class ProjectApiTests(unittest.TestCase):
                       "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
                       "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}}
         before = self.read("chunks.json")
-        for name in ("config.json", "voice_config.json"):
+        for name in ("config.json", "voice_config.json", "text_check.json"):
             repair = self.damage(name)
             for what, start in starts.items():
                 with self.subTest(file=name, start=what), \
@@ -4937,15 +5024,26 @@ class ProjectApiTests(unittest.TestCase):
 
     def test_open_is_the_way_out_of_damaged_settings(self):
         utils.atomic_json_write({"A": {"type": "custom", "voice": "Ryan"}}, self.app.VOICE_CONFIG_PATH)
+        asyncio.run(self.app.get_text_check())
         self.save()
-        good = {name: self.read(name) for name in ("config.json", "voice_config.json", "chunks.json")}
-        for name in ("config.json", "voice_config.json"):
+        good = {name: self.read(name) for name in ("config.json", "voice_config.json", "chunks.json", "text_check.json")}
+        for name in ("config.json", "voice_config.json", "text_check.json"):
             with self.subTest(name):
                 self.damage(name)
                 result = self.open()
                 self.assertEqual((result["status"], result["config_damaged"]), ("opened", False))
                 self.assertEqual({rel: self.read(rel) for rel in good}, good)
                 self.assertEqual(len(asyncio.run(self.app.get_voices())), 2)
+
+    def test_upload_with_a_damaged_text_check_keeps_the_lines(self):
+        before = self.read("chunks.json")
+        self.damage("text_check.json")
+        uploaded = self.upload()
+        self.assertIn(uploaded["backup"], self.revisions())
+        self.assertEqual((self.read("chunks.json"), self.read("text_check.json")), (before, b"{broken"))
+        with self.assertRaisesRegex(utils.ProjectFileError, "text_check.json is unreadable"):
+            self.generate(uploaded["source_id"])
+        self.assertEqual((len(self.revisions()), self.tasks.tasks), (1, []))
 
     def test_startup_with_a_damaged_config_leaves_no_busy_lines(self):
         self.save()

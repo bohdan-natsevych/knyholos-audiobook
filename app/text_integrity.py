@@ -25,9 +25,11 @@ KINDS = ("missing", "moved", "extra", "repeated", "changed")
 MOVED_ANYWHERE_WORDS = 4
 MOVED_WITHIN_WORDS = 200
 # CLAUDE CODE: Two texts of more than ALIGNED_WORDS words each that share fewer than SHARED_RUNS of
-# their runs of 4 words are different books. Comparing these word by word would take seconds and
-# give hundreds of chance matches.
+# their runs of RUN_LETTERS letters are different books. Comparing these word by word would take
+# seconds and give hundreds of chance matches. Letters, because a book whose words are only cut
+# differently is the same book.
 ALIGNED_WORDS = 10_000
+RUN_LETTERS = 20
 SHARED_RUNS = 0.1
 
 _SENTENCE_BREAK = re.compile(r"[.!?…:\n–—]")
@@ -104,17 +106,16 @@ def _is_copy(words, place):
 
 def _are_different_books(a, b):
     """Whether two word lists have too little in common to be the same book (SHARED_RUNS),
-    judged by every 16th run of 4 words of `b`."""
+    judged by 200 runs from all over `b`."""
     if min(len(a), len(b)) <= ALIGNED_WORDS:
         return False
-    sample = set(itertools.islice(zip(b, b[1:], b[2:], b[3:]), 0, None, 16))
-    return len(sample.intersection(zip(a, a[1:], a[2:], a[3:]))) < SHARED_RUNS * len(sample)
+    a, b = ("".join(words).replace(" ", "") for words in (a, b))    # "40 000" is one word
+    starts = range(0, len(b) - RUN_LETTERS + 1, max(1, len(b) // 200))
+    return sum(b[k:k + RUN_LETTERS] in a for k in starts) < SHARED_RUNS * len(starts)
 
 
 def _kinds(book, read, language):
     """[(kind, (first, end) word of the book, (first, end) word of the lines)] in book order."""
-    if _are_different_books(book.words, read.words):
-        return [("changed", (0, len(book.words)), (0, len(read.words)))]
     differences = word_differences(book.words, read.words, language)
     found, missing, extra = [], [], []
     # CLAUDE CODE: No difference before the first one or after the last one.
@@ -175,13 +176,23 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
     book from CONTEXT_CHARS before the place to CONTEXT_CHARS after it.
     `rows` and `uids`: the lines with the words; for missing words the line that lacks them, or
     the two lines they are missing between. A script entry has no uid.
-    `id` depends on the kind, the place in the book and the words only."""
+    `id` depends on the kind, the place in the book and the words only.
+
+    Lines made from another book (_are_different_books) are one "changed" record of all words,
+    with "other_book": True. It quotes only the first CONTEXT_CHARS characters of both texts, and
+    `book` is the range of that quotation."""
     book, read = _Text([book_text]), _Text([line.get("text") for line in lines])
     book_text = book.texts[0]
+    other_book = _are_different_books(book.words, read.words)
+    found = ([("changed", (0, len(book.words)), (0, len(read.words)))] if other_book
+             else _kinds(book, read, language))
     discrepancies = []
-    for kind, (i1, i2), (j1, j2) in _kinds(book, read, language):
+    for kind, (i1, i2), (j1, j2) in found:
+        line_text = read.quote(j1, j2)
         if i2 > i1:
             [(_, start, end)] = book.spans(i1, i2)
+            if other_book:
+                end, line_text = min(end, start + CONTEXT_CHARS), line_text[:CONTEXT_CHARS]
         else:
             start = end = book.places[i1][1] if i1 < len(book.words) else len(book_text)
         # CLAUDE CODE: Without a word in any line, the first line stands for all of them.
@@ -190,9 +201,10 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
         discrepancies.append({
             "id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16],
             "kind": kind,
+            **({"other_book": True} if other_book else {}),
             "book": [start, end] if i2 > i1 else None,
             "book_text": book_text[start:end],
-            "line_text": read.quote(j1, j2),
+            "line_text": line_text,
             "context": book_text[max(0, start - CONTEXT_CHARS):end + CONTEXT_CHARS],
             "rows": rows,
             "uids": [lines[row]["uid"] for row in rows if lines[row].get("uid")],

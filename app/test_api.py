@@ -1067,7 +1067,9 @@ def test_work_needs_readable_settings():
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
             ("/api/check_clips", {"json": {"indices": []}})]
-    for name, path in settings_files().items():
+    assert_status(get("/api/text_check"), 200)      # stores text_check.json
+    files = {**settings_files(), "text_check.json": os.path.join(shared["data_dir"], "text_check.json")}
+    for name, path in files.items():
         with damaged_file(path):
             for endpoint, body in work:
                 r = post(endpoint, **body)
