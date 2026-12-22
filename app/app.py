@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import os
 import sys
 import gc
@@ -29,6 +30,7 @@ import xml.etree.ElementTree as ET
 import config_store
 import paths
 import project_store
+import routing
 import text_integrity
 
 # Import ProjectManager
@@ -117,6 +119,10 @@ class LinesNotReady(HTTPException):
     def __init__(self, detail: str, **named):
         super().__init__(status_code=409, detail=detail)
         self.named = named
+
+@app.exception_handler(routing.RouteError)
+async def route_error(request: Request, e: routing.RouteError):
+    return JSONResponse({"detail": str(e), "route_errors": {e.speaker: e.reason}}, status_code=409)
 
 @app.exception_handler(LinesNotReady)
 async def lines_not_ready(request: Request, e: LinesNotReady):
@@ -315,7 +321,7 @@ async def get_system_stats():
 # Data Models
 class VoiceConfigItem(BaseModel):
     type: str = "custom"
-    voice: Optional[str] = "Ryan"
+    voice: Optional[str] = None
     character_style: Optional[str] = ""
     default_style: Optional[str] = ""  # backward compat, prefer character_style
     seed: Optional[str] = "-1"
@@ -567,6 +573,21 @@ def _without_fallback_rows(indices: List[int]) -> tuple[List[int], List[str]]:
     return [i for i in indices if i not in skipped], list(skipped.values())
 
 
+def _require_routes(indices: List[int]):
+    """409 while nothing renders the voice of one of the rows `indices` (routing.resolve); all such
+    speakers are named. Call it for every render, after _require_text_integrity and
+    _without_fallback_rows, and without an await before the work starts."""
+    chunks = project_manager.load_chunks()
+    speakers = {chunks[i].get("speaker") or "" for i in indices
+                if 0 <= i < len(chunks) and chunks[i].get("text", "").strip()}
+    errors = project_manager.route_errors(speakers)
+    if errors:
+        named = "; ".join(str(routing.RouteError(speaker, reason)) for speaker, reason in list(errors.items())[:5])
+        more = f"; and {len(errors) - 5} more" if len(errors) > 5 else ""
+        raise LinesNotReady(f"Speakers without a voice that can be rendered ({len(errors)}): {named}{more}",
+                            route_errors=errors)
+
+
 def _log_skipped_rows(skipped: List[str]):
     if skipped:
         process_state["audio"]["logs"].append(
@@ -814,8 +835,10 @@ async def save_config(partial: Dict[str, Any]):
 
 @app.post("/api/config/impact")
 async def config_impact(partial: Dict[str, Any]):
-    """How many rendered lines POST /api/config with this body would make stale. Saves nothing."""
-    return project_manager.lines_made_stale(config_store.after_save(CONFIG_PATH, partial).model_dump())
+    """How many rendered lines POST /api/config with this body would make stale, and in `route_errors`
+    the speakers that nothing would render then, with the reasons. Saves nothing."""
+    config = config_store.after_save(CONFIG_PATH, partial).model_dump()
+    return {**project_manager.lines_made_stale(config), "route_errors": project_manager.route_errors(config=config)}
 
 class _HTMLTextExtractor(HTMLParser):
     """Strip HTML tags from EPUB content, preserving block-level structure."""
@@ -1120,6 +1143,14 @@ async def get_voices():
     return result
 
 
+@app.get("/api/routes")
+async def get_routes():
+    """{speaker: how its lines are rendered (routing.Route), or {"error": why nothing renders them}}
+    for every speaker of the lines."""
+    return {speaker: {"error": route.reason} if isinstance(route, routing.RouteError) else dataclasses.asdict(route)
+            for speaker, route in project_manager.routes().items()}
+
+
 @app.post("/api/generate_personas")
 async def generate_personas(background_tasks: BackgroundTasks, request: GeneratePersonasRequest = GeneratePersonasRequest()):
     """Generate LLM-derived voice persona descriptions and VoiceDesign previews.
@@ -1313,6 +1344,7 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks)
     if skipped:
         raise LinesNotReady("This line lost its speaker in a failed script chunk: relabel it or mark Speaker is fine, "
                             "or generate the script again.", fallback_rows=skipped)
+    _require_routes([index])
 
     render = object()
 
@@ -1490,6 +1522,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     workers = config_store.load(CONFIG_PATH).tts.parallel_workers
 
     indices, skipped = _without_fallback_rows(request.indices)
+    _require_routes(indices)
     total = len(indices)
 
     def progress_callback(completed, failed, total):
@@ -1551,6 +1584,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     batch_size = tts.parallel_workers
 
     indices, skipped = _without_fallback_rows(request.indices)
+    _require_routes(indices)
     total = len(indices)
 
     def progress_callback(completed, failed, total):
@@ -1869,14 +1903,14 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
         result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
-        # CLAUDE CODE: A saved preview becomes the clone reference, and Drama 3
-        # has a reference length limit, so the UI warns before saving.
+        # CLAUDE CODE: A saved preview becomes the reference of a clone voice, whose engine can
+        # have a length limit, so the UI warns before saving.
         from utils import audio_duration_seconds
         result["duration"] = round(audio_duration_seconds(wav_path), 2)
         max_seconds = engine.max_clone_ref_seconds()
         if max_seconds is not None and result["duration"] > max_seconds:
             result["warning"] = (
-                f"The preview is {result['duration']:.1f}s. Russian clone voices "
+                f"The preview is {result['duration']:.1f}s. Clone voices "
                 f"({engine.clone_engine_label()}) only accept references up to {max_seconds:.0f}s. Use a shorter sample text before saving."
             )
         return result
@@ -2367,6 +2401,8 @@ async def lora_test_model(request: LoraTestRequest):
     entry = next((m for m in all_adapters if m["id"] == request.adapter_id), None)
     if not entry:
         raise HTTPException(status_code=404, detail="Adapter not found")
+    # CLAUDE CODE: Refused before an adapter is downloaded or a model is loaded.
+    routing.resolve(request.adapter_id, {request.adapter_id: {"type": "lora"}}, config_store.effective(CONFIG_PATH))
 
     is_builtin = entry.get("builtin", False)
     if is_builtin:
@@ -2426,6 +2462,8 @@ async def lora_preview(adapter_id: str):
     entry = next((m for m in all_adapters if m["id"] == adapter_id), None)
     if not entry:
         raise HTTPException(status_code=404, detail="Adapter not found")
+    # CLAUDE CODE: Refused before an adapter is downloaded or a model is loaded.
+    routing.resolve(adapter_id, {adapter_id: {"type": "lora"}}, config_store.effective(CONFIG_PATH))
 
     is_builtin = entry.get("builtin", False)
     if is_builtin:

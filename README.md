@@ -16,7 +16,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
 - **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
-- **Russian voices** - Russian clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
+- **Russian voices** - Clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
@@ -155,7 +155,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
-- With Language **Russian** (the default), clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker set **Russian Clone Engine** to Qwen3-TTS). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch
+- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio or Docker set **Clone Voice Engine** to Qwen3-TTS, which the Colab notebook does). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -218,6 +218,7 @@ Configure your LLM connection and TTS engine. At minimum you need:
 Each character detected in the script gets a voice card. For each speaker:
 - Choose a voice type: Custom Voice (easiest), Clone Voice, LoRA Voice, or Voice Design
 - For Custom Voice, pick from 9 presets (Ryan, Serena, Aiden, etc.) and optionally set a character style (e.g., "Heavy Scottish accent")
+- A speaker without a voice is not rendered: no other voice stands in, and rendering its lines is refused with the reason
 - **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters
 - **Speaker Aliases** — Use the "Alias of" dropdown on any voice card to map a speaker to another character's voice (e.g., set "YOUNG ELENA" as alias of "ELENA"). Aliased speakers use the target's voice config during generation
 - Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) for guidance on each type
@@ -258,7 +259,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
 - **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
-- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
+- **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips, the Designer and Voice Design voices: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
@@ -559,7 +560,8 @@ curl -X POST http://127.0.0.1:4200/api/config \
     }
   }'
 
-# How many rendered lines a save with this body would make stale; saves nothing
+# How many rendered lines a save with this body would make stale, and the speakers that nothing would
+# render then with the reasons (route_errors); saves nothing
 curl -X POST http://127.0.0.1:4200/api/config/impact \
   -H "Content-Type: application/json" \
   -d '{"tts": {"clone_instruct_mode": "reference_only"}}'
@@ -598,12 +600,17 @@ curl -X POST http://127.0.0.1:4200/api/parse_voices
 curl -X POST http://127.0.0.1:4200/api/save_voice_config \
   -H "Content-Type: application/json" \
   -d '{"NARRATOR": {"type": "custom", "voice": "Ryan", "character_style": "calm"}}'
+
+# Which engine, server, language and clip check each speaker's lines get, or why nothing renders them
+curl http://127.0.0.1:4200/api/routes
 ```
 
 ### Chunk Management
 Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; generating or reviewing the script makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
 
 The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again retries the failed chunks.
+
+Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
@@ -996,6 +1003,7 @@ LLM prompts are stored in plain-text files at the project root, split into syste
 Alexandria/
 ├── app/
 │   ├── app.py                 # FastAPI server
+│   ├── routing.py             # Which engine renders a voice, for every render, check and signature
 │   ├── tts.py                 # TTS engine (local + external backends)
 │   ├── train_lora.py          # LoRA training subprocess script
 │   ├── generate_script.py     # LLM script annotation

@@ -226,7 +226,7 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
                   .replace("{guide}", json.dumps(guide, ensure_ascii=False) if guide else "[] (none yet)")
                   .replace("{part}", f"part {i} of {len(sections)}")
                   .replace("{section}", section))
-        changes = None
+        changes, cut_off = None, False
         for attempt in range(max_retries + 1):
             try:
                 response = client.chat.completions.create(
@@ -250,11 +250,12 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
                 print(f"  Guide request failed (attempt {attempt + 1}): {e}")
                 continue
             choice = response.choices[0]
+            cut_off = choice.finish_reason == "length"
             usage = getattr(response, "usage", None)
             if usage:
                 print(f"  finish_reason={choice.finish_reason} | tokens: prompt={usage.prompt_tokens} "
                       f"completion={usage.completion_tokens}")
-            if choice.finish_reason == "length":
+            if cut_off:
                 print(f"  Guide reply was cut off at max_tokens={max_tokens} (attempt {attempt + 1}).")
                 continue
             content = choice.message.content or ""
@@ -273,8 +274,11 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
             raise GuideSectionFailed(
                 f"section {i}/{len(sections)} of the character guide got no usable reply after "
                 f"{max_retries + 1} attempts. The guide from sections 1-{i - 1} is saved; run Generate "
-                f"Script again to retry from section {i}. If it keeps failing, lower Character Guide "
-                f"Section in Setup -> Prompt Settings, or set it to 0 to write the script without a guide.")
+                f"Script again to retry from section {i}. "
+                + (f"The last reply was cut off at Max Tokens ({max_tokens}): raise Max Tokens or " if cut_off
+                   else "If it keeps failing, ")
+                + "lower Character Guide Section in Setup -> Prompt Settings, or set it to 0 to write the script "
+                  "without a guide.")
         guide, counts = _merge_changes(guide, changes)
         # CLAUDE CODE: Merged before the next section, so its prompt shows one entry per person.
         for old, new in merge_name_forms(guide).items():

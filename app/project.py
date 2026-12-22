@@ -18,12 +18,13 @@ import config_store
 import drama3_tts
 import paths
 import ref_check
+import routing
 import script_check
 import text_integrity
-from utils import (MissingBookError, ProjectFileError, atomic_json_write, read_book, read_json_list, read_json_object,
-                   replace_with_retries, source_id)
+from utils import (MissingBookError, ProjectFileError, atomic_json_write, load_speaker_lines, read_book, read_json_list,
+                   read_json_object, replace_with_retries, source_id)
 from book_structure import HEADING, SCENE_BREAK
-from tts import TTSEngine, clone_engine_name, sanitize_filename
+from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
 MAX_CHUNK_CHARS = 500
@@ -186,6 +187,69 @@ def _new_uid():
 logger = logging.getLogger(__name__)
 
 
+class _LineRoutes:
+    """The routes and render signatures of lines for one set of voice settings and settings. Each
+    speaker is resolved once and each reference file read once, so make a new one for every pass."""
+
+    def __init__(self, root_dir, voice_config, config):
+        self._root_dir, self._voice_config, self._config = root_dir, voice_config, config
+        self._voices = {}       # {speaker: (canonical speaker, Route), or why it has none}
+        self._file_stats = {}   # {path: [mtime, size], or None for a missing file}
+
+    def voice(self, chunk):
+        """(the speaker whose voice reads the line, its routing.Route). Raises RouteError."""
+        speaker = chunk.get("speaker") or ""
+        if speaker not in self._voices:
+            try:
+                self._voices[speaker] = (routing.canonical_speaker(speaker, self._voice_config),
+                                         routing.resolve(speaker, self._voice_config, self._config))
+            except routing.RouteError as e:
+                self._voices[speaker] = e.reason
+        found = self._voices[speaker]
+        if isinstance(found, str):
+            raise routing.RouteError(speaker, found)
+        return found
+
+    def signature(self, chunk):
+        """Hash of everything that decides how the line's clip sounds: its text, instruct and
+        canonical speaker, that speaker's voice settings and reference files, and the engine, model
+        and language of its route. Raises RouteError."""
+        canonical, route = self.voice(chunk)
+        voice = self._voice_config[canonical]
+        # CLAUDE CODE: Hashed into every stored render_sig: a renamed key or a changed "mode" makes
+        # the clips of all books stale.
+        engine = {"mode": "local", "language": route.language, "clone_engine": route.engine,
+                  "drama3_model": route.model_id}
+        if voice["type"] == "clone":
+            engine["clone_instruct_mode"] = self._config["tts"]["clone_instruct_mode"]
+        payload = {
+            "text": chunk.get("text", ""),
+            "instruct": chunk.get("instruct", ""),
+            "speaker": canonical,
+            "voice": {k: voice.get(k) for k in _VOICE_SIGNATURE_FIELDS},
+            "files": {key: self._file_stat(voice[key]) for key in ("ref_audio", "adapter_path") if voice.get(key)},
+            "engine": engine,
+        }
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    def is_current(self, chunk):
+        """True when the line's clip is what a render would make now."""
+        try:
+            return chunk.get("render_sig") == self.signature(chunk)
+        except routing.RouteError:
+            return False
+
+    def _file_stat(self, path):
+        path = os.path.join(self._root_dir, path)
+        if path not in self._file_stats:
+            try:
+                st = os.stat(path)
+                self._file_stats[path] = [st.st_mtime_ns, st.st_size]
+            except OSError:
+                self._file_stats[path] = None
+        return self._file_stats[path]
+
+
 class ExportBlocked(Exception):
     """Some spoken chunks have no matching, decodable audio."""
 
@@ -235,32 +299,38 @@ class ProjectManager:
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
-    def get_engine(self):
-        """The shared TTS engine, created on first use; None when that fails. Raises
-        ConfigError for a config.json that cannot be used.
-        CLAUDE CODE: The lock keeps an engine made from the settings of before from appearing
-        after reset_engine. It is held for milliseconds: an engine loads its models on first use."""
+    def engine_and_settings(self):
+        """(the shared TTS engine, the settings it was made from), made anew when config.json has
+        other settings; the engine is None when that fails. Raises ConfigError for a config.json
+        that cannot be used.
+        CLAUDE CODE: A render takes both here and uses these settings for the route, the signature
+        and the check of its lines, so that they are those of its clips, also while Settings are
+        being saved. The lock is held for milliseconds: an engine loads its models on first use."""
         with self._engine_lock:
-            if not self.engine:
-                self.engine = self._create_engine()
-            return self.engine
+            config = self._load_config()
+            if self.engine is None or self.engine.config != config:
+                self.engine = self._create_engine(config)
+            return self.engine, config
+
+    def get_engine(self):
+        """The engine of engine_and_settings."""
+        return self.engine_and_settings()[0]
 
     def reset_engine(self, change_settings=None):
-        """Drop the shared TTS engine, so the next get_engine makes one from the current settings.
-        True when there was one. `change_settings` is called first and may write config.json.
-        CLAUDE CODE: Both in one step, else a render that reads the new settings in between
-        gets the old engine and stores its clips as rendered with the new ones."""
+        """Drop the shared TTS engine and its models. True when there was one. `change_settings` is
+        called first and may write config.json.
+        CLAUDE CODE: Both in one step, else a render in between makes an engine that is dropped."""
         with self._engine_lock:
             if change_settings:
                 change_settings()
             had_engine, self.engine = self.engine is not None, None
             return had_engine
 
-    def _create_engine(self):
-        config = self._load_config()
+    @staticmethod
+    def _create_engine(config):
         try:
             engine = TTSEngine(config)
-            print(f"TTS engine initialized (mode={engine.mode})")
+            print(f"TTS engine initialized (clone_engine={config['tts']['clone_engine']})")
             return engine
         except Exception as e:
             print(f"Failed to initialize TTS engine: {e}")
@@ -274,7 +344,7 @@ class ProjectManager:
 
     # --- Clip checks --------------------------------------------------------
     # CLAUDE CODE: A rendered clip of a line with at least clip_check.MIN_WORDS
-    # words is "checking" until Whisper has checked it (its ending, or the whole line with Drama 3): then "done", or
+    # words is "checking" until Whisper has checked it (its ending or the whole line: Route.check): then "done", or
     # "error" with chunk["check"]["ok"] False and ["reason"]. chunk["check"] records the result
     # for the clip at chunk["check"]["audio"]; "accepted" marks a failed clip the
     # user kept. tts.check_clips (default on) turns the checks off.
@@ -290,27 +360,21 @@ class ProjectManager:
         file name); the Editor puts it in the audio URL so the browser fetches a clip
         again only after it was re-rendered."""
         check = self._checks_enabled(config) and clip_check.needs_check(text)
-        return {"status": "checking" if check else "done", "audio_path": audio_path,
+        return {"status": "checking" if check else "done", "audio_path": audio_path, "error": None,
                 "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
 
     @staticmethod
-    def _check_job(chunk):
-        """The line's clip as _submit_checks takes it."""
-        return (chunk["uid"], chunk.get("audio_path"), chunk.get("render_sig"), chunk.get("text", ""),
-                chunk.get("clip_version"))
+    def _check_job(chunk, route):
+        """The line's clip, rendered by `route`, as _submit_checks takes it."""
+        return {"uid": chunk["uid"], "audio_path": chunk["audio_path"], "render_sig": chunk.get("render_sig"),
+                "clip_version": chunk.get("clip_version"), "text": chunk.get("text", ""),
+                "language": ref_check.whisper_language(route.language), "whole": route.check == "whole_line"}
 
     def _submit_checks(self, jobs, config):
-        """Queue (uid, audio_path, render_sig, text, clip_version) clips for the clip check."""
-        language = ref_check.whisper_language(config["language"])
-        # CLAUDE CODE: Drama 3's failures (skipped words, repeats, drawn-out
-        # sounds) usually keep the line's ending, so its clips are heard whole.
-        whole = clone_engine_name(config) == "drama3"
-        threads = config["tts"]["check_threads"]
-        for uid, audio_path, render_sig, text, clip_version in jobs:
-            self.clip_checker.submit({"uid": uid, "audio_path": audio_path, "render_sig": render_sig,
-                                      "clip_version": clip_version, "threads": threads,
-                                      "text": text, "language": language, "whole": whole,
-                                      "path": os.path.join(self.root_dir, audio_path)})
+        """Queue clips (_check_job) for the clip check."""
+        for job in jobs:
+            self.clip_checker.submit({**job, "threads": config["tts"]["check_threads"],
+                                      "path": os.path.join(self.root_dir, job["audio_path"])})
 
     def _apply_check_result(self, job, ok, heard, error, reason=""):
         """Store a check result on its line, unless the line was edited or re-rendered meanwhile.
@@ -399,25 +463,35 @@ class ProjectManager:
 
     def resume_interrupted_checks(self):
         """Queue the check again for lines an earlier run of the app left "checking"
-        (the check queue lives only in memory); with checks off they become "done".
+        (the check queue lives only in memory). With checks off, or when the voice of a line has no
+        route now, they become "done".
         Call at startup and after an open, before anything is rendered. Returns the number queued."""
         if not os.path.exists(self.chunks_path):
             return 0
         config = self._load_config()
-        enabled = self._checks_enabled(config)
-        jobs = []
         with self._chunks_lock:
             chunks = self._read_chunks()
             stuck = [c for c in chunks if c.get("status") == "checking"]
-            for chunk in stuck:
-                if enabled:
-                    jobs.append(self._check_job(chunk))
-                else:
-                    chunk["status"] = "done"
-            if stuck and not enabled:
+            jobs = self._interrupted_check_jobs(stuck, config) if stuck else []
+            if len(jobs) < len(stuck):
                 atomic_json_write(chunks, self.chunks_path)
         self._submit_checks(jobs, config)
         return len(jobs)
+
+    def _interrupted_check_jobs(self, chunks, config):
+        """The checks of these "checking" lines, which nothing waits for any more. A line that is not
+        checked becomes "done": refresh_stale judges its clip."""
+        lines = _LineRoutes(self.root_dir, self._load_voice_config(), config)
+        jobs = []
+        for chunk in chunks:
+            try:
+                if self._checks_enabled(config):
+                    jobs.append(self._check_job(chunk, lines.voice(chunk)[1]))
+                    continue
+            except routing.RouteError:
+                pass
+            chunk["status"] = "done"
+        return jobs
 
     def reset_interrupted_renders(self):
         """Lines an earlier run of the app left "generating" go back to pending. Call it as
@@ -471,6 +545,7 @@ class ProjectManager:
             if not path or not os.path.exists(os.path.join(self.root_dir, path)):
                 return None, "The line's audio file is missing"
             chunk["status"] = "done"
+            chunk["error"] = None
             chunk["check"]["accepted"] = True
             atomic_json_write(chunks, self.chunks_path)
             return chunk, None
@@ -630,6 +705,7 @@ class ProjectManager:
                 chunk.pop("speaker_ok", None)
                 if chunk.get("status") == "error":
                     chunk["status"] = "pending"
+                    chunk.pop("error", None)
             if changed:
                 atomic_json_write(chunks, self.chunks_path)
             return len(changed)
@@ -658,6 +734,7 @@ class ProjectManager:
         them. Returns {"checked": count, "failed": [row ids]}.
         """
         config = self._load_config()
+        lines = _LineRoutes(self.root_dir, self._load_voice_config(), config)
         if not self.refresh_stale():
             return {"checked": 0, "failed": []}
         wanted = None if indices is None else set(indices)
@@ -673,14 +750,17 @@ class ProjectManager:
                         or not clip_check.needs_check(chunk.get("text", ""))
                         or (check.get("audio") == path and "ok" in check)):
                     continue
+                try:
+                    jobs.append(self._check_job(chunk, lines.voice(chunk)[1]))
+                except routing.RouteError:
+                    continue   # its voice changed since refresh_stale
                 chunk["status"] = "checking"
-                jobs.append(self._check_job(chunk))
             if jobs:
                 atomic_json_write(chunks, self.chunks_path)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
         self._submit_checks(jobs, config)
         self._wait_for_checks(cancel_check)
-        uids = {job[0] for job in jobs}
+        uids = {job["uid"] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
         return {"checked": len(jobs), "failed": failed}
 
@@ -731,52 +811,31 @@ class ProjectManager:
         return []
 
     def _chunk_text_limit(self, config):
-        """CLAUDE CODE: text_limit for group_into_chunks when Drama 3 renders clone voices:
-        the longest text whose Drama 3 input (drama3_tts.compose_input: the line's direction,
-        and the voice's traits under line_and_traits) fits tts.drama3_max_input_chars, so each
-        line is one generation pass. Speakers without a voice yet count as clone voices
-        (persona voices are). None for other engines."""
-        if clone_engine_name(config) != "drama3":
+        """CLAUDE CODE: text_limit for group_into_chunks when the engine of clone voices has a
+        limit (Route.max_input_chars): the longest text whose Drama 3 input
+        (drama3_tts.compose_input: the line's direction, and the voice's traits under
+        line_and_traits) fits it, so each line is one generation pass. Speakers without a voice
+        yet count as clone voices (persona voices are). None for an engine without a limit."""
+        limit = routing.clone_route(config).max_input_chars
+        if limit is None:
             return None
-        limit = config["tts"]["drama3_max_input_chars"]
         mode = config["tts"]["clone_instruct_mode"]
         voice_config = self._load_voice_config()
+        lines = _LineRoutes(self.root_dir, voice_config, config)
 
         def text_limit(speaker, instruct):
-            voice = voice_config.get(self._resolve_alias(speaker, voice_config), {})
-            if voice.get("type", "clone") != "clone":
-                return MAX_CHUNK_CHARS * 100
+            try:
+                canonical, route = lines.voice({"speaker": speaker})
+                if route.max_input_chars is None:
+                    return MAX_CHUNK_CHARS * 100
+            except routing.RouteError:
+                canonical = speaker
+            voice = voice_config.get(canonical) or {}
             direction = "" if mode == "reference_only" else instruct
             traits = (voice.get("character_style") or voice.get("default_style") or "") \
                 if mode == "line_and_traits" else ""
             return limit - len(drama3_tts.compose_input("", direction, traits))
         return text_limit
-
-    def _resolve_alias(self, speaker, voice_config):
-        """Resolve speaker aliases by following `alias_of` chain in voice_config.
-
-        Prevent infinite loops by limiting chain length.
-        Returns the canonical speaker name (string).
-        """
-        if not speaker:
-            return speaker
-        name = speaker
-        seen = set()
-        for _ in range(8):
-            if name in seen:
-                logger.warning(f"Alias cycle detected for speaker '{speaker}': chain visited {seen}")
-                break
-            seen.add(name)
-            entry = voice_config.get(name, {})
-            alias = entry.get('alias_of') or entry.get('alias')
-            if not alias:
-                break
-            # If alias is empty or same, stop
-            if not isinstance(alias, str) or alias.strip() == '' or alias == name:
-                break
-            # Continue resolution
-            name = alias
-        return name
 
     def save_chunks(self, chunks):
         with self._chunks_lock:
@@ -878,10 +937,7 @@ class ProjectManager:
                 chunk_data["status"] = "pending"
             elif chunk_data.get("status") == "checking":
                 config = self._load_config()
-                if self._checks_enabled(config):
-                    checks = [self._check_job(chunk_data)]
-                else:
-                    chunk_data["status"] = "done"
+                checks = self._interrupted_check_jobs([chunk_data], config)
             chunks.insert(at_index, chunk_data)
 
             # Re-number all IDs
@@ -915,6 +971,7 @@ class ProjectManager:
                     chunk.pop("pause_after", None)
 
             if content_changed:
+                chunk.pop("error", None)
                 chunk["status"] = self._status_after_edit(chunk)
 
             self.save_chunks(chunks)
@@ -923,49 +980,29 @@ class ProjectManager:
 
     # --- Render provenance ---------------------------------------------------
 
-    def render_signature(self, chunk, voice_config, config, file_stats=None):
-        """Hash of everything that decides how a chunk's clip sounds: its text,
-        instruct and canonical speaker, that speaker's voice settings and
-        reference files, and the engine that renders that voice type.
-        `file_stats` ({path: stat}) keeps the reference files' stats across calls."""
-        canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
-        voice = voice_config.get(canonical, {})
-        voice_type = voice.get("type", "custom")
-        tts_config = config["tts"]
-        engine = {"mode": tts_config["mode"], "language": config["language"]}
-        if voice_type == "clone":
-            engine["clone_engine"] = clone_engine_name(config)
-            if engine["clone_engine"] in ("qwen", "drama3"):
-                engine["clone_instruct_mode"] = tts_config["clone_instruct_mode"]
-            if engine["clone_engine"] == "drama3":
-                engine["drama3_model"] = tts_config["drama3_model"]
-        if engine["mode"] != "local":
-            engine["url"] = tts_config["url"]
-        files = {}
-        for key in ("ref_audio", "adapter_path"):
-            path = voice.get(key)
-            if path:
-                full = path if os.path.isabs(path) else os.path.join(self.root_dir, path)
-                if file_stats is None or full not in file_stats:
-                    try:
-                        st = os.stat(full)
-                        stat = [st.st_mtime_ns, st.st_size]
-                    except OSError:
-                        stat = None
-                    if file_stats is None:
-                        files[key] = stat
-                        continue
-                    file_stats[full] = stat
-                files[key] = file_stats[full]
-        payload = {
-            "text": chunk.get("text", ""),
-            "instruct": chunk.get("instruct", ""),
-            "speaker": canonical,
-            "voice": {k: voice.get(k) for k in _VOICE_SIGNATURE_FIELDS},
-            "files": files,
-            "engine": engine,
-        }
-        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    def render_signature(self, chunk, voice_config, config):
+        """_LineRoutes.signature of one line. Raises RouteError when nothing renders it."""
+        return _LineRoutes(self.root_dir, voice_config, config).signature(chunk)
+
+    def route_errors(self, speakers=None, config=None):
+        """{speaker: reason} of those of `speakers` (default: of all lines) that nothing renders, for
+        `config` (default: the settings)."""
+        return {speaker: route.reason for speaker, route in self.routes(speakers, config).items()
+                if isinstance(route, routing.RouteError)}
+
+    def routes(self, speakers=None, config=None):
+        """{speaker: its routing.Route or the RouteError}, for the arguments of route_errors."""
+        if speakers is None:
+            speakers = {line["speaker"] for line in load_speaker_lines(self.root_dir) if line["speaker"]}
+        voice_config = self._load_voice_config()
+        config = config or self._load_config()
+        found = {}
+        for speaker in sorted(speakers):
+            try:
+                found[speaker] = routing.resolve(speaker, voice_config, config)
+            except routing.RouteError as e:
+                found[speaker] = e
+        return found
 
     def _status_after_edit(self, chunk):
         """CLAUDE CODE: Status of a line whose text, instruct or speaker was just edited:
@@ -975,27 +1012,23 @@ class ProjectManager:
         path = chunk.get("audio_path")
         if (not path or not chunk.get("render_sig")
                 or not os.path.exists(os.path.join(self.root_dir, path))
-                or chunk["render_sig"] != self.render_signature(
-                    chunk, self._load_voice_config(), self._load_config())):
+                or not _LineRoutes(self.root_dir, self._load_voice_config(), self._load_config()).is_current(chunk)):
             return "pending"
         check = chunk.get("check") or {}
         return "error" if check.get("ok") is False and not check.get("accepted") else "done"
 
     def refresh_stale(self):
         """Mark done chunks whose clip no longer matches their current text,
-        voice or engine as pending (the old audio stays until re-rendered).
+        voice or route as pending (the old audio stays until re-rendered).
         Returns the chunk list."""
         if not os.path.exists(self.chunks_path):
             return self.load_chunks()
-        voice_config = self._load_voice_config()
-        config = self._load_config()
-        file_stats = {}
+        lines = _LineRoutes(self.root_dir, self._load_voice_config(), self._load_config())
         with self._chunks_lock:
             chunks = self._read_chunks()
             changed = False
             for chunk in chunks:
-                if chunk.get("status") == "done" and \
-                        chunk.get("render_sig") != self.render_signature(chunk, voice_config, config, file_stats):
+                if chunk.get("status") == "done" and not lines.is_current(chunk):
                     chunk["status"] = "pending"
                     changed = True
             if changed:
@@ -1012,13 +1045,13 @@ class ProjectManager:
         if not os.path.exists(self.chunks_path):
             return counts
         voice_config = self._load_voice_config()
+        after = _LineRoutes(self.root_dir, voice_config, new_config)
         try:
-            config = self._load_config()
+            now = _LineRoutes(self.root_dir, voice_config, self._load_config())
         except config_store.ConfigError as e:
             if e.usable is None:
                 raise
-            config = None
-        file_stats = {}
+            now = None
         with self._chunks_lock:
             # CLAUDE CODE: Not _read_chunks, which writes the uids it adds.
             chunks = read_json_list(self.chunks_path)
@@ -1027,10 +1060,9 @@ class ProjectManager:
             path = chunk.get("audio_path")
             if (chunk.get("status") in ("done", "error") and path
                     and os.path.exists(os.path.join(self.root_dir, path))
-                    and (config is None or chunk.get("render_sig")
-                         == self.render_signature(chunk, voice_config, config, file_stats))):
+                    and (now is None or now.is_current(chunk))):
                 counts["rendered_lines"] += 1
-                if chunk.get("render_sig") != self.render_signature(chunk, voice_config, new_config, file_stats):
+                if not after.is_current(chunk):
                     counts["stale_lines"] += 1
         return counts
 
@@ -1105,8 +1137,8 @@ class ProjectManager:
         chunk = chunks[index]
         uid = chunk["uid"]
         try:
-            voice_config, config = self._load_voice_config(), self._load_config()
-            engine = self.get_engine()
+            voice_config = self._load_voice_config()
+            engine, config = self.engine_and_settings()
         except (ProjectFileError, OSError) as e:
             # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
             print(f"Chunk {index} was not rendered: {e}")
@@ -1123,14 +1155,12 @@ class ProjectManager:
         uid = chunk["uid"]
         try:
             if not engine:
-                self._update_chunks_by_uid({uid: {"status": "error"}})
-                return False, "TTS engine not initialized"
-
-            render_sig = self.render_signature(chunk, voice_config, config)
+                raise RuntimeError("TTS engine not initialized")
+            lines = _LineRoutes(self.root_dir, voice_config, config)
+            canonical_speaker, route = lines.voice(chunk)
+            render_sig = lines.signature(chunk)
 
             speaker = chunk["speaker"]
-            # Resolve aliases to canonical speaker used for TTS
-            canonical_speaker = self._resolve_alias(speaker, voice_config)
             if canonical_speaker != speaker:
                 print(f"Resolving alias: '{speaker}' -> '{canonical_speaker}'")
             text = chunk["text"]
@@ -1142,17 +1172,12 @@ class ProjectManager:
             temp_path = os.path.join(self.root_dir, f"temp_chunk_{uid}.wav")
 
             # Pass canonical speaker to the TTS engine so it uses the aliased config
-            success = engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
-            if not success:
-                self._update_chunks_by_uid({uid: {"status": "error"}})
-                return False, "Generation failed"
+            engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
             if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                self._update_chunks_by_uid({uid: {"status": "error"}})
-                return False, "Generated audio file is missing or empty"
+                raise RuntimeError("Generated audio file is missing or empty")
             if sf.info(temp_path).frames == 0:
                 os.remove(temp_path)
-                self._update_chunks_by_uid({uid: {"status": "error"}})
-                return False, "Generated audio has 0 duration"
+                raise RuntimeError("Generated audio has 0 duration")
 
             audio_path = self._store_clip(temp_path, uid, canonical_speaker)
             fields, check = self._clip_fields(text, audio_path, render_sig, config)
@@ -1160,15 +1185,21 @@ class ProjectManager:
             if missing:
                 return False, "Chunk was deleted while it was rendered"
             if check:
-                self._submit_checks([(uid, audio_path, render_sig, text, fields["clip_version"])], config)
+                self._submit_checks([self._check_job({**chunk, **fields}, route)], config)
             return True, audio_path
 
         except Exception as e:
+            print(f"Chunk {index} was not rendered: {e}")
             try:
-                self._update_chunks_by_uid({uid: {"status": "error"}})
+                self._update_chunks_by_uid({uid: self._failed_fields(e)})
             except Exception as update_err:
                 print(f"Warning: Failed to update chunk {index} status to error: {update_err}")
             return False, str(e)
+
+    @staticmethod
+    def _failed_fields(reason):
+        """Chunk fields for a line that could not be rendered; its old clip stays."""
+        return {"status": "error", "error": str(reason)}
 
     # --- Merge and export ----------------------------------------------------
 
@@ -1551,53 +1582,28 @@ class ProjectManager:
         except Exception:
             return 0.0
 
-    def _group_indices_by_voice_type(self, indices, chunks, voice_config):
-        """Reorder indices so chunks with the same voice type are contiguous.
-
-        Grouping key matches how tts.py routes batches:
-        - "custom" for custom voices (all batched together)
-        - "clone:{speaker}" for clone voices (batched per speaker)
-        - "lora:{adapter}" for LoRA voices (batched per adapter)
-        - "design" for voice design (always sequential)
-
-        Within each group, original order is preserved.
-        """
-        from collections import OrderedDict
-        groups = OrderedDict()
-
+    @staticmethod
+    def _group_indices_by_route(indices, chunks, lines):
+        """Reorder indices so that the lines which one model call can render are contiguous: those of
+        one clone voice, all CustomVoice lines, all voice design lines. Within each group, the
+        original order is preserved. `lines`: _LineRoutes."""
+        groups = {}
         for idx in indices:
-            if not (0 <= idx < len(chunks)):
-                groups.setdefault("custom", []).append(idx)
-                continue
-            speaker = chunks[idx].get("speaker", "")
-            # Resolve alias before grouping so alias groups collate with their canonical speaker
-            canonical = self._resolve_alias(speaker, voice_config)
-            voice_data = voice_config.get(canonical, {})
-            voice_type = voice_data.get("type", "custom")
-
-            if voice_type == "clone":
-                key = f"clone:{canonical}"
-            elif voice_type in ("lora", "builtin_lora"):
-                adapter_id = voice_data.get("adapter_id", "")
-                key = f"lora:{adapter_id}"
-            elif voice_type == "design":
-                key = "design"
-            else:
-                key = "custom"
-
+            try:
+                canonical, route = lines.voice(chunks[idx])
+                key = f"{route.engine}:{canonical}" if route.engine in ("drama3", "qwen_base") else route.engine
+            except routing.RouteError:
+                key = "no route"
             groups.setdefault(key, []).append(idx)
 
-        reordered = []
         for key, group_indices in groups.items():
             print(f"  Voice group '{key}': {len(group_indices)} chunks")
-            reordered.extend(group_indices)
-
-        return reordered
+        return [idx for group_indices in groups.values() for idx in group_indices]
 
     def generate_chunks_batch(self, indices, batch_seed, batch_size, progress_callback=None,
                                cancel_check=None, split_halves=False):
         """Generate multiple chunks using batch TTS API with a single seed. With tts.batch_group_by_type
-        the chunks are grouped by voice type before batching (GPU efficiency), else batched in order.
+        the chunks are grouped by voice before batching (GPU efficiency), else batched in order.
 
         Args:
             indices: List of chunk indices to generate
@@ -1627,13 +1633,11 @@ class ProjectManager:
             return results
 
         voice_config = self._load_voice_config()
-        config = self._load_config()
+        engine, config = self.engine_and_settings()
         group_by_type = config["tts"]["batch_group_by_type"]
         print(f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed}, "
               f"group_by_type={group_by_type})...")
 
-        # Get TTS engine
-        engine = self.get_engine()
         if not engine:
             for idx in indices:
                 results["failed"].append((idx, "TTS engine not initialized"))
@@ -1649,7 +1653,8 @@ class ProjectManager:
         # This produces larger homogeneous batches (e.g. all custom voices
         # together) instead of fragmenting each batch across voice types.
         if group_by_type:
-            indices = self._group_indices_by_voice_type(indices, chunks, voice_config)
+            indices = self._group_indices_by_route(
+                indices, chunks, _LineRoutes(self.root_dir, voice_config, config))
 
         # Split indices into batches
         batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
@@ -1665,13 +1670,18 @@ class ProjectManager:
 
             # Build batch request data
             batch_chunks = []
-            render_sigs = {}
+            routed = {}  # idx -> (canonical speaker, route, render signature)
+            unrouted = []  # (idx, the RouteError)
             halves = {}  # idx -> the request keys of its two halves
+            lines = _LineRoutes(self.root_dir, voice_config, config)
             for idx in batch_indices:
                 chunk = chunk_by_index[idx]
-                # Resolve aliases so batch uses canonical speaker config
-                canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
-                render_sigs[idx] = self.render_signature(chunk, voice_config, config)
+                try:
+                    canonical, route = lines.voice(chunk)
+                except routing.RouteError as e:
+                    unrouted.append((idx, str(e)))
+                    continue
+                routed[idx] = canonical, route, lines.signature(chunk)
                 pieces = split_in_two(chunk.get("text", "")) if split_halves else [chunk.get("text", "")]
                 keys = [idx] if len(pieces) == 1 else [f"{idx}_{n + 1}" for n in range(len(pieces))]
                 if len(keys) > 1:
@@ -1694,11 +1704,10 @@ class ProjectManager:
                 if sf.info(temp_path).frames == 0:
                     os.remove(temp_path)
                     raise ValueError("Audio has 0 duration")
-                speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
+                chunk, (speaker, route, render_sig) = chunk_by_index[idx], routed[idx]
                 audio_path = self._store_clip(temp_path, uid, speaker)
-                text = chunk_by_index[idx].get("text", "")
-                fields, check = self._clip_fields(text, audio_path, render_sigs[idx], config)
-                return fields, ((uid, audio_path, render_sigs[idx], text, fields["clip_version"]) if check else None)
+                fields, check = self._clip_fields(chunk.get("text", ""), audio_path, render_sig, config)
+                return fields, self._check_job({**chunk, **fields}, route) if check else None
 
             # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
             # line when it is done: its clip is stored and its check starts at once, while
@@ -1728,6 +1737,7 @@ class ProjectManager:
                 raise
             if halves:
                 batch_results = self._join_halves(batch_results, halves)
+            batch_results["failed"].extend(unrouted)
 
             updates = {}
             check_jobs = []
@@ -1753,26 +1763,28 @@ class ProjectManager:
                 except Exception as e:
                     print(f"Error processing chunk {idx}: {e}")
                     results["failed"].append((idx, str(e)))
-                    updates[uid] = {"status": "error"}
+                    updates[uid] = self._failed_fields(e)
 
             for idx, error in batch_results["failed"]:
+                print(f"Chunk {idx} was not rendered: {error}")
                 results["failed"].append((idx, error))
                 if idx in uid_by_index:
-                    updates[uid_by_index[idx]] = {"status": "error"}
+                    updates[uid_by_index[idx]] = self._failed_fields(error)
 
             # CLAUDE CODE: The engine must report every requested chunk; one it
             # did not report was still not rendered, which is a failure.
             reported = set(batch_results["completed"]) | {idx for idx, _ in batch_results["failed"]}
             for idx in batch_indices:
                 if idx not in reported:
-                    results["failed"].append((idx, "TTS engine returned no result for this chunk"))
-                    updates[uid_by_index[idx]] = {"status": "error"}
+                    error = "TTS engine returned no result for this chunk"
+                    results["failed"].append((idx, error))
+                    updates[uid_by_index[idx]] = self._failed_fields(error)
 
             deleted = self._update_chunks_by_uid(
                 updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
             for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
-            self._submit_checks([job for job in check_jobs if job[0] not in deleted], config)
+            self._submit_checks([job for job in check_jobs if job["uid"] not in deleted], config)
 
             if progress_callback:
                 progress_callback(len(results["completed"]), len(results["failed"]), total)

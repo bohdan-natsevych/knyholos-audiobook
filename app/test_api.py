@@ -27,6 +27,8 @@ import sys
 import tempfile
 import time
 import zipfile
+from unittest import mock
+
 import requests
 
 import paths
@@ -256,7 +258,7 @@ def test_save_config_roundtrip():
     test_config = {
         "language": "_test_roundtrip_lang",
         "llm": original["llm"],
-        "tts": {**original.get("tts", {}), "russian_clone_engine": "qwen"},
+        "tts": {**original.get("tts", {}), "clone_engine": "qwen"},
         "prompts": original.get("prompts"),
         "generation": {**(original.get("generation") or {}),
                        "narrator_voice_description": "_test_narrator_description",
@@ -276,8 +278,8 @@ def test_save_config_roundtrip():
     readback = r.json()
     if readback.get("language") != "_test_roundtrip_lang":
         raise TestFailure("Config round-trip failed: language not persisted")
-    if readback.get("tts", {}).get("russian_clone_engine") != "qwen":
-        raise TestFailure("Config round-trip failed: russian_clone_engine not persisted")
+    if readback.get("tts", {}).get("clone_engine") != "qwen":
+        raise TestFailure("Config round-trip failed: clone_engine not persisted")
 
     # Verify generation section persists
     if original.get("generation") and not readback.get("generation"):
@@ -366,7 +368,7 @@ def test_minimal_config_round_trip():
             raise TestFailure(f"A save of one setting changed others: {saved}")
         impact = post("/api/config/impact", json={"tts": {"check_clips": check_clips}})
         assert_status(impact, 200)
-        if set(impact.json()) != {"rendered_lines", "stale_lines"} or get("/api/config").json() != saved:
+        if set(impact.json()) != {"rendered_lines", "stale_lines", "route_errors"} or get("/api/config").json() != saved:
             raise TestFailure(f"Unexpected answer of the impact check, or it saved the setting: {impact.json()}")
     finally:
         assert_status(post("/api/config", json={"tts": {"check_clips": check_clips}}), 200)
@@ -374,7 +376,7 @@ def test_minimal_config_round_trip():
 
 def test_invalid_config_post_422():
     original = get("/api/config").json()
-    for body, name in (({"tts": {"russian_clone_engine": "_bad_"}}, "tts.russian_clone_engine"),
+    for body, name in (({"tts": {"clone_engine": "_bad_"}}, "tts.clone_engine"),
                        ({"tts": {"language": "Russian"}}, "tts.language"), ({"tts": None}, "tts"),
                        ({"generation": {"temperature": None}, "language": "English"}, "generation.temperature")):
         for path in ("/api/config", "/api/config/impact"):
@@ -477,17 +479,17 @@ def test_save_tts_render_settings_roundtrip():
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
                                                       "max_chunk_chars": 350, "max_new_tokens": 1536,
                                                       "check_clips": False, "check_retry_passes": 5,
-                                                      "russian_clone_engine": "drama3",
+                                                      "clone_engine": "drama3",
                                                       "drama3_url": "http://127.0.0.1:8099"}})
         assert_status(r, 200)
         saved = get("/api/config").json().get("tts", {})
         got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"),
-               saved.get("check_clips"), saved.get("check_retry_passes"), saved.get("russian_clone_engine"),
+               saved.get("check_clips"), saved.get("check_retry_passes"), saved.get("clone_engine"),
                saved.get("drama3_url"))
         if got != ("reference_only", 350, 1536, False, 5, "drama3", "http://127.0.0.1:8099"):
             raise TestFailure(f"TTS render settings not persisted: {got}")
-        r = post("/api/config", json={**base, "tts": {**tts, "russian_clone_engine": "_bad_"}})
-        assert_status(r, 422, "an unknown russian_clone_engine must be rejected")
+        r = post("/api/config", json={**base, "tts": {**tts, "clone_engine": "_bad_"}})
+        assert_status(r, 422, "an unknown clone_engine must be rejected")
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "_bad_mode_"}})
         assert_status(r, 422, "an unknown clone_instruct_mode must be rejected")
         r = post("/api/config", json={**base, "tts": {**tts, "check_retry_passes": 11}})
@@ -914,6 +916,14 @@ def test_save_voice_config():
         raise TestFailure(f"Expected status=saved, got {data}")
 
 
+RYAN = {"type": "custom", "voice": "Ryan"}
+
+
+def save_voices(voice):
+    """Give every speaker of the Editor's lines this voice."""
+    assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
+
+
 def test_ref_check_unknown_voice_404():
     r = post(f"/api/voices/{TEST_PREFIX}no_such_voice/ref_check", json={"take": 0, "use": "script"})
     assert_status(r, 404)
@@ -1111,8 +1121,9 @@ def render_without_tts(data_dir, indices=None):
     for chunk in chunks if indices is None else [chunks[i] for i in indices]:
         path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
         write_wav(os.path.join(data_dir, path))
-        chunk.update(status="done", audio_path=path, check=None,
-                     render_sig=pm.render_signature(chunk, voices, config))
+        with mock.patch.dict(os.environ, {paths.DATA_DIR_ENV: data_dir}):   # where the reference clips are
+            signature = pm.render_signature(chunk, voices, config)
+        chunk.update(status="done", audio_path=path, check=None, render_sig=signature)
     with open(chunks_path, "w", encoding="utf-8") as f:
         json.dump(chunks, f, ensure_ascii=False)
     return chunks
@@ -1126,6 +1137,7 @@ def test_damaged_settings_keep_rendered_lines():
     original, config = read(chunks_path), get("/api/config").json()
     body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
     voice = {f"{TEST_PREFIX}voice": {"type": "custom"}}
+    save_voices(RYAN)
     try:
         chunks = render_without_tts(shared["data_dir"])
         rendered = read(chunks_path)
@@ -1568,6 +1580,78 @@ def test_approve_unknown_id_404():
 # ── Section: Projects ───────────────────────────────────────
 
 PROJECT = f"{TEST_PREFIX}project"
+
+
+# ── Section: Voice routes ───────────────────────────────────
+
+def test_routes_endpoint():
+    require_chunks()
+    save_voices(RYAN)
+    routes = get("/api/routes")
+    assert_status(routes, 200)
+    language = get("/api/config").json()["language"]
+    expected = {"engine": "qwen_custom", "provider": "local", "language": language, "max_input_chars": None,
+                "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
+    speakers = [v["name"] for v in get("/api/voices").json()]
+    if routes.json() != {speaker: expected for speaker in speakers}:
+        raise TestFailure(f"Unexpected routes of {speakers}: {routes.json()}")
+
+
+def test_lines_without_a_route_are_refused():
+    require_chunks()
+    before = get("/api/chunks").json()
+    save_voices({"type": "lora", "adapter_path": "x"})
+    try:
+        routes = get("/api/routes").json()
+        speaker = before[0]["speaker"]
+        if list(routes[speaker]) != ["error"] or "lora" not in routes[speaker]["error"]:
+            raise TestFailure(f"Unexpected route of a LoRA voice: {routes}")
+        for endpoint, body in (("/api/chunks/0/generate", {}), ("/api/generate_batch", {"json": {"indices": [0]}}),
+                               ("/api/generate_batch_fast", {"json": {"indices": [0]}})):
+            r = post(endpoint, **body)
+            assert_status(r, 409, endpoint)
+            reply = r.json()
+            if reply["route_errors"] != {speaker: routes[speaker]["error"]} or speaker not in reply["detail"]:
+                raise TestFailure(f"{endpoint}: unexpected refusal: {reply}")
+        impact = post("/api/config/impact", json={})
+        assert_status(impact, 200)
+        if impact.json()["route_errors"] != {s: route["error"] for s, route in routes.items()}:
+            raise TestFailure(f"The impact check does not name the voices without a route: {impact.json()}")
+        after = get("/api/chunks").json()
+        if [c["status"] for c in after] != [c["status"] for c in before]:
+            raise TestFailure("A refused render changed the lines")
+    finally:
+        save_voices(RYAN)
+
+
+def test_unreachable_drama3_fails_the_line():
+    """The line fails with what to do; no other engine renders it."""
+    require_chunks()
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))     # bound, not listening: a connection is refused
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            reference = post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")})
+        assert_status(reference, 200)
+        tts = get("/api/config").json()["tts"]
+        old = {key: tts[key] for key in ("clone_engine", "drama3_url")}
+        url = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        try:
+            assert_status(post("/api/config", json={"tts": {"clone_engine": "drama3", "drama3_url": url}}), 200)
+            save_voices({"type": "clone", "ref_audio": f"clone_voices/{reference.json()['filename']}", "ref_text": "Lorem."})
+            route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
+            if (route["engine"], route["provider"], route["check"]) != ("drama3", f"audiocpp:{url}", "whole_line"):
+                raise TestFailure(f"Unexpected route of a clone voice: {route}")
+            assert_status(post("/api/chunks/0/generate"), 200)
+            deadline = time.time() + 60
+            while (line := get("/api/chunks").json()[0])["status"] not in ("error", "done") and time.time() < deadline:
+                time.sleep(0.2)
+            if line["status"] != "error" or "start it" not in line["error"]:
+                raise TestFailure(f"The line does not say why it failed: {line}")
+        finally:
+            assert_status(post("/api/config", json={"tts": old}), 200)
+            save_voices(RYAN)
+            delete(f"/api/clone_voices/{reference.json()['voice_id']}")
 
 
 def require_chunks():
@@ -2227,15 +2311,16 @@ def test_lora_preview_404():
     assert_status(r, 404)
 
 
-def test_lora_preview():
+def test_lora_auditions_are_refused():
     models = shared.get("lora_models", [])
     if not models:
         raise TestFailure("SKIP: no LoRA models available")
-    adapter = models[0]
-    r = post(f"/api/lora/preview/{adapter['id']}", timeout=120)
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "audio_url")
+    adapter = models[0]["id"]
+    for r in (post(f"/api/lora/preview/{adapter}"),
+              post("/api/lora/test", json={"adapter_id": adapter, "text": "This is a test of the LoRA voice."})):
+        assert_status(r, 409)
+        if list(r.json()["route_errors"]) != [adapter]:
+            raise TestFailure(f"Unexpected refusal: {r.text}")
 
 
 # ── Section 12: Dataset Builder CRUD ────────────────────────
@@ -2387,9 +2472,8 @@ def lines_with_a_voice():
     require_chunks()
     if not shared.get("preview_file"):
         raise TestFailure("SKIP: no designed voice to render the lines with")
-    voice = {"type": "clone", "ref_audio": f"designed_voices/previews/{shared['preview_file']}",
-             "ref_text": DESIGNED_TEXT}
-    assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
+    save_voices({"type": "clone", "ref_audio": f"designed_voices/previews/{shared['preview_file']}",
+                 "ref_text": DESIGNED_TEXT})
     return get("/api/chunks").json()
 
 
@@ -2456,21 +2540,6 @@ def test_export_audacity():
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
     require_job_done("audacity_export", "Export complete")
-
-
-def test_lora_test_model():
-    models = shared.get("lora_models", [])
-    if not models:
-        raise TestFailure("SKIP: no LoRA models available")
-    adapter = models[0]
-    r = post("/api/lora/test", json={
-        "adapter_id": adapter["id"],
-        "text": "This is a test of the LoRA voice.",
-        "instruct": "Neutral, even delivery."
-    }, timeout=120)
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "audio_url")
 
 
 def test_lora_generate_dataset():
@@ -2606,6 +2675,11 @@ def run_all_tests():
     run_test("approved_discrepancy_unblocks", test_approved_discrepancy_unblocks)
     run_test("approve_unknown_id_404", test_approve_unknown_id_404)
 
+    section("Voice routes")
+    run_test("routes_endpoint", test_routes_endpoint)
+    run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
+    run_test("unreachable_drama3_fails_the_line", test_unreachable_drama3_fails_the_line)
+
     section("Projects")
     run_test("projects_list", test_projects_list)
     run_test("project_save_and_open_round_trip", test_project_save_and_open_round_trip)
@@ -2662,7 +2736,7 @@ def run_all_tests():
     run_test("lora_delete_model_404", test_lora_delete_model_404)
     run_test("lora_train_bad_dataset", test_lora_train_bad_dataset)
     run_test("lora_preview_404", test_lora_preview_404)
-    run_test("lora_preview", test_lora_preview, requires_full=True)
+    run_test("lora_auditions_are_refused", test_lora_auditions_are_refused)
 
     section("Dataset Builder")
     run_test("dataset_builder_list", test_dataset_builder_list)
@@ -2693,7 +2767,6 @@ def run_all_tests():
     run_test("export_audacity", test_export_audacity, requires_full=True)
 
     section("LoRA (TTS)")
-    run_test("lora_test_model", test_lora_test_model, requires_full=True)
     run_test("lora_generate_dataset", test_lora_generate_dataset, requires_full=True)
 
     section("Dataset Builder Generate (TTS)")

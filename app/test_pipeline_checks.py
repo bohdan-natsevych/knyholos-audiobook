@@ -52,6 +52,7 @@ import project
 import project_store
 import ref_check
 import review_script
+import routing
 import speaker_checks
 import text_integrity
 import tts
@@ -89,6 +90,11 @@ def _entries(*texts):
 def _settings(language="Russian", **tts):
     """The effective configuration with these settings."""
     return config_store.AppConfig(language=language, tts=tts).model_dump()
+
+
+def _custom_voices(*speakers):
+    """voice_config.json with a CustomVoice voice for each of these speakers."""
+    return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
 
 
 def _source(messages):
@@ -1738,6 +1744,17 @@ class CharacterGuideTests(unittest.TestCase):
             guide = character_guide.build_character_guide(good, "m", *args)
         self.assertEqual((good.calls, [g["label"] for g in guide]), (1, ["ANNA"]))
 
+    def test_a_guide_that_was_cut_off_says_to_raise_max_tokens(self):
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        args = ("Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+        for reply, advised in ((('[{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
+            with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(character_guide.GuideSectionFailed) as caught:
+                character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args)
+            self.assertEqual("raise Max Tokens" in str(caught.exception), advised)
+            self.assertIn("lower Character Guide Section", str(caught.exception))
+
     def test_the_guide_is_read_with_the_settings_of_the_script(self):
         root = _fresh_data_dir(self)
         book, config = os.path.join(root, "book.txt"), os.path.join(root, "config.json")
@@ -3018,7 +3035,7 @@ class ConfigStoreTests(unittest.TestCase):
 
     # A config.json with an unknown setting, tts.language.
     OLD = {"llm": {"base_url": "http://llm/v1", "api_key": "k", "model_name": "m"},
-           "tts": {"mode": "local", "language": "English", "russian_clone_engine": "qwen", "drama3_model": "mine",
+           "tts": {"mode": "local", "language": "English", "clone_engine": "qwen", "drama3_model": "mine",
                    "pause_same_speaker_ms": 0},
            "prompts": {"system_prompt": "Mine."}, "generation": {"temperature": 0.3, "review_parallel": 2}}
 
@@ -3060,8 +3077,7 @@ class ConfigStoreTests(unittest.TestCase):
                 config = config_store.effective(self.path)
                 self.assertEqual(config, defaults.model_dump())
                 engine = tts.TTSEngine(config)
-                self.assertEqual((engine.mode, engine._language, engine.clone_engine_label()),
-                                 ("local", "Russian", "Drama 3"))
+                self.assertEqual((engine._language, engine.clone_engine_label()), ("Russian", "Drama 3"))
                 with mock.patch.object(app, "CONFIG_PATH", self.path):
                     shown = asyncio.run(app.get_config())
                 self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation")},
@@ -3096,12 +3112,12 @@ class ConfigStoreTests(unittest.TestCase):
                     self.assertEqual(error.problems, [str(error)])
 
     def test_invalid_config_file_is_reported_not_replaced(self):
-        self._write({"tts": {"russian_clone_engine": "new", "parallel_workers": 0, "url": None}, "language": 5})
+        self._write({"tts": {"clone_engine": "new", "parallel_workers": 0, "url": None}, "language": 5})
         error = self._refused(config_store.load, self.path)
         self.assertIsInstance(error, utils.ProjectFileError)
         self.assertEqual(error.path, self.path)
         self.assertEqual(sorted(p.split(":")[0] for p in error.problems),
-                         ["language", "tts.parallel_workers", "tts.russian_clone_engine", "tts.url"])
+                         ["language", "tts.clone_engine", "tts.parallel_workers", "tts.url"])
         for problem in error.problems:
             self.assertIn(problem, str(error))
         self.assertIn("tts.parallel_workers: Input should be greater than or equal to 1 (value: 0)", error.problems)
@@ -3149,11 +3165,10 @@ class ConfigStoreTests(unittest.TestCase):
 
     def test_the_page_offers_the_clone_engines_the_app_has(self):
         with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
-            select = re.search(r'id="tts-russian-clone-engine">(.*?)</select>', f.read(), re.S)[1]
+            select = re.search(r'id="tts-clone-engine">(.*?)</select>', f.read(), re.S)[1]
         offered = re.findall(r'<option value="([^"]*)"', select)
-        accepted = typing.get_args(config_store.TTSConfig.model_fields["russian_clone_engine"].annotation)
+        accepted = typing.get_args(config_store.TTSConfig.model_fields["clone_engine"].annotation)
         self.assertEqual((offered, list(accepted)), (["drama3", "qwen"],) * 2)
-        self.assertEqual([tts.clone_engine_name(_settings(russian_clone_engine=name)) for name in offered], offered)
 
     def test_the_stages_have_no_llm_settings_of_their_own(self):
         for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
@@ -4003,7 +4018,7 @@ class VoiceDesignClientTests(unittest.TestCase):
 
 class TTSSettingsTests(unittest.TestCase):
     def _engine(self, **tts_cfg):
-        return tts.TTSEngine(_settings(**{"russian_clone_engine": "qwen", **tts_cfg}))
+        return tts.TTSEngine(_settings(**{"clone_engine": "qwen", **tts_cfg}))
 
     def test_clone_instruct_modes(self):
         voice = {"character_style": "Male, low."}
@@ -4012,11 +4027,6 @@ class TTSSettingsTests(unittest.TestCase):
         self.assertEqual(self._engine()._clone_instructs(["Angry."], voice), (["Angry."], ""))
         self.assertEqual(self._engine(clone_instruct_mode="reference_only")._clone_instructs(["Angry."], voice),
                          ([""], ""))
-
-    def test_drama3_is_the_default_russian_clone_engine(self):
-        self.assertEqual(tts.clone_engine_name(_settings()), "drama3")
-        self.assertEqual(tts.clone_engine_name(_settings(mode="external")), "drama3")
-        self.assertEqual(tts.clone_engine_name(_settings("English")), "qwen")
 
     def _drama3_engine(self, fail_on=None, **tts_cfg):
         """Drama 3 engine with a fake client; returns (engine, fake, voices, ref path, output dir)."""
@@ -4038,14 +4048,14 @@ class TTSSettingsTests(unittest.TestCase):
                 self.calls.append((tts_input, ref_audio_path, ref_text, seed))
                 sf.write(output_path, np.zeros(2400, dtype=np.float32), 24000)
 
-        engine = self._engine(russian_clone_engine="drama3", **tts_cfg)
+        engine = self._engine(clone_engine="drama3", **tts_cfg)
         engine._drama3 = FakeClient()
         return engine, engine._drama3, voices, ref, out
 
     def test_drama3_clone_line_gets_its_direction(self):
         engine, fake, voices, ref, out = self._drama3_engine()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertTrue(engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav")))
+            engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav"))
         self.assertEqual(fake.calls[-1], ("[sad] Да.", ref, "Ref.", 3))
 
     def test_drama3_instruct_modes(self):
@@ -4061,7 +4071,7 @@ class TTSSettingsTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
         self.assertEqual(result["completed"], [0, 2])
-        self.assertEqual([i for i, _ in result["failed"]], [1])
+        self.assertEqual(result["failed"], [(1, "Drama 3 server returned HTTP 500: boom")])
         self.assertTrue(os.path.exists(os.path.join(out, "temp_batch_2.wav")))
         self.assertEqual([seed for *_, seed in fake.calls], [3, 3])   # the voice's own seed
 
@@ -4071,10 +4081,11 @@ class TTSSettingsTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
         self.assertEqual(result["completed"], [0, 2])
-        self.assertEqual([i for i, _ in result["failed"]], [1])
+        self.assertEqual(result["failed"], [(1, "disk full")])
 
     def test_drama3_reference_limit(self):
-        self.assertEqual(self._engine(russian_clone_engine="drama3").max_clone_ref_seconds(), 30.0)
+        self.assertEqual(self._engine(clone_engine="drama3").max_clone_ref_seconds(), 30.0)
+        self.assertIsNone(self._engine().max_clone_ref_seconds())
 
     def _design(self, engine):
         """Run generate_voice_design; returns (wav_path, sample_rate) and deletes the preview afterwards."""
@@ -4169,6 +4180,9 @@ class TTSSettingsTests(unittest.TestCase):
 
         out = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, out)
+        ref = os.path.join(out, "ref.wav")
+        sf.write(ref, np.zeros(2400, dtype=np.float32), 24000)
+        voices = {"A": {"type": "clone", "ref_audio": ref, "ref_text": "Ref."}}
         engine = self._engine()
         engine._warmup_needed = False
         lines = ["Еще один за́мок.", "Замок."]
@@ -4177,9 +4191,8 @@ class TTSSettingsTests(unittest.TestCase):
               mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
               mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertTrue(engine.generate_clone_voice(lines[0], "A", {"A": {"type": "clone"}},
-                                                        os.path.join(out, "a.wav")))
-            result = engine.generate_batch(chunks, {"A": {"type": "clone"}}, out)
+            engine.generate_voice(lines[0], "", "A", voices, os.path.join(out, "a.wav"))
+            result = engine.generate_batch(chunks, voices, out)
         self.assertEqual((sorted(result["completed"]), result["failed"]), ([0, 1], []))
         self.assertEqual(calls, [(lines[0], True), (lines[::-1], True)])   # a batch is sorted by length
 
@@ -4474,8 +4487,9 @@ class ClipCheckTests(unittest.TestCase):
 
 class _Engine:
     """Writes a short tone for every request; drop_last leaves the last batch item unreported.
-    line_by_line reports each batch item through on_item, then calls after_item, as Drama 3 does."""
-    mode = "local"
+    line_by_line reports each batch item through on_item, then calls after_item, as Drama 3 does.
+    `config` is always that of the config file."""
+    config = property(lambda self: config_store.effective(paths.config_path()))
 
     def __init__(self, drop_last=False):
         self.drop_last = drop_last
@@ -4497,6 +4511,311 @@ class _Engine:
         return {"completed": [c["index"] for c in done], "failed": []}
 
 
+class _RecordingEngine(_Engine):
+    """_Engine that records the texts and seed of every batch call."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
+        self.calls.append(([c["text"] for c in chunks], batch_seed))
+        return super().generate_batch(chunks, voice_config, output_dir, batch_seed, on_item)
+
+
+class RoutingTests(unittest.TestCase):
+    """routing: the engine, language, input budget and clip check of a voice, and every caller that asks it."""
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.config = os.path.join(self.root, "config.json")
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env.start()
+        self.addCleanup(env.stop)
+        with open(os.path.join(self.root, "ref.wav"), "wb") as f:
+            f.write(b"x")
+        self.voices = {"CLONE": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."},
+                       "CUSTOM": {"type": "custom", "voice": "Ryan"},
+                       "DESIGN": {"type": "design", "description": "Male, low."}}
+
+    def refused(self, speaker, voices, **tts_cfg):
+        """The RouteError for `speaker`, which must name it."""
+        with self.assertRaises(routing.RouteError) as caught:
+            routing.resolve(speaker, voices, _settings(**tts_cfg))
+        self.assertEqual(caught.exception.speaker, speaker)
+        self.assertIn(speaker, str(caught.exception))
+        self.assertIn(caught.exception.reason, str(caught.exception))
+        return caught.exception.reason
+
+    def project(self, speakers=("CUSTOM", "CLONE"), **tts_cfg):
+        """A ProjectManager on the voices of setUp with a line of each of these speakers."""
+        utils.atomic_json_write({"tts": tts_cfg}, self.config)
+        utils.atomic_json_write(self.voices, os.path.join(self.root, "voice_config.json"))
+        utils.atomic_json_write([{"speaker": s, "text": f"This is line number {n}.", "instruct": ""}
+                                 for n, s in enumerate(speakers)], os.path.join(self.root, "annotated_script.json"))
+        pm = project.ProjectManager(self.root)
+        pm.engine = _RecordingEngine()
+        pm.load_chunks()
+        return pm
+
+    def renders(self, pm, indices):
+        """{name: call} of every way ProjectManager renders these lines."""
+        return {"line": lambda: [pm.generate_chunk_audio(i) for i in indices],
+                "parallel": lambda: pm.generate_chunks_parallel(indices, 2),
+                "batch": lambda: pm.generate_chunks_batch(indices, -1, 4),
+                "halves": lambda: pm.generate_chunks_batch(indices, -1, 4, split_halves=True)}
+
+    def test_four_routes(self):
+        drama3 = dict(engine="drama3", provider="audiocpp:http://127.0.0.1:8035", max_input_chars=300,
+                      check="whole_line", model_id="drama-3")
+        qwen = dict(engine="qwen_base", provider="local", max_input_chars=None, check="ending",
+                    model_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+        for language in ("English", "Russian"):
+            for clone_engine, expected in (("drama3", drama3), ("qwen", qwen)):
+                with self.subTest(language=language, clone_engine=clone_engine):
+                    route = routing.resolve("CLONE", self.voices, _settings(language, clone_engine=clone_engine))
+                    self.assertEqual(route, routing.Route(language=language, **expected))
+                    # After a restart of the app, which reads the saved settings.
+                    config_store.save(self.config, {"language": language, "tts": {"clone_engine": clone_engine}})
+                    settings = project.ProjectManager(self.root).engine_and_settings()[1]
+                    self.assertEqual(routing.resolve("CLONE", self.voices, settings), route)
+
+    def test_language_and_engine_switch_independently(self):
+        def saved(partial):
+            route = routing.resolve("CLONE", self.voices, config_store.save(self.config, partial).model_dump())
+            return route.language, route.engine
+        self.assertEqual(saved({"language": "English"}), ("English", "drama3"))
+        self.assertEqual(saved({"tts": {"clone_engine": "qwen"}}), ("English", "qwen_base"))
+        self.assertEqual(saved({"language": "Russian"}), ("Russian", "qwen_base"))
+        self.assertEqual(saved({"tts": {"clone_engine": "drama3"}}), ("Russian", "drama3"))
+
+    def test_routes_of_the_other_voice_types(self):
+        for clone_engine in ("drama3", "qwen"):
+            custom = routing.resolve("CUSTOM", self.voices, _settings(clone_engine=clone_engine))
+            self.assertEqual(custom, routing.Route("qwen_custom", "local", "Russian", None, "ending",
+                                                   "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"))
+        self.assertEqual(routing.resolve("DESIGN", self.voices, _settings("English")), routing.Route(
+            "qwen_design", "audiocpp:http://127.0.0.1:8036", "English", None, "ending", "qwen3-tts-voicedesign"))
+        self.assertEqual(routing.resolve("DESIGN", self.voices, _settings(voice_design_engine="pytorch")), routing.Route(
+            "qwen_design", "local", "Russian", None, "ending", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"))
+
+    def test_deferred_voice_type_is_refused(self):
+        for voice_type in ("lora", "builtin_lora", "external", "unknown"):
+            with self.subTest(voice_type):
+                reason = self.refused("A", {"A": {"type": voice_type, "voice": "Ryan", "adapter_path": "x"}})
+                self.assertIn(voice_type, reason)
+        for voices in ({}, {"A": {}}, {"A": {"type": "custom"}}, {"A": {"type": "custom", "voice": None}},
+                       {"A": {"type": "design", "description": " "}}, {"A": {"voice": "Ryan"}}):
+            with self.subTest(voices=voices):
+                self.assertIn("no voice", self.refused("A", voices))
+        for speaker in self.voices:
+            self.assertIn("external", self.refused(speaker, self.voices, mode="external"))
+
+    def test_missing_reference_is_refused(self):
+        whole = self.voices["CLONE"]
+        for change, expected in (({"ref_audio": None}, "no reference"), ({"ref_text": ""}, "no reference"),
+                                 ({"ref_audio": "gone.wav"}, "gone.wav")):
+            with self.subTest(change):
+                self.assertIn(expected, self.refused("A", {"A": {**whole, **change}}))
+
+    def test_aliases_lead_to_the_voice(self):
+        voices = {**self.voices, "A": {"alias_of": "B", "type": "custom", "voice": "Ryan"}, "B": {"alias": "CLONE"},
+                  "SELF": {"alias_of": "SELF", "type": "custom", "voice": "Ryan"}, "BLANK": {"alias_of": " "},
+                  "ONE": {"alias_of": "TWO"}, "TWO": {"alias_of": "ONE"}, "LOST": {"alias_of": "NOBODY"},
+                  **{f"L{n}": {"alias_of": f"L{n + 1}"} for n in range(20)}, "L20": self.voices["CUSTOM"]}
+        for speaker, canonical in (("A", "CLONE"), ("CLONE", "CLONE"), ("SELF", "SELF"), ("BLANK", "BLANK"),
+                                   ("LOST", "NOBODY"), ("unknown", "unknown"), ("L0", "L20")):
+            self.assertEqual(routing.canonical_speaker(speaker, voices), canonical)
+        self.assertEqual(routing.resolve("A", voices, _settings()).engine, "drama3")
+        self.assertIn("NOBODY", self.refused("LOST", voices))
+        reason = self.refused("ONE", voices)
+        self.assertIn("ONE -> TWO -> ONE", reason)
+
+    def test_routing_loads_no_engine(self):
+        loaded = subprocess.run([sys.executable, "-c", "import routing, sys; print(*sys.modules)"], cwd=paths.APP_DIR,
+                                capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual({"torch", "tts", "qwen_tts", "drama3_tts", "audiocpp_design"} & set(loaded), set())
+
+    def test_only_what_changes_the_sound_is_signed(self):
+        pm = self.project()
+        chunks = {s: {"speaker": s, "text": "Да.", "instruct": "Sad."} for s in self.voices}
+
+        def changed(**tts_cfg):
+            """The speakers whose signature these settings change."""
+            return [s for s, c in chunks.items() if pm.render_signature(c, self.voices, _settings())
+                    != pm.render_signature(c, self.voices, _settings(**tts_cfg))]
+        self.assertEqual(changed(drama3_url="http://x:1", voice_design_url="http://x:2", drama3_max_input_chars=100,
+                                 check_clips=False, max_chunk_chars=100, parallel_workers=2), [])
+        self.assertEqual(changed(language="English"), ["CLONE", "CUSTOM", "DESIGN"])
+        self.assertEqual(changed(clone_engine="qwen"), ["CLONE"])
+        self.assertEqual(changed(drama3_model="other"), ["CLONE"])
+        self.assertEqual(changed(clone_instruct_mode="reference_only"), ["CLONE"])
+        self.assertEqual(changed(voice_design_model="other"), ["DESIGN"])
+        self.assertEqual(changed(voice_design_engine="pytorch"), ["DESIGN"])
+
+    def test_language_change_makes_clips_stale(self):
+        pm = self.project(self.voices, check_clips=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["done"] * 3)
+        config_store.save(self.config, {"language": "English"})
+        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["pending"] * 3)
+
+    def test_a_clip_without_a_route_is_not_current(self):
+        for name, change in (("voice", {"type": "lora"}), ("reference", {"ref_audio": "gone.wav"})):
+            with self.subTest(name):
+                pm = self.project(["CLONE"], check_clips=False)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    pm.generate_chunks_batch([0], -1, 1)
+                utils.atomic_json_write({"CLONE": {**self.voices["CLONE"], **change}}, pm.voice_config_path)
+                pm.update_chunk(0, {"text": "Changed."})
+                self.assertEqual(pm.update_chunk(0, {"text": "This is line number 0."})["status"], "pending")
+                self.assertEqual(pm.lines_made_stale(_settings()), {"rendered_lines": 0, "stale_lines": 0})
+                utils.atomic_json_write(self.voices, pm.voice_config_path)
+                os.remove(pm.chunks_path)
+
+    def test_check_policy_follows_the_route(self):
+        for name in self.renders(None, []):
+            for clone_engine, expected in (("drama3", {"CUSTOM": False, "CLONE": True}),
+                                           ("qwen", {"CUSTOM": False, "CLONE": False})):
+                pm = self.project(clone_engine=clone_engine)
+                heard = {}
+
+                def check(path, text, language, whole):
+                    heard[["CUSTOM", "CLONE"][int(text.rstrip(".")[-1])]] = whole
+                    return True, text, ""
+                pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=check)
+                for when, call in {
+                        "render": self.renders(pm, [0, 1])[name],
+                        "restart": lambda: pm.resume_interrupted_checks(),
+                        "check clips": lambda: pm.check_existing_clips()}.items():
+                    with self.subTest(render=name, when=when, clone_engine=clone_engine), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        heard.clear()
+                        call()
+                        pm.clip_checker.wait()
+                        self.assertEqual(heard, expected)
+                        pm.save_check_results()
+                        pm._update_chunks_by_uid({c["uid"]: {"status": "checking", "check": None}
+                                                  for c in pm.load_chunks()})
+                os.remove(pm.chunks_path)
+
+    def test_an_unfinished_check_without_a_route_is_dropped(self):
+        pm = self.project(["CLONE"])
+        pm._update_chunks_by_uid({pm.load_chunks()[0]["uid"]: {"status": "checking", "audio_path": "voicelines/x.wav"}})
+        utils.atomic_json_write({}, pm.voice_config_path)
+        self.assertEqual(pm.resume_interrupted_checks(), 0)
+        self.assertEqual(pm.load_chunks()[0]["status"], "done")
+        self.assertEqual(pm.refresh_stale()[0]["status"], "pending")
+
+    def test_a_line_without_a_route_fails_with_the_reason(self):
+        """Its voice was changed after the request was accepted. The engine never sees the line."""
+        for name in self.renders(None, []):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                pm = self.project(["CUSTOM", "NOBODY", "CLONE"], check_clips=False)
+                asked = []
+                pm.engine.generate_voice = lambda text, instruct, speaker, *args: (
+                    asked.append(speaker), _Engine.generate_voice(pm.engine, text, instruct, speaker, *args))
+                self.renders(pm, [0, 1, 2])[name]()
+                chunks = pm.load_chunks()
+                self.assertEqual([c["status"] for c in chunks], ["done", "error", "done"])
+                self.assertIn("NOBODY: no voice", chunks[1]["error"])
+                self.assertEqual(set(asked), {"CUSTOM", "CLONE"})
+                # The reason goes when the line has a clip.
+                utils.atomic_json_write({**self.voices, **_custom_voices("NOBODY")}, pm.voice_config_path)
+                self.renders(pm, [1])[name]()
+                self.assertEqual([(c["status"], c["error"]) for c in pm.load_chunks()], [("done", None)] * 3)
+                os.remove(pm.chunks_path)
+
+    def test_a_failed_render_keeps_its_reason(self):
+        for name in ("line", "batch"):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as log:
+                pm = self.project(["CLONE"], drama3_url="http://127.0.0.1:1")
+                pm.engine = None
+                with mock.patch.object(tts.TTSEngine, "_load_model", side_effect=AssertionError("a Qwen model was loaded")):
+                    self.renders(pm, [0])[name]()
+                chunk = pm.load_chunks()[0]
+                self.assertEqual(chunk["status"], "error")
+                self.assertIn("start it", chunk["error"])
+                self.assertIn("start it", log.getvalue())
+                os.remove(pm.chunks_path)
+
+    def test_engine_renders_each_line_by_its_route(self):
+        voices = {**self.voices, "LORA": {"type": "lora", "adapter_path": "x"}}
+        engine = tts.TTSEngine(_settings())
+        used = []
+
+        def batch(name):
+            return lambda chunks, *args: (used.append((name, [c["speaker"] for c in chunks])),
+                                          {"completed": [c["index"] for c in chunks], "failed": []})[1]
+        with (mock.patch.object(engine, "_local_batch_custom", batch("custom")),
+              mock.patch.object(engine, "_drama3_batch_clone", batch("drama3")),
+              mock.patch.object(engine, "_local_batch_clone", batch("base")),
+              mock.patch.object(engine, "_local_batch_lora", batch("lora")),
+              mock.patch.object(engine, "generate_design_voice",
+                                lambda text, *args: used.append(("design", [text]))),
+              contextlib.redirect_stdout(io.StringIO())):
+            result = engine.generate_batch([{"index": n, "speaker": s, "text": s, "instruct": ""}
+                                            for n, s in enumerate([*voices, "NOBODY"])], voices, self.root)
+        self.assertEqual(sorted(used), [("custom", ["CUSTOM"]), ("design", ["DESIGN"]), ("drama3", ["CLONE"])])
+        self.assertEqual(sorted(result["completed"]), [0, 1, 2])
+        self.assertEqual([i for i, _ in result["failed"]], [3, 4])
+        self.assertIn("NOBODY: no voice", result["failed"][1][1])
+        for speaker in ("LORA", "NOBODY"):
+            with self.assertRaises(routing.RouteError):
+                engine.generate_voice("x", "", speaker, voices, os.path.join(self.root, "x.wav"))
+
+    def test_a_render_signs_with_the_settings_of_its_engine(self):
+        """Settings that are saved while a render takes its engine: whichever it gets, the route, the
+        signature and the clip are those of the engine's settings."""
+        for name in self.renders(None, []):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                pm = self.project(["CLONE"], check_clips=False)
+                pm.engine = None
+                used, saves = [], []
+
+                class Engine(_Engine):
+                    def __init__(self, config):
+                        super().__init__()
+                        self.made_from = config
+
+                    config = property(lambda self: self.made_from)
+
+                    def generate_voice(self, *args):
+                        used.append(self.made_from)
+                        return super().generate_voice(*args)
+
+                def load_config(read=pm._load_config):
+                    """The settings; they are saved with another engine as soon as they were read."""
+                    config = read()
+                    if not saves:
+                        saves.append(threading.Thread(target=pm.reset_engine, args=(
+                            lambda: config_store.save(self.config, {"tts": {"clone_engine": "qwen"}}),)))
+                        saves[0].start()
+                        saves[0].join(0.3)
+                    return config
+                with mock.patch.object(project, "TTSEngine", Engine), mock.patch.object(pm, "_load_config", load_config):
+                    self.renders(pm, [0])[name]()
+                saves[0].join(5)
+                chunk = pm.load_chunks()[0]
+                self.assertEqual(chunk["render_sig"], pm.render_signature(chunk, self.voices, used[0]))
+                self.assertEqual(config_store.load(self.config).tts.clone_engine, "qwen")
+                self.assertEqual(pm.engine_and_settings()[1]["tts"]["clone_engine"], "qwen")
+                os.remove(pm.chunks_path)
+
+    def test_an_edited_config_file_gets_a_new_engine(self):
+        pm = self.project()
+        pm.engine = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine, settings = pm.engine_and_settings()
+            self.assertIs(pm.engine_and_settings()[0], engine)
+            utils.atomic_json_write({"tts": {"clone_engine": "qwen"}}, self.config)
+            new, changed = pm.engine_and_settings()
+        self.assertIsNot(new, engine)
+        self.assertEqual((settings["tts"]["clone_engine"], changed["tts"]["clone_engine"], new.config),
+                         ("drama3", "qwen", changed))
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -4504,9 +4823,10 @@ class ProjectTests(unittest.TestCase):
         cfg = os.path.join(self.root, "config.json")
         with open(cfg, "w", encoding="utf-8") as f:
             json.dump({"tts": {"mode": "local"}}, f)
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": cfg})
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": cfg, "ALEXANDRIA_DATA_DIR": self.root})
         env.start()
         self.addCleanup(env.stop)
+        utils.atomic_json_write(_custom_voices("NARRATOR", "A"), os.path.join(self.root, "voice_config.json"))
         with open(os.path.join(self.root, "annotated_script.json"), "w", encoding="utf-8") as f:
             # Different instructs keep the three entries in three chunks.
             json.dump([{"speaker": "NARRATOR", "text": "One.", "instruct": "calm"},
@@ -4573,7 +4893,6 @@ class ProjectTests(unittest.TestCase):
             return f.read()
 
     def test_damaged_settings_compute_and_write_nothing(self):
-        utils.atomic_json_write({"A": {"type": "custom"}}, self.pm.voice_config_path)
         self.pm.load_chunks()
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
@@ -4600,7 +4919,6 @@ class ProjectTests(unittest.TestCase):
 
     def test_damaged_settings_build_no_lines(self):
         utils.atomic_json_write({"language": "Russian"}, self.pm.config_path)
-        utils.atomic_json_write({}, self.pm.voice_config_path)
         for name in ("config.json", "voice_config.json"):
             with self.subTest(name):
                 repair = self._damage(name)
@@ -4618,7 +4936,6 @@ class ProjectTests(unittest.TestCase):
             self.assertIs(self.pm.get_engine(), engine.return_value)
 
     def test_line_keeps_its_status_when_its_render_cannot_read_the_settings(self):
-        utils.atomic_json_write({}, self.pm.voice_config_path)
         self.pm.load_chunks()
         self.pm.generate_chunk_audio(0)
         before = self._chunks_bytes()
@@ -4658,15 +4975,16 @@ class ProjectTests(unittest.TestCase):
         sentence = "Это довольно длинное предложение для проверки. "
         with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
             json.dump({"language": "Russian", "tts": {
-                "russian_clone_engine": "drama3", "clone_instruct_mode": "line_and_traits",
+                "clone_engine": "drama3", "clone_instruct_mode": "line_and_traits",
                 "drama3_max_input_chars": 200}}, f)
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
             json.dump({"A": {"type": "clone", "character_style": "Male, about 40, low-pitched."},
-                       "Q": {"type": "custom"}}, f)
+                       "Q": {"type": "custom", "voice": "Ryan"}, "NEW": {"type": "custom", "character_style": ""}}, f)
         with open(self.pm.script_path, "w", encoding="utf-8") as f:
             json.dump([{"speaker": "A", "text": sentence * 8, "instruct": "Calm, tired."},
                        {"speaker": "A", "text": sentence, "instruct": "Calm, tired."},
-                       {"speaker": "Q", "text": sentence * 8, "instruct": "Calm."}], f)
+                       {"speaker": "Q", "text": sentence * 8, "instruct": "Calm."},
+                       {"speaker": "NEW", "text": sentence * 8, "instruct": "Calm."}], f)
         chunks = self.pm.load_chunks()
         voices = self.pm._load_voice_config()
         a_chunks = [c for c in chunks if c["speaker"] == "A"]
@@ -4674,8 +4992,10 @@ class ProjectTests(unittest.TestCase):
         for c in a_chunks:
             sent = drama3_tts.compose_input(c["text"], c["instruct"], voices["A"]["character_style"])
             self.assertLessEqual(len(sent), 200)
-        # Voices Drama 3 does not render keep the general limit (max_chunk_chars, 500).
+        # Voices Drama 3 does not render keep the general limit (max_chunk_chars, 500). A speaker without
+        # a voice gets a clone voice from the persona stage.
         self.assertEqual([c["text"] for c in chunks if c["speaker"] == "Q"], [(sentence * 8).strip()])
+        self.assertTrue(all(len(c["text"]) <= 200 for c in chunks if c["speaker"] == "NEW"))
         self.assertEqual(" ".join(c["text"] for c in a_chunks), (sentence * 9).strip())
 
     def test_max_chunk_chars_comes_from_config(self):
@@ -4691,25 +5011,27 @@ class ProjectTests(unittest.TestCase):
         self.assertAlmostEqual(result["audio_seconds"], 0.3, places=2)
         self.assertIn("x real-time", project.throughput_text(result))
 
-    def test_signature_has_no_stress_inputs(self):
-        chunk = {"speaker": "A", "text": "За́мок.", "instruct": "Sad."}
-        voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
-        for name in typing.get_args(config_store.TTSConfig.model_fields["russian_clone_engine"].annotation):
+    def test_what_the_signature_hashes(self):
+        # The stored render_sig of every clip is a hash of exactly this: another name or value makes all
+        # clips of that engine stale.
+        chunk = {"speaker": "A2", "text": "За́мок.", "instruct": "Sad."}
+        ref = os.path.join(self.root, "ref.wav")
+        with open(ref, "wb") as f:
+            f.write(b"x")
+        voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "seed": 3}
+        for name, engine, model in (("drama3", "drama3", "drama-3"),
+                                    ("qwen", "qwen_base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")):
             with self.subTest(engine=name), mock.patch("hashlib.sha256", wraps=hashlib.sha256) as sha256:
-                self.pm.render_signature(chunk, voices, _settings(russian_clone_engine=name))
-                payload = json.loads(sha256.call_args.args[0])
-                self.assertEqual(sorted(payload), ["engine", "files", "instruct", "speaker", "text", "voice"])
-                self.assertEqual(payload["engine"], {
-                    "mode": "local", "language": "Russian", "clone_engine": name, "clone_instruct_mode": "line_only",
-                    **({"drama3_model": "drama-3"} if name == "drama3" else {})})
-
-    def test_drama3_settings_change_the_render_signature(self):
-        voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
-        chunk = {"speaker": "A", "text": "Да.", "instruct": "Sad."}
-        signature = self.pm.render_signature(chunk, voices, _settings())
-        self.assertNotEqual(signature, self.pm.render_signature(
-            chunk, voices, _settings(clone_instruct_mode="reference_only")))
-        self.assertNotEqual(signature, self.pm.render_signature(chunk, voices, _settings(drama3_model="other")))
+                self.pm.render_signature(chunk, {"A": voice, "A2": {"alias_of": "A"}}, _settings(clone_engine=name))
+                stat = os.stat(ref)
+                self.assertEqual(json.loads(sha256.call_args.args[0]), {
+                    "text": "За́мок.", "instruct": "Sad.", "speaker": "A",
+                    "voice": {"type": "clone", "voice": None, "character_style": None, "default_style": None,
+                              "ref_audio": "ref.wav", "ref_text": "Ref.", "adapter_id": None, "adapter_path": None,
+                              "description": None},
+                    "files": {"ref_audio": [stat.st_mtime_ns, stat.st_size]},
+                    "engine": {"mode": "local", "language": "Russian", "clone_engine": engine, "drama3_model": model,
+                               "clone_instruct_mode": "line_only"}})
 
     def test_unreported_batch_item_is_a_failure_not_a_cancel(self):
         self.pm.load_chunks()
@@ -4723,7 +5045,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.export_plan()[1], [])
         self.pm.update_chunk(2, {"text": "Changed!"})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
-            json.dump({"NARRATOR": {"type": "custom", "voice": "Other"}}, f)
+            json.dump({**_custom_voices("A"), "NARRATOR": {"type": "custom", "voice": "Other"}}, f)
         problems = self.pm.export_plan()[1]
         self.assertEqual(sorted(c["id"] for c, _ in problems), [0, 1, 2])
         ok, message = self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()))
@@ -4813,7 +5135,7 @@ class ProjectTests(unittest.TestCase):
         self.pm.set_speaker_ok(0, True)
         self.pm._update_chunks_by_uid({self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
-            json.dump({"A2": {"type": "custom", "alias_of": "A"}}, f)
+            json.dump({**_custom_voices("NARRATOR", "A", "B"), "A2": {"type": "custom", "alias_of": "A"}}, f)
 
         self.assertEqual(self.pm.relabel_speaker("NARRATOR", "B"), 2)
         self.assertEqual(self.pm.relabel_speaker("A", "A2"), 1)
@@ -4832,14 +5154,17 @@ class ProjectTests(unittest.TestCase):
             f.write(b"x")
         voices_path = os.path.join(self.root, "voice_config.json")
         with open(voices_path, "w", encoding="utf-8") as f:
-            json.dump({"NARRATOR": {"type": "clone", "ref_audio": "ref.wav"},
-                       "A": {"type": "clone", "ref_audio": "ref.wav"}}, f)
+            json.dump({"NARRATOR": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."},
+                       "A": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}}, f)
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        # A refresh reads a reference file's stat once, however many lines use it.
+        # A refresh looks at a reference file once per speaker, and once for its stat, however many lines use it.
+        for _ in range(20):
+            self.pm.insert_chunk(0)
+        self.pm._update_chunks_by_uid({c["uid"]: {"status": "done"} for c in self.pm.load_chunks()})
         with mock.patch("os.stat", wraps=os.stat) as stat:
-            self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done"] * 3)
-        self.assertEqual(sum(call.args[0] == ref for call in stat.call_args_list), 1)
+            self.assertEqual([c["status"] for c in self.pm.refresh_stale()].count("done"), 3)
+        self.assertLessEqual(sum(call.args[0] == ref for call in stat.call_args_list), 3)
 
         tags = [self.pm.chunks_tag()]
         self.assertEqual(self.pm.chunks_tag(), tags[0])
@@ -5173,7 +5498,7 @@ class TextIntegrityTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config})
         env.start()
         self.addCleanup(env.stop)
-        self.write("config.json", {"language": "Russian", "tts": {"russian_clone_engine": "qwen"}})
+        self.write("config.json", {"language": "Russian", "tts": {"clone_engine": "qwen"}})
         self.book_path = os.path.join(self.root, "book.txt")
         with open(self.book_path, "w", encoding="utf-8") as f:
             f.write(book)
@@ -5538,6 +5863,7 @@ class ProjectApiTests(unittest.TestCase):
         utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""},
                                  {"speaker": "B", "text": "Two.", "instruct": ""}],
                                 os.path.join(self.root, "annotated_script.json"))
+        utils.atomic_json_write(_custom_voices("A", "B"), os.path.join(self.root, "voice_config.json"))
         state = {task: dict(s, running=False, logs=["the last run"]) for task, s in app_module.process_state.items()}
         for patcher in (
                 mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": self.root, "ALEXANDRIA_CONFIG_PATH": self.config}),
@@ -5702,7 +6028,7 @@ class ProjectApiTests(unittest.TestCase):
         """Damage a JSON file of the project (created when missing); returns a function that repairs it."""
         path = os.path.join(self.root, name)
         if not os.path.exists(path):
-            utils.atomic_json_write({"A": {"type": "custom"}}, path)
+            utils.atomic_json_write({}, path)
         with open(path, "rb") as f:
             good = f.read()
         with open(path, "w", encoding="utf-8") as f:
@@ -5819,13 +6145,16 @@ class ProjectApiTests(unittest.TestCase):
                     render.join(5)
                     self.assertIsNone(self.pm.engine)
 
-    def test_a_render_has_the_engine_of_the_settings_it_read(self):
+    def test_a_render_during_a_save_has_the_new_settings_and_their_engine(self):
         """A render that starts while a save writes config.json."""
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.engine = tts.TTSEngine(_settings("Russian"))
             render_settings = []
-            render = threading.Thread(target=lambda: render_settings.extend(
-                (self.pm._load_config()["language"], self.pm.get_engine()._language)))
+
+            def take_engine():
+                engine, settings = self.pm.engine_and_settings()
+                render_settings.extend((settings["language"], engine._language))
+            render = threading.Thread(target=take_engine)
 
             def save(*args, write=config_store.save):
                 write(*args)
@@ -6042,6 +6371,77 @@ class ProjectApiTests(unittest.TestCase):
         self.run_tasks(tasks)
         self.assertEqual(self.app.process_state["m4b_export"]["logs"][-1], "Export failed: The script has no lines")
 
+    def test_lines_without_a_route_are_not_rendered(self):
+        app = self.app
+        utils.atomic_json_write({**_custom_voices("A"), "B": {"type": "lora", "adapter_path": "x"}}, app.VOICE_CONFIG_PATH)
+        before = self.read("chunks.json")
+        with mock.patch.object(self.pm, "engine_and_settings", side_effect=AssertionError("the engine was used")):
+            for name, call in self.renders().items():
+                with self.subTest(name):
+                    reply = self.refused_reply(call)
+                    self.assertEqual(list(reply["route_errors"]), ["B"])
+                    self.assertIn("lora", reply["route_errors"]["B"])
+                    self.assertIn(f"B: {reply['route_errors']['B']}", reply["detail"])
+        self.assertEqual((self.tasks.tasks, app._project_busy(), self.read("chunks.json")), ([], None, before))
+        # The text gate comes first: a line that will be edited needs no voice yet.
+        self.pm.update_chunk(1, {"text": "Three."})
+        for name, call in self.renders().items():
+            with self.subTest(name, text="changed"):
+                self.assertIn("discrepancies", self.refused_reply(call))
+        self.pm.update_chunk(1, {"text": "Two."})
+        # Only the lines that are asked for need one.
+        batch = app.BatchGenerateRequest(indices=[0])
+        for start in (lambda: app.generate_chunk_endpoint(0, self.tasks),
+                      lambda: app.generate_batch_endpoint(batch, self.tasks)):
+            self.assertEqual(asyncio.run(start())["status"], "started")
+
+    def test_an_empty_line_needs_no_voice(self):
+        self.pm.insert_chunk(1)
+        self.pm.update_chunk(2, {"speaker": "NOBODY"})
+        batch = self.app.BatchGenerateRequest(indices=[0, 1, 2])
+        self.assertEqual(asyncio.run(self.app.generate_batch_endpoint(batch, self.tasks))["status"], "started")
+
+    def test_routes_of_the_speakers(self):
+        app = self.app
+        utils.atomic_json_write({"A": {"alias_of": "B"}, "B": {"type": "custom", "voice": "Ryan"}, "OTHER": {}},
+                                app.VOICE_CONFIG_PATH)
+        custom = {"engine": "qwen_custom", "provider": "local", "language": "Russian", "max_input_chars": None,
+                  "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
+        self.assertEqual(asyncio.run(app.get_routes()), {"A": custom, "B": custom})
+        utils.atomic_json_write({"B": {"type": "lora"}}, app.VOICE_CONFIG_PATH)
+        routes = asyncio.run(app.get_routes())
+        self.assertEqual([list(route) for route in routes.values()], [["error"]] * 2)
+        self.assertIn("no voice", routes["A"]["error"])
+        self.assertIn("lora", routes["B"]["error"])
+        for path in (app.CHUNKS_PATH, app.SCRIPT_PATH):
+            os.remove(path)
+        self.assertEqual(asyncio.run(app.get_routes()), {})
+
+    def test_impact_names_the_voices_without_a_route(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch([0, 1], -1, 2)
+        none = {"rendered_lines": 2, "stale_lines": 0, "route_errors": {}}
+        self.assertEqual(asyncio.run(self.app.config_impact({"tts": {"check_clips": True}})), none)
+        impact = asyncio.run(self.app.config_impact({"tts": {"mode": "external"}}))
+        self.assertEqual((impact["rendered_lines"], impact["stale_lines"], list(impact["route_errors"])), (2, 2, ["A", "B"]))
+        self.assertIn("external", impact["route_errors"]["A"])
+
+    def test_lora_auditions_are_refused(self):
+        app = self.app
+        with mock.patch.object(app, "_load_manifest", return_value=[{"id": "a", "builtin": True}]), \
+                mock.patch.object(app, "_load_builtin_lora_manifest", return_value=[]), \
+                mock.patch.object(app, "download_builtin_adapter", side_effect=AssertionError("a download")), \
+                mock.patch.object(self.pm, "engine_and_settings", side_effect=AssertionError("the engine was used")):
+            for name, call in {"test": lambda: app.lora_test_model(app.LoraTestRequest(adapter_id="a", text="x")),
+                               "preview": lambda: app.lora_preview("a")}.items():
+                with self.subTest(name), self.assertRaises(routing.RouteError) as caught:
+                    asyncio.run(call())
+                reply = asyncio.run(app.route_error(None, caught.exception))
+                self.assertEqual(reply.status_code, 409)
+                shown = json.loads(reply.body)
+                self.assertIn("lora", shown["detail"])
+                self.assertEqual(list(shown["route_errors"]), ["a"])
+
     def test_speaker_ok_or_relabel_clears_a_fallback(self):
         for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(1, self.app.SpeakerOkRequest())),
                             ("relabel", lambda: self.app.relabel_speaker(
@@ -6049,6 +6449,7 @@ class ProjectApiTests(unittest.TestCase):
             with self.subTest(name):
                 uid = self.fallback_root()
                 self.assertEqual(self.pm.text_check()["fallback_rows"], [uid])
+                utils.atomic_json_write(_custom_voices("A", "B", "NARRATOR"), self.app.VOICE_CONFIG_PATH)
                 asyncio.run(clear())
                 self.assertEqual(self.pm.text_check()["fallback_rows"], [])
                 tasks = self.app.BackgroundTasks()
@@ -7381,18 +7782,6 @@ class ProjectRevisionTests(unittest.TestCase):
             project_store.delete_revision(self.root, "a")
 
 
-class _RecordingEngine(_Engine):
-    """_Engine that records the texts and seed of every batch call."""
-
-    def __init__(self):
-        super().__init__()
-        self.calls = []
-
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
-        self.calls.append(([c["text"] for c in chunks], batch_seed))
-        return super().generate_batch(chunks, voice_config, output_dir, batch_seed, on_item)
-
-
 class ClipCheckRenderTests(unittest.TestCase):
     """Render bookkeeping of clip checks, with a fake speech recognizer."""
     LINES = ["The first line is fine.", "Second line ends early. It loses this sentence.",
@@ -7403,9 +7792,10 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.cfg = os.path.join(self.root, "config.json")
         self._config(check_clips=True)
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.cfg})
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.cfg, "ALEXANDRIA_DATA_DIR": self.root})
         env.start()
         self.addCleanup(env.stop)
+        utils.atomic_json_write(_custom_voices(*"ABC"), os.path.join(self.root, "voice_config.json"))
         with open(os.path.join(self.root, "annotated_script.json"), "w", encoding="utf-8") as f:
             json.dump([{"speaker": s, "text": t, "instruct": ""} for s, t in zip("ABC", self.LINES)], f)
         self.pm = project.ProjectManager(self.root)
@@ -7464,7 +7854,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
 
     def test_retries_batch_the_lines_as_the_settings_say(self):
-        utils.atomic_json_write({"A": {"type": "custom"}, "B": {"type": "design"}, "C": {"type": "custom"}},
+        utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "design", "description": "Male."}},
                                 self.pm.voice_config_path)
         first, second, third = self.LINES
         for grouped, order in ((True, [first, third, second]), (False, [first, second, third])):
@@ -7592,8 +7982,16 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(self.pm.export_plan()[1], [])
         self.assertIsNotNone(self.pm.accept_clip(0)[1])   # nothing to accept on a line that passed
 
+    def _drama3_voices(self):
+        """Give every speaker a clone voice."""
+        with open(os.path.join(self.root, "ref.wav"), "wb") as f:
+            f.write(b"x")
+        utils.atomic_json_write({s: {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."} for s in "ABC"},
+                                self.pm.voice_config_path)
+
     def test_drama3_clips_get_the_whole_line_check(self):
-        self._config(check_clips=True, language="Russian", russian_clone_engine="drama3")
+        self._config(check_clips=True, clone_engine="drama3")
+        self._drama3_voices()
         self.bad_checks_left = 99
         self._render()
         self.assertTrue(self.wholes)
@@ -7610,7 +8008,8 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["repeats words"])
 
     def test_drama3_clips_are_not_checked_when_the_switch_is_off(self):
-        self._config(check_clips=False, language="Russian", russian_clone_engine="drama3")
+        self._config(check_clips=False, clone_engine="drama3")
+        self._drama3_voices()
         self._render()
         self.assertEqual(self.wholes, [])
         self.assertTrue(all(c["status"] == "done" for c in self.pm.load_chunks()))
@@ -7646,7 +8045,6 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertTrue(all(os.path.exists(os.path.join(self.root, c["audio_path"])) for c in chunks))
 
     def test_settings_damaged_during_a_render_lose_nothing(self):
-        utils.atomic_json_write({}, self.pm.voice_config_path)
         real = _Engine.generate_voice
         fast = lambda idx: self.pm.generate_chunks_batch(idx, -1, 1)
         for name in ("config.json", "voice_config.json"):
@@ -7669,7 +8067,6 @@ class ClipCheckRenderTests(unittest.TestCase):
                     self._assert_all_done()
 
     def test_settings_damaged_while_a_single_line_renders(self):
-        utils.atomic_json_write({}, self.pm.voice_config_path)
         real = _Engine.generate_voice
         for name in ("config.json", "voice_config.json"):
             repairs = []
