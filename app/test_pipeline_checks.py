@@ -887,7 +887,7 @@ class ScriptCheckTests(unittest.TestCase):
 
     def test_carry_field_follows_the_words(self):
         original = [dict(e, src=i) for i, e in enumerate(_entries("Alpha beta gamma.", "Delta epsilon."))]
-        new = carry_field(original, _entries("Alpha beta", "gamma. Delta", "epsilon."), "src")
+        new = carry_field(original, _entries("Alpha beta", "gamma. Delta", "epsilon."), "src", "Russian")
         self.assertEqual([e["src"] for e in new], [0, 0, 1])
 
     def test_missing_field_is_reported(self):

@@ -13,9 +13,9 @@ from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
-                          corrected_places, count_restored_runs, entry_problems, locate_passage, matched_words,
-                          quoted_differences, restore_missing_text, strip_markup, text_problems, word_spans, words,
-                          words_beyond)
+                          corrected_places, count_restored_runs, entry_origins, entry_problems, locate_passage,
+                          matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
+                          word_spans, words, words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_config, read_json_object,
                    read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
@@ -339,15 +339,8 @@ ROLE_LABELS_HEADER = ("ROLE LABELS (a role or description can mean a guide chara
 def mark_fallback(batch_entries, corrected_entries, language):
     """Set "fallback" on every entry of a reply that has words of a marked entry of its batch
     (text of a chunk that generate_script could not script)."""
-    owner = [entry for entry in batch_entries for _ in words(entry.get("text", ""))]
-    lists = [words(entry.get("text", "")) for entry in corrected_entries]
-    matched = matched_words([w for entry in batch_entries for w in words(entry.get("text", ""))],
-                            [w for own in lists for w in own], language)
-    end = 0
-    for entry, own in zip(corrected_entries, lists):
-        start, end = end, end + len(own)
-        if any(source.get("fallback") for k in range(start, end) if k in matched
-               for source in owner[slice(*matched[k])]):
+    for entry, origins in zip(corrected_entries, entry_origins(batch_entries, corrected_entries, language)):
+        if any(origin.get("fallback") for origin in origins):
             entry["fallback"] = True
 
 
@@ -773,7 +766,7 @@ def main():
         if corrected is None:
             _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
         else:
-            carry_field(batch, corrected, "src")
+            carry_field(batch, corrected, "src", language)
             mark_fallback(batch, corrected, language)
             diff = diff_entries(batch, corrected)
             changes = diff["text_changed"] + diff["speaker_changed"] + diff["instruct_changed"]

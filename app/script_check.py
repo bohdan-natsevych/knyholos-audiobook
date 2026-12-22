@@ -103,37 +103,10 @@ def words(text):
 def located_words(text):
     """[(start, end, word)]: the words(text), each with its characters in `text`."""
     text = str(text or "")
-    visible = _visible(text)
-    located = _located_in_visible(visible)
-    if len(visible) == len(text):
-        return located
-    places = _visible_places(text)
-    return [(places[start], places[end - 1] + 1, word) for start, end, word in located]
-
-
-def _located_in_visible(text):
-    """located_words of a text without invisible characters."""
-    if not _MARKUP.search(text):
-        return _tokens(text)
-    # CLAUDE CODE: Offsets are mapped per part (a markup, or the text between two), since the
-    # per-character ranges of _plain_chars take twice as long on a whole book.
-    # parts: (first character in the plain text, its place in `text`, end of the markup or None)
-    plain, parts, length, pos = [], [], 0, 0
-    for m in _MARKUP.finditer(text):
-        decoded = _read_as(m.group())
-        parts += [(length, pos, None), (length + m.start() - pos, m.start(), m.end())]
-        plain += [text[pos:m.start()], decoded]
-        length += m.start() - pos + len(decoded)
-        pos = m.end()
-    parts.append((length, pos, None))
-    plain.append(text[pos:])
-    firsts = [first for first, *_ in parts]
-
-    def place(at):
-        """(start, end) in `text` of character `at` of the plain text."""
-        first, start, markup_end = parts[bisect.bisect_right(firsts, at) - 1]
-        return (start, markup_end) if markup_end else (start + at - first, start + at - first + 1)
-    return [(place(start)[0], place(end - 1)[1], word) for start, end, word in _tokens("".join(plain))]
+    if len(_visible(text)) == len(text) and not _MARKUP.search(text):
+        return _tokens(text)    # _plain_chars takes as long again on a whole book
+    plain, ranges = _plain_chars(text)
+    return [(ranges[start][0], ranges[end - 1][1], word) for start, end, word in _tokens(plain)]
 
 
 def entry_problems(entries, require_instruct=True):
@@ -182,15 +155,6 @@ def attempt_messages(system_prompt, user_prompt, rejected_reply=None, problems=N
 def word_spans(text):
     """(start, end) character offsets in `text` of each word returned by words(text)."""
     return [(start, end) for start, end, _ in located_words(text)]
-
-
-def align_words(a, b):
-    """Index map from words of list b to aligned words of list a (only aligned words)."""
-    mapping = {}
-    for block in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
-        for k in range(block.size):
-            mapping[block.b + k] = block.a + k
-    return mapping
 
 
 class BookPassage(NamedTuple):
@@ -561,25 +525,27 @@ def count_restored_runs(reply_entries, entries):
     return sum(id(e) not in replied and (k == 0 or id(entries[k - 1]) in replied) for k, e in enumerate(entries))
 
 
-def carry_field(original_entries, new_entries, field):
-    """Copy `field` from original entries to the new entries made from the same words.
-
-    Each new entry takes the value of the original entry its first aligned word
-    came from (or the previous new entry's value when none of its words align).
-    """
-    owner = []
-    for i, entry in enumerate(original_entries):
-        owner.extend([i] * len(words(entry.get("text", ""))))
-    orig_words = [w for e in original_entries for w in words(e.get("text", ""))]
+def entry_origins(original_entries, new_entries, language):
+    """For each new entry, the original entry of each of its words (matched_words), in order."""
+    lists = [words(e.get("text", "")) for e in original_entries]
     new_lists = [words(e.get("text", "")) for e in new_entries]
-    mapping = align_words(orig_words, [w for ws in new_lists for w in ws])
-    position = 0
+    owner = [entry for entry, own in zip(original_entries, lists) for _ in own]
+    matched = matched_words([w for own in lists for w in own], [w for own in new_lists for w in own], language)
+    origins, end = [], 0
+    for own in new_lists:
+        start, end = end, end + len(own)
+        origins.append([entry for k in range(start, end) if k in matched for entry in owner[slice(*matched[k])]])
+    return origins
+
+
+def carry_field(original_entries, new_entries, field, language):
+    """Copy `field` from original entries to the new entries made from the same words: each
+    takes the value of its first origin (entry_origins), or without one that of the new
+    entry before it."""
     value = original_entries[0].get(field) if original_entries else None
-    for entry, ws in zip(new_entries, new_lists):
-        first = next((mapping[k] for k in range(position, position + len(ws)) if k in mapping), None)
-        if first is not None:
-            value = original_entries[owner[first]].get(field)
-        position += len(ws)
+    for entry, origins in zip(new_entries, entry_origins(original_entries, new_entries, language)):
+        if origins:
+            value = origins[0].get(field)
         if value is None:
             entry.pop(field, None)
         else:
