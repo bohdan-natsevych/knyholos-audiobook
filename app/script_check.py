@@ -240,16 +240,39 @@ _CLOSING_PUNCTUATION = ".,!?…:;»“”\"')>]+"
 NARRATOR_INSTRUCT = "Professional audiobook narration, neutral and even."
 
 
-def restore_missing_text(source_text, entries, narrator="NARRATOR", source_entries=None):
-    """(entries, restored texts): `entries` with a narrator entry added for each run of
-    source words that no entry has and that falls between two entries (or before the first
-    or after the last).
+# CLAUDE CODE: The closing marks that end a quotation, by the mark that opens it.
+_QUOTE_CLOSERS = {"«": "»", "„": "“”", "“": "”", '"': '"'}
+
+
+def _narration_words(source_text):
+    """One flag per word of words(source_text): the book's own marks make it narration
+    (speaker_checks.speech_codes) and it lies in no quotation of its paragraph."""
+    from speaker_checks import NARRATION, speech_codes
+    plain = _plain_chars(str(source_text or ""))[0]
+    codes = speech_codes(plain)
+    quoted, closers = [], []
+    for char in plain:
+        if char == "\n":
+            closers = []
+        elif closers and char in closers[-1]:
+            closers.pop()
+        elif char in _QUOTE_CLOSERS:
+            closers.append(_QUOTE_CLOSERS[char])
+        quoted.append(bool(closers))
+    return [not quoted[start] and all(code == NARRATION for code in codes[start:end])
+            for start, end, _ in _tokens(plain)]
+
+
+def restore_missing_text(source_text, entries, language, narrator="NARRATOR", source_entries=None):
+    """(entries, restored texts): `entries` with an entry added for each run of source words
+    that word_differences (`language`) reports missing between two entries (or before the
+    first or after the last). Every other difference is left for text_problems.
 
     CLAUDE CODE: The LLM drops short attributions ("– Где Ясарик? – сразу спросил Вальдор."
-    lost "сразу спросил Вальдор"): a sentence of fewer than MIN_PART_WORDS words is only
-    counted in the totals of coverage_problems. Such a run is usually the author's words, so
-    it is given to the narrator, with the instruct of the nearest narrator entry. A run whose
-    words the reply has elsewhere (moved, not lost) is left alone.
+    lost "сразу спросил Вальдор"). Only a run that is narration by the book's own marks
+    (_narration_words) has an unambiguous speaker: it goes to the narrator, with the
+    instruct of the nearest narrator entry. A run whose words the reply has elsewhere
+    (moved, not lost) is left alone.
 
     With `source_entries` (the review, whose source_text is their texts joined by spaces)
     a run goes back with the speaker and instruct of the entry it came from, cut where
@@ -269,16 +292,18 @@ def restore_missing_text(source_text, entries, narrator="NARRATOR", source_entri
     lists = [words(e.get("text", "")) for e in entries]
     out = [w for ws in lists for w in ws]
     owner = [k for k, ws in enumerate(lists) for _ in ws]
-    ops = difflib.SequenceMatcher(None, src, out, autojunk=False).get_opcodes()
-    added = " " + " | ".join(" ".join(out[j1:j2]) for op, _, _, j1, j2 in ops if op in ("insert", "replace")) + " "
+    differences = word_differences(src, out, language)
+    added = " " + " | ".join(" ".join(out[slice(*d["out"])]) for d in differences if d["op"] != "missing") + " "
+    narration = _narration_words(source_text) if source_entries is None else None
     narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
     before = {}
-    for op, i1, i2, j1, j2 in ops:
-        if op != "delete" or (0 < j1 < len(out) and owner[j1 - 1] == owner[j1]):
+    for difference in differences:
+        (i1, i2), j = difference["src"], difference["out"][0]
+        if difference["op"] != "missing" or (0 < j < len(out) and owner[j - 1] == owner[j]):
             continue
-        if f" {' '.join(src[i1:i2])} " in added:
+        if f" {' '.join(src[i1:i2])} " in added or (narration and not all(narration[i1:i2])):
             continue
-        position = owner[j1] if j1 < len(out) else len(entries)
+        position = owner[j] if j < len(out) else len(entries)
         cuts = [i1] + [i for i in range(i1 + 1, i2) if src_owner and src_owner[i] != src_owner[i - 1]] + [i2]
         for a, b in zip(cuts, cuts[1:]):
             end = spans[b - 1][1]

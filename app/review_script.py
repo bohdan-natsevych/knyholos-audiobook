@@ -118,7 +118,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
                  system_prompt=None, user_prompt_template=None,
                  max_tokens=8000, temperature=0.4, top_p=0.8, top_k=0,
-                 min_p=0, presence_penalty=0.0, banned_tokens=None):
+                 min_p=0, presence_penalty=0.0, banned_tokens=None, language=None):
     """Send a batch of script entries through the LLM for review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
@@ -203,7 +203,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 # CLAUDE CODE: The check lets a reply lose up to 5% of the words, e.g. a short
                 # entry or attribution; it goes back as it was in the script.
                 entries, restored = restore_missing_text(" ".join(e.get("text", "") for e in batch_entries),
-                                                         entries, source_entries=batch_entries)
+                                                         entries, language, source_entries=batch_entries)
                 if restored:
                     _say(f"  Batch {batch_num}: restored {len(restored)} passage(s) the reply left out: "
                          + "; ".join(repr(t[:60]) for t in restored))
@@ -598,6 +598,7 @@ def main():
             min_p=sampling["min_p"],
             presence_penalty=sampling["presence_penalty"],
             banned_tokens=sampling["banned_tokens"],
+            language=config.get("tts", {}).get("language", "Russian"),
         )
         if corrected is None:
             _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")

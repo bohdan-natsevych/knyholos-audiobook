@@ -9,6 +9,7 @@ import test_support  # noqa: F401  (first: points the data root at a temp folder
 import asyncio
 import contextlib
 import errno
+import hashlib
 import http.server
 import io
 import json
@@ -330,7 +331,7 @@ class ScriptCheckTests(unittest.TestCase):
                   {"speaker": "B", "text": "100 тысяч, не меньше, а может и больше.", "instruct": "b"},
                   {"speaker": "C", "text": "Да ну!", "instruct": "c"}]
         entries, restored = script_check.restore_missing_text(
-            " ".join(e["text"] for e in source), source[:2], source_entries=source)
+            " ".join(e["text"] for e in source), source[:2], "Russian", source_entries=source)
         self.assertEqual(restored, ["Да ну!"])
         self.assertEqual(entries[-1], source[2])
 
@@ -339,9 +340,50 @@ class ScriptCheckTests(unittest.TestCase):
         joined = " ".join(e["text"] for e in source)
         for kept, lost in ((0, 1), (1, 0)):
             with self.subTest(lost=lost):
-                entries, restored = script_check.restore_missing_text(joined, [source[kept]], source_entries=source)
+                entries, restored = script_check.restore_missing_text(joined, [source[kept]], "Russian",
+                                                                     source_entries=source)
                 self.assertEqual(restored, [source[lost]["text"]])
                 self.assertEqual(entries, source)
+
+    def test_a_word_lost_after_a_number_split_between_entries_is_restored(self):
+        source = [{"speaker": "A", "text": "Всего 5", "instruct": "a"},
+                  {"speaker": "B", "text": "100 тысяч", "instruct": "b"}]
+        entries, restored = script_check.restore_missing_text(
+            "Всего 5 100 тысяч", _entries("Всего 5 100"), "Russian", source_entries=source)
+        self.assertEqual(restored, ["тысяч"])
+        self.assertEqual(entries[-1], {"speaker": "B", "text": "тысяч", "instruct": "b"})
+
+    def test_dropped_speech_is_not_restored(self):
+        source = "Он вошёл в зал.\n\n– Где Ясарик?\n\nНикто не ответил."
+        reply = _entries("Он вошёл в зал.", "Никто не ответил.")
+        self.assertEqual(script_check.restore_missing_text(source, reply, "Russian"), (reply, []))
+        self.assertEqual(script_check.text_problems(source, reply, "Russian"), ["missing words: 'Где Ясарик'"])
+
+    def test_only_narration_outside_quotes_is_restored(self):
+        cases = (
+            ("speech later in a dialogue paragraph", "– Где Ясарик? – сразу спросил Вальдор. – Отвечай!",
+             ("Где Ясарик?", "сразу спросил Вальдор.")),
+            ("a sentence of a quoted speech", 'He turned. "Go now. Do not look back. Run," she said.',
+             ('He turned. "Go now.', 'Run," she said.')),
+            ("a sentence of a speech in guillemets", "Он встал. «Иди. Не оглядывайся. Беги», – велела она.",
+             ("Он встал. «Иди.", "Беги», – велела она.")),
+            ("an attribution and the next speech", "– Где Ясарик? – сразу спросил Вальдор.\n\n– Погиб.",
+             ("Где Ясарик?",)),
+            ("narration and a quoted title", "Он пришёл. Его звали «Аквила». Все ушли.",
+             ("Он пришёл.", "Все ушли.")),
+        )
+        for name, source, texts in cases:
+            with self.subTest(name):
+                reply = _entries(*texts)
+                self.assertEqual(script_check.restore_missing_text(source, reply, "Russian"), (reply, []))
+                self.assertTrue(script_check.text_problems(source, reply, "Russian"))
+
+    def test_dropped_narration_paragraphs_are_restored(self):
+        source = "Ветер стих.\n\nНад крышами поднимался дым.\n\nГород &lt;Ур&gt; спал.\n\nНаступило утро."
+        entries, restored = script_check.restore_missing_text(
+            source, _entries("Ветер стих.", "Наступило утро."), "Russian")
+        self.assertEqual(restored, ["Над крышами поднимался дым. Город <Ур> спал."])
+        self.assertEqual(script_check.text_problems(source, entries, "Russian"), [])
 
     def test_a_letter_that_lowers_to_two_characters(self):
         text = "Он видел İstanbul вчера."
@@ -776,7 +818,7 @@ class BookStructureTests(unittest.TestCase):
 
 class ScriptGenerationTests(unittest.TestCase):
     def setUp(self):
-        _fresh_data_dir(self)
+        self.progress_path = os.path.join(_fresh_data_dir(self), "progress.json")
 
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
@@ -789,15 +831,15 @@ class ScriptGenerationTests(unittest.TestCase):
 
         def reply(messages):
             seen.append(messages)
-            texts = ["First sentence is here."] if len(seen) == 1 else ["First sentence is here.",
-                                                                       "Second sentence is there."]
+            texts = ["First sentence is here.", "Second sentence is gone."] if len(seen) == 1 else [
+                "First sentence is here.", "Second sentence is there."]
             return json.dumps(_entries(*texts)), "stop"
         generate_script.process_chunk(FakeClient(reply), "m", "First sentence is here. Second sentence is there.",
                                       1, 1, max_retries=1)
         self.assertEqual(len(seen[0]), 2)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("First sentence is here.", seen[1][2]["content"])
-        self.assertIn("Second sentence is there.", seen[1][3]["content"])
+        self.assertIn("changed words: 'there' -> 'gone'", seen[1][3]["content"])
 
     def test_retry_after_an_api_error_sends_the_plain_prompt(self):
         sizes = []
@@ -806,8 +848,8 @@ class ScriptGenerationTests(unittest.TestCase):
             sizes.append(len(messages))
             if len(messages) > 2:   # the rejected reply made the prompt too long for the server
                 raise RuntimeError("the request exceeds the available context size")
-            texts = ["First sentence is here."] if len(sizes) == 1 else ["First sentence is here.",
-                                                                        "Second sentence is there."]
+            texts = ["First sentence is here.", "Second sentence is gone."] if len(sizes) == 1 else [
+                "First sentence is here.", "Second sentence is there."]
             return json.dumps(_entries(*texts)), "stop"
         with contextlib.redirect_stdout(io.StringIO()):
             out = generate_script.process_chunk(FakeClient(reply), "m",
@@ -816,9 +858,8 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(len(out), 2)
 
-    def test_short_attributions_the_reply_left_out_are_restored_as_narration(self):
-        # Real losses in example1.txt: the attribution after a speech was dropped, and a sentence
-        # of fewer than 4 words is only counted in the 95% total.
+    def test_dropped_attribution_is_restored_as_narration(self):
+        # Real losses in example1.txt: the attribution after a speech was dropped.
         narration = ("ответил он и отвернулся к окну, за которым догорал город. Никто не сказал больше ни слова. "
                      + "Ветер гнал по улицам пепел и обрывки знамён, а над крышами медленно поднимался дым. " * 4).strip()
         source = "– Где Ясарик? – сразу спросил Вальдор.\n\n– Погиб. Кадай погиб, – " + narration
@@ -832,11 +873,10 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(entries[1], {"speaker": "NARRATOR", "text": "сразу спросил Вальдор.",
                                       "instruct": "Somber narration."})
         self.assertEqual([e["speaker"] for e in entries], ["ВАЛЬДОР", "NARRATOR", "ЗЕФОН", "NARRATOR"])
-        self.assertIn("Restored 1 short passage", out.getvalue())
-        # Words the reply changed inside an entry, or moved, are not added again.
-        moved = [dict(reply[0], text="Где Ясарик? сразу спросил Вальдор."), reply[1],
-                 dict(reply[2], text=reply[2]["text"].replace("догорал", "горел"))]
-        self.assertEqual(script_check.restore_missing_text(source, moved), (moved, []))
+        self.assertIn("Restored 1 passage", out.getvalue())
+        # Words the reply moved are not added again.
+        moved = [dict(reply[0], text="Где Ясарик? сразу спросил Вальдор."), reply[1], reply[2]]
+        self.assertEqual(script_check.restore_missing_text(source, moved, "Russian"), (moved, []))
 
     def test_previous_source_text_is_in_the_prompt(self):
         prompts = []
@@ -861,15 +901,84 @@ class ScriptGenerationTests(unittest.TestCase):
 
         def reply(messages):
             paras = _source(messages).split("\n\n")
-            if len(paras) > 2:  # the whole chunk: one paragraph goes missing
-                paras = paras[:-1]
+            if len(paras) > 2:  # the whole chunk: one word goes missing
+                paras[1] = paras[1].replace("several ", "")
             return json.dumps(_entries(*paras)), "stop"
-        out = generate_script.generate_chunk_entries(FakeClient(reply), "m", chunk, 1, 1, max_retries=0)
+        client = FakeClient(reply)
+        out = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, max_retries=0)
+        self.assertEqual(client.calls, 3)   # the whole chunk, then its halves
         self.assertEqual(" ".join(e["text"] for e in out).split(), chunk.split())
 
+    SAMPLING = {"max_tokens": 100, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+                "presence_penalty": 0, "banned_tokens": []}
+
+    def script_run(self, client, items, fingerprint="fingerprint"):
+        """(entries, output) of script_items with its checkpoint in self.progress_path; entries
+        is None when the run exits."""
+        out, entries = io.StringIO(), None
+        with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", self.progress_path), \
+                contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
+            entries = generate_script.script_items(
+                client, "m", items, fingerprint, None, generate_script.DEFAULT_SYSTEM_PROMPT,
+                generate_script.DEFAULT_USER_PROMPT, self.SAMPLING, "Russian")
+        return entries, out.getvalue()
+
+    def stats(self, output):
+        lines = [line for line in output.splitlines() if line.startswith("Validation stats: ")]
+        self.assertEqual(len(lines), 1, output)
+        return json.loads(lines[0].split(": ", 1)[1])
+
+    def test_word_dropped_inside_an_entry_is_rejected(self):
+        chunk = "Он не знал, что ответить."
+        replies = ["Он знал, что ответить.", chunk]
+        client = FakeClient(lambda m: (json.dumps(_entries(replies.pop(0)), ensure_ascii=False), "stop"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            entries = generate_script.generate_chunk_entries(client, "m", chunk, 1, 1, language="Russian")
+        self.assertEqual(entries, _entries(chunk))
+        self.assertEqual(out.getvalue().count("rejected (attempt"), 1)
+        self.assertIn("    - missing words: 'не'", out.getvalue())
+
+    def test_validation_stats_are_printed(self):
+        replies = ["Alpha goes here.", "Alpha one goes here."]
+        client = FakeClient(lambda m: (json.dumps(_entries(replies.pop(0))), "stop"))
+        _, output = self.script_run(client, [("text", "Alpha one goes here.")])
+        self.assertEqual(self.stats(output), {
+            "replies": 2, "accepted_first_try": 0, "retries": 1, "rejected_text": 1, "rejected_format": 0,
+            "cut_off": 0, "restored_runs": 0, "unscripted_chunks": 0})
+
+    def test_validation_stats_go_on_after_a_resume(self):
+        items = [("text", "Alpha one."), ("text", "Beta two.")]
+        replies = [("no json", "stop"), ('[{"sp', "length"), (json.dumps(_entries("Alpha one.")), "stop")]
+
+        def failing(messages):
+            if not replies:
+                raise RuntimeError("server is down")
+            return replies.pop(0)
+        entries, output = self.script_run(FakeClient(failing), items)
+        self.assertIsNone(entries)
+        first = self.stats(output)
+        self.assertEqual((first["replies"], first["retries"], first["rejected_format"], first["cut_off"]),
+                         (3, 4, 1, 1))
+        self.assertLess(output.index("Validation stats"), output.index("Error: the LLM API failed"))
+
+        _, output = self.script_run(FakeClient(lambda m: (json.dumps(_entries("Beta two.")), "stop")), items)
+        self.assertEqual(self.stats(output), {**first, "replies": 4, "accepted_first_try": 1})
+
+    def test_checkpoint_of_the_old_check_is_ignored(self):
+        arguments = ("Alpha one.", 100, "m", "s", "u", self.SAMPLING, None)
+        old = hashlib.sha256(json.dumps({
+            "format": generate_script.SCRIPT_FORMAT_VERSION, "chunk_size": 100, "model": "m", "system_prompt": "s",
+            "user_prompt": "u", "sampling": self.SAMPLING, "guide": [], "book": "Alpha one.",
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        with open(self.progress_path, "w", encoding="utf-8") as f:
+            json.dump({"fingerprint": old, "completed_items": 1, "entries": _entries("Stale entry.")}, f)
+        client = FakeClient(lambda m: (json.dumps(_entries("Alpha one.")), "stop"))
+        entries, output = self.script_run(client, [("text", "Alpha one.")],
+                                          generate_script._script_fingerprint(*arguments))
+        self.assertIn("Ignoring script checkpoint", output)
+        self.assertEqual((client.calls, [e["text"] for e in entries]), (1, ["Alpha one."]))
+
     def test_rejected_chunk_does_not_stop_the_script_and_is_retried_alone(self):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
         items = [("text", "Alpha one goes here."), ("text", "Beta two goes here.\nGamma line three."),
                  ("text", "Delta four goes here.")]
         failing = {"Beta"}
@@ -880,24 +989,18 @@ class ScriptGenerationTests(unittest.TestCase):
                 return json.dumps(_entries("Wrong text entirely.")), "stop"
             return json.dumps(_entries(*source.split("\n"))), "stop"
 
-        sampling = {"max_tokens": 100, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
-                    "presence_penalty": 0, "banned_tokens": []}
-
-        def run(client):
-            with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", os.path.join(tmp, "progress.json")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                return generate_script.script_items(
-                    client, "m", items, "fingerprint", None, generate_script.DEFAULT_SYSTEM_PROMPT,
-                    generate_script.DEFAULT_USER_PROMPT, sampling)
-
-        entries = run(FakeClient(reply))
+        entries, output = self.script_run(FakeClient(reply), items)
+        first = self.stats(output)
+        self.assertEqual(first["unscripted_chunks"], 1)
         self.assertEqual([(e["text"], e["speaker"], e["src"], bool(e.get("_script_failed"))) for e in entries],
                          [("Alpha one goes here.", "NARRATOR", 0, False), ("Beta two goes here.", "NARRATOR", 1, True),
                           ("Gamma line three.", "NARRATOR", 1, True), ("Delta four goes here.", "NARRATOR", 2, False)])
 
         failing.clear()
         client = FakeClient(reply)
-        entries = run(client)
+        entries, output = self.script_run(client, items)
+        self.assertEqual(self.stats(output)["unscripted_chunks"], 0)
+        self.assertEqual(self.stats(output)["replies"], first["replies"] + 1)
         self.assertEqual(client.calls, 1)   # only the chunk that failed
         self.assertEqual([e["text"] for e in entries], ["Alpha one goes here.", "Beta two goes here.",
                                                         "Gamma line three.", "Delta four goes here."])
@@ -1055,7 +1158,7 @@ class ReviewTests(unittest.TestCase):
         # A run that spans two entries is cut where the first one ends.
         source = [{"speaker": "А", "text": "Да.", "instruct": "a"}, {"speaker": "Б", "text": "Нет.", "instruct": "b"},
                   batch[1]]
-        restored, _ = script_check.restore_missing_text(" ".join(e["text"] for e in source), reply,
+        restored, _ = script_check.restore_missing_text(" ".join(e["text"] for e in source), reply, "Russian",
                                                         source_entries=source)
         self.assertEqual([(e["speaker"], e["text"]) for e in restored[:2]], [("А", "Да."), ("Б", "Нет.")])
 

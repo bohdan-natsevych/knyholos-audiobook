@@ -258,6 +258,13 @@ SCRIPT_FORMAT_VERSION = "script-v5"
 # dialogue that crosses the chunk boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
 SCRIPT_SOURCES_PATH = data_path("script_sources.json")
+# CLAUDE CODE: What a run counts about the LLM's replies; kept in the script checkpoint.
+STAT_NAMES = ("replies", "accepted_first_try", "retries", "rejected_text", "rejected_format", "cut_off",
+              "restored_runs", "unscripted_chunks")
+
+
+def new_stats():
+    return dict.fromkeys(STAT_NAMES, 0)
 
 
 def _source_tail(text, max_chars=PREVIOUS_SOURCE_CHARS):
@@ -333,15 +340,17 @@ def parse_script_reply(text):
 def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
                   system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8,
                   top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None, label=None,
-                  previous_source=None):
-    """Return script entries for `chunk` that were checked against its text.
+                  previous_source=None, language=None, stats=None):
+    """Return script entries for `chunk` that have every word of it (script_check.text_problems,
+    `language` = the TTS language setting). `stats` (new_stats) counts the replies.
 
     Raises LLMCallError when the API keeps failing and ChunkRejected when every
     reply was cut off, unreadable, missing a field or not a word-for-word copy
     of the chunk.
     """
-    from script_check import attempt_messages, coverage_problems, entry_problems, restore_missing_text
+    from script_check import attempt_messages, entry_problems, restore_missing_text, text_problems
 
+    stats = new_stats() if stats is None else stats
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
     usr_template = user_prompt_template or DEFAULT_USER_PROMPT
     user_prompt = _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
@@ -351,6 +360,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     last_problems = []
     rejected_reply = None
     for attempt in range(max_retries + 1):
+        if attempt:
+            stats["retries"] += 1
         try:
             response = client.chat.completions.create(
                 model=model_name,
@@ -376,6 +387,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 continue
             raise LLMCallError(str(e)) from e
 
+        stats["replies"] += 1
         choice = response.choices[0]
         text = (choice.message.content or "").strip()
         finish_reason = choice.finish_reason
@@ -402,21 +414,28 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         # CLAUDE CODE: A cut-off reply is never used, not even its complete
         # entries: the rest of the chunk would be missing from the book.
         if finish_reason == "length":
+            stats["cut_off"] += 1
             last_problems = [f"reply cut off at max_tokens={max_tokens}"]
             rejected_reply = None
         else:
             entries = parse_script_reply(text)
             last_problems = entry_problems(entries) if entries else ["no JSON array in the reply"]
-            if not last_problems:
-                last_problems = coverage_problems(chunk, entries)
-            if not last_problems:
-                if attempt > 0:
-                    print(f"  Succeeded on retry {attempt + 1}")
-                entries, restored = restore_missing_text(chunk, entries)
-                if restored:
-                    print(f"  Restored {len(restored)} short passage(s) the reply left out, as narration: "
-                          + "; ".join(repr(t[:60]) for t in restored))
-                return entries
+            if last_problems:
+                stats["rejected_format"] += 1
+            else:
+                entries, restored = restore_missing_text(chunk, entries, language)
+                last_problems = text_problems(chunk, entries, language)
+                if not last_problems:
+                    stats["restored_runs"] += len(restored)
+                    if attempt > 0:
+                        print(f"  Succeeded on retry {attempt + 1}")
+                    else:
+                        stats["accepted_first_try"] += 1
+                    if restored:
+                        print(f"  Restored {len(restored)} passage(s) the reply left out, as narration: "
+                              + "; ".join(repr(t[:60]) for t in restored))
+                    return entries
+                stats["rejected_text"] += 1
             rejected_reply = text
 
         print(f"  Reply for chunk {label} rejected (attempt {attempt + 1} of {max_retries + 1}):")
@@ -489,9 +508,12 @@ SCRIPT_PROGRESS_PATH = data_path("script_progress.json")
 def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, user_prompt_template,
                         sampling, character_guide):
     """Identify everything a script checkpoint depends on: the book, its chunking,
-    the model, prompts, sampling settings, output format and character guide."""
+    the model, prompts, sampling settings, output format, reply check and character guide."""
+    from script_check import CHECK_VERSION
+
     payload = json.dumps({
         "format": SCRIPT_FORMAT_VERSION,
+        "check": CHECK_VERSION,
         "chunk_size": chunk_size,
         "model": model_name,
         "system_prompt": system_prompt,
@@ -504,19 +526,20 @@ def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, use
 
 
 def _load_script_progress(fingerprint):
-    """Return (completed_items, entries) from a matching checkpoint, else (0, [])."""
+    """Return (completed_items, entries, stats) from a matching checkpoint, else (0, [], new_stats())."""
     if not os.path.exists(SCRIPT_PROGRESS_PATH):
-        return 0, []
+        return 0, [], new_stats()
     try:
         with open(SCRIPT_PROGRESS_PATH, "r", encoding="utf-8") as f:
             progress = json.load(f)
     except (json.JSONDecodeError, ValueError, OSError) as e:
         print(f"Warning: ignoring unreadable script checkpoint ({e})")
-        return 0, []
+        return 0, [], new_stats()
     if progress.get("fingerprint") != fingerprint:
         print("Ignoring script checkpoint made from a different book, model, prompt or settings.")
-        return 0, []
-    return int(progress.get("completed_items", 0)), list(progress.get("entries", []))
+        return 0, [], new_stats()
+    return (int(progress.get("completed_items", 0)), list(progress.get("entries", [])),
+            {**new_stats(), **progress.get("stats", {})})
 
 
 def _write_script_output(all_entries, source_chunks=None):
@@ -555,16 +578,17 @@ def _unscripted_entries(text):
 
 
 def script_items(client, model_name, items, fingerprint, character_guide, system_prompt,
-                 user_prompt_template, sampling):
+                 user_prompt_template, sampling, language):
     """Script the book's items (book_items) in reading order and return all entries,
     resuming from a matching checkpoint and saving it after every item.
 
     A chunk rejected even in smaller parts does not stop the run: its text becomes
     NARRATOR entries marked _FAILED_MARK, and a later run with the same checkpoint
     retries only those chunks. An LLM API error ends the run (exit 1), progress saved.
+    Either way the run prints its "Validation stats" (STAT_NAMES).
     """
     total_chunks = sum(1 for kind, _ in items if kind == "text")
-    completed_items, all_entries = _load_script_progress(fingerprint)
+    completed_items, all_entries, stats = _load_script_progress(fingerprint)
     retry = {e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)}
     if completed_items:
         print(f"Resuming from checkpoint: {completed_items}/{len(items)} parts already done "
@@ -572,6 +596,19 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
     if retry:
         print(f"Retrying the {len(retry)} chunk(s) a previous run could not script: "
               + ", ".join(map(str, sorted(retry))))
+
+    def save_progress():
+        stats["unscripted_chunks"] = len({e["src"] for e in all_entries if e.get(_FAILED_MARK)})
+        atomic_json_write({
+            "fingerprint": fingerprint,
+            "total_items": len(items),
+            "completed_items": completed_items,
+            "entries": all_entries,
+            "stats": stats,
+        }, SCRIPT_PROGRESS_PATH)
+
+    def print_stats():
+        print(f"Validation stats: {json.dumps(stats)}")
 
     chunk_num = 0
     previous_source = None
@@ -608,8 +645,12 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                     banned_tokens=sampling["banned_tokens"],
                     character_guide=character_guide,
                     previous_source=previous_source,
+                    language=language,
+                    stats=stats,
                 )
             except LLMCallError as e:
+                save_progress()
+                print_stats()
                 print(f"Error: the LLM API failed on chunk {chunk_num}/{total_chunks}: {e}. "
                       f"Progress is saved; run Generate Script again to resume from this chunk.")
                 sys.exit(1)
@@ -639,12 +680,8 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         else:
             all_entries.extend(entries)
         completed_items = max(completed_items, i)
-        atomic_json_write({
-            "fingerprint": fingerprint,
-            "total_items": len(items),
-            "completed_items": completed_items,
-            "entries": all_entries,
-        }, SCRIPT_PROGRESS_PATH)
+        save_progress()
+    print_stats()
     return all_entries
 
 
@@ -768,7 +805,8 @@ def main():
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
-                               system_prompt, user_prompt_template, sampling)
+                               system_prompt, user_prompt_template, sampling,
+                               config.get("tts", {}).get("language", "Russian"))
 
     if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")
