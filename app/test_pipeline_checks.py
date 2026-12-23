@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+import tracemalloc
 import types
 import unicodedata
 import unittest
@@ -251,16 +252,32 @@ class DataRootTests(unittest.TestCase):
         self.assertEqual(requests, [])
 
 
-def _epub_bytes(body):
+XHTML = "application/xhtml+xml"
+
+
+def _epub(files, manifest, spine, opf="OEBPS/content.opf"):
+    """An EPUB whose package is `opf`. files: {path in the zip: content}, manifest: [(id, href, media type)],
+    spine: the ids in reading order, or [(id, more attributes)]."""
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as z:
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("META-INF/container.xml",
                    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                   '<rootfiles><rootfile full-path="c.opf"/></rootfiles></container>')
-        z.writestr("c.opf", '<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/>'
-                            '</manifest><spine><itemref idref="a"/></spine></package>')
-        z.writestr("a.html", f"<html><body><p>{body}</p></body></html>")
+                   f'<rootfiles><rootfile full-path="{opf}"/></rootfiles></container>')
+        items = "".join(f'<item id="{i}" href="{href}" media-type="{kind}"/>' for i, href, kind in manifest)
+        itemrefs = "".join('<itemref idref="{}" {}/>'.format(*((i, "") if isinstance(i, str) else i)) for i in spine)
+        z.writestr(opf, f'<package xmlns="http://www.idpf.org/2007/opf"><manifest>{items}</manifest>'
+                        f'<spine>{itemrefs}</spine></package>')
+        for path, content in files.items():
+            z.writestr(path, content)
     return buffer.getvalue()
+
+
+def _page(text):
+    return f"<html><body><p>{text}</p></body></html>"
+
+
+def _epub_bytes(body):
+    return _epub({"a.html": _page(body)}, [("a", "a.html", XHTML)], ["a"], opf="c.opf")
 
 
 class UploadTests(unittest.TestCase):
@@ -4235,6 +4252,133 @@ class EpubTextTests(unittest.TestCase):
         extractor.feed("<html><head><title>Unknown</title></head><body><p>Глава.</p><p>Текст.</p></body></html>")
         self.assertEqual(extractor.get_text().split(), ["Глава.", "Текст."])
 
+    def test_an_inline_tag_does_not_break_the_first_line(self):
+        import app as app_module
+        for start in ("", "<br/>", "<br/>\n", "<p></p>", "<p> </p>"):
+            with self.subTest(start):
+                extractor = app_module._HTMLTextExtractor()
+                extractor.feed(f"<html><body>{start}<h1>Гла<b>ва</b> <i>1</i></h1><p>Ве<i>тер</i>.</p></body></html>")
+                self.assertEqual(extractor.get_text().strip(), "Глава 1\nВетер.")
+
+
+class EpubImportTests(unittest.TestCase):
+    def chapters(self, content):
+        """app.epub_chapters of the EPUB `content`, and what the app logged."""
+        import app as app_module
+        path = os.path.join(tempfile.mkdtemp(), "book.epub")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path))
+        with open(path, "wb") as f:
+            f.write(content)
+        with self.assertLogs(app_module.logger, "INFO") as logs:
+            app_module.logger.info("start")
+            chapters = app_module.epub_chapters(path)
+        return chapters, [record.getMessage() for record in logs.records[1:]]
+
+    def refused(self, content):
+        import app as app_module
+        with self.assertRaises(app_module.EpubError) as caught:
+            self.chapters(content)
+        return str(caught.exception)
+
+    def test_the_package_names_the_files(self):
+        for name, opf, hrefs, paths in (
+                ("beside the package", "content.opf", ("ch1.xhtml", "ch2.xhtml"), ("ch1.xhtml", "ch2.xhtml")),
+                ("a nested folder", "OEBPS/content.opf", ("Text/ch1.xhtml", "./Text/ch2.xhtml"),
+                 ("OEBPS/Text/ch1.xhtml", "OEBPS/Text/ch2.xhtml")),
+                ("a folder beside the package's", "OPS/package/content.opf", ("../Text/ch1.xhtml", "../../ch2.xhtml"),
+                 ("OPS/Text/ch1.xhtml", "ch2.xhtml")),
+                ("a space", "OEBPS/content.opf", ("Text/ch 1.xhtml", "Text/ch%202.xhtml"),
+                 ("OEBPS/Text/ch 1.xhtml", "OEBPS/Text/ch 2.xhtml")),
+                ("other letters", "OEBPS/content.opf", ("%D0%93лава.xhtml", "Первый.xhtml"),
+                 ("OEBPS/Глава.xhtml", unicodedata.normalize("NFD", "OEBPS/Первый.xhtml"))),
+                ("a fragment", "OEBPS/content.opf", ("ch1.xhtml#p3", "ch%232.xhtml#top"),
+                 ("OEBPS/ch1.xhtml", "OEBPS/ch#2.xhtml"))):
+            epub = _epub({paths[1]: _page("The end."), paths[0]: _page("The start.")},
+                         [("b", hrefs[1], XHTML), ("a", hrefs[0], XHTML)], ["a", "b"], opf=opf)
+            with self.subTest(name):
+                self.assertEqual(self.chapters(epub), ([(unicodedata.normalize("NFC", paths[0]), "The start."),
+                                                        (unicodedata.normalize("NFC", paths[1]), "The end.")], []))
+
+    def test_zip_names_are_utf8_also_without_their_flag(self):
+        epub = _epub({"OEBPS/Глава.xhtml": _page("The start.")}, [("a", "Глава.xhtml", XHTML)], ["a"])
+        # The flag is bit 11: of a file's header at byte 6, of its entry in the zip directory at byte 8.
+        for signature, flags in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            for match in re.finditer(re.escape(signature), epub):
+                at = match.start() + flags + 1
+                epub = epub[:at] + bytes([epub[at] & ~0x08]) + epub[at + 1:]
+        self.assertNotIn("OEBPS/Глава.xhtml", zipfile.ZipFile(io.BytesIO(epub)).namelist())
+        self.assertEqual(self.chapters(epub)[0], [("OEBPS/Глава.xhtml", "The start.")])
+
+    def test_spine_order_and_non_text_items(self):
+        files = {"nav.xhtml": _page("Contents."), "cover.xhtml": "<html><body><img src='cover.jpg'/></body></html>",
+                 "ch1.xhtml": _page("One."), "note.html": _page("A note."), "ch2.xhtml": _page("Two."),
+                 "old.htm": _page("Old."), "map.svg": "<svg><text>Map.</text></svg>"}
+        manifest = [("nav", "nav.xhtml", XHTML), ("two", "ch2.xhtml", XHTML), ("one", "ch1.xhtml", "Application/XHTML+XML"),
+                    ("note", "note.html", "text/html"), ("old", "old.htm", "text/x-oeb1-document"),
+                    ("cover", "cover.xhtml", XHTML), ("map", "map.svg", "image/svg+xml"), ("gone", "gone.jpg", "image/jpeg")]
+        spine = ["cover", ("note", 'linear="no"'), "two", "map", "gone", ("one", 'linear="yes"'), "old"]
+        files = {f"OEBPS/{name}": content for name, content in files.items()}
+        chapters, log = self.chapters(_epub(files, manifest, spine))
+        self.assertEqual(chapters, [("OEBPS/note.html", "A note."), ("OEBPS/ch2.xhtml", "Two."),
+                                    ("OEBPS/ch1.xhtml", "One."), ("OEBPS/old.htm", "Old.")])
+        self.assertEqual(log, ["EPUB: skipped map.svg (image/svg+xml): not a text",
+                               "EPUB: skipped gone.jpg (image/jpeg): not a text",
+                               "EPUB: OEBPS/cover.xhtml has no text"])
+        self.assertEqual([text for _, text in self.chapters(_epub(files, manifest, ["nav", "one"]))[0]],
+                         ["Contents.", "One."])
+
+    def test_a_file_is_read_once(self):
+        files = {"OEBPS/ch1.xhtml": _page("One."), "OEBPS/ch2.xhtml": _page("Two.")}
+        manifest = [("a", "ch1.xhtml#start", XHTML), ("b", "ch2.xhtml", XHTML), ("c", "ch1.xhtml#end", XHTML)]
+        chapters, log = self.chapters(_epub(files, manifest, ["a", "b", "c", "b"]))
+        self.assertEqual([text for _, text in chapters], ["One.", "Two."])
+        self.assertEqual(log, ["EPUB: OEBPS/ch1.xhtml is in the reading order again: read once",
+                               "EPUB: OEBPS/ch2.xhtml is in the reading order again: read once"])
+
+    def test_missing_items_refuse_the_book(self):
+        files = {"OEBPS/Text/ch1.xhtml": _page("One."), "OEBPS/Text/Ch4.xhtml": _page("Four.")}
+        manifest = [("one", "Text/ch1.xhtml", XHTML), ("two", "Text/ch%202.xhtml", XHTML), ("four", "Text/ch4.xhtml", XHTML),
+                    ("five", "", XHTML)]
+        self.assertEqual(self.refused(_epub(files, manifest, ["one", "two", "three", "four", "five"])),
+                         "the EPUB is incomplete. Missing: OEBPS/Text/ch 2.xhtml; three (no file in the manifest); "
+                         "OEBPS/Text/ch4.xhtml; five (no file in the manifest)")
+
+    def test_a_package_that_is_missing_or_unreadable_refuses_the_book(self):
+        def without(name, content=None):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(_epub_bytes("Text."))) as old, zipfile.ZipFile(buffer, "w") as new:
+                for entry in old.namelist():
+                    if entry != name or content is not None:
+                        new.writestr(entry, content if entry == name else old.read(entry))
+            return buffer.getvalue()
+        for name, content, reason in (
+                ("META-INF/container.xml", None, "it has no META-INF/container.xml"),
+                ("META-INF/container.xml", "<container/>", "META-INF/container.xml names no package"),
+                ("META-INF/container.xml", "<container", "META-INF/container.xml is no XML"),
+                ("c.opf", None, "it has no c.opf"), ("c.opf", "<package", "c.opf is no XML")):
+            with self.subTest(name, content=content):
+                self.assertIn(reason, self.refused(without(name, content)))
+
+    def test_a_book_that_unpacks_to_too_much_is_refused_before_it_is_read(self):
+        import app as app_module
+        files = {f"OEBPS/{i}.xhtml": "a" * 40_000_000 for i in range(6)}
+        epub = _epub(files, [(str(i), f"{i}.xhtml", XHTML) for i in range(6)], [str(i) for i in range(6)])
+        self.assertLess(len(epub), 1_000_000)
+        with mock.patch.object(app_module, "_HTMLTextExtractor", side_effect=AssertionError("a chapter was read")):
+            self.assertIn("240 MB", self.refused(epub))
+        with mock.patch.object(app_module, "MAX_EPUB_PACKAGE_BYTES", 100):
+            self.assertIn("META-INF/container.xml is too large", self.refused(_epub_bytes("Text.")))
+
+    def test_a_wrong_size_in_the_zip_directory_does_not_fill_the_memory(self):
+        size = 40_000_000
+        epub = _epub({"OEBPS/ch1.xhtml": "a" * size}, [("a", "ch1.xhtml", XHTML)], ["a"])
+        epub = epub.replace(size.to_bytes(4, "little"), (1000).to_bytes(4, "little"))
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with self.assertRaisesRegex(zipfile.BadZipFile, "CRC"):
+            self.chapters(epub)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 5_000_000)
+
 
 class _FakeDrama3Server:
     """Local HTTP server that answers /v1/audio/speech like audio.cpp and counts concurrent requests."""
@@ -7681,6 +7825,36 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertEqual(self.narration(), single)
         self.upload(b"Another book.")
         self.assertEqual(self.narration(), multi)
+
+    def test_a_refused_upload_changes_nothing(self):
+        before = project_files_of(self.root)
+        incomplete = _epub({"OEBPS/ch1.xhtml": _page("One.")}, [("a", "ch1.xhtml", XHTML), ("b", "ch2.xhtml", XHTML)],
+                           ["a", "b"])
+        names = [("x" * 300 + ".txt", "it is too long"), ("x" * 300 + ".epub", "it is too long"), ("a\0b.txt", "null")]
+        if os.name == "nt":
+            names += [("a?.txt", "Invalid argument"), ("a.t?t", "Invalid argument"), ("a?.epub", "Invalid argument"),
+                      ("NUL", "would not keep it"), ("book:1.txt", "would not keep it"), ("book.txt.", "would not keep it")]
+        for content, name, reason in ((incomplete, "book.epub", "Failed to process EPUB: the EPUB is incomplete. "
+                                                                "Missing: OEBPS/ch2.xhtml"),
+                                      *((b"New.", *named) for named in names)):
+            with self.subTest(name):
+                self.assertIn(reason, self.refused(400, self.upload, content, name))
+                self.assertEqual((project_files_of(self.root), self.revisions()), (before, []))
+                self.assertEqual(os.listdir(os.path.join(self.root, "projects")), [])
+
+    def test_every_accepted_name_can_be_backed_up(self):
+        for length in range(251, 0, -1):
+            name = "x" * length + ".txt"
+            try:
+                self.upload(b"Another book.", name)
+            except self.app.HTTPException as e:
+                self.assertEqual((e.status_code, e.detail),
+                                 (400, f'The file name "{name}" cannot be used: it is too long. Rename the file.'))
+                continue
+            break
+        backup = self.upload(b"The next book.")["backup"]
+        self.assertEqual(self.open(backup)["name"], backup)
+        self.assertEqual(os.path.basename(self.app._current_source()[0]), name)
 
     def test_a_damaged_state_starts_no_work_for_many_voices(self):
         for content in ("{broken", '{"narration": "single"}', '{"narration": {"mode": "solo"}}'):

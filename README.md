@@ -276,7 +276,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
 
 ### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
+Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, in the reading order that the EPUB gives. An EPUB with missing chapters is refused with the names of the missing files, and so is a file name that the file system cannot keep; the current book stays. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
 - Speaker identification (NARRATOR vs character names), including Russian dash-led dialogue. The default annotation and review prompts separate intervening narration from the same character's resumed speech; persona matching keeps Cyrillic names in their original script.
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
@@ -537,7 +537,8 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 
 ### Script Generation
 ```bash
-# Upload text file (supports .txt, .md, .epub); the reply's source_id names this book text
+# Upload text file (supports .txt, .md, .epub); the reply's source_id names this book text.
+# 400 for an incomplete EPUB or an unusable file name: the detail says what is wrong, the current book stays
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 

@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import dataclasses
 import os
+import posixpath
 import sys
 import gc
 import json
@@ -15,9 +17,10 @@ from pydantic import BaseModel, Field, StringConstraints
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from typing import Annotated, Any, List, Literal, Optional, Dict
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 import re
 import time
+import unicodedata
 import queue
 import threading
 import zipfile
@@ -883,8 +886,9 @@ class _HTMLTextExtractor(HTMLParser):
             # break: a blank line would end the paragraph.
             data = data.lstrip(' \t\r\n')
             self._after_br = False
-        if self._pending_newline and self.parts:
-            self.parts.append('\n')
+        if self._pending_newline:
+            if self.parts:
+                self.parts.append('\n')
             self._pending_newline = False
         self.parts.append(data)
 
@@ -892,65 +896,92 @@ class _HTMLTextExtractor(HTMLParser):
         return ''.join(self.parts)
 
 
-def extract_epub_text(epub_path: str) -> str:
-    """Extract plain text from an EPUB file, ordered by spine (reading order).
+class EpubError(ValueError):
+    """An EPUB that cannot be read completely."""
 
-    Parses the EPUB ZIP structure directly using stdlib only:
-    META-INF/container.xml -> .opf manifest+spine -> XHTML content files.
-    """
-    with zipfile.ZipFile(epub_path, 'r') as zf:
-        # 1. Find the OPF file path from container.xml
-        container_xml = zf.read('META-INF/container.xml')
-        container = ET.fromstring(container_xml)
-        ns = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container'}
-        rootfile_el = container.find('.//c:rootfile', ns)
-        if rootfile_el is None:
-            raise ValueError("Invalid EPUB: no rootfile found in container.xml")
-        opf_path = rootfile_el.get('full-path')
 
-        # 2. Parse the OPF to get manifest (id->href) and spine (reading order)
-        opf_xml = zf.read(opf_path)
-        opf = ET.fromstring(opf_xml)
-        # Detect OPF namespace (varies between EPUB 2 and 3)
-        opf_ns = opf.tag.split('}')[0] + '}' if '}' in opf.tag else ''
+# CLAUDE CODE: A small zip can unpack to more than the memory holds. A long novel has a few MB of XHTML.
+MAX_EPUB_TEXT_BYTES = 200_000_000
+MAX_EPUB_PACKAGE_BYTES = 20_000_000     # each XML file that says where the text is
 
-        # Build manifest: id -> href (resolve relative to OPF directory)
-        opf_dir = opf_path.rsplit('/', 1)[0] + '/' if '/' in opf_path else ''
-        manifest = {}
-        for item in opf.findall(f'.//{opf_ns}item'):
-            item_id = item.get('id')
-            href = item.get('href')
-            media_type = item.get('media-type', '')
-            if item_id and href and 'html' in media_type:
-                manifest[item_id] = opf_dir + href
 
-        # Get spine order
-        spine_ids = []
-        for itemref in opf.findall(f'.//{opf_ns}itemref'):
-            idref = itemref.get('idref')
-            if idref:
-                spine_ids.append(idref)
+def epub_chapters(path: str) -> list[tuple[str, str]]:
+    """[(file in the EPUB, its text)] of the documents in the EPUB's reading order (the spine of its
+    package), without those that have no text. EpubError when the package or one of them is missing."""
+    with zipfile.ZipFile(path) as zf:
+        files = {_epub_file_name(info): info for info in zf.infolist()}
 
-        # 3. Extract text from each spine item in order
-        chapters = []
-        for item_id in spine_ids:
-            href = manifest.get(item_id)
-            if href is None:
-                continue
+        def read(name):
+            # CLAUDE CODE: The size in the zip directory can be wrong; without a limit all of it is unpacked.
+            with zf.open(files[name]) as f:
+                return f.read(files[name].file_size)
+
+        def read_xml(name):
+            if name not in files:
+                raise EpubError(f"it has no {name}")
+            if files[name].file_size > MAX_EPUB_PACKAGE_BYTES:
+                raise EpubError(f"{name} is too large ({files[name].file_size / 1e6:.0f} MB)")
             try:
-                html_bytes = zf.read(href)
-            except KeyError:
+                return ET.fromstring(read(name))
+            except ET.ParseError as e:
+                raise EpubError(f"{name} is no XML ({e})") from e
+
+        rootfile = read_xml("META-INF/container.xml").find(".//{urn:oasis:names:tc:opendocument:xmlns:container}rootfile")
+        if rootfile is None or not rootfile.get("full-path"):
+            raise EpubError("META-INF/container.xml names no package")
+        opf_path = unicodedata.normalize("NFC", rootfile.get("full-path"))
+        package = read_xml(opf_path)
+        ns = package.tag.split("}")[0] + "}" if "}" in package.tag else ""
+        manifest = {item.get("id"): (item.get("href") or "", item.get("media-type") or "")
+                    for item in package.iterfind(f".//{ns}item")}
+
+        documents, missing = [], []
+        for itemref in package.iterfind(f".//{ns}itemref"):
+            item_id = itemref.get("idref")
+            href, media_type = manifest.get(item_id, ("", ""))
+            if not href:
+                missing.append(f"{item_id} (no file in the manifest)")
                 continue
-            html_content = html_bytes.decode('utf-8', errors='replace')
+            url_path = href.split("#")[0]
+            if "html" not in media_type.lower() and not url_path.lower().endswith((".xhtml", ".html", ".htm")):
+                logger.info(f"EPUB: skipped {href} ({media_type}): not a text")
+                continue
+            name = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), unquote(url_path)))
+            name = unicodedata.normalize("NFC", name)
+            if name not in files:
+                missing.append(name)
+            elif name in documents:
+                logger.info(f"EPUB: {name} is in the reading order again: read once")
+            else:
+                documents.append(name)
+        if missing:
+            raise EpubError(f"the EPUB is incomplete. Missing: {'; '.join(missing)}")
+        size = sum(files[name].file_size for name in documents)
+        if size > MAX_EPUB_TEXT_BYTES:
+            raise EpubError(f"its text is too large ({size / 1e6:.0f} MB)")
+
+        chapters = []
+        for name in documents:
             extractor = _HTMLTextExtractor()
-            extractor.feed(html_content)
+            extractor.feed(read(name).decode("utf-8", errors="replace"))
             # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
             # The parser also makes an "\r" of "&#13;", which can stand before "\r\n".
             text = re.sub(r'\r+\n', '\n', extractor.get_text()).strip()
             if text:
-                chapters.append(text)
+                chapters.append((name, text))
+            else:
+                logger.info(f"EPUB: {name} has no text")
+    return chapters
 
-    return '\n\n'.join(chapters)
+
+def _epub_file_name(info: zipfile.ZipInfo) -> str:
+    """The name of a file in an EPUB, which is UTF-8 by its standard. zipfile reads a name without the
+    zip's UTF-8 flag as cp437; macOS saves "й" as two characters."""
+    name = info.filename
+    if not info.flag_bits & 0x800:
+        with contextlib.suppress(UnicodeError):
+            name = name.encode("cp437").decode("utf-8")
+    return unicodedata.normalize("NFC", name)
 
 
 def _convert_upload(upload_path: str) -> str:
@@ -963,7 +994,7 @@ def _convert_upload(upload_path: str) -> str:
     stem, ext = os.path.splitext(upload_path)
     if ext.lower() == '.epub':
         try:
-            text = strip_markup(extract_epub_text(upload_path))
+            text = strip_markup("\n\n".join(text for _, text in epub_chapters(upload_path)))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to process EPUB: {e}")
         if not text.strip():
@@ -994,6 +1025,10 @@ async def upload_file(file: UploadFile = File(...)):
     # CLAUDE CODE: Not splitext for these two: a name such as ".epub" has no extension to it.
     ext = next((e for e in (".epub", ".txt") if name.lower().endswith(e)), os.path.splitext(name)[1])
     stored_name = name[:-len(ext)] + ".txt" if ext == ".epub" else name
+    problem = project_store.book_name_problem(DATA_DIR, stored_name)
+    if problem:
+        raise HTTPException(status_code=400,
+                            detail=f'The file name "{name}" cannot be used: {problem}. Rename the file.')
     backup = None
 
     incoming_dir = os.path.join(UPLOADS_DIR, ".incoming")

@@ -864,17 +864,59 @@ def test_upload_txt_drops_markup():
         raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
 
 
-def test_upload_epub_drops_markup():
-    page = "<html><body><h1>Гла\u00adва 1</h1><p>Ветер\r\nсти\u00adх.</p></body></html>"
+def epub_book(chapters, files):
+    """An EPUB with the package OEBPS/book.opf. chapters: the hrefs in reading order, files: {path: content}."""
     epub = io.BytesIO()
     with zipfile.ZipFile(epub, "w") as z:
         z.writestr("META-INF/container.xml",
                    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                   '<rootfiles><rootfile full-path="c.opf"/></rootfiles></container>')
-        z.writestr("c.opf", '<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/>'
-                            '</manifest><spine><itemref idref="a"/></spine></package>')
-        z.writestr("a.html", page)
-    r = upload_text(f"{TEST_PREFIX}markup.epub", epub.getvalue())
+                   '<rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>')
+        items = "".join(f'<item id="c{i}" href="{href}" media-type="application/xhtml+xml"/>'
+                        for i, href in reversed(list(enumerate(chapters))))
+        spine = "".join(f'<itemref idref="c{i}"/>' for i in range(len(chapters)))
+        z.writestr("OEBPS/book.opf", f"<package><manifest>{items}</manifest><spine>{spine}</spine></package>")
+        for path, content in files.items():
+            z.writestr(path, content)
+    return epub.getvalue()
+
+
+def test_upload_epub():
+    book = epub_book(["Text/%D0%93лава%201.xhtml", "../Text/ch2.xhtml#start"],
+                     {"Text/ch2.xhtml": "<html><body><p>The end.</p></body></html>",
+                      "OEBPS/Text/Глава 1.xhtml": "<html><body><h1>Chap<b>ter</b> 1</h1><p>The start.</p></body></html>"})
+    r = upload_text(f"{TEST_PREFIX}chapters.epub", book)
+    assert_status(r, 200)
+    data = r.json()
+    if data["filename"] != f"{TEST_PREFIX}chapters.txt" or current_source_id() != data["source_id"]:
+        raise TestFailure(f"The EPUB's text is not the current book: {data}")
+    if not os.path.exists(data["path"]):
+        return  # server on another machine: the saved file cannot be read here
+    with open(data["path"], encoding="utf-8") as f:
+        saved = f.read()
+    if saved != "Chapter 1\nThe start.\n\nThe end.":
+        raise TestFailure(f"Unexpected text of the EPUB: {saved!r}")
+
+
+def test_refused_uploads_keep_the_book():
+    """An EPUB without one of its chapters, and names that no file can have."""
+    book = epub_book(["ch1.xhtml", "ch2.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>One.</p></body></html>"})
+    config, projects = get("/api/config").json(), get("/api/projects").json()
+    uploads = [(f"{TEST_PREFIX}incomplete.epub", book, "OEBPS/ch2.xhtml"),
+               (f"{TEST_PREFIX}{'x' * 300}.txt", b"New.", "too long")]
+    if shared["local"] and os.name == "nt":
+        uploads += [("a?.txt", b"New.", "a?.txt"), ("NUL", b"New.", "NUL")]
+    for name, content, reason in uploads:
+        r = upload_text(name, content)
+        assert_status(r, 400, name)
+        if reason not in r.json()["detail"]:
+            raise TestFailure(f"{name}: the refusal does not say why: {r.json()}")
+    if get("/api/config").json() != config or get("/api/projects").json() != projects:
+        raise TestFailure("A refused upload changed the project")
+
+
+def test_upload_epub_drops_markup():
+    page = "<html><body><h1>Гла\u00adва 1</h1><p>Ветер\r\nсти\u00adх.</p></body></html>"
+    r = upload_text(f"{TEST_PREFIX}markup.epub", epub_book(["a.html"], {"OEBPS/a.html": page}))
     assert_status(r, 200)
     path = r.json()["path"]
     if not os.path.exists(path):
@@ -2709,6 +2751,7 @@ def run_all_tests():
     run_test("text_check_without_lines_404", test_text_check_without_lines_404)
 
     section("Upload")
+    run_test("upload_epub", test_upload_epub)
     run_test("upload_file", test_upload_file)
     run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
     run_test("upload_epub_drops_markup", test_upload_epub_drops_markup)
@@ -2717,6 +2760,7 @@ def run_all_tests():
     run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
+    run_test("refused_uploads_keep_the_book", test_refused_uploads_keep_the_book)
 
     section("Project setup")
     run_test("upload_book", test_upload_book)

@@ -9,10 +9,12 @@ an output would change the saved revisions too. Every writer of CLIPS_DIR and
 LINKED_OUTPUTS must write a new file and os.replace the old one with it.
 """
 import contextlib
+import errno
 import json
 import os
 import re
 import shutil
+import unicodedata
 import uuid
 from datetime import datetime, timedelta
 
@@ -73,6 +75,26 @@ def sanitize_name(name: str) -> str:
     """The folder name for a project called `name`; "" when nothing usable is left."""
     name = re.sub(r"[^\w\- ]", "", name).strip()
     return re.sub(r"\s+", "_", name).lower()
+
+
+def book_name_problem(data_dir: str, name: str) -> str | None:
+    """Why a book file called `name` cannot be kept, else None.
+    CLAUDE CODE: Tried where a backup would have the file, its longest path: with a name that fits
+    only in uploads/, the project could not be backed up, so nothing could replace it."""
+    revision = os.path.join(data_dir, REVISIONS_DIR, f"{_NEW_PREFIX}{uuid.uuid4().hex}")
+    folder = os.path.join(revision, "files", "uploads", "0" * 16)
+    os.makedirs(folder)
+    try:
+        open(os.path.join(folder, name), "x").close()
+        kept = [unicodedata.normalize("NFC", entry) for entry in os.listdir(folder)]
+    except OSError as e:
+        # CLAUDE CODE: The folder exists, so ENOENT is Windows' answer to a path that is too long.
+        return "it is too long" if e.errno in (errno.ENAMETOOLONG, errno.ENOENT) else str(e.strerror)
+    except ValueError as e:
+        return str(e)
+    finally:
+        shutil.rmtree(revision, ignore_errors=True)
+    return None if kept == [unicodedata.normalize("NFC", name)] else "the file system would not keep it as it is"
 
 
 def _project_rel(data_dir, path):
