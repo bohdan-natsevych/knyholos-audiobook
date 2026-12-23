@@ -11,22 +11,29 @@ thoughts) and quoted titles look like mistakes but are not.
 """
 import bisect
 import difflib
+import itertools
 import os
 import re
 
 from book_structure import heading_text, is_scene_break
 from character_guide import ABBREVIATED_TITLES, guide_label_for, load_for
-from script_check import _DASHES, _paragraphs, _plain_chars, word_spans, words
+from script_check import _DASHES, _in_open_quotations, _paragraphs, _plain_chars, word_spans, words
 from utils import project_book, read_book, read_json_object
 
 NARRATOR = "NARRATOR"
 NARRATION, SPEECH, QUOTE = 0, 1, 2
 
-_DASH = re.compile(r"[–—]|(?<=\s)-(?=\s)|^-(?=\s)", re.M)
+# Every long dash, and a hyphen between spaces or before one behind a punctuation mark ("Да,- сказал он").
+_DASH = re.compile(r"[‒–—―−⸺⸻﹘─]|(?:(?<!\S)|(?<=[,.!?…:;»”\"]))-{1,2}(?=\s)")
+# At the start of a paragraph a hyphen is one before a word too ("-Пора!").
+_OPENING_DASH = re.compile(rf"{_DASH.pattern}|-{{1,2}}(?=[А-ЯЁA-Z«“\"…])")
 _PARAGRAPH = re.compile(r"[^\n]+")
-# CLAUDE CODE: «» and “” in narration are speech or titles ("назвал своего рыцаря “Аквила
+# CLAUDE CODE: «», “” and "" in narration are speech or titles ("назвал своего рыцаря “Аквила
 # из Пепла”"), so they count as speech only for a character line; <> is binaric speech.
-_QUOTED = re.compile(r"«[^»\n]*»|“[^”\n]*”|„[^“”\n]*[“”]")
+_QUOTED = re.compile(r"«[^»\n]*»|“[^”\n]*”|„[^“”\n]*[“”]|\"[^\"\n]+\"")
+# Marks that Russian dialogue does not use: a paragraph with one has no sure narration.
+_UNKNOWN_IN_RUSSIAN = re.compile("^\\s*[‐‑﹣－]|[‘‚‛‹›「」『』《》〈〉｢｣〝〞＂`´]")
+_LEFT_OPEN = re.compile(r"(?:«[^»\n]*|[“„][^“”\n]*)$")
 _CODE = re.compile(r"<[^<>\n]*>")
 # Telepathic speech between plus signs ("+Скоро, Ра. Оно приближается. +").
 _TELEPATHY = re.compile(r"(?:(?<=\s)|^)\+[^+\n]+(?:\+|$)", re.M)
@@ -34,16 +41,52 @@ _TELEPATHY = re.compile(r"(?:(?<=\s)|^)\+[^+\n]+(?:\+|$)", re.M)
 # ("– Когда Кровавый Ангел не ответил, Лэнд продолжил.").
 _NOT_ATTRIBUTION = {"когда", "если", "пока", "хотя", "как", "но", "и", "а", "потом", "затем",
                     "when", "while", "as", "but", "and", "then"}
-# CLAUDE CODE: The attribution inside a quote that opens in narration tells a thought
-# ("“Сомневаюсь,– подумал Лэнд. –Вы не видели операцию”.") from quoted dialogue
-# ("«Привет, – сказал Зефон. – Как дела?»"). Thoughts are read by the narrator.
-_THOUGHT = re.compile(r"подума|думал|размышля|мысл|считал", re.I)
-# An attribution the book wrote without its dash ("– Да, ответил Кейн, чувствуя…").
-_UNDASHED = re.compile(
-    r",\s+(?=(?:(?:сказал|ответил|спросил|прошептал|крикнул|добавил|продолжил|повторил|пробормотал"
-    r"|возразил|заметил|перебил|рявкнул|проговорил|подтвердил|приказал|объявил|выдохнул|прорычал)а?"
-    r"|произн[её]с|произнесла|(?:согласил|отозвал|признал)(?:ся|ась))\s)", re.I)
+# CLAUDE CODE: An attribution with one of these tells a thought ("“Сомневаюсь,– подумал Лэнд. –Вы не видели
+# операцию”.") from quoted dialogue ("«Привет, – сказал Зефон. – Как дела?»"). Thoughts are read by the narrator.
+_THOUGHT = re.compile(r"подума|думал|размышля|мысл|считал|про себя", re.I)
 _PUNCT = ",.!?…:;"
+# The verbs of a Russian attribution, without the ending of the past tense or of the participle: "сказал",
+# "крикнула", "усмехнувшись".
+_AUTHOR_VERBS = set("""сказа говори проговори заговори выговори спроси спрашива переспроси поинтересова осведоми
+    ответи отвеча произнес произнёс произноси молви промолви крикну крича вскрикну вскрича закрича прокрича выкрикну
+    воскликну восклица шепну шепта прошепта зашепта бормота пробормота забормота лепета пролепета буркну ворча
+    проворча рыча прорыча зарыча прошипе прохрипе простона добави прибави продолжи продолжа повтори повторя замети
+    замеча отмети возрази возража переби прерва подтверди согласи соглаша отозва откликну призна признава объяви
+    объясни объясня поясни сообщи предложи предлага попроси приказа приказыва веле потребова скомандова распоряди
+    настаива выдохну вздохну процеди рявкну гаркну огрызну взвизгну завизжа взмоли умоля всхлипну усмехну усмеха
+    ухмыльну улыбну улыба засмея рассмея захохота хихикну фыркну хмыкну протяну броси оброни отреза парирова съязви
+    пошути приветствова поприветствова поздорова поблагодари обрати предупреди напомни намекну посоветова успокои
+    утеши уверя завери заверя пообеща обеща пожалова заяви заявля уточни уточня рассуди подума дума реши счита
+    размышля завопи вопи заора заголоси реве взреве прореве вмеша встави подхвати поддержа кивну поклони поморщи
+    нахмури поддразни подразни солга совра выруга окликну позва удиви представи нача закончи заключи прозвуча разда донес донёс
+    послыша последова писа""".split())
+_OTHER_AUTHOR_VERBS = set("""произнес произнёс донесся донёсся говорит говорят говорю спрашивает спрашиваю отвечает
+    отвечаю шепчет кричит думает думаю продолжает повторяет замечает добавляет бормочет возражает объясняет""".split())
+_PAST_ENDING = re.compile(r"(?:л[аои]?(?:с[ья])?|в(?:ши(?:сь)?)?)$")
+# A verb in the past tense, and the nouns, adjectives and particles that look like one.
+_PAST_TENSE = re.compile(r"[а-яё]+(?:[аеёиоуыя]л|[аеиоуыя]ла|[аеиуыя]ли|шл[аио]|гл[аио]|было|стало|нуло|[её]с(?:л[аио])?"
+                         r"|л[аио]?с[ья])$")
+_NOT_PAST_TENSE = set("""если или мол пол стол стул угол зал зала вокзал генерал адмирал капитал сигнал материал финал
+    дел дела тел тела сил сила недели цели мал цел зол тыл пыл узел пепел предел отдел орел орёл скала стрела могила
+    вдали издали лес вес бес интерес процесс""".split())
+# The teller of a book is "я" too; "вы" and "ты" are said in speech only.
+_FIRST_PERSON_WORDS = set("""я меня мне мной мною мы нас нам нами мой моя моё мое мои моего моей моих моим моему мою
+    моими наш наша наше наши нашего нашей наших нашим нашему нашу нашими""".split())
+_SECOND_PERSON = set("""ты тебя тебе тобой тобою вы вас вам вами твой твоя твоё твое твои твоего твоей твоих твоим
+    твоему твою твоими ваш ваша ваше ваши вашего вашей ваших вашим вашему вашу вашими""".split())
+_THIRD_PERSON = {"он", "она", "оно", "они"}
+_OPENS_SPEECH = {"да", "нет", "ну", "ах", "ох", "эх", "эй", "пожалуйста"}
+# None of these stands before the verb of an attribution ("– … – что сказал бы Лэнд"). Of the other words, only an
+# adverb or a preposition shows that the verb behind it has no subject before it ("– отец сказал ждать").
+_NOT_BEFORE_AUTHOR_VERB = _FIRST_PERSON_WORDS | _SECOND_PERSON | _THIRD_PERSON | set("""а бы б да если и или как когда
+    который кто ли лишь ни но ну пока потому разве так то только хоть чем что чтоб чтобы это этого""".split())
+_ADVERB = re.compile(r".*[оеи]$|вдруг$|снова$|опять$|тогда$|вслух$|едва$|слегка$")
+_PREPOSITIONS = {"с", "со", "в", "во", "на", "без", "из", "сквозь", "через", "после"}
+_INFINITIVE = re.compile(r"(?:ть|ти|чь)(?:ся)?$")
+_WORD = re.compile(r"[а-яё]+(?:-[а-яё]+)*", re.I)
+_SENTENCE = re.compile(r"[^.!?…]*[.!?…]*")
+# A verb that a punctuation mark stands before, the word behind it, and whether a mark follows that.
+_UNDASHED = re.compile(r"(?<=[,!?…])\s+([а-яё]+)\s+([А-Яа-яЁё]+)((?=\s*(?:[^\w\s]|$)))?")
 _PRONOUN_GENDER = {"он": "male", "она": "female", "he": "male", "she": "female"}
 _FIRST_PERSON = re.compile(r"\bя\s+([а-яё]{2,}л(а?))\b", re.I)
 _ATTRIBUTION_WORDS = 5
@@ -51,53 +94,185 @@ _ATTRIBUTION_WORDS = 5
 _ALIGN_BLOCK = 400
 
 
-def speech_codes(text):
-    """One code per character of `text`, a part of a Russian book: SPEECH, QUOTE (quoted in narration)
-    or NARRATION (english_speech_codes: those of an English one).
+def _verb_of_saying(word):
+    stem = _PAST_ENDING.sub("", word)
+    return word in _OTHER_AUTHOR_VERBS or stem != word and stem in _AUTHOR_VERBS
 
-    A paragraph that starts with a dash is dialogue: speech until a dash after
-    punctuation (the attribution), narration until a dash after punctuation
-    (speech again). In other paragraphs a dash after a sentence end followed by a
-    capital letter starts speech ("Она рассмеялась. – Севик?"). A quote that opens in
-    narration is marked on its own (_mark_quote). Binaric <code> and +telepathy+ are
-    speech where they start the paragraph or a sentence; inside a sentence they are a
-    mention ("Всё время<Пора>отзывалось…")."""
-    codes = bytearray(len(text))
-    for para in _PARAGRAPH.finditer(text):
-        start, end = para.span()
-        body = len(text[start:end]) - len(text[start:end].lstrip())
-        first = start + body
-        if first >= end:
+
+def _in_past_tense(word):
+    return bool(_PAST_TENSE.match(word)) and word not in _NOT_PAST_TENSE and not word.endswith(("атели", "ители"))
+
+
+def _attribution(text):
+    """How `text`, the words behind a dash, starts: with an attribution ("said"), with that of a thought ("thought",
+    or "own thought" of an "я"), or None when it is not sure that they are one. The verb of an attribution stands
+    before the speaker ("– громче повторил он", "– обернулся Лэнд", "– раздался ответ")."""
+    clause = re.split(r"[.!?…:;]", text, maxsplit=1)[0]
+    if not clause.lstrip()[:1].islower():
+        return None
+    tokens = _WORD.findall(clause)[:9] + ["", ""]
+    for i, token in enumerate(tokens[:7]):
+        if not token or token in _NOT_BEFORE_AUTHOR_VERB:
+            return None
+        following = tokens[i + 2 if _INFINITIVE.search(tokens[i + 1]) else i + 1]
+        known = _verb_of_saying(token) or token.startswith("был") and following == "ответ"
+        if not known and not _in_past_tense(token):
             continue
-        dialogue = bool(_DASH.match(text, first))
+        if not (following in _THIRD_PERSON or following[:1].isupper()
+                or known and (following == "я" or tokens[0] in _PREPOSITIONS or all(map(_ADVERB.match, tokens[:i])))):
+            return None
+        if "дума" in token or "себе" in tokens[i + 1:i + 3] or re.search("про себя|мысленно", clause):
+            return "own thought" if following == "я" else "thought"
+        return "said"
+    return None
+
+
+def _reads_as(sentence):
+    """"speech" or "narration" for a sentence whose words alone tell it, else None: narration is told in the past
+    tense and in the third person."""
+    tokens = _WORD.findall(sentence)
+    used, exclaims = {t.lower() for t in tokens}, "!" in sentence or "?" in sentence
+    past = any(_in_past_tense(t.lower()) and (t.islower() or i == 0) for i, t in enumerate(tokens))
+    if used & _SECOND_PERSON or any(re.search(r"[йь]те(?:сь)?$", t) for t in used) or exclaims and not past:
+        return "speech"
+    if exclaims or not past or used & (_FIRST_PERSON_WORDS | {"бы", "б"}) or tokens[0].lower() in _OPENS_SPEECH:
+        return None
+    return "narration" if tokens[0][0].isupper() or tokens[0] in _THIRD_PERSON else None
+
+
+def _first_sentence(text):
+    return _SENTENCE.match(text).group()
+
+
+def _kind_behind_dash(kind, dashed, before, text):
+    """The kind (_told) of `text`, which stands behind a dash that follows the punctuation mark `before` and a
+    part of `kind`; None when a narration goes on. `dashed`: that part is itself told from the one before by a dash."""
+    text = text.lstrip()
+    capital, reads = text[:1].isupper(), _reads_as(_first_sentence(text))
+    if kind == "narration":
+        if not capital:
+            return "open" if before in ":!?" and text[:1].islower() else None
+        if before not in ".!?…:":
+            return None
+        return "open" if reads == "narration" and before != ":" else "speech"
+    if kind in _TELLS_OF_SPEECH:
+        return "open" if reads == "narration" and capital and not dashed else "speech"
+    if before != ":" and (told := _attribution(text)):
+        return told
+    if reads == "narration":
+        return "said" if kind == "speech" else "open"
+    return reads or "open"
+
+
+def _undecided_tail(text, start, at, kind):
+    """Where the end of text[start:at], a part of `kind` with a dash behind it, stops being sure: a question in
+    narration ("Он спрашивал: где ключ? – кто здесь был?"), or the narrator in a speech ("Пора! Он крикнул: – Где
+    ключ?"). `at` when there is no such end."""
+    last = max((m.start() for m in _SENTENCE.finditer(text, start, at) if _WORD.search(m.group())), default=at)
+    if kind == "narration":
+        return at if text[start:at].rstrip()[-1:] == ":" else max(last, text.rfind(":", start, at) + 1)
+    return last if last > start and any(map(_verb_of_saying, _WORD.findall(text[last:at]))) else at
+
+
+def _parts_without_dash(text, start, end, kind):
+    """The parts (_told) of text[start:end], which has begun as `kind` and has no dash that can end it."""
+    if kind in ("speech", "open"):
+        for m in _UNDASHED.finditer(text, start, end):
+            verb, following, ends = m.groups()
+            if not _verb_of_saying(verb):
+                continue
+            surely = following in _THIRD_PERSON or following[0].isupper()
+            if text[m.start() - 1] != ",":
+                surely = surely or following == "я" or ends is not None
+            if surely:
+                told = _attribution(text[m.start(1):end])
+                last = m.start(1) + re.search(r"[.!?…:]+|$", text[m.start(1):end]).end()
+                rest = [[last, end, "open"]] if text[last:end].strip() else []
+                return [[start, m.start(1), "speech"], [m.start(1), last if rest else end, told], *rest]
+            if ends is not None:
+                return [[start, m.start(1), kind], [m.start(1), end, "open"]]
+    elif kind == "said":
+        for m in list(_SENTENCE.finditer(text, start, end))[1:]:
+            if _reads_as(m.group()) == "speech":
+                return [[start, m.start(), kind], [m.start(), end, "open"]]
+    return [[start, end, kind]]
+
+
+# The kinds of the narrator's words on speech or on a thought ("own thought": on that of an "я", who can also be
+# the speaker telling it).
+_TELLS_OF_SPEECH = ("said", "thought", "own thought")
+_CODES = {"narration": NARRATION, "speech": SPEECH, "said": NARRATION, "thought": NARRATION,
+          "own thought": QUOTE, "open": QUOTE}
+
+
+def _told(text, start, end, kind, quotes=()):
+    """[[start, end, kind]] of text[start:end], a paragraph or a quotation that begins as `kind`: "narration" (up
+    to the first speech), "speech", one of _TELLS_OF_SPEECH, or "open" where the marks do not tell. Dashes inside
+    `quotes` are not counted.
+
+    A dash behind a punctuation mark can end the speech or start it again, but it also stands inside speech
+    ("– Жаль, – так хорошо начиналось") and inside narration, so the words behind it have to agree."""
+    dashes = [d.span() for d in _DASH.finditer(text, start + 1, end)
+              if text[start:d.start()].rstrip()[-1:] in tuple(_PUNCT)
+              and not any(a < d.start() < b for a, b in quotes)]
+    parts = _parts_without_dash(text, start, dashes[0][0] if dashes else end, kind)
+    dashed = len(parts) == 1
+    for (at, after), (stop, _) in zip(dashes, [*dashes[1:], (end, end)]):
+        kind, before = parts[-1][2], text[start:at].rstrip()[-1]
+        following = _kind_behind_dash(kind, dashed, before, text[after:stop])
+        if following is None:
+            parts[-1][1] = stop
+            continue
+        questions = kind == "narration" and following == "open" and text[after:stop].lstrip()[0].islower()
+        if questions or kind == "speech" and before == ":":
+            parts[-1][1] = _undecided_tail(text, parts[-1][0], at, kind)
+            parts.append([parts[-1][1], at, "open"])
+        elif kind == "open" and following in _TELLS_OF_SPEECH:
+            parts[-1][2] = "speech"
+        if questions:
+            last = after + len(_first_sentence(text[after:stop]))
+            parts += [[at, last, "open"], [last, stop, "narration"]]
+            continue
+        found = _parts_without_dash(text, at, stop, following)
+        parts, dashed = parts + found, len(found) == 1
+    for i, part in enumerate(parts):
+        if part[2] in ("thought", "own thought"):
+            for near in (reversed(parts[:i]), parts[i + 1:]):
+                for spoken in itertools.takewhile(lambda p: p[2] in ("speech", "open"), near):
+                    spoken[2] = "open"
+    return parts
+
+
+def speech_codes(text):
+    """One code per character of `text`, a part of a Russian book: SPEECH, NARRATION, or QUOTE where the marks do
+    not tell (english_speech_codes: those of an English one).
+
+    A paragraph that starts with a dash is dialogue: speech up to a dash behind a punctuation mark with the
+    narrator's words after it, and speech again behind the next one (_told). In other paragraphs a dash behind the
+    end of a sentence starts speech ("Она рассмеялась. – Севик?"). A thought is QUOTE, and a quotation that opens
+    in narration is marked on its own (_mark_quote). Binaric <code> and +telepathy+ are speech where they start the
+    paragraph or a sentence; inside a sentence they are a mention ("Всё время<Пора>отзывалось…")."""
+    codes, lines, end = bytearray(len(text)), text.split("\n"), -1
+    quoted_before = _in_open_quotations(lines)
+    for n, line in enumerate(lines):
+        start = end + 1
+        end = start + len(line)
+        first = end - len(line.lstrip())
+        if first == end:
+            continue
+        dialogue = _OPENING_DASH.match(text, first)
         quotes = [m.span() for m in _QUOTED.finditer(text, first, end)]
-        # (position, end of the marker, is a dash); an undashed attribution only ends speech.
-        events = sorted([(d.start(), d.end(), True) for d in _DASH.finditer(text, first + (1 if dialogue else 0), end)]
-                        + [(m.end(), m.end(), False) for m in _UNDASHED.finditer(text, first, end)])
-        state, since = (SPEECH if dialogue else NARRATION), first
-        for at, marker_end, dash in events:
-            if state == NARRATION and any(qs < at < qe for qs, qe in quotes):
-                continue
-            before = text[start:at].rstrip()[-1:]
-            after = text[marker_end:end].lstrip()[:1]
-            if state == SPEECH and (not dash or (before and before in _PUNCT)):
-                new = NARRATION
-            elif dash and state == NARRATION and before and (
-                    (dialogue and before in _PUNCT) or (before in ".!?…:" and after.isupper())):
-                new, dialogue = SPEECH, True
-            else:
-                continue
-            codes[since:at] = bytes([state]) * (at - since)
-            state, since = new, at
-        codes[since:end] = bytes([state]) * (end - since)
+        for a, b, kind in _told(text, first, end, "speech" if dialogue else "narration", quotes):
+            codes[a:b] = bytes([_CODES[kind]]) * (b - a)
+        if left_open := _LEFT_OPEN.search(text, first, end):
+            quotes.append(left_open.span())
         for qs, qe in quotes:
-            if codes[qs] == NARRATION:
+            # One right behind a dash is all that the speaker says ("– «Пора, – сказал он. – Идём»").
+            if codes[qs] == NARRATION or text[first:qs].rstrip()[-1:] in tuple(_DASHES):
                 _mark_quote(text, codes, qs, qe)
-            else:
-                for i in range(qs, qe):
-                    if codes[i] == NARRATION:
-                        codes[i] = QUOTE
         _mark_code_and_telepathy(text, codes, first, start, end)
+        if n in quoted_before or _UNKNOWN_IN_RUSSIAN.search(line):
+            codes[start:end] = codes[start:end].replace(bytes([NARRATION]), bytes([QUOTE]))
     return codes
 
 
@@ -118,21 +293,15 @@ def _mark_code_and_telepathy(text, codes, first, start, end):
 
 
 def _mark_quote(text, codes, qs, qe):
-    """Codes of the quote text[qs:qe] that opens in narration. A dash after punctuation
-    inside it starts its own attribution (narration) and the next one ends it. With a
-    thinking verb in an attribution the quote is a thought (QUOTE, read by the narrator),
-    with another verb quoted dialogue (SPEECH); without one it stays QUOTE."""
-    segments, quoted, since = [], True, qs
-    for d in _DASH.finditer(text, qs + 1, qe):
-        before = text[qs:d.start()].rstrip()[-1:]
-        if before and before in _PUNCT:
-            segments.append((since, d.start(), quoted))
-            quoted, since = not quoted, d.start()
-    segments.append((since, qe, quoted))
-    clauses = [text[a:b] for a, b, q in segments if not q]
-    spoken = SPEECH if clauses and not any(_THOUGHT.search(c) for c in clauses) else QUOTE
-    for a, b, q in segments:
-        codes[a:b] = bytes([spoken if q else NARRATION]) * (b - a)
+    """Codes of the quotation text[qs:qe] that is no part of a longer speech. In narration it is quoted dialogue
+    (SPEECH) when it has an attribution of its own that tells no thought, else QUOTE: a title, a word, a thought or
+    speech."""
+    parts = _told(text, qs, qe, "speech")
+    told = [text[a:b] for a, b, kind in parts if kind in _TELLS_OF_SPEECH]
+    spoken = codes[qs] == SPEECH or told and not any(map(_THOUGHT.search, told))
+    for a, b, kind in parts:
+        code = QUOTE if kind == "speech" and not spoken else _CODES[kind]
+        codes[a:b] = bytes([code]) * (b - a)
 
 
 # CLAUDE CODE: The marks of an English book, whose speech stands in “”, "", ‘’ or ''. A closing ’ or ' is
@@ -353,6 +522,30 @@ def english_speech_codes(text):
     return text, codes
 
 
+def _book_codes(book_text, language):
+    """The book's text without its markup, and the speech codes of its characters."""
+    plain = _plain_chars(book_text)[0]
+    return english_speech_codes(plain) if language == "English" else (plain, speech_codes(plain))
+
+
+# CLAUDE CODE: 27 Russian and English books and chapters with usual marks have up to 11% undecided paragraphs,
+# the same books with marks of another kind 16% to 97%.
+MAX_UNDECIDED_SHARE = 0.15
+
+
+def undecided_note(book_text, language):
+    """A line for the log when the dialogue marks of more than MAX_UNDECIDED_SHARE of the book's paragraphs do not
+    tell speech from narration (in half of the paragraph or more), else None."""
+    plain, codes = _book_codes(book_text, language)
+    paragraphs = [codes[m.start():m.end()] for m in _PARAGRAPH.finditer(plain) if m.group().strip()]
+    undecided = sum(2 * paragraph.count(QUOTE) >= len(paragraph) for paragraph in paragraphs)
+    if undecided <= MAX_UNDECIDED_SHARE * len(paragraphs):
+        return None
+    return (f"Note: in {undecided} of the book's {len(paragraphs)} paragraphs ({undecided / len(paragraphs):.0%}) the "
+            f"quotation marks and dashes do not tell what is speech. Their lines get no speaker hints: check the "
+            f"speakers in the Editor. Is the Language setting ({language}) right?")
+
+
 def _align(book_words, line_words):
     """{line word index: book word index}, aligning in order, block by block."""
     mapping, cursor = {}, 0
@@ -471,11 +664,7 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
     narration_as_character, speech_in_narration, mixed_line, attribution, gender,
     unknown_label. `aliases` maps a label to the label whose voice it uses. Lines with a label of
     `unnamed` (unnamed_labels) are only flagged as speech, or as narration unless it is NARRATOR."""
-    plain = _plain_chars(book_text)[0]
-    if language == "English":
-        plain, codes = english_speech_codes(plain)
-    else:
-        codes = speech_codes(plain)
+    plain, codes = _book_codes(book_text, language)
     book_words, book_spans = words(plain), word_spans(plain)
     para_starts = [m.start() for m in _PARAGRAPH.finditer(plain)]
     line_paras, speech_paras, para_lines = {}, {}, {}
@@ -550,6 +739,9 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
                     break
                 after.append(book_words[b])
                 capitalized.append(plain[book_spans[b][0]].isupper())
+            if (after and language != "English" and code(last_book) == QUOTE
+                    and not _DASH.search(plain, book_spans[last_book][1], book_spans[last_book + 1][0])):
+                after = []   # "Он спрашивал: где ключ? Она молчала."
             if after and after[0] in (_ENGLISH_NOT_ATTRIBUTION if language == "English" else _NOT_ATTRIBUTION):
                 after = []
             if language == "English" and ("nothing" in after or not _SAYING.intersection(after)):

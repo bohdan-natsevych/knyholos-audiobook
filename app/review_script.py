@@ -21,7 +21,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
 from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
                    read_json_object, read_or_exit, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
-from speaker_checks import check_lines, load_inputs, unnamed_labels
+from speaker_checks import check_lines, load_inputs, undecided_note, unnamed_labels
 from paths import config_path, data_dir, data_path
 
 REVIEW_PROGRESS_PATH = data_path("review_progress.json")
@@ -571,6 +571,8 @@ def main():
     language = config["language"]
     book_text, guide, aliases = read_or_exit(load_inputs, data_dir(),
                                              generation_config["character_guide_section_chars"] > 0)
+    if note := undecided_note(book_text, language):
+        print(note)
     settings = {
         "format": REVIEW_FORMAT_VERSION, "model": model_name, "system_prompt": review_sys,
         "user_prompt": review_usr, "sampling": sampling, "batch_size": batch_size,

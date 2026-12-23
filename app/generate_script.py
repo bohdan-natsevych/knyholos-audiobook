@@ -13,6 +13,7 @@ from openai import OpenAI
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
 from character_guide import guide_label_fixes, load_for
 from paths import config_path, data_dir, data_path
+from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
                    is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id)
@@ -21,8 +22,9 @@ from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_s
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
 SINGLE_SPEAKER_MAX_CHARS = 500
 
-def clean_json_string(text):
-    """Clean and extract valid JSON array from LLM response."""
+def clean_json_string(text, salvage=True):
+    """The JSON array of an LLM's reply, or None. Of an array that is not closed only the complete entries are
+    returned, or with `salvage` False nothing."""
     # Remove thinking tags (various formats used by different models)
     # GLM, DeepSeek, Qwen, etc. use different thinking tag formats
     text = re.sub(r'<think>[\s\S]*?</think>', '', text)
@@ -78,6 +80,8 @@ def clean_json_string(text):
                 break
 
     if end == -1:
+        if not salvage:
+            return None
         # No closing bracket found, try to salvage
         last_complete = text.rfind('},')
         if last_complete > start:
@@ -997,6 +1001,9 @@ def main():
         base_url=base_url,
         api_key=api_key
     )
+
+    if note := undecided_note(book_content, language):
+        print(note)
 
     # Split into chunks at natural boundaries; scene breaks and headings become
     # structure records that are not sent to the LLM.

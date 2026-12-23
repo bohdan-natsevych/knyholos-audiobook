@@ -1270,6 +1270,88 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("КЕЙН", "– Это – всё что я требую. Пока что."))
         self.assertEqual(_flags(lines, book, guide), [])
 
+    DASH_GUIDE = [{"label": "ВЕРА", "also_called": ["Вера"], "gender": "female"},
+                  {"label": "ОЛЕГ", "also_called": ["Олег"], "gender": "male"}]
+    # A paragraph and its lines, split as they should be. Its marks are certain, so every other label is flagged.
+    DASHES = (
+        # A dash inside speech, behind the narrator's words and in front of them.
+        ("– Мосты разобраны, – сказал Олег, – да и лодок нет, – чем вас переправить? Ждите утра.",
+         ("ОЛЕГ", "Мосты разобраны,"), ("NARRATOR", "– сказал Олег,"),
+         ("ОЛЕГ", "– да и лодок нет, – чем вас переправить? Ждите утра.")),
+        ("– Жаль, – так тихо было у реки, – вздохнула Вера.",
+         ("ВЕРА", "Жаль, – так тихо было у реки,"), ("NARRATOR", "– вздохнула Вера.")),
+        # The narrator's words need no verb of saying, and the speaker need not be named.
+        ("– Лодка ушла. – Вера поставила фонарь на камень. – Он горел до утра.",
+         ("ВЕРА", "Лодка ушла."), ("NARRATOR", "– Вера поставила фонарь на камень."), ("ВЕРА", "– Он горел до утра.")),
+        ("– Где вёсла? – с досадой спросил перевозчик. – Опять унесли!",
+         ("ПЕРЕВОЗЧИК", "Где вёсла?"), ("NARRATOR", "– с досадой спросил перевозчик."), ("ПЕРЕВОЗЧИК", "– Опять унесли!")),
+        ("– Плывём! – был ответ.", ("ОЛЕГ", "Плывём!"), ("NARRATOR", "– был ответ.")),
+        # Dashes of other forms.
+        ("- Пора,- сказал Олег. - Лодка ждёт.", ("ОЛЕГ", "Пора,"), ("NARRATOR", "сказал Олег."), ("ОЛЕГ", "Лодка ждёт.")),
+        ("-Пора! -- крикнул Олег.", ("ОЛЕГ", "Пора!"), ("NARRATOR", "крикнул Олег.")),
+        ("― Пора, ― сказал Олег.", ("ОЛЕГ", "Пора,"), ("NARRATOR", "сказал Олег.")),
+        # The narrator's words without a dash before them.
+        ("– Отчаливай! кричали гребцы. – Живее!",
+         ("ГРЕБЦЫ", "Отчаливай!"), ("NARRATOR", "кричали гребцы."), ("ГРЕБЦЫ", "– Живее!")),
+        # Speech in a narration paragraph.
+        ("Вера обернулась. – Кто здесь? – Она подняла фонарь.",
+         ("NARRATOR", "Вера обернулась."), ("ВЕРА", "– Кто здесь?"), ("NARRATOR", "– Она подняла фонарь.")))
+    # (what stands before a line, the line, what stands after it): its marks do not tell who reads it.
+    DOUBTFUL_DASHES = (
+        # The author's pause, and speech that a dash without a mark of its end goes on in.
+        ("Дождь перестал. ", "– Олег стоял у ворот и ждал.", ""),
+        ("– Отчаливай! кричали гребцы. ", "– Олег молчал и смотрел на воду.", ""),
+        ("– Всё собрано. ", "– Хлеб в мешке, вода в бочке.", ""),
+        # Questions that narration reports.
+        ("Олег спрашивал: ", "далеко ли ещё?", " – есть ли там вода? Она молчала."),
+        ("Олег спрашивал: далеко ли ещё? – ", "есть ли там вода?", " Она молчала."),
+        # Thoughts.
+        ("", "– Она не придёт,", " – подумал Олег. – Фонарь погас."), ("", "– Она не придёт,", " – сказал он себе."),
+        ("– Она не придёт, – подумал Олег. ", "– Фонарь погас.", ""),
+        # A quotation, and a letter of several paragraphs.
+        ("", '"Пора",', " - сказал Олег."), ("Олег читал: «Здравствуй. ", "Мы дошли до моря.", "\nЖдите нас»."),
+        ("Олег читал: «Здравствуй.\n", "Мы дошли до моря.", "\nЖдите нас»."),
+        # Marks that Russian dialogue does not use.
+        ("", "‘Пора.", " Лодка ждёт’, сказал Олег."), ("", "‐ Пора,", " сказал Олег."))
+
+    def test_right_labels_of_a_book_with_dashes_are_not_flagged(self):
+        for book, *pairs in self.DASHES:
+            with self.subTest(book=book):
+                self.assertEqual([f for f in _flags(_lines(*pairs), book, self.DASH_GUIDE) if f[1] != "unknown_label"], [])
+
+    def test_dash_dialogue_still_flags(self):
+        for book, *pairs in self.DASHES:
+            for i, (speaker, text) in enumerate(pairs):
+                wrong = "NARRATOR" if speaker != "NARRATOR" else "ВЕРА"
+                lines = _lines(*pairs[:i], (wrong, text), *pairs[i + 1:])
+                with self.subTest(book=book, line=text):
+                    self.assertIn((i, "speech_in_narration" if wrong == "NARRATOR" else "narration_as_character"),
+                                  _flags(lines, book, self.DASH_GUIDE))
+
+    def test_dashes_that_do_not_tell_the_speaker_give_no_flag(self):
+        for before, line, after in self.DOUBTFUL_DASHES:
+            for speaker in ("NARRATOR", "ОЛЕГ"):
+                with self.subTest(before=before, line=line, speaker=speaker):
+                    lines = _lines(*[("NARRATOR", before)] * bool(before), (speaker, line))
+                    flags = _flags(lines, before + line + after, self.DASH_GUIDE)
+                    self.assertEqual([flag for flag in flags if flag[0] == len(lines) - 1], [])
+
+    def test_the_log_names_a_book_whose_marks_do_not_tell_the_speakers(self):
+        dashes = "– Пора, – сказал Олег.\n\nДождь перестал.\n\n" * 4 + "Стемнело. – Олег стоял у ворот и ждал."
+        quotes = "“It is time,” said Oleg.\n\nThe rain had stopped.\n\n" * 4 + "“The boat ‘waits."
+        for book, language, share in (
+                (dashes, "Russian", None), (quotes, "English", None), ("", "Russian", None),
+                (dashes, "English", "4 of the book's 9 paragraphs (44%)"),
+                (quotes.replace("“", "«").replace("”", "»"), "English", "5 of the book's 9 paragraphs (56%)"),
+                (quotes.replace("“", "‘").replace("”", "’"), "Russian", "5 of the book's 9 paragraphs (56%)")):
+            with self.subTest(book=book, language=language):
+                note = speaker_checks.undecided_note(book, language)
+                if share is None:
+                    self.assertIsNone(note)
+                else:
+                    self.assertIn(share, note)
+                    self.assertIn(f"Language setting ({language})", note)
+
     def test_the_label_of_a_teller_without_a_name_is_checked_like_a_name(self):
         for language, teller, book, lines in (
                 ("English", "I", "“Where does this road go?” I asked.\n\n“Nowhere,” the old man said.",
@@ -1917,6 +1999,14 @@ class ScriptGenerationTests(unittest.TestCase):
                     self.assertEqual({e["src"] for e in lines}, {0, 1, 2})
                     self.assertEqual([line["text"] for line in lines if line["text"] not in chunks[line["src"]]], [])
                     self.assertTrue(all(len(line["text"]) <= 500 for line in lines))
+
+    def test_the_log_names_marks_that_cannot_be_read(self):
+        def reply(messages):
+            return json.dumps(_entries(_source(messages))), "stop"
+        for book, language, notes in (("– Пора, – сказал Олег.", "Russian", 0), ("– Пора, – сказал Олег.", "English", 1)):
+            with self.subTest(language=language):
+                code, output, _ = self.main_run(reply, book, language=language)
+                self.assertEqual((code, sum("do not tell what is speech" in line for line in output)), (0, notes))
 
     def test_the_narration_mode_changes_only_with_the_script(self):
         def reply(messages):
@@ -2713,15 +2803,32 @@ class BookMarkTests(unittest.TestCase):
            "‘Lor’ bless you, sir, he is that, and forward. He gets a’most too much for me to manage, "
            "’specially when my man is away days at a time.")
 
-    def restored(self, book, dropped):
-        """What is put back into a reply that left `dropped` out of its chunk of an English book."""
-        items = generate_script.book_items(book, 3000, "English")
-        marks = generate_script.chunk_marks(book, items, "English")
+    def restored(self, book, dropped, language="English"):
+        """What is put back into a reply that left `dropped` out of its chunk of the book."""
+        items = generate_script.book_items(book, 3000, language)
+        marks = generate_script.chunk_marks(book, items, language)
         chunks = [value for kind, value in items if kind == "text"]
         self.assertEqual([len(m) for m in marks], [len("".join(chunk.split())) for chunk in chunks])
         [(chunk, chunk_marks)] = [(c, m) for c, m in zip(chunks, marks) if dropped in c]
         reply = _entries(*[t for t in chunk.split(dropped) if script_check.words(t)])
-        return script_check.restore_missing_text(chunk, reply, "English", marks=chunk_marks)[1]
+        return script_check.restore_missing_text(chunk, reply, language, marks=chunk_marks)[1]
+
+    def test_only_sure_narration_of_a_book_with_dashes_is_restored(self):
+        crossing = "– Мосты разобраны, – сказал Олег, – да и лодок нет, – чем вас переправить? – вздохнул он."
+        for book, dropped, narration in (
+                (crossing, "– сказал Олег,", True), (crossing, "– вздохнул он.", True),
+                # Speech with a dash inside.
+                (crossing, "– да и лодок нет,", False), (crossing, "– чем вас переправить?", False),
+                ("– Пора, – сказал Олег. Он взял весло.", "Он взял весло.", True),
+                # The end of the narrator's words is not marked.
+                ("– Пора, – сказал Олег. Ты готова?", "Ты готова?", False),
+                ("– Отчаливай! кричали гребцы.", "кричали гребцы.", True),
+                ("– Отчаливай! кричали гребцы. Живее!", "Живее!", False),
+                ("Дождь перестал. – Олег стоял у ворот.", "– Олег стоял у ворот.", False),
+                ("Он спрашивал: далеко ли ещё? – есть ли там вода?", "есть ли там вода?", False)):
+            with self.subTest(book=book, dropped=dropped):
+                self.assertEqual([script_check.words(text) for text in self.restored(book, dropped, "Russian")],
+                                 [script_check.words(dropped)] if narration else [])
 
     def test_speech_with_doubtful_marks_is_not_restored(self):
         gloria = "‘4th. Hudson came. Same old platform.\n\n‘7th. Set the pips on McCauley.\n\n‘9th. McCauley cleared.’"
@@ -2861,6 +2968,19 @@ class CharacterGuideTests(unittest.TestCase):
                 character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args)
             self.assertEqual("raise Max Tokens" in str(caught.exception), advised)
             self.assertIn("lower Character Guide Section", str(caught.exception))
+
+    def test_cut_off_guide_reply_is_rejected(self):
+        """Wherever a reply ends, and also when the server does not say that it was cut off."""
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        whole = json.dumps([{"label": "ANNA", "also_called": ["Anna"], "gender": "female", "replaces": []},
+                            {"label": "BORIS", "also_called": ["Boris"], "gender": "male", "replaces": []}])
+        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
+                8192, "English")
+        for reply in ((whole, "length"), *((whole[:end], "stop") for end in range(1, len(whole)))):
+            with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(character_guide.GuideSectionFailed):
+                character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args, max_retries=0)
+        self.assertFalse(os.path.exists(path))
 
     def test_the_guide_is_read_with_the_settings_of_the_script(self):
         root = _fresh_data_dir(self)
@@ -4113,6 +4233,16 @@ class ReviewRunTests(unittest.TestCase):
         found = [line for line in output.splitlines() if line.startswith("Validation stats: ")]
         self.assertEqual(len(found), 1, output)
         return json.loads(found[0].split(": ", 1)[1])
+
+    def test_the_log_names_marks_that_cannot_be_read(self):
+        book = os.path.join(self.root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("\n\n".join(f"– {line}" for line in self.LINES))
+        self.write("state.json", {"input_file_path": book})
+        for language, notes in (("Russian", 0), ("English", 1)):
+            with self.subTest(language=language):
+                code, output = self.review(self.lines, language=language)
+                self.assertEqual((code, output.count("do not tell what is speech")), (0, notes), output)
 
     def test_a_script_with_one_narrator_is_reviewed_after_its_conversion(self):
         chunks = [" ".join([f"Строка {name}." for name in names]) for names in (("один", "два"), ("три", "четыре"))]

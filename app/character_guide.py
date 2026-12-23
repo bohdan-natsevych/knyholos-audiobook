@@ -312,12 +312,12 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                 print(f"  Guide reply was cut off at max_tokens={max_tokens} (attempt {attempt + 1}).")
                 continue
             content = choice.message.content or ""
-            # CLAUDE CODE: clean_json_string closes an unterminated array itself;
-            # such a reply is incomplete and must not count as this section's changes.
+            # CLAUDE CODE: An array without its end is incomplete and must not count as this
+            # section's changes (clean_json_string also adds the brackets to bare entries).
             if content.rfind("]") < content.rfind("}"):
                 changes = None
             else:
-                changes = _parse_changes(clean_json_string(content))
+                changes = _parse_changes(clean_json_string(content, salvage=False))
             if changes is not None:
                 break
             print(f"  Could not read the guide reply as a complete JSON list of characters (attempt {attempt + 1}).")
