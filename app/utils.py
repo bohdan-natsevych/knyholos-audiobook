@@ -34,9 +34,9 @@ def source_id(path: str) -> str:
 _MOJIBAKE = {
     "\u00e2\u20ac\u2122": "\u2019",   # right single quote
     "\u00e2\u20ac\u02dc": "\u2018",   # left single quote
-    "\u00e2\u20ac\u0153": '"',        # left double quote
-    "\u00e2\u20ac\x9d": '"',          # right double quote
-    "\u00e2\u20ac?": '"',              # the same, its last byte lost
+    "\u00e2\u20ac\u0153": "\u201c",   # left double quote
+    "\u00e2\u20ac\x9d": "\u201d",     # right double quote
+    "\u00e2\u20ac?": "\u201d",         # the same, its last byte lost
     "\u00e2\u20ac\u201d": "\u2014",   # em dash
     "\u00e2\u20ac\u201c": "\u2013",   # en dash
     '\u00e2\u20ac"': "\u2013",         # a dash whose last byte became a plain quote

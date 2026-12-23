@@ -338,6 +338,45 @@ class UploadTests(unittest.TestCase):
                                  r"спал\.\n\n+Наступило")
 
 
+def _read_as_cp1252(text):
+    """`text` as a program saves it that takes its UTF-8 for CP1252. The bytes CP1252 has no character
+    for stay control characters."""
+    return "".join(chr(byte) if byte in (0x81, 0x8d, 0x8f, 0x90, 0x9d) else bytes([byte]).decode("cp1252")
+                   for byte in text.encode("utf-8"))
+
+
+class MojibakeTests(unittest.TestCase):
+    """utils.read_book. The punctuation is written in escapes, so that no editor can change it."""
+    CLEAN = ("\u201cDon\u2019t go,\u201d said the miller \u2013 he was tired \u2014 and the \u2018guards\u2019 "
+             "stayed\u2026")
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "book.txt")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return utils.read_book(path)
+
+    def test_mojibake_repair_injects_nothing(self):
+        damaged = _read_as_cp1252(self.CLEAN)
+        self.assertIn("Don\u00e2\u20ac\u2122t", damaged)
+        self.assertEqual(self.read(damaged), self.CLEAN)
+        self.assertFalse(set("#'\"") & set(self.read(damaged)))
+        # What some programs make of the last byte.
+        self.assertEqual(self.read("Go,\u00e2\u20ac? he said."), "Go,\u201d he said.")
+        self.assertEqual(self.read('He \u00e2\u20ac" she.'), "He \u2013 she.")
+
+    def test_clean_text_and_cyrillic_are_unchanged(self):
+        for text in (self.CLEAN, "\"Don't,\" he said - #1.", "Ch\u00e2teau? It cost \u20ac5, \u00e2 la carte.",
+                     "\u2014 \u00abКуда?\u00bb \u2014 спросила она. \u201eТуда\u201c\u2026 \u2116 5"):
+            with self.subTest(text):
+                self.assertEqual(self.read(text), text)
+
+    def test_repair_is_idempotent(self):
+        repaired = self.read(_read_as_cp1252(self.CLEAN))
+        self.assertEqual(self.read(repaired), repaired)
+
+
 class SourceIdTests(unittest.TestCase):
     def test_source_id_is_the_content_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1740,7 +1779,13 @@ class ScriptGenerationTests(unittest.TestCase):
         for arguments in ((), ("--single-speaker",)):
             with self.subTest(arguments):
                 code, _, script = self.main_run(reply, "He said \u00e2\u20ac\u0153no\u00e2\u20ac\x9d.", *arguments)
-                self.assertEqual((code, script[0]["text"]), (0, 'He said "no".'))
+                self.assertEqual((code, script[0]["text"]), (0, "He said \u201cno\u201d."))
+
+    def test_a_damaged_book_leaves_no_code_in_the_script(self):
+        code, output, script = self.main_run(None, _read_as_cp1252(MojibakeTests.CLEAN), "--single-speaker",
+                                             language="English")
+        self.assertEqual((code, [e["text"] for e in script]), (0, [MojibakeTests.CLEAN]))
+        self.assertIn("Text check: the lines have every word of the book.", output)
 
     def test_single_speaker_script_prints_the_text_check(self):
         code, output, _ = self.main_run(None, "Глава 1\n\nВечер был холодным.", "--single-speaker")
@@ -6481,9 +6526,9 @@ class TextIntegrityTests(unittest.TestCase):
 
     def test_book_with_garbled_quotes_is_read_as_the_script_is_made(self):
         garbled = "I don\u00e2\u20ac\u2122t know, \u00e2\u20ac\u0153he said\u00e2\u20ac\u00a6 \u00e2\u20ac\u201d No.\u00e2\u20ac\x9d"
-        pm = self.project([{"speaker": "NARRATOR", "text": "I don\u2019t know, \"he said\u2026 \u2014 No.\"",
-                            "instruct": ""}], garbled)
-        self.assertEqual(utils.read_book(self.book_path), "I don\u2019t know, \"he said\u2026 \u2014 No.\"")
+        meant = "I don\u2019t know, \u201che said\u2026 \u2014 No.\u201d"
+        pm = self.project([{"speaker": "NARRATOR", "text": meant, "instruct": ""}], garbled)
+        self.assertEqual(utils.read_book(self.book_path), meant)
         self.assertEqual(pm.text_check()["discrepancies"], [])
         self.assertEqual(speaker_checks.load_inputs(self.root)[0], utils.read_book(self.book_path))
 
