@@ -453,7 +453,15 @@ def _known_in_english_book(label, book_words):
     return all(book_words & {w, w + "s", w + "es", w.removesuffix("s"), w.removesuffix("es")} for w in words(label))
 
 
-def check_lines(lines, book_text, guide=None, aliases=None, *, language, one_label=False):
+def unnamed_labels(narration):
+    """The labels that name no speaker (`narration`: utils.read_narration). The one narrator of a converted
+    book has all its speech too, until a review has given every line its speaker."""
+    if not narration.get("unreviewed"):
+        return frozenset()
+    return frozenset((narration["narrator"], narration.get("relabelled", narration["narrator"])))
+
+
+def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed=frozenset()):
     """Flags for script lines ({speaker, text}, in book order) of a book in `language`.
 
     Each flag is {index, kind, reason, speaker, parts, paragraph_speakers}: `speaker` is
@@ -462,9 +470,8 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, one_lab
     other character lines in the book paragraphs of a speech_in_narration line's speech
     (the same speaker, when the line is the middle of a speech). Kinds:
     narration_as_character, speech_in_narration, mixed_line, attribution, gender,
-    unknown_label. `aliases` maps a label to the label whose voice it uses. With `one_label`
-    the label of the lines names no speaker (all have the one of a single narrator): they are
-    only flagged as speech, or as narration unless the label is NARRATOR."""
+    unknown_label. `aliases` maps a label to the label whose voice it uses. Lines with a label of
+    `unnamed` (unnamed_labels) are only flagged as speech, or as narration unless it is NARRATOR."""
     plain = _plain_chars(book_text)[0]
     if language == "English":
         plain, codes = english_speech_codes(plain)
@@ -499,7 +506,7 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, one_lab
         position += n
         if not any(b is not None for b in located):
             continue
-        character = speaker != NARRATOR and not one_label
+        character = speaker != NARRATOR and speaker not in unnamed
         kinds, last = [], None
         for b in located:
             if b is not None:
@@ -558,16 +565,15 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, one_lab
             if expected in ("male", "female") and heard and heard != expected:
                 flag("gender", f"the book uses {heard} forms for this speaker; the guide says {expected}")
 
-    if one_label:
-        return flags
+    no_speakers = {NARRATOR, *unnamed}
     for f in flags:
         if f["kind"] == "speech_in_narration":
             f["paragraph_speakers"] = sorted({
                 lines[j].get("speaker", "") for p in speech_paras[f["index"]] for j in para_lines.get(p, [])
-                if j != f["index"] and lines[j].get("speaker", "") != NARRATOR})
+                if j != f["index"] and lines[j].get("speaker", "") not in no_speakers})
 
     for label in dict.fromkeys(line.get("speaker", "") for line in lines):
-        if (label == NARRATOR or label in (aliases or {}) or tuple(words(label)) in guide_words
+        if (label in no_speakers or label in (aliases or {}) or tuple(words(label)) in guide_words
                 or (_known_in_english_book(label, set(book_word_list)) if language == "English"
                     else _known_in_book(label, book_word_list))):
             continue

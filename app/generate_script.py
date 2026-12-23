@@ -590,10 +590,11 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
     the review, and the project's narration mode, see utils.read_narration), clear stale
     chunks.json and print the comparison of the script with the whole book."""
     output_path = data_path("annotated_script.json")
-    atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
     # CLAUDE CODE: The mode changes together with the script, so a run that is refused or
-    # fails leaves the old script its mode.
+    # fails leaves the old script its mode. First, since the app can have state.json open for a
+    # moment: the old script then keeps its book passages too.
     save_narration(data_dir(), **narration)
+    atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
     atomic_json_write(all_entries, output_path)
 
     chunks_path = data_path("chunks.json")

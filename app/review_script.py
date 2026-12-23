@@ -18,9 +18,9 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_spans, words, words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
-                   read_json_object, read_or_exit)
+                   read_json_object, read_or_exit, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
-from speaker_checks import check_lines, load_inputs
+from speaker_checks import check_lines, load_inputs, unnamed_labels
 from paths import config_path, data_dir, data_path
 
 REVIEW_PROGRESS_PATH = data_path("review_progress.json")
@@ -346,17 +346,17 @@ def mark_fallback(batch_entries, corrected_entries, language):
             entry["fallback"] = True
 
 
-def speaker_flags(entries, book_text, guide, aliases, language):
+def speaker_flags(entries, book_text, guide, aliases, language, unnamed=frozenset()):
     """{entry index: [speaker_checks flag]} for the script lines (structure records left
-    out), checked against `book_text`; {} without it. The saved source chunks cannot
+    out), checked against `book_text`; {} without it. `unnamed`: labels that name no
+    speaker (speaker_checks.unnamed_labels). The saved source chunks cannot
     stand in for the book: they lose most paragraph breaks, which mark the dialogue."""
     if not book_text:
         return {}
     index = [i for i, e in enumerate(entries) if not is_structure(e)]
     lines = [entries[i] for i in index]
     flags = {}
-    one_label = len({line.get("speaker", "") for line in lines}) == 1
-    for f in check_lines(lines, book_text, guide, aliases, language=language, one_label=one_label):
+    for f in check_lines(lines, book_text, guide, aliases, language=language, unnamed=unnamed):
         flags.setdefault(index[f["index"]], []).append(f)
     return flags
 
@@ -594,7 +594,7 @@ def main():
     config = read_or_exit(config_store.effective, app_config_path)
     # CLAUDE CODE: The speaker checks read the aliases in it.
     read_or_exit(read_json_object, data_path("voice_config.json"))
-    multi_voice_or_exit(data_dir())
+    narration = multi_voice_or_exit(data_dir())
 
     # Locate annotated_script.json
     script_path = data_path("annotated_script.json")
@@ -677,7 +677,7 @@ def main():
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
     book_text, _, aliases = load_inputs(data_dir())
-    flags = speaker_flags(entries, book_text, guide, aliases, language)
+    flags = speaker_flags(entries, book_text, guide, aliases, language, unnamed_labels(narration))
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
     else:
@@ -823,7 +823,8 @@ def main():
     # CLAUDE CODE: The review LLM can introduce mixed-alphabet labels too, and
     # this also repairs scripts generated before generate_script fixed them.
     # Runs before narrator merging, which only merges entries labelled NARRATOR.
-    for old, new in fix_mixed_script_speakers(output).items():
+    mixed_labels = fix_mixed_script_speakers(output)
+    for old, new in mixed_labels.items():
         print(f"Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
     # CLAUDE CODE: Only this exact label is the narrator's voice.
     for entry in output:
@@ -831,7 +832,8 @@ def main():
             entry["speaker"] = "NARRATOR"
     # CLAUDE CODE: The review can bring back another form of a guide name, and
     # this also repairs scripts generated before generate_script fixed them.
-    for old, new in guide_label_fixes(output, guide).items():
+    guide_labels = guide_label_fixes(output, guide)
+    for old, new in guide_labels.items():
         print(f"Speaker label {old} -> {new} (character guide)")
 
     # CLAUDE CODE: Text that the review gave to a character is no longer without its speaker.
@@ -870,6 +872,12 @@ def main():
     if os.path.exists(chunks_path):
         os.remove(chunks_path)
         print("Cleared old chunks.json")
+
+    if narration.get("unreviewed"):
+        # CLAUDE CODE: The lines that this review left unreviewed have the narrator's label as it is now.
+        narrator = mixed_labels.get(narration["narrator"], narration["narrator"])
+        save_narration(data_dir(), "multi", guide_labels.get(narrator, narrator),
+                       **({"unreviewed": True} if failed_ranges else {}))
 
     total_changes = (total_stats["text_changed"] + total_stats["speaker_changed"] +
                      total_stats["instruct_changed"] + total_stats["entries_added"] +

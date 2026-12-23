@@ -166,18 +166,22 @@ ONE_NARRATOR = "This book has one narrator: convert it to a multi-voice book fir
 
 def read_narration(root_dir):
     """How the project's script was made: {"mode": "single" (one narrator reads the whole book)
-    or "multi", "narrator": the label of the narration}. Raises as read_json_object does."""
+    or "multi", "narrator": the label of the narration in the script}, and for the lines of one narrator:
+    "relabelled": the label that the Editor's lines have instead, "unreviewed": True from the conversion
+    to a multi-voice book until a review has been through the whole script.
+    Raises as read_json_object does."""
     path = os.path.join(root_dir, "state.json")
     narration = read_json_object(path).get("narration", MULTI_VOICE)
     if not (isinstance(narration, dict) and narration.get("mode") in ("single", "multi")
-            and isinstance(narration.get("narrator"), str)):
+            and isinstance(narration.get("narrator"), str) and isinstance(narration.get("relabelled", ""), str)):
         raise ProjectFileError(path, '"narration" is not a narration mode with its narrator', can_delete=False)
     return dict(narration)
 
 
-def save_narration(root_dir, mode, narrator):
+def save_narration(root_dir, mode, narrator, **more):
+    """`more`: "relabelled" and "unreviewed" of read_narration."""
     path = os.path.join(root_dir, "state.json")
-    atomic_json_write({**read_json_object(path), "narration": {"mode": mode, "narrator": narrator}}, path)
+    atomic_json_write({**read_json_object(path), "narration": {"mode": mode, "narrator": narrator, **more}}, path)
 
 
 def read_or_exit(read, *args):
@@ -190,10 +194,13 @@ def read_or_exit(read, *args):
 
 
 def multi_voice_or_exit(root_dir):
-    """End a stage script that is for books with several voices when the project has one narrator."""
-    if read_or_exit(read_narration, root_dir)["mode"] == "single":
+    """read_narration for a stage script that is for books with several voices: it ends when the
+    project has one narrator."""
+    narration = read_or_exit(read_narration, root_dir)
+    if narration["mode"] == "single":
         print(f"Error: {ONE_NARRATOR}")
         sys.exit(1)
+    return narration
 
 
 def atomic_json_write(data, target_path, max_retries=5):

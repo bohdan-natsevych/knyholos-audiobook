@@ -1099,8 +1099,8 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("АРХИМАНДРИТ", "«Пора»"), ("NARRATOR", "– раздался голос архимандрита."))
         self.assertEqual(_flags(lines, book, self.GUIDE), [])
 
-    def test_one_label_on_every_line_names_no_speaker(self):
-        """The lines of a book that one narrator read: each has at most one hint, which gives no speech to them."""
+    def test_an_unnamed_label_is_no_speaker(self):
+        """The lines that one narrator read: each has at most one hint, which gives no speech to the narrator."""
         for language, book in (
                 ("Russian", "– Где ключ? – спросила Вера. – Я его не вижу.\n\nОна ждала.\n\n– Под ковром.\n\n"
                             "Он шепнул: «Тише».\n"),
@@ -1112,7 +1112,7 @@ class SpeakerCheckTests(unittest.TestCase):
             for label in ("Narrator", guide[0]["label"], "NARRATOR"):
                 flags = speaker_checks.check_lines(
                     _lines(*((label, text) for text in (speech, narration, answer, quotation))), book, guide,
-                    language=language, one_label=True)
+                    language=language, unnamed={label})
                 with self.subTest(language, label=label):
                     self.assertEqual([(f["index"], f["kind"], f["speaker"], f["paragraph_speakers"]) for f in flags], [
                         (0, "speech_in_narration", None, []),
@@ -1121,6 +1121,22 @@ class SpeakerCheckTests(unittest.TestCase):
                     self.assertEqual([(p["speaker"], p["text"]) for p in flags[0]["parts"]], [
                         (None, speech.split(asked)[0].strip()), ("NARRATOR", asked), (None, speech.split(asked)[1].strip())])
                     self.assertIsNone(flags[-1]["parts"])
+
+    def test_unnamed_lines_beside_lines_with_speakers(self):
+        """A book that is reviewed in part: ОЛЬГА, who read it, is no speaker, and the others are checked as ever."""
+        book = "– Где ключ? – спросила Вера. – Я его не вижу.\n\n– Под ковром, – сказал он.\n\nОна ждала.\n"
+        lines = _lines(("ВЕРА", "Где ключ?"), ("NARRATOR", "– спросила Вера."), ("ОЛЬГА", "– Я его не вижу."),
+                       ("КЕЛ", "– Под ковром, – сказал он."), ("ОЛЬГА", "Она ждала."))
+        guide = [{"label": "ВЕРА", "also_called": [], "gender": "female"}]
+
+        def flags(**kwargs):
+            return [(f["index"], f["kind"], f["paragraph_speakers"])
+                    for f in speaker_checks.check_lines(lines, book, guide, language="Russian", **kwargs)]
+        kel = [(3, "mixed_line", []), (3, "unknown_label", [])]
+        self.assertEqual(flags(unnamed={"ОЛЬГА"}), [
+            (2, "speech_in_narration", ["ВЕРА"]), kel[0], (4, "narration_as_character", []), kel[1]])
+        self.assertEqual(flags(), [
+            kel[0], (4, "narration_as_character", []), (2, "unknown_label", []), (4, "unknown_label", []), kel[1]])
 
     def test_attribution_that_names_another_character_is_flagged(self):
         book = "   – Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать.\n"
@@ -1854,6 +1870,7 @@ class ScriptGenerationTests(unittest.TestCase):
         root, book = os.path.dirname(self.progress_path), "Alpha one goes here."
         single, multi = {"mode": "single", "narrator": "Olga"}, {"mode": "multi", "narrator": "NARRATOR"}
         utils.atomic_json_write({"input_file_path": "x", "other": 1}, os.path.join(root, "state.json"))
+        utils.save_narration(root, "multi", "Vera", unreviewed=True, relabelled="Olga")
         for name, llm, text, arguments, code, narration in (
                 ("one narrator", None, book, ("--single-speaker", "--speaker-name", "Olga"), 0, single),
                 ("the LLM is down", down, book, (), 1, single),
@@ -1865,6 +1882,15 @@ class ScriptGenerationTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.main_run(llm, text, *arguments)[0], code)
                 self.assertEqual(self.read("state.json"), {"input_file_path": "x", "other": 1, "narration": narration})
+
+    def test_a_mode_that_cannot_be_saved_leaves_the_old_script_and_its_passages(self):
+        names = "annotated_script.json", "script_sources.json", "state.json"
+        self.main_run(None, "The old book.", "--single-speaker")
+        before = [self.read(name) for name in names]
+        with mock.patch.object(generate_script, "save_narration", side_effect=PermissionError("in use")), \
+                self.assertRaises(PermissionError):
+            self.main_run(None, "Alpha one goes here.", "--single-speaker")
+        self.assertEqual([self.read(name) for name in names], before)
 
     def test_labels_are_written_without_outer_spaces(self):
         book = "Alpha one goes here."
@@ -2449,7 +2475,7 @@ class ReviewTests(unittest.TestCase):
         book = "– Где ключ? – спросила Вера. – Я его не вижу.\n\nОна долго ждала ответа.\n\n– Под ковром.\n"
         entries = [structure_entry(SCENE_BREAK)] + [
             {"speaker": "Narrator", "text": text, "instruct": "n"} for text in book.strip().split("\n\n")]
-        flags = review_script.speaker_flags(entries, book, [], {}, "Russian")
+        flags = review_script.speaker_flags(entries, book, [], {}, "Russian", {"Narrator"})
         self.assertEqual(review_script.batch_hints(entries, 0, 4, flags, []).splitlines()[1:], [
             '- entry 2 (Narrator) "– Где ключ? – спросила Вера. – Я его не вижу.": the book marks part of this line as '
             'speech; parts: whose?: "– Где ключ?" | NARRATOR: "– спросила Вера." | whose?: "– Я его не вижу."',
@@ -3223,6 +3249,50 @@ class ReviewRunTests(unittest.TestCase):
         voices, config = pm._load_voice_config(), pm._load_config()
         self.assertEqual(voices["NARRATOR"], voice)
         self.assertEqual(routing.resolve("NARRATOR", voices, config), routing.resolve("ВЕРА", voices, config))
+
+    def test_the_retry_of_a_converted_book_has_the_hints_of_its_first_review(self):
+        """Ольга tells the book and speaks in it; the reply for the third batch is refused."""
+        spoken = ["– Где ключ? – спросила Вера.", "– Он у меня.", "Они ждали.", "Стало темно.",
+                  "– Под ковром, – сказал он.", "– Я ушёл."]
+        book = os.path.join(self.root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("\n\n".join(spoken))
+        labels = ("ВЕРА", "ОЛЬГА", "NARRATOR", "NARRATOR", "КЕЛ", "КЕЛ")
+        reviewed = [{"speaker": label, "text": text, "instruct": "n"} for label, text in zip(labels, spoken)]
+        self.write("script_sources.json", {"chunks": ["\n\n".join(spoken)]})
+
+        def hints(prompt):
+            return [line for line in prompt.splitlines() if line.startswith("- entry ")]
+        guide_entry = {"label": "ОЛЬГА", "also_called": ["Ольга Ветрова"], "gender": "female"}
+        for typed, guide, label in (("Ольга", [], "Ольга"), ("ОЛЬГА ВЕТРОВА", [guide_entry], "ОЛЬГА")):
+            with self.subTest(typed):
+                self.write("annotated_script.json", [dict(e, src=0, speaker=typed) for e in _entries(*spoken)])
+                self.write("character_guide.json", {"guide": guide})
+                self.write("state.json", {"input_file_path": book, "other": 1})
+                utils.save_narration(self.root, "multi", typed, unreviewed=True, relabelled="Лена")
+                first, retry = [], []
+                code, output = self.review(
+                    lambda batch: ["Другие слова."] if batch == 3 else reviewed[2 * batch - 2:2 * batch], prompts=first)
+                self.assertEqual(code, 1, output)
+                self.assertEqual([e["speaker"] for e in self.script()][-2:], [label, label])
+                # The Editor's lines, which the relabel was about, are gone.
+                self.assertEqual(utils.read_narration(self.root),
+                                 {"mode": "multi", "narrator": label, "unreviewed": True})
+
+                code, output = self.review(lambda batch: reviewed[4:], prompts=retry)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(hints(retry[0]), [line.replace(f"({typed})", f"({label})") for line in hints(first[2])])
+                self.assertEqual(hints(retry[0]), [
+                    f'- entry 1 ({label}) "– Под ковром, – сказал он.": the book marks part of this line as speech; '
+                    'parts: whose?: "– Под ковром," | NARRATOR: "– сказал он."',
+                    f'- entry 2 ({label}) "– Я ушёл.": the book marks this as speech: whose?'])
+                with open(os.path.join(self.root, "state.json"), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), {"input_file_path": book, "other": 1,
+                                                    "narration": {"mode": "multi", "narrator": label}})
+                # The review has given every line its speaker, so her label is one too.
+                again = []
+                self.review(lambda batch: self.script()[2 * batch - 2:2 * batch], prompts=again)
+                self.assertFalse(any(f"({label})" in line and "whose?" in line for p in again for line in hints(p)))
 
     def test_fallback_mark_stays_on_the_narration_of_a_reviewed_entry(self):
         script = [dict(e, src=0, **({"fallback": True} if k in (0, 1, 3, 4) else {}))
@@ -4217,6 +4287,22 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual((voice_config["NARRATOR"]["ref_text"], voice_config["B"]["ref_text"]), ("Здесь мама!", "Б."))
         self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
 
+    def test_a_fix_that_keeps_the_clip_leaves_the_other_voices(self):
+        root, voice_config = self._saved_low_match_voice()
+        shared = voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
+        voice_config["B"] = {"type": "clone", "ref_audio": shared["ref_audio"], "ref_text": "Напечатано."}
+        voice_config["C"] = None
+        before = json.loads(json.dumps(voice_config))
+        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="heard")
+        self.assertEqual(voice_config["МЕЕХАЛА"]["ref_text"], "Здрасте, мама!")
+        self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
+        self.assertEqual({name: voice_config[name] for name in "NARRATOR B C".split()},
+                         {name: before[name] for name in "NARRATOR B C".split()})
+        # The open check of NARRATOR still has its takes; one of them replaces the clip of all.
+        generate_personas.resolve_ref_check(root, voice_config, "NARRATOR", take=1, use="script")
+        self.assertEqual({name: voice["ref_text"] for name, voice in voice_config.items() if voice},
+                         dict.fromkeys(("МЕЕХАЛА", "NARRATOR", "B"), "Зъясьте, мама!"))
+
     def test_a_new_persona_leaves_the_clip_that_another_voice_uses(self):
         # Clips are named by their time, which the clock of Windows can give twice.
         patcher = mock.patch.object(generate_personas.time, "time_ns", side_effect=itertools.count(1))
@@ -4239,6 +4325,7 @@ class PersonaTests(unittest.TestCase):
         # The library still has the clip, so its card in the Voices tab can show it.
         with open(os.path.join(root, "designed_voices", "manifest.json"), encoding="utf-8") as f:
             self.assertIn(os.path.basename(shared["ref_audio"]), [voice["filename"] for voice in json.load(f)])
+        voice_config["C"] = None
         redesign("NARRATOR")
         redesign("МЕЕХАЛА")
         self.assertEqual([path for path in kept if os.path.exists(os.path.join(root, path))], [])
@@ -4409,6 +4496,62 @@ class EpubTextTests(unittest.TestCase):
                 self.assertEqual(extractor.get_text().strip(), "Глава 1\nВетер.")
 
 
+    def text(self, body):
+        import app as app_module
+        extractor = app_module._HTMLTextExtractor()
+        extractor.feed(body)
+        extractor.close()
+        return extractor.get_text().strip()
+
+    def test_all_text_of_a_document_is_read(self):
+        for name, body, text in (
+                ("CDATA", "<p>One.</p><p><![CDATA[Tom & Jerry <ran>.]]></p><p>Two.</p>", "One.\nTom & Jerry <ran>.\nTwo."),
+                ("CDATA in a style", "<style><![CDATA[ p { } ]]></style><h:style><![CDATA[ p { } ]]></h:style><p>One.</p>", "One."),
+                ("an unfinished entity at the end", "<p>One.</p>Two &amp", "One.\nTwo &"),
+                ("a comment", "<p>One.<!-- <p>no</p> --> Two.</p>", "One. Two."),
+                ("Word's conditions", "<p>One.<![if !supportLists]> Two.<![endif]></p>", "One. Two."),
+                ("empty skipped tags", "<title/><script src='a.js'/><p>One.</p>", "One.")):
+            with self.subTest(name):
+                self.assertEqual(self.text(body), text)
+
+    def test_blocks_are_on_lines_of_their_own(self):
+        for body, text in (
+                ("<h1>Chapter 1</h1>It rained.", "Chapter 1\nIt rained."),
+                ("<h1>Chapter 1</h1> <i>It</i> rained.", "Chapter 1 \nIt rained."),
+                ("<div>One<p>Two</p>Three</div>Four", "One\nTwo\nThree\nFour"),
+                ("<dl><dt>Term</dt><dd>Meaning</dd></dl>", "Term\nMeaning"),
+                ("<table><caption>Ages</caption><tr><td>Vera</td></tr></table>Later", "Ages\nVera\nLater"),
+                *((f"One<{tag}>Two</{tag}>Three", "One\nTwo\nThree") for tag in (
+                    "address", "aside", "center", "details", "figcaption", "figure", "footer", "form", "header",
+                    "hgroup", "main", "menu", "nav", "ol", "pre", "summary", "ul")),
+                # A break that is there gets no second one.
+                ("<dl>\n<dt>Term</dt>\n<dd>Meaning</dd>\n</dl>", "Term\nMeaning"),
+                ("<header>One</header>\n  <main>Two</main>\r\n<footer>Three</footer>", "One\n  Two\r\nThree"),
+                ("One\n<pre>Two\nThree</pre>\nFour", "One\nTwo\nThree\nFour"),
+                ("<p>One</p>\n<p>Two</p><p>Three</p>", "One\n\nTwo\nThree"),
+                ("One<br/>Two<br/>\nThree<hr/>Four", "One\nTwo\nThree\nFour"),
+                ("<ul>\n<li>One</li>\n<li>Two</li>\n</ul>", "One\n\nTwo"),
+                # Inline tags never separate.
+                ("O<span>n</span>e<sup>2</sup> t<a href='x'>w</a>o<img src='x'/>s", "One2 twos"),
+                # A namespace prefix.
+                ("<h:head><h:title>No</h:title></h:head><h:p>O<h:b>n</h:b>e</h:p><h:p>Two</h:p>", "One\nTwo")):
+            with self.subTest(body):
+                self.assertEqual(self.text(body), text)
+
+    def test_the_cells_of_a_table_row_are_on_one_line(self):
+        rows = (("Имя", "Лет"), ("Вера", "31"), ("Кел", "8"))
+        compact = "<table>" + "".join(f"<tr><th>{a}</th><td>{b}</td></tr>" for a, b in rows) + "</table>"
+        spaced = compact.replace("><", ">\n  <")
+        for name, body in (("compact", compact), ("spaced", spaced), ("prefixed", re.sub(r"<(/?)", r"<\1h:", compact))):
+            with self.subTest(name):
+                text = self.text("<p>Список.</p>" + body)
+                self.assertEqual([" ".join(line.split()) for line in text.splitlines() if line.strip()],
+                                 ["Список.", "Имя Лет", "Вера 31", "Кел 8"])
+                # A number in a line of its own would be the heading of a chapter.
+                self.assertEqual([kind for kind, _ in book_structure.split_book(text, "Russian")], ["text"])
+        self.assertEqual(self.text("<tr><td>O<b>n</b>e</td><td></td><td><p>Two</p></td><td>Three</td></tr>"), "One\nTwo\nThree")
+
+
 class EpubImportTests(unittest.TestCase):
     def chapters(self, content):
         """app.epub_chapters of the EPUB `content`, and what the app logged."""
@@ -4440,7 +4583,9 @@ class EpubImportTests(unittest.TestCase):
                 ("other letters", "OEBPS/content.opf", ("%D0%93лава.xhtml", "Первый.xhtml"),
                  ("OEBPS/Глава.xhtml", unicodedata.normalize("NFD", "OEBPS/Первый.xhtml"))),
                 ("a fragment", "OEBPS/content.opf", ("ch1.xhtml#p3", "ch%232.xhtml#top"),
-                 ("OEBPS/ch1.xhtml", "OEBPS/ch#2.xhtml"))):
+                 ("OEBPS/ch1.xhtml", "OEBPS/ch#2.xhtml")),
+                ("an encoded name in the zip", "OEBPS/content.opf", ("ch%201.xhtml", "ch%25202.xhtml"),
+                 ("OEBPS/ch%201.xhtml", "OEBPS/ch%202.xhtml"))):
             epub = _epub({paths[1]: _page("The end."), paths[0]: _page("The start.")},
                          [("b", hrefs[1], XHTML), ("a", hrefs[0], XHTML)], ["a", "b"], opf=opf)
             with self.subTest(name):
@@ -4474,6 +4619,27 @@ class EpubImportTests(unittest.TestCase):
                                "EPUB: OEBPS/cover.xhtml has no text"])
         self.assertEqual([text for _, text in self.chapters(_epub(files, manifest, ["nav", "one"]))[0]],
                          ["Contents.", "One."])
+
+    def test_chapters_in_another_format_refuse_the_book(self):
+        files = {"OEBPS/ch1.xhtml": _page("One."), "OEBPS/ch2.xml": "<dtbook><p>Two.</p></dtbook>", "OEBPS/ch3.pdf": "%PDF"}
+        manifest = [("one", "ch1.xhtml", XHTML), ("two", "ch2.xml", "application/x-dtbook+xml"),
+                    ("three", "ch3.pdf", "application/pdf"), ("four", "ch4", ""), ("map", "map.svg", "image/svg+xml")]
+        self.assertEqual(self.refused(_epub(files, manifest, ["one", "two", "map", "three", "four"])),
+                         "the EPUB is incomplete. Missing or unreadable: OEBPS/ch2.xml (application/x-dtbook+xml: "
+                         "the app reads only XHTML); OEBPS/ch3.pdf (application/pdf: the app reads only XHTML); "
+                         "OEBPS/ch4 (no media type: the app reads only XHTML)")
+        self.assertEqual(self.chapters(_epub(files, manifest, ["one", "map"]))[0], [("OEBPS/ch1.xhtml", "One.")])
+
+    def test_a_document_that_does_not_end_refuses_the_book(self):
+        files = {"OEBPS/1.xhtml": "<html><body><p>One.</p><!-- note <p>Two.</p></body></html>",
+                 "OEBPS/2.xhtml": "<html><head><title>Two</head><body><p>Two.</p></body></html>",
+                 "OEBPS/3.xhtml": "<html><body><p>Three.</p><style>p { }<p>Four.</p></body></html>",
+                 "OEBPS/ok.xhtml": _page("One.")}
+        manifest = [(name[6:], name[6:], XHTML) for name in files]
+        self.assertEqual(self.refused(_epub(files, manifest, [m[0] for m in manifest])),
+                         "the EPUB is incomplete. Missing or unreadable: OEBPS/1.xhtml (a comment in it has no end); "
+                         "OEBPS/2.xhtml (a title, style or script in it has no end); "
+                         "OEBPS/3.xhtml (a title, style or script in it has no end)")
 
     def test_a_file_is_read_once(self):
         files = {"OEBPS/ch1.xhtml": _page("One."), "OEBPS/ch2.xhtml": _page("Two.")}
@@ -6226,12 +6392,20 @@ class ProjectTests(unittest.TestCase):
 
     def test_a_relabelled_narrator_stays_the_narrator(self):
         self.pm.load_chunks()
-        for mode, old, new, narrator in (("single", "NARRATOR", "Ольга", "Ольга"), ("single", "A", "B", "Ольга"),
-                                         ("single", "nobody", "B", "Ольга"), ("multi", "Ольга", "NARRATOR", "Ольга")):
-            with self.subTest(mode=mode, old=old):
-                utils.save_narration(self.root, mode, utils.read_narration(self.root)["narrator"])
+        single, unreviewed = {"mode": "single"}, {"mode": "multi", "unreviewed": True}
+        for narration, old, new, relabelled in (
+                (single, "NARRATOR", "Ольга", "Ольга"), (single, "A", "B", "Ольга"), (single, "nobody", "B", "Ольга"),
+                (unreviewed, "Ольга", "Лена", "Лена"), (unreviewed, "NARRATOR", "B", "Лена"),
+                ({"mode": "multi"}, "Лена", "NARRATOR", "Лена")):
+            with self.subTest(narration, old=old):
+                # The script keeps the label "NARRATOR", which a review reads.
+                before = {"narrator": "NARRATOR", **utils.read_narration(self.root), **narration}
+                if "unreviewed" not in narration:
+                    before.pop("unreviewed", None)
+                utils.save_narration(self.root, **before)
                 self.pm.relabel_speaker(old, new)
-                self.assertEqual(utils.read_narration(self.root), {"mode": mode, "narrator": narrator})
+                self.assertEqual(utils.read_narration(self.root),
+                                 {**narration, "narrator": "NARRATOR", "relabelled": relabelled})
 
     def test_a_label_is_stored_without_outer_spaces(self):
         self.pm.load_chunks()
@@ -6311,18 +6485,23 @@ class ProjectTests(unittest.TestCase):
         with open(book, "w", encoding="utf-8") as f:
             f.write("   – Где ключ? – спросила Вера.\n   – Под ковром.\n")
         utils.atomic_json_write({"input_file_path": book}, os.path.join(self.root, "state.json"))
-        for labels in (("Ольга", "Ольга"), ("Ольга", "ВЕРА")):
-            with self.subTest(labels=labels):
-                utils.atomic_json_write([
-                    {"speaker": labels[0], "text": "– Где ключ? – спросила Вера.", "instruct": ""},
-                    {"speaker": labels[1], "text": "– Под ковром.", "instruct": ""}], self.pm.script_path)
-                self.pm.load_chunks()
-                utils.save_narration(self.root, "single", "Ольга")
-                self.assertEqual(self.pm.speaker_checks(), [])
-                utils.save_narration(self.root, "multi", "Ольга")
-                self.assertIn((0, "speech_in_narration" if labels[1] == "Ольга" else "mixed_line"),
-                              [(f["id"], f["kind"]) for f in self.pm.speaker_checks()])
-                os.remove(self.pm.chunks_path)
+        utils.atomic_json_write([
+            {"speaker": "Ольга", "text": "– Где ключ? – спросила Вера.", "instruct": ""},
+            {"speaker": "Ольга", "text": "– Под ковром.", "instruct": "calm"}], self.pm.script_path)
+        self.pm.load_chunks()
+
+        def flags():
+            return [(f["id"], f["kind"], (f["parts"] or [{}])[0].get("speaker")) for f in self.pm.speaker_checks()]
+        utils.save_narration(self.root, "single", "Ольга")
+        self.assertEqual(flags(), [])
+        utils.save_narration(self.root, "multi", "Ольга", unreviewed=True)
+        self.assertEqual(flags(), [(0, "speech_in_narration", None), (1, "speech_in_narration", None)])
+        self.pm.update_chunk(1, {"speaker": "ВЕРА"})
+        self.assertEqual(flags(), [(0, "speech_in_narration", None)])
+        self.pm.relabel_speaker("Ольга", "Лена")
+        self.assertEqual(flags(), [(0, "speech_in_narration", None)])
+        utils.save_narration(self.root, "multi", "Лена")
+        self.assertEqual(flags(), [(0, "mixed_line", "Лена"), (0, "unknown_label", None)])
 
     def test_speaker_checks_need_the_book(self):
         self.pm.load_chunks()
@@ -8017,7 +8196,8 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual((self.narration()["mode"], self.revisions()), ("single", []))
 
         result = self.convert()
-        self.assertEqual(result, {"narration": {"mode": "multi", "narrator": "Ольга"}, "backup": self.revisions()[0]})
+        self.assertEqual(result, {"narration": {"mode": "multi", "narrator": "Ольга", "unreviewed": True},
+                                  "backup": self.revisions()[0]})
         after = project_files_of(self.root)
         self.assertEqual(json.loads(after.pop("state.json")), {**state, "narration": result["narration"]})
         self.assertEqual(after, before)
@@ -8051,6 +8231,15 @@ class ProjectApiTests(unittest.TestCase):
                 self.convert()
                 self.assertEqual(json.loads(self.read("voice_config.json")),
                                  {**voices, "NARRATOR": narration} if narration else voices)
+
+    def test_a_narrator_relabelled_in_the_editor_gives_the_voice(self):
+        utils.save_narration(self.root, "single", "A")
+        self.pm.relabel_speaker("A", "C")
+        utils.atomic_json_write({"A": {"type": "custom", "voice": "Serena"}, "C": {"type": "custom", "voice": "Ryan"}},
+                                self.pm.voice_config_path)
+        self.assertEqual(self.convert()["narration"],
+                         {"mode": "multi", "narrator": "A", "relabelled": "C", "unreviewed": True})
+        self.assertEqual(json.loads(self.read("voice_config.json"))["NARRATOR"], {"type": "custom", "voice": "Ryan"})
 
     def test_a_conversion_keeps_the_clips(self):
         self.pm.generate_chunks_batch([0, 1], -1, 2)

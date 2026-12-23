@@ -851,11 +851,23 @@ async def config_impact(partial: Dict[str, Any]):
     return {**project_manager.lines_made_stale(config), **project_manager.routes_lost(config)}
 
 class _HTMLTextExtractor(HTMLParser):
-    """Strip HTML tags from EPUB content, preserving block-level structure."""
+    """The text of an XHTML document: blocks on lines of their own, the cells of a table row on one line.
+    close() raises EpubError when the document ends in a part that has no text, such as a comment."""
+    # CLAUDE CODE: These tags always start a new line, so "</p>\n<p>" is a blank line.
     BLOCK_TAGS = frozenset({
         'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
         'li', 'blockquote', 'br', 'hr', 'tr', 'section', 'article',
     })
+    # CLAUDE CODE: What else HTML displays as a block. These tags, and the end of every block, start a new
+    # line only where the text has no line break yet.
+    OTHER_BLOCK_TAGS = frozenset({
+        'address', 'aside', 'caption', 'center', 'dd', 'details', 'dialog', 'dir', 'dl', 'dt', 'fieldset',
+        'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'legend', 'main', 'menu', 'nav', 'ol',
+        'optgroup', 'option', 'pre', 'search', 'summary', 'table', 'tbody', 'tfoot', 'thead', 'ul',
+    })
+    # CLAUDE CODE: A space stands between the cells of a row, also where the file has a line break there:
+    # a number alone on its line is a chapter heading (book_structure).
+    CELL_TAGS = frozenset({'td', 'th'})
     # CLAUDE CODE: 'title' holds the document title from <head>; HTMLParser reports it as
     # data, so without skipping it every chapter's title is read into the book text.
     SKIP_TAGS = frozenset({'style', 'script', 'title'})
@@ -864,23 +876,53 @@ class _HTMLTextExtractor(HTMLParser):
         super().__init__()
         self.parts = []
         self._pending_newline = False
+        self._block_edge = False    # a line break is needed if there is none
+        self._new_cell = False
+        self._after_cell = False
         self._after_br = False
         self._skip_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
+        tag = tag.rpartition(':')[2]    # "h:p" is a p
+        self._after_cell = False
         if tag in self.SKIP_TAGS:
             self._skip_depth += 1
         elif tag in self.BLOCK_TAGS:
             self._after_br = tag == 'br' and not self._pending_newline
             self._pending_newline = True
+        elif tag in self.OTHER_BLOCK_TAGS:
+            self._block_edge = True
+        elif tag in self.CELL_TAGS:
+            self._new_cell = True
 
     def handle_endtag(self, tag):
-        if tag.lower() in self.SKIP_TAGS and self._skip_depth > 0:
+        tag = tag.rpartition(':')[2]
+        self._after_cell = tag in self.CELL_TAGS
+        if tag in self.SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
+        elif tag in self.BLOCK_TAGS or tag in self.OTHER_BLOCK_TAGS:
+            self._block_edge = True
+
+    def unknown_decl(self, data):
+        if data.startswith('CDATA['):
+            self.handle_data(data[len('CDATA['):])
+
+    def close(self):
+        # CLAUDE CODE: The parser has not read on from an open comment, and would drop the text after it.
+        if self.rawdata.startswith('<!--'):
+            raise EpubError("a comment in it has no end")
+        if self._skip_depth > 0:
+            raise EpubError("a title, style or script in it has no end")
+        super().close()
+
+    def _on_new_line(self):
+        for part in reversed(self.parts):
+            if part.strip(' \t\r'):
+                return part.rstrip(' \t\r').endswith('\n')
+        return True
 
     def handle_data(self, data):
-        if self._skip_depth > 0:
+        if self._skip_depth > 0 or (self._after_cell and data.isspace()):
             return
         if self._after_br:
             # CLAUDE CODE: A file can go on in a new line after <br/>. Both together are one line
@@ -890,7 +932,17 @@ class _HTMLTextExtractor(HTMLParser):
         if self._pending_newline:
             if self.parts:
                 self.parts.append('\n')
-            self._pending_newline = False
+            self._pending_newline = self._block_edge = False
+        elif self._block_edge:
+            text = data.lstrip()
+            if '\n' in data[:len(data) - len(text)] or self._on_new_line():
+                self._block_edge = False
+            elif text:
+                self.parts.append('\n')
+                self._block_edge = False
+        elif self._new_cell and self.parts and not (self.parts[-1][-1:].isspace() or data[:1].isspace()):
+            self.parts.append(' ')
+        self._new_cell = False
         self.parts.append(data)
 
     def get_text(self):
@@ -983,12 +1035,17 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
                 missing.append(f"{item_id} (no file in the manifest)")
                 continue
             url_path = href.split("#")[0]
-            if "html" not in media_type.lower() and not url_path.lower().endswith((".xhtml", ".html", ".htm")):
+            is_html = "html" in media_type.lower() or url_path.lower().endswith((".xhtml", ".html", ".htm"))
+            if not is_html and media_type.lower().startswith("image/"):
                 logger.info(f"EPUB: skipped {href} ({media_type}): not a text")
                 continue
-            name = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), unquote(url_path)))
-            name = unicodedata.normalize("NFC", name)
-            if name not in files:
+            # CLAUDE CODE: The href is a URL, but some zips have the file under the encoded name ("ch%201.xhtml").
+            names = [unicodedata.normalize("NFC", posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), path)))
+                     for path in (unquote(url_path), url_path)]
+            name = names[1] if names[0] not in files and names[1] in files else names[0]
+            if not is_html:
+                missing.append(f"{name} ({media_type or 'no media type'}: the app reads only XHTML)")
+            elif name not in files:
                 missing.append(name)
             elif name in documents:
                 logger.info(f"EPUB: {name} is in the reading order again: read once")
@@ -1003,13 +1060,13 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
 
         chapters = []
         for name in documents:
+            extractor = _HTMLTextExtractor()
             try:
-                document = _decode_document(read(name))
+                extractor.feed(_decode_document(read(name)))
+                extractor.close()
             except EpubError as e:
                 missing.append(f"{name} ({e})")
                 continue
-            extractor = _HTMLTextExtractor()
-            extractor.feed(document)
             # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
             # The parser also makes an "\r" of "&#13;", which can stand before "\r\n".
             text = re.sub(r'\r+\n', '\n', extractor.get_text()).strip()
@@ -1974,7 +2031,8 @@ class NarrationRequest(BaseModel):
 async def set_narration(request: NarrationRequest):
     """Convert a book with one narrator to a multi-voice book, which can be reviewed and get personas.
     Its lines and clips stay as they are. NARRATOR, the label that the review gives the narration, gets
-    the narrator's voice unless it has one."""
+    the narrator's voice unless it has one. Until a review has given every line its speaker, the
+    narrator's label names none ("unreviewed", see speaker_checks.unnamed_labels)."""
     _require_project_ready()
     _require_project_idle()
     narration, backup = _narration(), None
@@ -1982,11 +2040,11 @@ async def set_narration(request: NarrationRequest):
         _require_settings()
         backup = _backup_before("before converting to a multi-voice book")
         voices = read_json_object(VOICE_CONFIG_PATH)
-        voice = routing.chosen_voice(narration["narrator"], voices)
+        voice = routing.chosen_voice(narration.get("relabelled", narration["narrator"]), voices)
         if voice and not routing.chosen_voice("NARRATOR", voices):
             atomic_json_write({**voices, "NARRATOR": voice}, VOICE_CONFIG_PATH)
         # CLAUDE CODE: Last, so that a stop before it leaves a book that can be converted.
-        save_narration(DATA_DIR, request.mode, narration["narrator"])
+        save_narration(DATA_DIR, **{**narration, "mode": request.mode, "unreviewed": True})
     return {"narration": _narration(), "backup": backup}
 
 @app.get("/api/script/export")

@@ -587,15 +587,16 @@ class ProjectManager:
         book_text, guide, aliases = speaker_checks.load_inputs(self.root_dir)
         if not book_text:
             return lambda: None
-        if read_narration(self.root_dir)["mode"] == "single":
+        narration = read_narration(self.root_dir)
+        if narration["mode"] == "single":
             return lambda: []
         chunks = self.load_chunks()
         language = self._load_config()["language"]
 
         def check():
             lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
-            one_label = len({line["speaker"] for line in lines}) == 1
-            flags = speaker_checks.check_lines(lines, book_text, guide, aliases, language=language, one_label=one_label)
+            flags = speaker_checks.check_lines(lines, book_text, guide, aliases, language=language,
+                                               unnamed=speaker_checks.unnamed_labels(narration))
             return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
                     for f in flags if not chunks[f["index"]].get("speaker_ok")]
         return check
@@ -716,8 +717,8 @@ class ProjectManager:
     def relabel_speaker(self, old, new):
         """Give every line labelled `old` the label `new`; returns how many changed.
         Failed lines become pending; done lines stay done until refresh_stale finds their
-        clip's voice changed (another label of the same voice keeps the clip). The narrator
-        of a book with one narrator stays its narrator."""
+        clip's voice changed (another label of the same voice keeps the clip). The one narrator
+        of a book is still known under the new label (utils.read_narration)."""
         old, new = old.strip(), new.strip()
         if not new or new == old:
             raise ValueError("The new label must differ from the old one and not be empty")
@@ -734,8 +735,9 @@ class ProjectManager:
                     chunk.pop("error", None)
             if changed:
                 atomic_json_write(chunks, self.chunks_path)
-                if narration == {"mode": "single", "narrator": old}:
-                    save_narration(self.root_dir, "single", new)
+                if (narration["mode"] == "single" or narration.get("unreviewed")) \
+                        and old == narration.get("relabelled", narration["narrator"]):
+                    save_narration(self.root_dir, **{**narration, "relabelled": new})
             return len(changed)
 
     def clip_review(self, index):

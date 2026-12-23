@@ -882,7 +882,7 @@ def epub_book(chapters, files):
 
 def test_upload_epub():
     book = epub_book(["Text/%D0%93лава%201.xhtml", "../Text/ch2.xhtml#start"],
-                     {"Text/ch2.xhtml": "<html><body><p>The end.</p></body></html>",
+                     {"Text/ch2.xhtml": "<html><body><p>The <![CDATA[end]]>.</p></body></html>",
                       "OEBPS/Text/Глава 1.xhtml": "<html><body><h1>Chap<b>ter</b> 1</h1><p>The start.</p></body></html>"})
     r = upload_text(f"{TEST_PREFIX}chapters.epub", book)
     assert_status(r, 200)
@@ -898,16 +898,19 @@ def test_upload_epub():
 
 
 def test_refused_uploads_keep_the_book():
-    """An EPUB without one of its chapters, with an unreadable or an encrypted one, and names that no file can have."""
+    """An EPUB without one of its chapters, with one that is unreadable, not finished or encrypted, and names
+    that no file can have."""
     files = {"OEBPS/ch1.xhtml": "<html><body><p>One.</p></body></html>"}
     book = epub_book(["ch1.xhtml", "ch2.xhtml"], files)
     garbled = epub_book(["ch1.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>Раз.</p></body></html>".encode("cp1251")})
+    unfinished = epub_book(["ch1.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>One.</p><!-- <p>Two.</p></body></html>"})
     protected = epub_book(["ch1.xhtml"], {**files, "META-INF/encryption.xml": (
         '<encryption xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData><enc:CipherData>'
         '<enc:CipherReference URI="OEBPS/ch1.xhtml"/></enc:CipherData></enc:EncryptedData></encryption>')})
     config, projects = get("/api/config").json(), get("/api/projects").json()
     uploads = [(f"{TEST_PREFIX}incomplete.epub", book, "OEBPS/ch2.xhtml"),
                (f"{TEST_PREFIX}garbled.epub", garbled, "OEBPS/ch1.xhtml (its text is not utf-8)"),
+               (f"{TEST_PREFIX}unfinished.epub", unfinished, "OEBPS/ch1.xhtml (a comment in it has no end)"),
                (f"{TEST_PREFIX}protected.epub", protected, "copy-protected"),
                (f"{TEST_PREFIX}{'x' * 300}.txt", b"New.", "too long")]
     if shared["local"] and os.name == "nt":
@@ -1102,7 +1105,7 @@ def test_conversion_allows_review():
     lines = get("/api/chunks").json()
     r = post("/api/project/narration", json={"mode": "multi"})
     assert_status(r, 200)
-    narration = {"mode": "multi", "narrator": "narrator"}
+    narration = {"mode": "multi", "narrator": "narrator", "unreviewed": True}
     listed = listed_project(r.json()["backup"])
     if r.json()["narration"] != narration or not listed or listed["reason"] != "before converting to a multi-voice book":
         raise TestFailure(f"Unexpected answer: {r.json()}, its backup: {listed}")
@@ -2313,7 +2316,7 @@ def test_open_recovers_from_unreadable_chunks():
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()),
-                  "narration": {"mode": "multi", "narrator": "narrator"}, "error": None}:
+                  "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
 

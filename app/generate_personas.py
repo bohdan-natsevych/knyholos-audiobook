@@ -1016,7 +1016,7 @@ def _clear_ref_check(root, voice_config, speaker):
     """Close the speaker's text check and delete the takes that no other voice keeps."""
     check = voice_config.get(speaker, {}).pop("ref_check", None) or {}
     kept = {take.get("audio") for voice in voice_config.values()
-            for take in (voice.get("ref_check") or {}).get("takes") or []}
+            for take in ((voice or {}).get("ref_check") or {}).get("takes") or []}
     _remove_files(os.path.join(root, take["audio"]) for take in check.get("takes") or []
                   if take.get("audio") and take["audio"] not in kept)
 
@@ -1067,13 +1067,16 @@ def resolve_ref_check(root, voice_config, speaker, take, use):
     # CLAUDE CODE: The clip's modification time is part of each rendered line's
     # render_sig: copying another take makes those lines pending; the take already
     # in use (the same audio) is not copied, so they stay done.
+    fixed = [speaker]
     if not (os.path.exists(ref_path) and filecmp.cmp(take_path, ref_path, shallow=False)):
         shutil.copyfile(take_path, ref_path)
-    # CLAUDE CODE: The narration of a converted book uses the clip of its former narrator.
-    for name, voice in voice_config.items():
-        if os.path.normpath(voice.get("ref_audio") or "") == os.path.normpath(entry["ref_audio"]):
-            voice["ref_text"] = text
-            _clear_ref_check(root, voice_config, name)
+        # CLAUDE CODE: Every voice with this clip says the new text now: the narration of a converted
+        # book has the clip of its former narrator.
+        fixed = [name for name, voice in voice_config.items()
+                 if os.path.normpath((voice or {}).get("ref_audio") or "") == os.path.normpath(entry["ref_audio"])]
+    for name in fixed:
+        voice_config[name]["ref_text"] = text
+        _clear_ref_check(root, voice_config, name)
     _set_designed_voice_text(root, os.path.basename(ref_path), text)
 
 
@@ -1150,7 +1153,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
                 except Exception:
                     manifest = []
 
-            in_use = {os.path.basename(voice.get("ref_audio") or "") for voice in voice_config.values()}
+            in_use = {os.path.basename((voice or {}).get("ref_audio") or "") for voice in voice_config.values()}
             stale_entries = [entry for entry in manifest
                              if entry.get("name") == speaker and entry.get("filename") not in in_use]
             manifest = [entry for entry in manifest if entry not in stale_entries]
