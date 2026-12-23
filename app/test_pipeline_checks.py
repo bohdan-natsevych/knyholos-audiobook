@@ -2258,6 +2258,15 @@ class ScriptRetryTests(unittest.TestCase):
         code, output = self.script_stage(arguments=["--only-failed"])
         self.assertEqual((code, list(self.asked)), (0, [self.PARTS[2][0]]), output)
 
+    def test_a_damaged_guide_makes_the_next_script_a_new_one(self):
+        """The script stage builds the guide again, so its script is not the one the failed lines are from."""
+        self.generate("Beta")
+        self.configure(character_guide_section_chars=1000)
+        self.assertEqual(self.failed_lines(), 1)        # there is no guide yet, as for the script
+        with open(os.path.join(self.root, "character_guide.json"), "w") as f:
+            f.write("{broken")
+        self.assertEqual(self.failed_lines(), 0)
+
     def test_what_was_scripted_before_a_stop_is_put_in(self):
         for name, stop, code in (("the process ends", {"stop_at": "Zeta"}, "stopped"),
                                  ("the server is down", {"down_at": "Zeta"}, 1)):

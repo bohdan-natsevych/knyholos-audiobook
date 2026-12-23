@@ -834,7 +834,10 @@ def failed_lines_to_retry(root_dir: str, config: dict, book_path: str) -> int:
     """How many lines Generate Script would ask the LLM for again in the project `root_dir` with these settings
     (effective); 0 when it would write a new script. Raises ProjectFileError for a file that cannot be used."""
     generation = config["generation"]
-    guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
+    try:
+        guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
+    except ProjectFileError:
+        return 0    # the run builds the guide again
     try:
         book = read_book(book_path)
     except ValueError as e:
