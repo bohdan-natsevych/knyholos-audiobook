@@ -45,7 +45,7 @@ RULES:
      Source: '“I told you”—he struck the table—“to leave.”'
      → MARCUS: "I told you" → NARRATOR: "—he struck the table—" → MARCUS: "to leave."
      A dash inside one continuous speech (e.g. '“Our task—if we take it—is simple.”') is ordinary punctuation and stays. When a speech runs over several paragraphs, each of them opens with a quotation mark and only the last one closes: they all belong to the same speaker.
-   - In a book told in the first person, only what "I" say aloud goes to that character's label (from the CHARACTER GUIDE or the text). What "I" tell, do, see and think is narration and stays NARRATOR:
+   - In a book told in the first person, only what "I" say aloud goes to that character's label (from the CHARACTER GUIDE or the text; I if neither names them). What "I" tell, do, see and think is narration and stays NARRATOR:
      Source: '“Where does this road go?” I asked. The old man shrugged. “Nowhere, Mr. Hartley,” he said.'
      → HARTLEY: "Where does this road go?" → NARRATOR: "I asked. The old man shrugged." → OLD MAN: "Nowhere, Mr. Hartley," → NARRATOR: "he said."
    - Quotation marks around a title, a name or a single word in the narration are not dialogue. Keep them, and keep the sentence as NARRATOR:

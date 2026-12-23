@@ -2,7 +2,7 @@
 written, and list every character with the other ways the text refers to them.
 
 Script chunks are small (the model must write each one back as JSON), so on its
-own a chunk cannot know that "девочка" in chapter 1 is the Меехала named in
+own a chunk cannot know that "мальчик" in chapter 1 is the Родион named in
 chapter 3. The guide is built from the whole book first and then given to every
 chunk, so speaker labels are right and spelled the same way from the start.
 
@@ -60,16 +60,16 @@ _GUIDE_EXAMPLES = {
         "names": '(e.g. "the lieutenant", "the girl", "Roz")',
         "replaced": 'that GIRL is JOANNA, return JOANNA with "replaces": ["GIRL"]',
         "forms": '(HARTLEY / THOMAS HARTLEY)',
-        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "I" is one of the characters: include them under the name the others use for them, and describe them like everybody else.',
+        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "I" is one of the characters: include them under the name the others use for them (I if nobody names them), and describe them like everybody else.',
     },
     "Russian": {
-        "label": 'ЛИДИЯ, not a full formal name',
-        "spelling": "in the book's alphabet (a Russian book gives e.g. КЕННЕТ; never transliterate)",
-        "generic": "in the book's language (e.g. БУРГОМИСТР)",
-        "names": '(e.g. "лейтенант", "девочка", "малышка")',
-        "replaced": 'that ДЕВОЧКА is МЕЕХАЛА, return МЕЕХАЛА with "replaces": ["ДЕВОЧКА"]',
-        "forms": '(СЕВИК / ДЕВРАМ СЕВИК)',
-        "narrator": "Do not include the narrator.",
+        "label": 'ТАМАРА, not a full formal name',
+        "spelling": "in the book's alphabet (a Russian book gives e.g. ГЛЕБ; never transliterate)",
+        "generic": "in the book's language (e.g. КОНДУКТОР)",
+        "names": '(e.g. "доктор", "мальчик", "Глебушка")',
+        "replaced": 'that МАЛЬЧИК is РОДИОН, return РОДИОН with "replaces": ["МАЛЬЧИК"]',
+        "forms": '(ЛАПИН / ГЛЕБ ЛАПИН)',
+        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "я" is one of the characters: include them under the name the others use for them (Я if nobody names them), and describe them like everybody else.',
     },
 }
 
@@ -354,10 +354,22 @@ def format_guide_for_chunk(guide):
     return "\n".join(lines)
 
 
+# CLAUDE CODE: The label of the character who tells a book in the first person and whom nobody names
+# (_GUIDE_EXAMPLES, "narrator"), as words() has it.
+_TELLERS = (["i"], ["я"])
+
+
+def _is_name_form(name_words, label):
+    """Whether a name that the guide lists for the character `label` is a form of that label: one of the
+    two contains the other's words. The I of the teller is one too."""
+    own, other = set(name_words), set(words(label))
+    return own < other or own > other or name_words in _TELLERS
+
+
 def merge_name_forms(guide):
     """Fold an entry into the one character that lists its label among its names
-    when the label is a form of that character's name (СЕВИК into ДЕВРАМ СЕВИК,
-    whose "also called" has "Севик"). In place; returns {folded label: kept label}.
+    when the label is a form of that character's name (_is_name_form: СЕВИК into ДЕВРАМ
+    СЕВИК, whose "also called" has "Севик"). In place; returns {folded label: kept label}.
 
     The guide LLM can only merge through "replaces", which names entries of the
     current guide, so two entries made in one reply, or a missed "replaces",
@@ -375,8 +387,7 @@ def merge_name_forms(guide):
             if len(owners) != 1:
                 continue
             owner = owners[0]
-            own, other = set(key), set(words(owner["label"]))
-            if not (own < other or own > other):
+            if not _is_name_form(key, owner["label"]):
                 continue
             _add_aliases(owner, entry.get("also_called", [])
                          + [" ".join(t.capitalize() for t in entry["label"].split())])
@@ -397,8 +408,8 @@ def guide_label_for(speaker, guide):
     """The guide label that `speaker` is another form of the name of, or None.
 
     Only a name form is resolved: the guide lists `speaker` among the names of
-    exactly one character, and one of the two labels contains the other's words
-    (ВАЛЬДОР / КОНСТАНТИН ВАЛЬДОР either way). Roles, nicknames and descriptions
+    exactly one character, and it is a form of that label (_is_name_form: ВАЛЬДОР /
+    КОНСТАНТИН ВАЛЬДОР either way). Roles, nicknames and descriptions
     can mean different people in different scenes, so they are left to the LLM.
     """
     key = words(speaker)
@@ -406,10 +417,7 @@ def guide_label_for(speaker, guide):
         return None
     matches = [e["label"] for e in guide or []
                if any(words(name) == key for name in e.get("also_called", []))]
-    if len(matches) != 1:
-        return None
-    own, label = set(key), set(words(matches[0]))
-    return matches[0] if own < label or own > label else None
+    return matches[0] if len(matches) == 1 and _is_name_form(key, matches[0]) else None
 
 
 def guide_role_candidates(speaker, guide):

@@ -271,7 +271,7 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
     context_parts = []
 
     # CLAUDE CODE: The guide is built from the whole book before the first chunk,
-    # so this chunk knows who unnamed references ("девочка") really are. It comes
+    # so this chunk knows who unnamed references ("мальчик") really are. It comes
     # first because it is the same for every chunk: the LLM server reuses the work
     # on a prompt's start that the previous request had (llama.cpp prompt cache).
     if character_guide:

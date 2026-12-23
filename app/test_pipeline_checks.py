@@ -1224,6 +1224,20 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("КЕЙН", "– Это – всё что я требую. Пока что."))
         self.assertEqual(_flags(lines, book, guide), [])
 
+    def test_the_label_of_a_teller_without_a_name_is_checked_like_a_name(self):
+        for language, teller, book, lines in (
+                ("English", "I", "“Where does this road go?” I asked.\n\n“Nowhere,” the old man said.",
+                 (("OLD MAN", "Where does this road go?"), ("NARRATOR", "I asked."), ("I", "Nowhere,"),
+                  ("NARRATOR", "the old man said."))),
+                ("Russian", "Я", "– Куда ведёт эта дорога? – спросил я.\n\n– Никуда, – ответил старик. – Я там был.",
+                 (("Я", "Куда ведёт эта дорога?"), ("NARRATOR", "спросил я."), ("СТАРИК", "Никуда,"),
+                  ("NARRATOR", "ответил старик."), ("СТАРИК", "Я там был.")))):
+            with self.subTest(language):
+                guide = [{"label": teller, "also_called": [], "gender": "male"},
+                         {"label": "OLD MAN" if language == "English" else "СТАРИК", "also_called": []}]
+                self.assertEqual(_flags(_lines(*lines), book, guide, language=language),
+                                 [(0, "attribution")] if language == "English" else [])
+
     def test_labels_the_book_never_uses_are_flagged_with_the_closest_guide_name(self):
         # "нравится" shares the first letters of НРАВОТ but is not a form of it; "нового" is a
         # form of "новый", "Скойе" of "Скойя".
@@ -2285,6 +2299,29 @@ class CharacterGuideTests(unittest.TestCase):
         self.assertEqual(guide[0]["also_called"], ["Севик", "рыцарь", "придворный"])
         self.assertEqual(guide[0]["about"], "Knight of House Viridion. Courtier of ДЖАЯ.")
         self.assertEqual(character_guide.merge_name_forms(guide), {})
+
+    def test_the_label_of_a_teller_without_a_name(self):
+        """I (Я) is a label like any other; where the guide has the name, it is another name of that person."""
+        for teller, named, other in (("I", "MR. HARTLEY", "ANNA"), ("Я", "ЛАПИН", "АННА")):
+            with self.subTest(teller):
+                entries = [{"label": teller, "also_called": [], "gender": "male", "about": "Tells the story."},
+                           {"label": other, "also_called": ["сестра", "sister"]}]
+                changes = character_guide._normalize([dict(entries[0], label=teller.lower()), entries[1]])
+                self.assertEqual([e["label"] for e in changes], [teller, other])
+                self.assertEqual(character_guide.merge_name_forms(entries), {})
+                lines = [{"speaker": s} for s in (teller, other, "NARRATOR")]
+                self.assertEqual(character_guide.guide_label_fixes(lines, entries), {})
+
+                later = [entries[1], {"label": named, "also_called": [teller, "Hartley"], "gender": "unknown"}]
+                self.assertEqual(character_guide.guide_label_fixes(lines, later), {teller: named})
+                self.assertEqual([e["speaker"] for e in lines], [named, other, "NARRATOR"])
+                guide = [entries[0], *later]
+                self.assertEqual(character_guide.merge_name_forms(guide), {teller: named})
+                self.assertEqual([(e["label"], e.get("gender")) for e in guide], [(other, None), (named, "male")])
+                # Two people tell the book: the passage decides.
+                both = [{"label": label, "also_called": [teller]} for label in (named, other)]
+                self.assertIsNone(character_guide.guide_label_for(teller, both))
+                self.assertEqual(character_guide.guide_role_candidates(teller, both), [named, other])
 
     def test_similar_names_roles_and_descriptions_are_not_merged(self):
         guide = [{"label": "ЯРИК", "also_called": ["Ярик Остиан"]},
@@ -6131,8 +6168,10 @@ class LanguageProfileTests(unittest.TestCase):
         take = self.path("take.wav")
         sf.write(take, np.full(2400, 1000, dtype=np.int16), 24000)
         voices = {"ANNA": {"type": "clone", "ref_language": "Russian"}}
+        clock = itertools.count(1)      # the clips are named by the time, and the clock can stand still for 15 ms
         for language in self.CODES:
             with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello.", None)), \
+                    mock.patch.object(generate_personas.time, "time_ns", lambda: next(clock)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertTrue(generate_personas._save_generated_preview(
                     self.root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 1, "language": language}))
@@ -6140,12 +6179,24 @@ class LanguageProfileTests(unittest.TestCase):
             with open(self.path("designed_voices/manifest.json"), encoding="utf-8") as f:
                 self.assertEqual([entry["language"] for entry in json.load(f)], [language])
 
-    def test_the_english_examples_are_of_no_book(self):
+    def test_the_examples_are_of_no_book(self):
         """They are invented, so that the prompts are not made for the books they are tested with."""
-        texts = [*(prompt for module in self.STAGES.values() for prompt in module.load("English")),
-                 character_guide.guide_prompt("English")]
-        self.assertNotRegex("\n".join(texts), r"(?i)\b(Kenneth|Valdor|Diocletian|Sevik|Watson|Holmes|Lestrade|Stamford"
-                                              r"|Elizabeth|Lizzy|Bennet|Darcy|Gatsby|Eyre|Reed|Rochester|Hawkins|Hannay)\b")
+        for language in self.CODES:
+            texts = [*(prompt for module in self.STAGES.values() for prompt in module.load(language)),
+                     character_guide.guide_prompt(language)]
+            self.assertNotRegex("\n".join(texts), r"(?i)\b((Kenneth|Valdor|Diocletian|Sevik|Watson|Holmes|Lestrade|Stamford"
+                                                  r"|Elizabeth|Lizzy|Bennet|Darcy|Gatsby|Spade|Eyre|Reed|Rochester|Hawkins"
+                                                  r"|Hannay)\b|(Кеннет|Вархенн|Лиди|Меехал|Девочк|Бургомистр|Привал|Лэнд"
+                                                  r"|Севик|Деврам|Вальдор|Ра\b))", language)
+
+    def test_the_teller_of_a_book_is_a_character(self):
+        """In a book told in the first person: with a label of their own when nobody names them."""
+        for language, label in (("English", "I"), ("Russian", "Я")):
+            with self.subTest(language):
+                self.assertIn(f"({label} if nobody names them)", character_guide.guide_prompt(language))
+                system, user = default_prompts.load(language)
+                self.assertIn(f"{label} if neither names them)", system)
+                self.assertIn("it is CHARACTER dialogue, also when", user)
 
     def test_the_examples_of_the_prompts_pass_the_checks(self):
         """A reply like the examples is what the script and the review accept, word for word, with nothing
@@ -6166,7 +6217,7 @@ class LanguageProfileTests(unittest.TestCase):
             prompts = "\n".join([*default_prompts.load(language), *review_prompts.load(language)])
             # Source: '...' -> LABEL: "..." -> LABEL: "..."
             arrows = re.findall(r"Source: '([\s\S]+?)'\n\s*→ (.+)", prompts)
-            self.assertGreaterEqual(len(arrows), {"English": 9, "Russian": 5}[language])
+            self.assertGreaterEqual(len(arrows), {"English": 9, "Russian": 6}[language])
             for source, reply in arrows:
                 with self.subTest(language, source=source):
                     source = re.sub(r"\n +", "\n", source)     # the lines are indented in the prompt
