@@ -988,7 +988,52 @@ class ScriptCheckTests(unittest.TestCase):
             {"speaker": "ЛЭНД", "text": "Шахты – опасные места, где часто происходят утечки природного газа. "
                                         "Даже устойчивые сервиторы могут пострадать."}]
         self.assertEqual(text_problems(self.REPEAT_SRC, entries, "Russian"),
-                         ["words not in the source: 'Сагиттар'", "words not in the source: 'Да да'"])
+                         ["words read 3 times, in the source twice: 'Сагиттар' (NARRATOR: '…шлемах Громовых Воинов. – "
+                          "Сагиттар, – произнёс Император голосом…'; ИМПЕРАТОР: 'Сагиттар,'; NARRATOR: 'Сагиттар, чей шлем "
+                          "украшал…')",
+                          "words read twice, in the source once: 'Да, да' (NARRATOR: 'Да, да, – Лэнд махнул рукой…'; "
+                          "ЛЭНД: 'Да, да,')"])
+
+    def test_words_read_twice_are_named_with_their_places(self):
+        """What the LLM is told: not that the source lacks words it has once."""
+        def problems(source, *lines):
+            return text_problems(source, [{"speaker": s, "text": t} for s, t in lines], "Russian")
+        source = "– Дверь закрыта! – Он ушёл. – Кто там? – спросила Вера. – Дверь закрыта!"
+        lines = [("КЕЛ", "– Дверь закрыта!"), ("NARRATOR", "– Он ушёл."), ("ВЕРА", "– Кто там?"),
+                 ("NARRATOR", "– спросила Вера."), ("КЕЛ", "– Дверь закрыта!")]
+        self.assertEqual(problems(source, *lines), [])
+        # The added words can be taken as those from the middle of one line to the middle of the next.
+        self.assertEqual(problems("Он долго ждал у двери.", ("NARRATOR", "Он долго ждал"), ("NARRATOR", "у двери."),
+                                  ("КЕЛ", "Он долго ждал у двери.")), [
+            "words read twice, in the source once: 'Он долго ждал у двери' (NARRATOR: 'Он долго ждал…'; КЕЛ: 'Он долго ждал "
+            "у двери.')"])
+        self.assertEqual(problems("Он ушёл. Кто там?", ("NARRATOR", "Он ушёл."), ("КЕЛ", "Он ушёл."),
+                                  ("NARRATOR", "Кто там?"), ("ВЕРА", "Кто там?")), [
+            "words read twice, in the source once: 'Он ушёл' (NARRATOR: 'Он ушёл.'; КЕЛ: 'Он ушёл.'); words read twice, "
+            "in the source once: 'Кто там' (NARRATOR: 'Кто там?'; ВЕРА: 'Кто там?')"])
+        # Four times: only the place of the one too many.
+        self.assertEqual(problems("Да, да. Он ждал. Да!", ("NARRATOR", "Да, да."), ("NARRATOR", "Он ждал."), ("КЕЛ", "Да!"),
+                                  ("ВЕРА", "Да!")), [
+            "words read 4 times, in the source 3 times: 'Да' (ВЕРА: 'Да!')"])
+        # Moved words are not read twice, new ones are not in the source.
+        self.assertEqual(problems(source, *lines[2:], *lines[:2]), [
+            "missing words: 'Дверь закрыта! – Он ушёл'",
+            "words in another place than in the source: 'Дверь закрыта'; words in another place than in the source: 'Он ушёл'"])
+        self.assertEqual(problems(source, *lines, ("КЕЛ", "Ступай, – сказал он.")),
+                         ["words not in the source: 'Ступай, – сказал он'"])
+
+    def test_a_stress_mark_is_no_letter_and_no_space(self):
+        source = "– Это не за́мок, а замо́к! – Он показал клю\u0301чи."
+        self.assertEqual(script_check.words(source), ["это", "не", "замок", "а", "замок", "он", "показал", "ключи"])
+        for reply in (source, source.replace("\u0301", "")):
+            self.assertEqual(text_problems(source, _entries(reply), "Russian"), [])
+        self.assertEqual(text_problems(source, _entries(source, "Он показал клю\u0301чи."), "Russian"), [
+            "words read twice, in the source once: 'Он показал клю\u0301чи' (NARRATOR: '…за́мок, а замо́к! – Он показал "
+            "клю\u0301чи.'; NARRATOR: 'Он показал клю\u0301чи.')"])
+        entries, restored = script_check.restore_missing_text("– Стой! – Он пока́зал мне замо́к. Он ждал.", _entries("Он ждал."),
+                                                              "Russian", source_entries=_entries(
+                                                                  "– Стой!", "– Он пока́зал мне замо́к.", "Он ждал."))
+        self.assertEqual(restored, ["– Стой!", "– Он пока́зал мне замо́к."])
 
     def test_repetition_the_source_has_and_changed_short_entries_pass(self):
         src = ("– Дом! Дом! – Ему было много лет, и он помнил каждый из этих долгих лет службы на Марсе. "
@@ -1912,6 +1957,17 @@ class ScriptGenerationTests(unittest.TestCase):
                 "single speaker": (None, "--single-speaker", "--speaker-name", " ALPHA ")}.items():
             with self.subTest(name):
                 self.assertEqual([e["speaker"] for e in self.main_run(reply, book, *arguments)[2]], ["ALPHA"])
+
+    def test_labels_are_written_without_markup(self):
+        def reply(messages):
+            return json.dumps([{"speaker": label, "text": text, "instruct": ""} for label, text in (
+                ("**ALPHA**", "Alpha one goes here."), ("COUNTESS ***", "Good."), ("OLD_MAN", "Bad."))]), "stop"
+        self.assertEqual([e["speaker"] for e in self.main_run(reply, "Alpha one goes here. Good. Bad.")[2]],
+                         ["ALPHA", "COUNTESS", "OLD MAN"])
+        [entry] = character_guide._normalize([{"label": "**Графиня ***", "also_called": ["графиня ***"],
+                                               "replaces": ["`Старуха`"]}])
+        self.assertEqual((entry["label"], entry["also_called"], entry["replaces"]),
+                         ("ГРАФИНЯ", ["графиня ***"], ["СТАРУХА"]))
 
 
 class ScriptRetryTests(unittest.TestCase):
@@ -3395,7 +3451,8 @@ class ReviewTests(unittest.TestCase):
     def test_a_half_moved_word_is_refused_with_its_counts(self):
         book, original = "Он не хотел идти в порт. Капитан ждал.", "Он хотел не идти в порт. Капитан ждал."
         for reply, change, times in ((original.replace("не ", ""), "missing words: 'не'", 0),
-                                     (book.replace("идти", "не идти"), "words not in the source: 'не'", 2)):
+                                     (book.replace("идти", "не идти"), "words read twice, in the source once: 'не' "
+                                      "(NARRATOR: 'Он не хотел не идти…'; NARRATOR: 'Он не хотел не идти в порт…')", 2)):
             with self.subTest(reply=reply):
                 refused = (f"{change}; with this change the reply has 'не' {times} time(s), the book 1: move the words as "
                            "a whole or leave them where they were")
@@ -3413,17 +3470,20 @@ class ReviewTests(unittest.TestCase):
         passage = BookPassage(book, ("не", "спи"))
         self.assertEqual(review_script.review_problems(
             _entries(original), _entries(book.replace("идти", "не идти")), passage, "Russian")[0], [
-                "words not in the source: 'не'; with this change the reply has 'не' 2 time(s), the book 1: move the words as "
-                "a whole or leave them where they were"])
+                "words read twice, in the source once: 'не' (NARRATOR: 'Он не хотел не идти…'; NARRATOR: 'Он не хотел не "
+                "идти в порт…'); with this change the reply has 'не' 2 time(s), the book 1: move the words as a whole or "
+                "leave them where they were"])
 
     def test_only_the_change_of_a_miscounted_number_is_named(self):
         book, original = "Их было 42 человека. Капитан ждал их в порту.", "Их 42 было человека. Капитан ждал его в порту."
-        for reply, change, times in ((book.replace("42 ", ""), "missing words", 0),
-                                     (book.replace("было", "42 было"), "words not in the source", 2)):
+        for reply, change, times in ((book.replace("42 ", ""), "missing words: '42'", 0),
+                                     (book.replace("было", "42 было"), "words read twice, in the source once: '42' "
+                                      "(NARRATOR: 'Их 42 было 42 человека…'; NARRATOR: 'Их 42 было 42 человека. Капитан "
+                                      "ждал…')", 2)):
             with self.subTest(reply=reply):
                 self.assertEqual(review_script.review_problems(
                     _entries(original), _entries(reply), BookPassage(book), "Russian")[0], [
-                        f"{change}: '42'; with this change the reply has 'сорок' {times} time(s), the book 1; 'два' {times} "
+                        f"{change}; with this change the reply has 'сорок' {times} time(s), the book 1; 'два' {times} "
                         "time(s), the book 1: move the words as a whole or leave them where they were"])
 
     def test_a_misplaced_word_is_not_lost_at_a_number_or_glued_words_of_the_book(self):
@@ -3843,7 +3903,7 @@ class ReviewTests(unittest.TestCase):
                     # Its right place lies outside the passage: the line stays where it was.
                     self.assertEqual(review_script.review_problems(batch, moved, passage, "Russian")[0], [
                         f"{change}: 'Капитан ждал'; these words cannot be moved like this: leave them only where they were"
-                        for change in ("words not in the source", "missing words")])
+                        for change in ("words in another place than in the source", "missing words")])
         # A line that a neighbouring entry has is one the script has twice.
         script = [dict(e, src=0) for e in _entries(first, waited, wind, waited, smoked, last)]
         passage = self.passage(script, 2, 5, [" ".join((first, waited, wind, smoked, last))])
@@ -3875,9 +3935,10 @@ class ReviewTests(unittest.TestCase):
                                                      **SAMPLING)
                 self.assertEqual((out, stats["replies"], stats["corrections"]), (batch, 3, 0))
                 self.assertIn(f"- missing words: '{place}\n", seen[1])
-                self.assertIn(f"- words not in the source: '{place}\n", seen[1])
-                self.assertIn("- words not in the source: 'Капитан ждал'; with this change the reply has 'капитан' 2 time(s), "
-                              "the book 1; 'ждал' 2 time(s), the book 1: leave them only where they were\n", seen[2])
+                self.assertIn(f"- words in another place than in the source: '{place}\n", seen[1])
+                self.assertIn("- words read twice, in the source once: 'Капитан ждал' (NARRATOR: 'Капитан ждал.'; NARRATOR: "
+                              "'Капитан ждал.'); with this change the reply has 'капитан' 2 time(s), the book 1; 'ждал' 2 "
+                              "time(s), the book 1: leave them only where they were\n", seen[2])
 
     def test_a_refused_swap_of_two_lines_asks_to_leave_them(self):
         """Lines of equal length: each half of the swap is refused on its own."""
@@ -3892,7 +3953,7 @@ class ReviewTests(unittest.TestCase):
                 passage = self.passage(script, 1, 4, [" ".join((first, *right, last))])
                 self.assertEqual(review_script.review_problems(script[1:4], _entries(*right), passage, "Russian")[0], [
                     f"{change}: 'Матросы молча курили трубки'; these words cannot be moved like this: leave them only where "
-                    "they were" for change in ("missing words", "words not in the source")])
+                    "they were" for change in ("missing words", "words in another place than in the source")])
 
     def test_a_misplaced_line_beyond_words_of_a_neighbour_is_not_lost(self):
         first, wind, ships, noise, smoked, last = (
@@ -3958,7 +4019,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(out, batch)
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("КЕННЕТ", seen[1][2]["content"])
-        self.assertIn("words not in the source: 'Ничего кроме падающих с неба коз'", seen[1][3]["content"])
+        self.assertIn("words read twice, in the source once: 'Ничего, кроме падающих с неба коз' (NARRATOR: 'Люди отвечали: "
+                      "«Ничего, кроме падающих с неба коз».'; КЕННЕТ: 'Ничего, кроме падающих с неба коз.')",
+                      seen[1][3]["content"])
 
     def test_retry_after_an_api_error_sends_the_plain_prompt(self):
         _fresh_data_dir(self)
@@ -4038,6 +4101,10 @@ class ReviewRunTests(unittest.TestCase):
 
     def lines(self, batch):
         return self.LINES[2 * batch - 2:2 * batch]
+
+    def shown(self, prompts):
+        """The entries that the newest of the prompts asks to review."""
+        return json.loads(prompts[-1].rpartition("SCRIPT ENTRIES TO REVIEW:\n")[2])
 
     def down(self, batch=None):
         raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
@@ -4153,13 +4220,114 @@ class ReviewRunTests(unittest.TestCase):
                 self.write("annotated_script.json", script)
                 code, output = self.review(replies.get, merge_narrators=merge)
                 self.assertEqual(code, 1)   # batch 3 stays as it was
-                marks = [(e["text"], e.get("fallback")) for e in self.script()]
-                self.assertEqual(marks, [("Строка номер один.", None), (
-                    "Строка номер два. Строка номер три. Строка номер четыре. Строка номер пять. Строка номер шесть.",
-                    True)] if merge else [
-                        ("Строка номер один.", None), ("Строка номер", True), ("два.", True),
-                        ("Строка номер три. Строка номер четыре.", True), ("Строка номер пять.", True),
-                        ("Строка номер шесть.", None)])
+                # Merging the narrator's lines joins no marked line with another one.
+                self.assertEqual([(e["text"], e.get("fallback")) for e in self.script()], [
+                    ("Строка номер один.", None), ("Строка номер", True), ("два.", True),
+                    ("Строка номер три. Строка номер четыре.", True), ("Строка номер пять.", True),
+                    ("Строка номер шесть.", None)])
+
+    def test_merge_stops_at_source_and_failure_boundaries(self):
+        """Lines 1 and 2 are of one source chunk, 3 begins the next, 4 and 5 have no speakers yet; line 8 is left
+        unreviewed and line 9 has another direction."""
+        names = ("один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать")
+        lines = [f"Строка номер {name}." for name in names]
+        script = [dict(e, src=int(k > 1), **({"fallback": True} if k in (3, 4) else {}),
+                       **({"instruct": "Quiet."} if k == 8 else {})) for k, e in enumerate(_entries(*lines))]
+        script.insert(6, structure_entry(SCENE_BREAK))
+        self.write("script_sources.json", {"chunks": [" ".join(lines[:2]), " ".join(lines[2:])]})
+        pm = project.ProjectManager(self.root)
+        for window in (0, 1):
+            with self.subTest(window=window):
+                self.write("annotated_script.json", script)
+                code, output = self.review(
+                    lambda batch: ["Другие слова."] if "восемь" in self.shown(prompts)[-1]["text"] else self.shown(prompts),
+                    window=window, merge_narrators=True, prompts=(prompts := []), review_batch_size=1)
+                self.assertEqual(code, 1, output)
+                reviewed = self.script()
+                self.assertEqual([(e.get("text"), e.get("src"), e.get("fallback")) for e in reviewed], [
+                    (" ".join(lines[:2]), 0, None), (lines[2], 1, None), (lines[3], 1, True), (lines[4], 1, True),
+                    (lines[5], 1, None), ("", None, None), (lines[6], 1, None), (lines[7], 1, None), (lines[8], 1, None),
+                    (" ".join(lines[9:]), 1, None)])
+                self.assertIn("merged 2 consecutive narrator entries", output)
+                with open(os.path.join(self.root, "review_failed.json"), encoding="utf-8") as f:
+                    self.assertEqual([reviewed[start:end] for start, end in json.load(f)["ranges"]], [[reviewed[7]]])
+                # A retry of the script finds the lines without speakers, in the script and in the Editor's rows.
+                for rows in ([], pm.load_chunks()):
+                    [part], kept = failed_parts.find(reviewed, rows)
+                    self.assertEqual((reviewed[slice(*part.entries)], kept), (reviewed[2:4], []))
+                os.remove(os.path.join(self.root, "chunks.json"))
+
+    def test_a_rejected_batch_is_reviewed_in_halves(self):
+        """Every reply doubles the line «семь»: only the three lines around it stay unreviewed."""
+        names = ("один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "сто", "тысяча")
+        lines = [f"Строка номер {name}." for name in names]
+        script = [dict(e, src=0) for e in _entries(*lines)]
+        self.write("script_sources.json", {"chunks": [" ".join(lines)]})
+
+        def reply(prompts, wrong):
+            sent = [dict(e, speaker="КЕЛ") for e in self.shown(prompts)]
+            asked.append(len(sent))
+            return [e for e in sent for _ in range(1 + (wrong in e["text"]))]
+        for window in (0, 2):
+            with self.subTest(window=window):
+                self.write("annotated_script.json", script)
+                prompts, asked = [], []
+                settings = {"window": window, "review_batch_size": 12}
+                code, output = self.review(lambda batch: reply(prompts, "семь"), prompts=prompts, **settings)
+                self.assertEqual((code, asked), (1, [12] * 3 + [6] * 4 + [3] * 4), output)
+                self.assertEqual(self.script(), [dict(e, speaker="NARRATOR" if 6 <= k < 9 else "КЕЛ")
+                                                 for k, e in enumerate(script)])
+                self.assertEqual(self.stats(output), {
+                    "replies": 11, "accepted_first_try": 0, "retries": 6, "rejected_text": 9, "rejected_format": 0,
+                    "cut_off": 0, "restored_runs": 0, "failed_batches": 1, "corrections": 0})
+                self.assertIn("PARTIAL REVIEW: 1 part(s) of 1 batch(es) could not be reviewed and were kept unchanged:\n"
+                              "  batch 1: input entries 7-9\n", output)
+                # Each part has the lines beside it as context, and without the window these are the reviewed ones.
+                self.assertRegex(prompts[4].rpartition("SCRIPT ENTRIES TO REVIEW")[0],
+                                 '"speaker": "%s", "text": "Строка номер шесть' % ("NARRATOR" if window else "КЕЛ"))
+                self.assertIn("words read twice, in the source once: 'Строка номер семь' (КЕЛ: 'Строка номер семь.'; КЕЛ: "
+                              "'Строка номер семь.')", output)
+                # The next review asks for these three lines alone.
+                asked.clear()
+                code, output = self.review(lambda batch: reply(prompts, "-"), prompts=prompts, **settings)
+                self.assertEqual((code, asked, {e["speaker"] for e in self.script()}), (0, [3], {"КЕЛ"}), output)
+
+    def test_an_api_failure_in_a_half_leaves_the_batch_to_the_next_run(self):
+        asked, prompts = [], []
+
+        def reply(batch):
+            sent = self.shown(prompts)
+            asked.append(len(sent))
+            if len(sent) == 6 and len(asked) < 5:
+                return ["Другие слова."]
+            if sent[0]["text"] == self.LINES[3] and len(asked) < 10:
+                self.down()
+            return sent
+        code, output = self.review(reply, prompts=prompts, review_batch_size=6)
+        self.assertEqual((code, asked), (1, [6, 6, 6, 3, 3, 3, 3]), output)
+        asked[:] = [0] * 10
+        code, output = self.review(reply, prompts=prompts, review_batch_size=6)
+        self.assertEqual((code, asked[10:], self.stats(output)["failed_batches"]), (0, [6], 0), output)
+
+    def test_the_summary_counts_words_splits_and_merges(self):
+        """The first batch only moves words between lines; the second changes a word to the book's."""
+        script = [dict(e, src=0) for e in _entries(*self.LINES)]
+        script[0].update(speaker="КЕЛ", text="– Строка номер один, – сказал он. – Да.")
+        script[3]["text"] = "Строка номерок четыре."
+        self.write("annotated_script.json", script)
+        self.write("script_sources.json", {"chunks": [" ".join([script[0]["text"], *self.LINES[1:]])]})
+        code, output = self.review(lambda batch: [
+            {"speaker": "КЕЛ", "text": "Строка номер один,", "instruct": "n"},
+            {"speaker": "NARRATOR", "text": "– сказал он.", "instruct": "Calm."},
+            {"speaker": "КЕЛ", "text": "– Да.", "instruct": "n"}, self.LINES[1]] if batch == 1 else
+            [" ".join(self.LINES[2:4])] if batch == 2 else self.lines(3))
+        self.assertEqual(code, 0, output)
+        for line in ("  Batch 1: 0 word(s), 1 speaker(s) and 1 instruct(s) changed, 2 line(s) split, 0 merged",
+                     "  Batch 2: 1 word(s), 0 speaker(s) and 0 instruct(s) changed, 0 line(s) split, 1 merged",
+                     "  Batch 3: no words, speakers or instructs changed",
+                     "  Words changed:   1", "  Speaker changed: 1", "  Instruct changed:1", "  Entries split:   2",
+                     "  Entries merged:  1", "  Total changes:   6"):
+            self.assertIn(line, output.splitlines())
 
     def test_labels_are_saved_without_outer_spaces(self):
         """Those of the replies and those the script had, also of a batch that keeps its lines."""
@@ -4168,6 +4336,16 @@ class ReviewRunTests(unittest.TestCase):
             {"speaker": "АНДРИС ", "text": text, "instruct": "n"} for text in self.lines(batch)])
         self.assertEqual(code, 1)
         self.assertEqual([e["speaker"] for e in self.script()], ["АНДРИС"] * 4 + ["КЕЛ"] * 2)
+
+    def test_labels_are_saved_without_markup(self):
+        labels = {1: "**ВЕРА**", 2: "`ГРАФИНЯ ***`", 3: "#NARRATOR#"}
+        code, _ = self.review(lambda batch: [{"speaker": labels[batch], "text": text, "instruct": "n"}
+                                             for text in self.lines(batch)])
+        self.assertEqual((code, [e["speaker"] for e in self.script()][::2]), (0, ["ВЕРА", "ГРАФИНЯ", "NARRATOR"]))
+        # A label of nothing else is none.
+        code, output = self.review(lambda batch: [{"speaker": "***", "text": text, "instruct": "n"}
+                                                  for text in self.lines(batch)])
+        self.assertEqual((code, self.stats(output)["rejected_format"]), (1, 9))
 
     def test_the_narrator_written_another_way_is_the_narrator(self):
         self.write("annotated_script.json", [dict(e, src=0, fallback=True) for e in _entries(*self.LINES)])

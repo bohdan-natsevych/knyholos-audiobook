@@ -21,7 +21,7 @@ import re
 
 from paths import data_path
 from script_check import words
-from speaker_names import same_spelling, spelling_key
+from speaker_names import label_text, same_spelling, spelling_key
 from utils import ProjectFileError, atomic_json_write, read_json_object
 
 GUIDE_PATH = data_path("character_guide.json")
@@ -163,7 +163,7 @@ def _normalize(raw):
     for item in raw:
         if not isinstance(item, dict):
             continue
-        label = str(item.get("label") or "").strip().upper()
+        label = label_text(item.get("label")).upper()
         if label:
             labelled += 1
         if not label or label == "NARRATOR":
@@ -178,7 +178,7 @@ def _normalize(raw):
         if about and len(about) > len(entry["about"]):
             entry["about"] = about
         for old in item.get("replaces") or []:
-            old = str(old).strip().upper()
+            old = label_text(old).upper()
             if old and old != label and old not in entry["replaces"]:
                 entry["replaces"].append(old)
     return list(merged.values()) if labelled else None

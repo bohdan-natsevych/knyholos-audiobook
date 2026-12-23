@@ -5,6 +5,7 @@ import re
 import argparse
 import hashlib
 import threading
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import openai
 import config_store
@@ -16,7 +17,7 @@ from generate_script import parse_script_reply
 from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_in_chunks,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
-                          word_spans, words, words_beyond)
+                          word_differences, word_spans, words, words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
                    read_json_object, read_or_exit, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
@@ -26,7 +27,7 @@ from paths import config_path, data_dir, data_path
 REVIEW_PROGRESS_PATH = data_path("review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
 REVIEW_FAILED_PATH = data_path("review_failed.json")
-REVIEW_FORMAT_VERSION = "review-v5"
+REVIEW_FORMAT_VERSION = "review-v6"
 SCRIPT_SOURCES_PATH = data_path("script_sources.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
 # sees, so the turns of a dialogue that started earlier can be followed.
@@ -37,6 +38,9 @@ PRECEDING_SOURCE_CHARS = 600
 MAX_RESTORED_SHARE = 0.05
 MIN_LIMITED_WORDS = 4
 _FAILED_MARK = "_review_failed"
+# CLAUDE CODE: A batch whose replies are all rejected is reviewed again as two halves, and so on
+# while the halves have at least this many entries.
+MIN_PART_ENTRIES = 3
 # CLAUDE CODE: What a run counts about the LLM's replies; kept in the review checkpoint. The
 # first group counts every LLM call, the second only batches that are in the checkpoint.
 REPLY_STATS = ("replies", "retries", "rejected_text", "rejected_format", "cut_off")
@@ -76,70 +80,34 @@ def _is_section_break(text):
 
 
 def merge_consecutive_narrators(entries, max_merged_length=800):
-    """Merge consecutive NARRATOR entries that share the same instruct value.
+    """Merge consecutive NARRATOR entries that have the same instruct and the same source chunk ("src").
 
-    Skips merging across section/chapter breaks. Caps merged text at
-    max_merged_length characters to avoid creating overly long TTS entries.
+    A section or chapter break is never merged, and neither is an entry marked as failed: a "fallback" one is
+    asked for again by its text (failed_parts), one with _FAILED_MARK by its place. Merged text is at most
+    max_merged_length characters, to avoid creating overly long TTS entries.
     """
-    if not entries:
-        return entries, 0
+    def mergeable(entry):
+        return (entry.get("speaker") == "NARRATOR" and not is_structure(entry) and not entry.get("fallback")
+                and not entry.get(_FAILED_MARK) and not _is_section_break(entry.get("text", "")))
 
     merged = []
-    merges = 0
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-
-        if (entry.get("speaker") != "NARRATOR" or is_structure(entry)
-                or _is_section_break(entry.get("text", ""))):
+    for entry in entries:
+        last = merged[-1] if merged else None
+        if (last and mergeable(last) and mergeable(entry) and entry.get("src") == last.get("src")
+                and entry.get("instruct", "") == last.get("instruct", "")
+                and len(last["text"]) + 1 + len(entry["text"]) <= max_merged_length):
+            merged[-1] = {**last, "text": f"{last['text']} {entry['text']}"}
+        else:
             merged.append(entry)
-            i += 1
-            continue
-
-        # Start a narrator run — accumulate consecutive NARRATORs with same instruct
-        combined_text = entry["text"]
-        instruct = entry.get("instruct", "")
-        run_count = 1
-        j = i + 1
-
-        while j < len(entries):
-            next_entry = entries[j]
-            if next_entry.get("speaker") != "NARRATOR" or is_structure(next_entry):
-                break
-            if next_entry.get("instruct", "") != instruct:
-                break
-            if _is_section_break(next_entry.get("text", "")):
-                break
-            candidate = combined_text + " " + next_entry["text"]
-            if len(candidate) > max_merged_length:
-                break
-            combined_text = candidate
-            run_count += 1
-            j += 1
-
-        merged_entry = {
-            "speaker": "NARRATOR",
-            "text": combined_text,
-            "instruct": instruct
-        }
-        if "src" in entry:
-            merged_entry["src"] = entry["src"]
-        for mark in (_FAILED_MARK, "fallback"):
-            if any(e.get(mark) for e in entries[i:j]):
-                merged_entry[mark] = True
-        merged.append(merged_entry)
-        if run_count > 1:
-            merges += run_count - 1
-        i = j
-
-    return merged, merges
+    return merged, len(entries) - len(merged)
 
 
 def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
-                 system_prompt=None, user_prompt_template=None, book_passage=None, *, language,
+                 system_prompt=None, user_prompt_template=None, book_passage=None, label=None, *, language,
                  max_tokens, temperature, top_p, top_k, min_p, presence_penalty, banned_tokens, stats=None):
-    """Send a batch of script entries through the LLM for review and correction.
+    """Send a batch of script entries, or a part of one (`label`: its name in the log), through the LLM for
+    review and correction.
 
     Returns the corrected entries, or None when every reply was cut off,
     unreadable, missing a field, left out too much of the batch (see
@@ -149,6 +117,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     `language` setting.
     """
     stats = new_stats() if stats is None else stats
+    name = label or str(batch_num)
     sys_prompt = system_prompt or review_prompts.load(language)[0]
     usr_template = user_prompt_template or review_prompts.load(language)[1]
 
@@ -190,7 +159,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 }
             )
         except openai.APIError as e:
-            _say(f"  Batch {batch_num}: error calling LLM API (attempt {attempt + 1}): {e}")
+            _say(f"  Batch {name}: error calling LLM API (attempt {attempt + 1}): {e}")
             # CLAUDE CODE: The rejected reply may have made the prompt too long for
             # the server's context; the next attempt sends the plain prompt.
             rejected_reply = None
@@ -212,10 +181,10 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                   f"completion={getattr(usage, 'completion_tokens', '?')}") if usage else ""
         with _OUTPUT_LOCK, open(log_path, "a", encoding="utf-8") as lf:
             lf.write(f"\n{'=' * 80}\n"
-                     f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n"
+                     f"BATCH {name}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n"
                      + (f"{tokens.lstrip(' |')}\n" if usage else "")
                      + f"{'-' * 80}\n{text}\n{'=' * 80}\n")
-        _say(f"  Batch {batch_num}: finish_reason={finish_reason}{tokens}")
+        _say(f"  Batch {name}: finish_reason={finish_reason}{tokens}")
 
         # CLAUDE CODE: A cut-off reply is not sent back: the retry starts over.
         if finish_reason == "length":
@@ -237,19 +206,19 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                     stats["restored_runs"] += count_restored_runs(reply_entries, entries)
                     stats["corrections"] += corrections
                     if attempt > 0:
-                        _say(f"  Batch {batch_num}: succeeded on retry {attempt + 1}")
-                    else:
+                        _say(f"  Batch {name}: succeeded on retry {attempt + 1}")
+                    elif label is None:
                         stats["accepted_first_try"] += 1
                     if restored:
-                        _say(f"  Batch {batch_num}: restored {len(restored)} passage(s) the reply left out: "
+                        _say(f"  Batch {name}: restored {len(restored)} passage(s) the reply left out: "
                              + "; ".join(repr(t[:60]) for t in restored))
                     if corrections:
-                        _say(f"  Batch {batch_num}: {corrections} correction(s) towards the book")
+                        _say(f"  Batch {name}: {corrections} correction(s) towards the book")
                     return entries
                 stats["rejected_text"] += 1
             rejected_reply = text
 
-        _say("\n".join([f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):"]
+        _say("\n".join([f"  Reply for batch {name} rejected (attempt {attempt + 1} of {max_retries + 1}):"]
                         + [f"    - {problem}" for problem in problems[:5]]
                         + (["  Retrying..."] if attempt < max_retries else [])))
     return None
@@ -471,29 +440,23 @@ def review_problems(original_entries, corrected_entries, book_passage, language)
     return problems or [message for _, message in changes[:MAX_FEEDBACK_PROBLEMS]], len(good)
 
 
-def diff_entries(original, corrected):
-    """Compare original and corrected entries, return a summary dict."""
-    stats = {
-        "text_changed": 0,
-        "speaker_changed": 0,
-        "instruct_changed": 0,
-        "entries_original": len(original),
-        "entries_corrected": len(corrected),
-    }
-
-    # Compare entry-by-entry up to the shorter length
-    compare_len = min(len(original), len(corrected))
-    for i in range(compare_len):
-        orig = original[i]
-        corr = corrected[i]
-        if orig.get("text") != corr.get("text"):
-            stats["text_changed"] += 1
-        if orig.get("speaker") != corr.get("speaker"):
-            stats["speaker_changed"] += 1
-        if orig.get("instruct") != corr.get("instruct"):
-            stats["instruct_changed"] += 1
-
-    return stats
+def count_changes(original, corrected, language):
+    """What a review reply changed: a Counter of the words it changed ("words"), the new entries with words
+    that had another speaker or instruct ("speaker", "instruct"), and how many entries it made more by
+    splitting and fewer by merging ("split", "merged")."""
+    differences = word_differences(*([w for e in side for w in words(e.get("text", ""))]
+                                     for side in (original, corrected)), language)
+    changes = Counter(words=sum(max(i2 - i1, j2 - j1) for (i1, i2), (j1, j2) in ((d["src"], d["out"])
+                                                                                  for d in differences)))
+    pieces = Counter()
+    for entry, origins in zip(corrected, entry_origins(original, corrected, language)):
+        own = {id(origin): origin for origin in origins}
+        pieces.update(own.keys())
+        changes["merged"] += max(0, len(own) - 1)
+        for field in ("speaker", "instruct"):
+            changes[field] += any(origin.get(field) != entry.get(field) for origin in own.values())
+    changes["split"] = sum(count - 1 for count in pieces.values())
+    return changes
 
 
 def plan_review_batches(entries, batch_size, spans=None):
@@ -670,14 +633,23 @@ def main():
     def save_progress():
         """Save the checkpoint when may_save; returns whether it did."""
         if may_save:
-            stats["failed_batches"] = results.count(None)
+            stats["failed_batches"] = sum(any(reviewed is None for *_, reviewed in parts) for parts in results)
             atomic_json_write({"fingerprint": fingerprint, "results": results, "stats": stats}, REVIEW_PROGRESS_PATH)
         return may_save
 
-    def review_one(batch_index, batch_stats):
-        start, end = batches[batch_index - 1]
+    def tail_before(start, parts):
+        """The two entries before `start`, as reviewed when the last of `parts` ends there."""
+        if parts and parts[-1][1] == start and parts[-1][2]:
+            return parts[-1][2][-2:]
+        return [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
+
+    def review_part(batch_index, start, end, batch_stats, previous_parts, label=None):
+        """[[start, end, reviewed entries]] of entries[start:end], a batch or a part of one (`label`). When its
+        replies are all rejected, it is what its halves give, and one that has none (MIN_PART_ENTRIES) has None.
+        `previous_parts` is what was reviewed just before it."""
+        name = label or str(batch_index)
         batch = entries[start:end]
-        _say(f"\nReviewing batch {batch_index}/{total_batches} (entries {start + 1}-{end})...")
+        _say(f"\nReviewing batch {name}/{total_batches} (entries {start + 1}-{end})...")
 
         if window:
             before = [e for e in entries[max(0, start - window):start] if not is_structure(e)]
@@ -695,12 +667,7 @@ def main():
                 contextual_lines.extend(json.dumps(_llm_view(e), ensure_ascii=False) for e in after)
             previous_tail, source_context = None, "\n".join(contextual_lines)
         else:
-            # The previous batch's reviewed entries when it directly precedes this one
-            # (batches then run one at a time, so its result is in).
-            if batch_index > 1 and batches[batch_index - 2][1] == start and results[-1]:
-                previous_tail = results[-1][-2:]
-            else:
-                previous_tail = [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
+            previous_tail = tail_before(start, previous_parts)
             source_context = None
         book_passage = batch_book_passage(batch, source_chunks, entries[:start], entries[end:], language=language)
         evidence = source_evidence(batch, book_passage, guide, language)
@@ -716,24 +683,31 @@ def main():
             system_prompt=review_sys,
             user_prompt_template=review_usr,
             book_passage=book_passage,
+            label=label,
             language=language,
             stats=batch_stats,
             **sampling,
         )
         if corrected is None:
-            _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
-        else:
-            carry_field(batch, corrected, "src", language)
-            mark_fallback(batch, corrected, language)
-            diff = diff_entries(batch, corrected)
-            changes = diff["text_changed"] + diff["speaker_changed"] + diff["instruct_changed"]
-            entry_diff = len(corrected) - len(batch)
-            if changes or entry_diff:
-                _say(f"  Batch {batch_index}: {diff['text_changed']} text, {diff['speaker_changed']} speaker, "
-                     f"{diff['instruct_changed']} instruct changes, {entry_diff:+d} entries")
-            else:
-                _say(f"  Batch {batch_index}: no changes")
-        return corrected
+            middle = (start + end) // 2
+            if middle - start < MIN_PART_ENTRIES:
+                _say(f"  FAILED: batch {name} (entries {start + 1}-{end}) is kept unreviewed")
+                return [[start, end, None]]
+            _say(f"  Batch {name} was rejected; reviewing it again as two smaller parts.")
+            first = review_part(batch_index, start, middle, batch_stats, previous_parts, f"{name}.1")
+            return first + review_part(batch_index, middle, end, batch_stats, first, f"{name}.2")
+        carry_field(batch, corrected, "src", language)
+        mark_fallback(batch, corrected, language)
+        changes = count_changes(batch, corrected, language)
+        _say(f"  Batch {name}: " + (
+            f"{changes['words']} word(s), {changes['speaker']} speaker(s) and {changes['instruct']} instruct(s) changed, "
+            f"{changes['split']} line(s) split, {changes['merged']} merged" if changes.total() else
+            "no words, speakers or instructs changed"))
+        return [[start, end, corrected]]
+
+    def review_one(batch_index, batch_stats):
+        # Without the window the batches run one at a time, so the result before this one is in.
+        return review_part(batch_index, *batches[batch_index - 1], batch_stats, results[-1] if results else [])
 
     # The checkpoint holds the reviewed batches in order: a batch finished ahead of an
     # earlier one waits in `finished` until the earlier one is in. When the LLM fails, no new
@@ -757,8 +731,8 @@ def main():
                 except LLMUnavailableError as e:
                     failure = failure or (batch_index, e)
             while len(results) + 1 in finished:
-                corrected, batch_stats = finished.pop(len(results) + 1)
-                results.append(corrected)
+                parts, batch_stats = finished.pop(len(results) + 1)
+                results.append(parts)
                 for name in ACCEPTED_STATS:
                     stats[name] += batch_stats[name]
                 may_save = True
@@ -767,27 +741,20 @@ def main():
         print(f"Validation stats: {json.dumps(stats)}")
         _stop_for_unavailable_llm(failure[0], total_batches, failure[1], len(results) + 1 if saved else None)
 
-    # Splice reviewed batches into the script; a failed batch keeps its
+    # Splice the reviewed parts into the script; one that failed keeps its
     # original entries, marked so its range can be recorded for a retry.
-    output = []
-    total_stats = {"text_changed": 0, "speaker_changed": 0, "instruct_changed": 0,
-                   "entries_added": 0, "entries_removed": 0}
-    failed_batches = []
-    cursor = 0
-    for batch_index, ((start, end), corrected) in enumerate(zip(batches, results), 1):
-        output.extend(entries[cursor:start])
-        batch = entries[start:end]
-        if corrected is None:
-            failed_batches.append((batch_index, start, end))
-            output.extend(dict(e, **{_FAILED_MARK: True}) for e in batch)
-        else:
-            diff = diff_entries(batch, corrected)
-            for key in ("text_changed", "speaker_changed", "instruct_changed"):
-                total_stats[key] += diff[key]
-            added = len(corrected) - len(batch)
-            total_stats["entries_added" if added > 0 else "entries_removed"] += abs(added)
-            output.extend(corrected)
-        cursor = end
+    output, unreviewed, changes, cursor = [], [], Counter(), 0
+    for batch_index, parts in enumerate(results, 1):
+        for start, end, corrected in parts:
+            output.extend(entries[cursor:start])
+            batch = entries[start:end]
+            if corrected is None:
+                unreviewed.append((batch_index, start, end))
+                output.extend(dict(e, **{_FAILED_MARK: True}) for e in batch)
+            else:
+                changes.update(count_changes(batch, corrected, language))
+                output.extend(corrected)
+            cursor = end
     output.extend(entries[cursor:])
 
     # CLAUDE CODE: The review LLM can introduce mixed-alphabet labels too, and
@@ -849,18 +816,17 @@ def main():
         save_narration(data_dir(), "multi", guide_labels.get(narrator, narrator),
                        **({"unreviewed": True} if failed_ranges else {}))
 
-    total_changes = (total_stats["text_changed"] + total_stats["speaker_changed"] +
-                     total_stats["instruct_changed"] + total_stats["entries_added"] +
-                     total_stats["entries_removed"] + narrator_merges)
+    total_changes = changes.total() + narrator_merges
+    failed_batches = len({batch_index for batch_index, *_ in unreviewed})
 
     print(f"\n{'=' * 60}")
-    print(f"Review {'PARTIAL' if failed_batches else 'complete'}: {len(entries)} -> {len(output)} entries")
-    print(f"  Batches reviewed: {total_batches - len(failed_batches)} of {total_batches}")
-    print(f"  Text changed:    {total_stats['text_changed']}")
-    print(f"  Speaker changed: {total_stats['speaker_changed']}")
-    print(f"  Instruct changed:{total_stats['instruct_changed']}")
-    print(f"  Entries added:   {total_stats['entries_added']}")
-    print(f"  Entries removed: {total_stats['entries_removed']}")
+    print(f"Review {'PARTIAL' if unreviewed else 'complete'}: {len(entries)} -> {len(output)} entries")
+    print(f"  Batches reviewed: {total_batches - failed_batches} of {total_batches}")
+    print(f"  Words changed:   {changes['words']}")
+    print(f"  Speaker changed: {changes['speaker']}")
+    print(f"  Instruct changed:{changes['instruct']}")
+    print(f"  Entries split:   {changes['split']}")
+    print(f"  Entries merged:  {changes['merged']}")
     print(f"  Narrators merged:{narrator_merges}")
     print(f"  Total changes:   {total_changes}")
     print(f"{'=' * 60}")
@@ -868,16 +834,16 @@ def main():
     print(f"Validation stats: {json.dumps(stats)}")
     print(text_integrity.report(book_text, output, language))
 
-    if failed_batches:
-        print(f"\nPARTIAL REVIEW: {len(failed_batches)} of {total_batches} batches could not be reviewed "
+    if unreviewed:
+        print(f"\nPARTIAL REVIEW: {len(unreviewed)} part(s) of {failed_batches} batch(es) could not be reviewed "
               f"and were kept unchanged:")
-        for batch_index, start, end in failed_batches:
+        for batch_index, start, end in unreviewed:
             print(f"  batch {batch_index}: input entries {start + 1}-{end}")
         print("Run the review again (same settings) to retry only these entries. See logs/review_responses.log "
               "for the rejected replies.")
         sys.exit(1)
     if total_changes == 0:
-        print("No changes were needed in the reviewed batches.")
+        print("The review changed no words, speakers or instructs.")
     else:
         print(f"Applied {total_changes} changes across {total_batches} batches.")
 

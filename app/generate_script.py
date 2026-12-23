@@ -13,6 +13,7 @@ from openai import OpenAI
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
 from character_guide import guide_label_fixes, load_for
 from paths import config_path, data_dir, data_path
+from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
                    is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id)
 
@@ -334,7 +335,7 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
 
 
 def parse_script_reply(text):
-    """Entries from an LLM reply, their speakers without outer spaces, or None if no JSON array can
+    """Entries from an LLM reply, their speakers as label_text has them, or None if no JSON array can
     be read from it."""
     json_text = clean_json_string(text or "")
     if not json_text:
@@ -342,7 +343,7 @@ def parse_script_reply(text):
     entries = repair_json_array(json_text) or salvage_json_entries(json_text)
     for entry in entries or []:
         if isinstance(entry.get("speaker"), str):
-            entry["speaker"] = entry["speaker"].strip()
+            entry["speaker"] = label_text(entry["speaker"])
     return entries
 
 

@@ -1,7 +1,15 @@
 """The one rule for comparing the names of speakers. This module loads no engine and no LLM client."""
+import re
 import unicodedata
 
 NARRATOR_LABELS = frozenset({"NARRATOR", "NARRATION", "NARRATIVE"})
+# CLAUDE CODE: An LLM writes them around a label (**OWEN**) or copies them from a book that hides a name (Countess ***).
+_MARKUP = re.compile(r"[*_`~#<>|]+")
+
+
+def label_text(label):
+    """A speaker label as the LLM wrote it, without markup characters and outer spaces."""
+    return " ".join(_MARKUP.sub(" ", str(label or "")).split())
 
 
 def normalize_speaker_name(name):

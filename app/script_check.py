@@ -17,12 +17,15 @@ from typing import NamedTuple
 from ref_check import DIGIT_GROUPS, spell_numbers
 
 # CLAUDE CODE: Version of the word comparison (word_differences).
-CHECK_VERSION = 3
+CHECK_VERSION = 4
 
 # CLAUDE CODE: A word is a run of digits, of Cyrillic letters or of other letters, so a
 # word glued to the next one where the alphabet changes (plain-text exports drop the
 # spaces around italics: "посылWarhammer 40,000всегда") splits as the LLM writes it.
-_WORD = re.compile(r"\d+|[Ѐ-ӿ]+|[^\W\d_Ѐ-ӿ]+")
+# A Cyrillic word can have stress marks ("за́мок"), which are no letters of it.
+_STRESS = "\u0300\u0301"
+_WITHOUT_STRESS = dict.fromkeys(map(ord, _STRESS))
+_WORD = re.compile(rf"\d+|[Ѐ-ӿ]+(?:[{_STRESS}]+[Ѐ-ӿ]*)*|[^\W\d_Ѐ-ӿ]+")
 # CLAUDE CODE: Markup that plain-text book exports (e.g. RuLit .txt) leave in the
 # text and that is never spoken: HTML entities ("&lt;Дом,&gt;" for "<Дом,>"; a
 # mistyped one such as "&ggt;" counts as a separator) and image markers
@@ -89,13 +92,13 @@ def _tokens(plain):
         if start in groups:
             end = group_end = groups[start]
             word = " ".join(re.findall(r"\d+", lowered[start:end]))
-        tokens.append((start, end, word))
+        tokens.append((start, end, word.translate(_WITHOUT_STRESS)))
     return tokens
 
 
 def words(text):
     """Lower-case words of `text` (_WORD); punctuation and dashes separate words, ё counts
-    as е, markup (strip_markup) is not a word. A number written in digit groups
+    as е, a stress mark as nothing, markup (strip_markup) is not a word. A number written in digit groups
     (ref_check.DIGIT_GROUPS) is one word, its groups separated by a space ("40 000")."""
     return [word for _, _, word in located_words(text)]
 
@@ -956,23 +959,110 @@ def _unequal_ranges(a, b, language):
     return ranges[::-1]
 
 
+def _times(count):
+    return {1: "once", 2: "twice"}.get(count, f"{count} times")
+
+
+def _run_places(side, run):
+    """Where the words `run` stand in the word list `side`; two places never share a word."""
+    places, i = [], 0
+    while i + len(run) <= len(side):
+        if side[i:i + len(run)] == run:
+            places.append(i)
+            i += len(run)
+        else:
+            i += 1
+    return places
+
+
+class _Written:
+    """The words of `entries` (`words`), and their text as the entries have it."""
+
+    def __init__(self, entries):
+        self.entries = entries
+        located = [(k, *word) for k, e in enumerate(entries) for word in located_words(e.get("text", ""))]
+        self.owner = [k for k, *_ in located]
+        self.spans = [(start, end) for _, start, end, _ in located]
+        self.words = [word for *_, word in located]
+
+    def text(self, first, end):
+        """The words from `first` to `end` with everything between them."""
+        parts = []
+        for k, group in itertools.groupby(range(first, end), key=self.owner.__getitem__):
+            group = list(group)
+            parts.append(str(self.entries[k]["text"])[self.spans[group[0]][0]:self.spans[group[-1]][1]])
+        return " ".join(strip_markup(" ".join(parts)).split())
+
+    def place(self, first, end):
+        """The speaker of the entry where these words begin, and its text around them."""
+        k, text = self.owner[first], str(self.entries[self.owner[first]]["text"])
+        own = [j for j in range(max(0, first - 3), min(len(self.words), end + 3)) if self.owner[j] == k]
+        start = self.spans[own[0]][0] if own[0] and self.owner[own[0] - 1] == k else 0
+        stop = self.spans[own[-1]][1] if self.owner[own[-1] + 1:own[-1] + 2] == [k] else len(text)
+        around = " ".join(strip_markup(text[start:stop]).split())
+        cut = len(around) > 80 or stop < len(text) or self.owner[end - 1] != k
+        return f"{self.entries[k].get('speaker')}: '{'…' if start else ''}{around[:80]}{'…' if cut else ''}'"
+
+    def at_entries(self, first, end, low, high):
+        """(first, end) of added words moved to where they start and end with an entry, or at least start with
+        one, if they can stand there as well: of "Да. Нет. Да. Нет." for "Да. Нет." the middle two are as much
+        added as the last two. The words added stay between `low` and `high`."""
+        places = [(first, end)]
+        for step in (-1, 1):
+            a, b = first, end
+            while (low < a and self.words[a - 1] == self.words[b - 1] if step < 0 else
+                   b < high and self.words[a] == self.words[b]):
+                a, b = a + step, b + step
+                places.append((a, b))
+
+        def fit(place):
+            starts, ends = (j in (0, len(self.words)) or self.owner[j - 1] != self.owner[j] for j in place)
+            return starts and ends, starts
+        return max(places, key=fit)
+
+
+def _added_words(source, reply, first, end):
+    """The message for the words from `first` to `end` of `reply` (_Written) that the word list `source` does
+    not have there. Those that it has elsewhere are named entry by entry: read too often, with the places of the
+    reply that have them, or moved."""
+    parts = []
+    for _, group in itertools.groupby(range(first, end), key=reply.owner.__getitem__):
+        own = list(group)
+        start, stop = own[0], own[-1] + 1
+        run = reply.words[start:stop]
+        parts.append((start, stop, len(_run_places(source, run)), _run_places(reply.words, run)))
+    if not any(known for *_, known, _ in parts):
+        return f"words not in the source: '{reply.text(first, end)[:80]}'"
+    messages = []
+    for start, stop, known, places in parts[:3]:
+        quoted = f"'{reply.text(start, stop)[:80]}'"
+        if not known:
+            messages.append(f"words not in the source: {quoted}")
+        elif len(places) <= known:
+            messages.append(f"words in another place than in the source: {quoted}")
+        else:
+            shown = places if len(places) <= 3 else [start]
+            where = "; ".join(reply.place(j, j + stop - start) for j in shown)
+            messages.append(f"words read {_times(len(places))}, in the source {_times(known)}: {quoted} ({where})")
+    return "; ".join(messages) + (f"; and {len(parts) - 3} more" if len(parts) > 3 else "")
+
+
 def quoted_differences(source_text, entries, language):
     """(difference, message) for each of the word_differences between `source_text` and the
     text of `entries`; the message quotes both as written."""
     source_text = str(source_text or "")
-    spans = word_spans(source_text)
-    texts = [str(e.get("text", "")) for e in entries]
-    written = [strip_markup(t[a:b]) for t in texts for a, b in word_spans(t)]
-    for difference in word_differences(words(source_text), [w for t in texts for w in words(t)], language):
+    source, spans, reply = words(source_text), word_spans(source_text), _Written(entries)
+    differences = word_differences(source, reply.words, language)
+    borders = [0, *(j for d in differences for j in d["out"]), len(reply.words)]
+    for k, difference in enumerate(differences):
         (i1, i2), (j1, j2) = difference["src"], difference["out"]
         book = " ".join(strip_markup(source_text[spans[i1][0]:spans[i2 - 1][1]]).split())[:80] if i2 > i1 else ""
-        reply = " ".join(written[j1:j2])[:80]
         if difference["op"] == "missing":
             yield difference, f"missing words: '{book}'"
         elif difference["op"] == "extra":
-            yield difference, f"words not in the source: '{reply}'"
+            yield difference, _added_words(source, reply, *reply.at_entries(j1, j2, borders[2 * k], borders[2 * k + 3]))
         else:
-            yield difference, f"changed words: '{book}' -> '{reply}'"
+            yield difference, f"changed words: '{book}' -> '{reply.text(j1, j2)[:80]}'"
 
 
 def text_problems(source_text, entries, language):
