@@ -1154,10 +1154,10 @@
     <div class="modal fade" id="confirmModal" tabindex="-1">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
-                <div class="modal-body fs-6" id="confirmModalBody"></div>
+                <div class="modal-body fs-6" id="confirmModalBody" style="white-space: pre-line"></div>
                 <div class="modal-footer py-2">
                     <button type="button" class="btn btn-secondary btn-sm" id="confirmModalCancel" data-bs-dismiss="modal">Cancel</button>
-                    <button type="button" class="btn btn-primary btn-sm" id="confirmModalOk">OK</button>
+                    <span id="confirmModalChoices"></span>
                 </div>
             </div>
         </div>
@@ -1276,33 +1276,44 @@
 
         // CLAUDE CODE: One question at a time: the next one opens when the window has closed.
         let lastConfirm = Promise.resolve();
-        function showConfirm(message) {
-            lastConfirm = lastConfirm.then(() => askConfirm(message));
+        async function showConfirm(message) {
+            return await showChoice(message, ['OK']) === 0;
+        }
+
+        // CLAUDE CODE: Asks with a button for each label beside Cancel. Returns the index of the
+        // clicked one, null for Cancel.
+        function showChoice(message, labels) {
+            lastConfirm = lastConfirm.then(() => askChoice(message, labels));
             return lastConfirm;
         }
 
-        function askConfirm(message) {
+        function askChoice(message, labels) {
             return new Promise((resolve) => {
                 const modalEl = document.getElementById('confirmModal');
                 const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
-                const okBtn = document.getElementById('confirmModalOk');
                 const cancelBtn = document.getElementById('confirmModalCancel');
                 document.getElementById('confirmModalBody').textContent = message;
 
-                let answer = null;
-                function onOk() { answer = true; modal.hide(); }
-                function onCancel() { answer = false; modal.hide(); }
+                let answer;
+                function choose(choice) { answer = choice; modal.hide(); }
+                function onCancel() { choose(null); }
                 // CLAUDE CODE: Bootstrap ignores hide() during the fade-in.
-                function onShown() { if (answer !== null) modal.hide(); }
+                function onShown() { if (answer !== undefined) modal.hide(); }
                 function onHidden() {
-                    okBtn.removeEventListener('click', onOk);
                     cancelBtn.removeEventListener('click', onCancel);
                     modalEl.removeEventListener('shown.bs.modal', onShown);
                     modalEl.removeEventListener('hidden.bs.modal', onHidden);
-                    resolve(answer === true);
+                    resolve(answer ?? null);
                 }
 
-                okBtn.addEventListener('click', onOk);
+                document.getElementById('confirmModalChoices').replaceChildren(...labels.map((label, index) => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = `btn btn-sm ms-1 ${index ? 'btn-outline-primary' : 'btn-primary'}`;
+                    btn.textContent = label;
+                    btn.addEventListener('click', () => choose(index));
+                    return btn;
+                }));
                 cancelBtn.addEventListener('click', onCancel);
                 modalEl.addEventListener('shown.bs.modal', onShown);
                 modalEl.addEventListener('hidden.bs.modal', onHidden);
@@ -1717,12 +1728,15 @@
             }
 
             try {
-                if (!await confirmReplacingLines('Generate Script', !singleSpeaker)) return;
+                body.only_failed = await askOnlyFailed(singleSpeaker);
+                if (body.only_failed === null) return;
                 showBackup(await API.post('/api/generate_script', body));
                 pollLogs('script', 'script-logs');
             } catch (e) {
                 const detail = e.message || 'Unknown error';
                 fileInput.value = '';  // so that selecting the same file again uploads it
+                reloadLines();         // a refused retry may have put in the answers of the one before
+                showProjectStatus();
                 if (detail.includes('No input file')) {
                     statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>No file loaded. Please select a text file first.</span>';
                 } else {
@@ -1738,6 +1752,7 @@
                 pollLogs('review', 'script-logs');
             } catch (e) {
                 showToast("Failed to start review: " + e.message, 'error');
+                reloadLines();
                 showProjectStatus();
             }
         });
@@ -1758,6 +1773,7 @@
                 pollLogs('review', 'script-logs');
             } catch (e) {
                 showToast("Failed to start contextual review: " + e.message, 'error');
+                reloadLines();
                 showProjectStatus();
             }
         });
@@ -2403,7 +2419,7 @@
             const rows = new Map(cachedChunks.map(c => [c.uid, c.id]));
             const place = '<span class="text-danger fw-bold" title="The words of the lines stand here">&#9662;</span>';
             const lost = result.fallback_rows.length ? `
-                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again with the same settings asks the LLM only for them and leaves every other line as it is. Lines ${lineLinksHtml(result.fallback_rows, rows)}</div>` : '';
+                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; Generate Script with the same settings can also ask the LLM again for them alone. Lines ${lineLinksHtml(result.fallback_rows, rows)}</div>` : '';
             return lost + (result.discrepancies.map(d => `
                 <div class="border-bottom pb-2 mb-2">
                     <div>
@@ -2626,6 +2642,23 @@
             chunksVersion = null;
             refreshRegenSpeakerOptions([]);
             loadTextCheck();
+        }
+
+        // CLAUDE CODE: For lines that were or may have been replaced. Edits name a line by the number
+        // of its row, so no row of the old lines may stay.
+        function reloadLines() {
+            const tbody = document.getElementById('chunks-table-body');
+            const field = document.activeElement;
+            if (tbody.contains(field)) {
+                // CLAUDE CODE: Removing the field that is being typed in fires its change event, which
+                // would save the text in the line that has the row's number now.
+                field.onchange = null;
+                if (field.value !== field.defaultValue && field.matches('input, textarea')) {
+                    showToast('What you were typing in the Editor was not saved: its lines were loaded again.', 'warning');
+                }
+            }
+            tbody.innerHTML = '';
+            if (document.getElementById('editor-tab').style.display !== 'none') loadChunks(true);
         }
 
         async function loadChunks(forceFullRedraw = false) {
@@ -3549,16 +3582,10 @@
                             document.getElementById('audio-player-container').style.display = 'block';
                             document.getElementById('download-link').href = audio.src;
                         }
-                        if (taskName === 'script' || taskName === 'review') showProjectStatus();
-                        // Refresh editor chunks when script generation or review completes
-                        if ((taskName === 'script' || taskName === 'review') && status.logs.some(l => l.includes("completed successfully"))) {
-                            // Clear cached chunks table so next load shows fresh data
-                            const tbody = document.getElementById('chunks-table-body');
-                            if (tbody) tbody.innerHTML = '';
-                            // If editor tab is visible, refresh immediately
-                            if (document.getElementById('editor-tab').style.display !== 'none') {
-                                loadChunks();
-                            }
+                        if (taskName === 'script' || taskName === 'review') {
+                            // CLAUDE CODE: However it ended: a script retry that fails can have replaced lines.
+                            reloadLines();
+                            showProjectStatus();
                         }
                     }
                 } catch (e) {
@@ -3582,18 +3609,36 @@
 
         const BACKUP_FIRST = 'The current project is saved as a backup first. Only the 10 newest automatic backups are kept; Save Project keeps the current book for good. Continue?';
 
-        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none. `canRetry`: the
-        // action replaces only the lines that lost their speakers while there are any (retry_lines).
-        async function confirmReplacingLines(action, canRetry = false) {
-            const { lines, retry_lines, error } = await API.get('/api/project/status');
-            if (lines === 0) return true;
-            if (canRetry && retry_lines) {
-                return showConfirm(`${action} asks the LLM again only for the ${retry_lines} line(s) that lost their speakers in failed script chunks. Every other line and its clip stay as they are. ${BACKUP_FIRST}`);
+        // CLAUDE CODE: What an action that replaces the Editor's lines says before it; `status` is the
+        // project's, whose lines are null when they cannot be read.
+        function replacingLinesWarning(action, { lines, error }) {
+            return lines === null ? `${error} ${action} replaces the Editor's lines.` : `${action} replaces the Editor's ${lines} lines.`;
+        }
+
+        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
+        async function confirmReplacingLines(action, status = null) {
+            status ??= await API.get('/api/project/status');
+            return status.lines === 0 || showConfirm(`${replacingLinesWarning(action, status)} ${BACKUP_FIRST}`);
+        }
+
+        // CLAUDE CODE: The only_failed of a Generate Script request, null when the user cancels: whether
+        // it asks again only for the lines that lost their speakers (or whose answers wait) or writes a
+        // new script. The choice is offered only while there are such lines.
+        async function askOnlyFailed(singleSpeaker) {
+            const status = await API.get('/api/project/status');
+            const { retry_lines: failed, retry_skips: kept, waiting_answers: waiting } = status;
+            if (singleSpeaker || (!failed && !waiting)) {
+                return await confirmReplacingLines('Generate Script', status) ? false : null;
             }
-            // CLAUDE CODE: lines is null when they cannot be read.
-            return showConfirm(lines === null
-                ? `${error} ${action} replaces the Editor's lines. ${BACKUP_FIRST}`
-                : `${action} replaces the Editor's ${lines} lines. ${BACKUP_FIRST}`);
+            const choice = await showChoice([
+                waiting && 'The answers of the last retry wait: a retry puts them into the lines first.',
+                failed && `${failed} line(s) lost their speakers in failed script chunks. A retry asks the LLM only for them; every other line and its clip stay as they are.`,
+                kept && `${kept} more failed line(s) stay as they are in a retry: they were edited since the script was written, or the app cannot tell them from others with the same words.`,
+                replacingLinesWarning('Writing the whole script again', status),
+                BACKUP_FIRST,
+            ].filter(Boolean).join('\n\n'), [failed ? `Retry the ${failed} line${failed === 1 ? '' : 's'}` : 'Put the answers in',
+                                             'Write the whole script again']);
+            return choice === null ? null : choice === 0;
         }
 
         // CLAUDE CODE: What to ask before a selected file becomes the project's book; null when
@@ -3718,7 +3763,8 @@
             } catch (e) {
                 status = { interrupted_open: null, error: `The state of the project is not known: ${e.message}` };
             }
-            const { interrupted_open: open, error, narration } = status;
+            const { interrupted_open: open, narration } = status;
+            const error = [status.error, status.waiting_answers].filter(Boolean).join(' ');
             document.body.classList.toggle('single-narrator', narration?.mode === 'single');
             document.getElementById('project-open-interrupted').classList.toggle('d-none', !open);
             if (open) {
@@ -3735,7 +3781,7 @@
             }
             const errorEl = document.getElementById('project-status-error');
             errorEl.classList.toggle('d-none', !error);
-            errorEl.textContent = error || '';
+            errorEl.textContent = error;
             return status;
         }
 

@@ -14,7 +14,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTa
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from typing import Annotated, Any, List, Literal, Optional, Dict
@@ -135,10 +135,30 @@ async def lines_not_ready(request: Request, e: LinesNotReady):
 for _restored in project_store.recover_interrupted_saves(DATA_DIR):
     print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
 
+
+class AnswersWait(Exception):
+    """The answers of a script retry could not be put into the lines and stay in its checkpoint."""
+
+
+_put_error: str | None = None       # why the last _put_retried_parts failed
+
+
+def _answers_wait() -> str:
+    reason = f" ({_put_error})" if _put_error else ""
+    return (f"The answers of the last script retry wait: they could not be put into the lines{reason}. Once that is "
+            "possible, a retry with Generate Script puts them in without asking the LLM for them again.")
+
+
 def _put_retried_parts(log) -> dict | None:
     """ProjectManager.put_retried_parts: put the answers of a script retry that wait in its checkpoint into the
-    lines and the script. log(message) gets what changed."""
-    report = project_manager.put_retried_parts()
+    lines and the script. log(message) gets what changed. Raises AnswersWait when that fails."""
+    global _put_error
+    try:
+        report = project_manager.put_retried_parts()
+    except (ProjectFileError, OSError) as e:
+        _put_error = str(e)
+        raise AnswersWait(_answers_wait()) from e
+    _put_error = None
     if report and report["new"]:
         log(f"{report['replaced']} line(s) without their speakers were replaced by {report['new']} line(s); every "
             "other line and its clip stay as they were.")
@@ -147,14 +167,22 @@ def _put_retried_parts(log) -> dict | None:
     return report
 
 
-def _require_no_waiting_answers():
-    """Put in the answers of an earlier script retry that still wait; 409 when that fails. Call it before the
-    script or its rows are read for a new run, which would drop them or take a line that has its answer for lost."""
+def _waiting_answers() -> str | None:
+    """That the answers of a script retry wait, and why; None when none do, or while a run may still collect them."""
+    if process_state["script"]["running"]:
+        return None
+    checkpoint = failed_parts.finished_checkpoint(os.path.join(DATA_DIR, failed_parts.CHECKPOINT))
+    return _answers_wait() if checkpoint and "retried" in checkpoint else None
+
+
+def _require_no_waiting_answers() -> dict | None:
+    """Put in the answers of an earlier script retry that still wait (the report of put_retried_parts); 409 when
+    that fails. Call it before a retry or a review reads the script or its rows: it would ask for a line that has
+    its answer, or drop the answer."""
     try:
-        _put_retried_parts(logger.info)
-    except OSError as e:
-        raise HTTPException(status_code=409, detail=f"The answers of the last script retry cannot be put into the "
-                                                    f"lines ({e}). Try again.")
+        return _put_retried_parts(logger.info)
+    except AnswersWait as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
 
 def _resume_lines(when: str):
@@ -162,8 +190,8 @@ def _resume_lines(when: str):
     CLAUDE CODE: An unreadable project file must not stop the app: it is where the user recovers."""
     try:
         _put_retried_parts(lambda message: print(f"{when}: {message}"))
-    except (ProjectFileError, OSError) as e:
-        print(f"{when}: the answers of the last script retry wait: {e}")
+    except AnswersWait as e:
+        print(f"{when}: {e}")
     try:
         reset = project_manager.reset_interrupted_renders()
         if reset:
@@ -656,14 +684,33 @@ def _finish_script_run(log):
         raise RuntimeError(f"{len(report['left'])} part(s) were edited since the LLM was asked for them.")
 
 
-def _lines_to_retry() -> int:
-    """How many lines Generate Script would ask the LLM for again (generate_script.failed_lines_to_retry); 0 when
-    it would write a new script."""
+def _failed_lines() -> tuple[int, int]:
+    """(how many lines without their speakers a script retry asks the LLM for, how many it leaves as they are):
+    generate_script.failed_lines."""
     source = _current_source()
     if not source or not failed_parts.finished_checkpoint(os.path.join(DATA_DIR, failed_parts.CHECKPOINT)):
-        return 0
-    from generate_script import failed_lines_to_retry
-    return failed_lines_to_retry(DATA_DIR, config_store.effective(CONFIG_PATH), source[0])
+        return 0, 0
+    from generate_script import failed_lines
+    return failed_lines(DATA_DIR, config_store.effective(CONFIG_PATH), source[0])
+
+
+def _require_lines_to_retry() -> int:
+    """How many lines a script retry asks the LLM for, after the answers that wait were put in; 409 without any."""
+    report = _require_no_waiting_answers()
+    asked, kept = _failed_lines()
+    if asked:
+        return asked
+    if report and report["new"]:
+        detail = "The answers of the last script retry are in the lines now, and no other line can be asked for again."
+    else:
+        detail = "No line can be asked for again."
+    if kept:
+        detail += (f" {kept} failed line(s) were edited since the script was written, or the app cannot tell them from "
+                   "others with the same words: give them their speakers in the Editor or mark Speaker is fine.")
+    elif not report:
+        detail += (" A retry needs lines that lost their speakers in a script written with the current book, settings "
+                   "and character guide.")
+    raise HTTPException(status_code=409, detail=detail)
 
 
 def _backup_before(reason: str, protect: str | None = None) -> str | None:
@@ -689,8 +736,8 @@ def _log_line(text):
 
 def run_process(command: List[str], task_name: str, after=None):
     """Run a subprocess and stream its output into process_state logs. `after`(log) runs when the
-    process has ended, however it did, and before the task counts as ended; the task fails with what
-    it raises.
+    process has ended, however it did and also when it could not start or its log cannot be written, and
+    before the task counts as ended; the task fails with what it raises.
 
     CLAUDE CODE: The output is also saved to logs/<task>_<start time>.log, with the
     time of each line: the in-memory logs keep only the last lines and are gone after
@@ -700,40 +747,58 @@ def run_process(command: List[str], task_name: str, after=None):
     state["logs"] = []
 
     logger.info(f"Starting task {task_name}: {' '.join(command)}")
-    try:
-        os.makedirs(TASK_LOGS_DIR, exist_ok=True)
-        log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
+    log_file, errors, log_errors = None, [], []
 
-        with open(log_path, "a", encoding="utf-8") as log_file:
-            log_file.write(_log_line(f"$ {' '.join(command)}"))
-
-            def finish(message):
-                state["logs"].append(message)
+    def log(message):
+        state["logs"].append(message)
+        try:
+            if log_file:
                 log_file.write(_log_line(message))
+        except OSError as e:
+            log_errors.append(e)
 
-            try:
-                return_code = _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
-                if after:
-                    after(finish)
+    def attempt(step):
+        try:
+            return step()
+        except Exception as e:
+            logger.error(f"Error running {task_name}: {e}")
+            errors.append(f"Error: {e}")
 
-                if state.get("cancel"):
-                    finish(f"Task {task_name} cancelled.")
-                elif return_code == 0:
-                    finish(f"Task {task_name} completed successfully.")
-                else:
-                    finish(f"Task {task_name} failed with return code {return_code}.")
+    def run():
+        nonlocal log_file
+        try:
+            os.makedirs(TASK_LOGS_DIR, exist_ok=True)
+            log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
+            log_file = open(log_path, "a", encoding="utf-8")
+            log_file.write(_log_line(f"$ {' '.join(command)}"))
+        except OSError as e:
+            raise RuntimeError(f"the task's log file cannot be written: {e}") from e
+        return _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
 
-            except Exception as e:
-                logger.error(f"Error running {task_name}: {e}")
-                finish(f"Error: {str(e)}")
-
-    except OSError as e:
-        logger.error(f"The log of {task_name} cannot be written: {e}")
-        state["logs"].append(f"Error: the task's log file cannot be written: {e}")
+    try:
+        return_code = attempt(run)
+        if after:
+            attempt(lambda: after(log))
+        if errors:
+            for error in reversed(errors):
+                log(error)
+        elif state.get("cancel"):
+            log(f"Task {task_name} cancelled.")
+        elif return_code == 0:
+            log(f"Task {task_name} completed successfully.")
+        else:
+            log(f"Task {task_name} failed with return code {return_code}.")
+        try:
+            if log_file:
+                log_file.close()
+        except OSError as e:
+            log_errors.append(e)
+        if log_errors:
+            logger.error(f"The log of {task_name} cannot be written: {log_errors[0]}")
+            state["logs"].append(f"Error: the task's log file cannot be written: {log_errors[0]}")
     finally:
         state["process"] = None
         state["running"] = False
-
 
 
 def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_prefix: str = "", max_logs: int = 5000,
@@ -1224,12 +1289,21 @@ async def upload_file(file: UploadFile = File(...)):
 
 class GenerateScriptRequest(BaseModel):
     source_id: str
+    only_failed: bool       # retry the lines that lost their speakers, instead of a new script
     single_speaker: bool = False
     speaker_name: str = "Narrator"
     instruct: str = "Neutral narration."
 
+    @model_validator(mode="after")
+    def _one_speaker_has_no_retry(self):
+        if self.single_speaker and self.only_failed:
+            raise ValueError("only_failed must be false with single_speaker, which never loses a speaker")
+        return self
+
 @app.post("/api/generate_script")
 async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest):
+    """Write a new script, which replaces every line, or with only_failed ask the LLM again only for the lines
+    without their speakers (retry_lines in GET /api/project/status) and keep all others."""
     _require_project_ready()
     _require_project_idle()
     source = _current_source()
@@ -1240,8 +1314,7 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
         raise HTTPException(status_code=409,
                             detail="The book changed since it was selected: select it again or reload the page.")
     _require_settings()
-    _require_no_waiting_answers()
-    retry_lines = 0 if request.single_speaker else _lines_to_retry()
+    retry_lines = _require_lines_to_retry() if request.only_failed else 0
 
     cmd = [sys.executable, "-u", "generate_script.py", input_file]
     if request.single_speaker:
@@ -1250,7 +1323,7 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
             "--speaker-name", request.speaker_name or "Narrator",
             "--instruct", request.instruct or "Neutral narration.",
         ]
-    if retry_lines:
+    if request.only_failed:
         cmd.append("--only-failed")
     backup = _backup_before("before generating the script")
     _start_task(background_tasks, "script", run_process, cmd, "script", _finish_script_run)
@@ -2077,9 +2150,10 @@ async def delete_project(name: str):
 
 @app.get("/api/project/status")
 async def get_project_status():
-    """Whether the working project is complete and readable, how many lines it has, for how many of them
-    Generate Script would ask the LLM again (0: it would write a new script), and its narration mode."""
-    interrupted, lines, retry_lines, narration, errors = None, None, 0, None, []
+    """Whether the working project is complete and readable, how many lines it has, how many of those without
+    their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), whether
+    answers of the last one wait, and the narration mode."""
+    interrupted, lines, asked, kept, waiting, narration, errors = None, None, 0, 0, None, None, []
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:
@@ -2090,7 +2164,8 @@ async def get_project_status():
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
     try:
-        retry_lines = _lines_to_retry()
+        waiting = _waiting_answers()
+        asked, kept = _failed_lines()
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
     try:
@@ -2108,8 +2183,8 @@ async def get_project_status():
             read()
         except (ProjectFileError, OSError) as e:
             errors.append(str(e))
-    return {"interrupted_open": interrupted, "lines": lines, "retry_lines": retry_lines, "narration": narration,
-            "error": " ".join(dict.fromkeys(errors)) or None}
+    return {"interrupted_open": interrupted, "lines": lines, "retry_lines": asked, "retry_skips": kept,
+            "waiting_answers": waiting, "narration": narration, "error": " ".join(dict.fromkeys(errors)) or None}
 
 class NarrationRequest(BaseModel):
     mode: Literal["multi"]

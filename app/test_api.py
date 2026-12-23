@@ -1023,6 +1023,7 @@ def test_generate_script_single_speaker():
     r = post("/api/generate_script", json={
         "source_id": current_source_id(),
         "single_speaker": True,
+        "only_failed": False,
         "speaker_name": "Narrator",
         "instruct": "Neutral narration."
     })
@@ -1043,7 +1044,7 @@ def test_generate_script_single_speaker():
 
 def test_generate_script_rejects_stale_source():
     before, projects = get("/api/status/script").json()["logs"], get("/api/projects").json()
-    r = post("/api/generate_script", json={"source_id": "0" * 16, "single_speaker": True})
+    r = post("/api/generate_script", json={"source_id": "0" * 16, "single_speaker": True, "only_failed": False})
     assert_status(r, 409)
     if get("/api/status/script").json()["logs"] != before:
         raise TestFailure("A refused generation must not start a task")
@@ -1052,7 +1053,17 @@ def test_generate_script_rejects_stale_source():
 
 
 def test_generate_script_requires_source_id():
-    assert_status(post("/api/generate_script", json={}), 422)
+    assert_status(post("/api/generate_script", json={"only_failed": False}), 422)
+
+
+def test_generate_script_requires_only_failed():
+    """A new script replaces every line, so the request must say that it wants one."""
+    source = {"source_id": current_source_id()}
+    for body in (source, {**source, "single_speaker": True}, {**source, "single_speaker": True, "only_failed": True}):
+        r = post("/api/generate_script", json=body)
+        assert_status(r, 422, str(body))
+        if "only_failed" not in r.text:
+            raise TestFailure(f"The reply to {body} does not name only_failed: {r.text}")
 
 
 ONE_NARRATOR = "This book has one narrator: convert it to a multi-voice book first."
@@ -1061,7 +1072,8 @@ MULTI_VOICE_WORK = (("/api/review_script", {}), ("/api/review_script_contextual"
 
 
 def generate_with_one_narrator(name):
-    r = post("/api/generate_script", json={"source_id": current_source_id(), "single_speaker": True, "speaker_name": name})
+    r = post("/api/generate_script", json={"source_id": current_source_id(), "single_speaker": True,
+                                           "only_failed": False, "speaker_name": name})
     assert_status(r, 200)
     if not wait_for_task("script", 120, poll_interval=0.2):
         raise TestFailure("generate_script did not complete within 120s")
@@ -1484,7 +1496,8 @@ def test_work_needs_readable_settings():
     require_chunks()
     require_local()
     projects = get("/api/projects").json()
-    work = [("/api/generate_script", {"json": {"source_id": current_source_id(), "single_speaker": True}}),
+    work = [("/api/generate_script", {"json": {"source_id": current_source_id(), "single_speaker": True,
+                                               "only_failed": False}}),
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
@@ -2054,9 +2067,9 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
         assert_status(r, 200, r.request.url)
         return r.json()
 
-    def generate():
+    def generate(only_failed):
         asked.clear()
-        started = ok(post("/api/generate_script", json={"source_id": current_source_id()}))
+        started = ok(post("/api/generate_script", json={"source_id": current_source_id(), "only_failed": only_failed}))
         if not wait_for_task("script", 120, poll_interval=0.2):
             raise TestFailure("generate_script did not complete within 120s")
         return started, ok(get("/api/status/script"))["logs"], ok(get("/api/chunks"))
@@ -2068,17 +2081,18 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
                                          "tts": {"check_clips": False}, "generation": {"character_guide_section_chars": 0}}))
             ok(upload_text(f"{TEST_PREFIX}retry.txt", b"The rain fell all day.\n\nThe old mill stood still.\n\n"
                                                       b"Nobody came to the door."))
-            started, logs, before = generate()
+            started, logs, before = generate(False)
             lost = [c for c in before if c.get("fallback")]
             if started["retry_lines"] != 0 or "return code 1" not in logs[-1] or [c["text"] for c in lost] != ["The old mill stood still."]:
                 raise TestFailure(f"Unexpected first script: {started}, {logs[-3:]}, {before}")
             ok(post("/api/chunks/0", json={"instruct": "Edited."}))
             before = ok(get("/api/chunks"))
-            if (count := ok(get("/api/project/status"))["retry_lines"]) != 1:
-                raise TestFailure(f"Expected one line to retry, got {count}")
+            status = ok(get("/api/project/status"))
+            if (status["retry_lines"], status["retry_skips"], status["waiting_answers"]) != (1, 0, None):
+                raise TestFailure(f"Expected one line to retry: {status}")
 
             failing.clear()
-            started, logs, after = generate()
+            started, logs, after = generate(True)
             if started["retry_lines"] != 1 or not listed_project(started["backup"]) or "successfully" not in logs[-1]:
                 raise TestFailure(f"Unexpected retry: {started}, {logs[-5:]}")
             if asked != ["The old mill stood still."]:
@@ -2091,6 +2105,15 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             check = ok(get("/api/text_check"))
             if check["discrepancies"] or check["fallback_rows"] or ok(get("/api/project/status"))["retry_lines"]:
                 raise TestFailure(f"The retry left something: {check}")
+
+            projects = ok(get("/api/projects"))
+            r = post("/api/generate_script", json={"source_id": current_source_id(), "only_failed": True})
+            assert_status(r, 409)
+            if ok(get("/api/status/script"))["logs"] != logs or ok(get("/api/projects")) != projects:
+                raise TestFailure("A retry of nothing must start no task and save no backup")
+            started, logs, lines = generate(False)
+            if started["retry_lines"] != 0 or len(asked) != 1 or len(lines) != 1 or "successfully" not in logs[-1]:
+                raise TestFailure(f"Unexpected new script: {started}, {logs[-3:]}, asked for {asked}, {lines}")
     finally:
         BASE_URL = shared_url
         stop_server(process)
@@ -2338,7 +2361,7 @@ def test_generate_script_saves_a_backup():
     source = current_source_id()
     if not source:
         raise TestFailure("SKIP: no uploaded file")
-    r = post("/api/generate_script", json={"source_id": source, "single_speaker": True})
+    r = post("/api/generate_script", json={"source_id": source, "single_speaker": True, "only_failed": False})
     assert_status(r, 200)
     backup = r.json().get("backup")
     if not wait_for_task("script", 120, poll_interval=0.2):
@@ -2379,7 +2402,7 @@ def test_interrupted_open_blocks_work():
     path = os.path.join(shared["data_dir"], ".project_open.json")
     journal = {"revision": "r", "backup": "b", "started_at": "x"}
     source = current_source_id()
-    work = [("/api/generate_script", {"json": {"source_id": source, "single_speaker": True}}),
+    work = [("/api/generate_script", {"json": {"source_id": source, "single_speaker": True, "only_failed": False}}),
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
@@ -2446,6 +2469,7 @@ def test_open_recovers_from_unreadable_chunks():
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "retry_lines": 0,
+                  "retry_skips": 0, "waiting_answers": None,
                   "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
@@ -2504,7 +2528,8 @@ def test_project_survives_another_project_and_a_restart():
     def new_book(name, speaker, pause_ms):
         text = "\n\n".join(f"{speaker} {i}. " + "Lorem ipsum dolor sit amet. " * 15 for i in range(4))
         source = ok(upload_text(f"{name}.txt", text.encode("utf-8")))["source_id"]
-        ok(post("/api/generate_script", json={"source_id": source, "single_speaker": True, "speaker_name": speaker}))
+        ok(post("/api/generate_script", json={"source_id": source, "single_speaker": True, "only_failed": False,
+                                              "speaker_name": speaker}))
         if not wait_for_task("script", 120, poll_interval=0.2) or len(ok(get("/api/chunks"))) < 3:
             raise TestFailure(f"The script of {name} was not generated")
         config = ok(get("/api/config"))
@@ -2768,7 +2793,7 @@ def test_generate_script():
     source = current_source_id()
     if not source:
         raise TestFailure("SKIP: no uploaded file")
-    r = post("/api/generate_script", json={"source_id": source})
+    r = post("/api/generate_script", json={"source_id": source, "only_failed": False})
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
@@ -2918,6 +2943,7 @@ def run_all_tests():
     run_test("generate_script_single_speaker", test_generate_script_single_speaker)
     run_test("generate_script_rejects_stale_source", test_generate_script_rejects_stale_source)
     run_test("generate_script_requires_source_id", test_generate_script_requires_source_id)
+    run_test("generate_script_requires_only_failed", test_generate_script_requires_only_failed)
     run_test("single_narrator_book_refuses_review_and_personas", test_single_narrator_book_refuses_review_and_personas)
     run_test("narrator_name_case", test_narrator_name_case)
     run_test("conversion_needs_a_known_mode", test_conversion_needs_a_known_mode)

@@ -281,7 +281,7 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
-Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only these parts, also after a review or edits in the Editor. Every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited; with other settings, or when no line without its speaker is left, a new script replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`. While there are such lines, **Generate Annotated Script** with the same settings offers to retry only them, also after a review or edits in the Editor: every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited. Writing the whole script again replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
 **Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
@@ -543,16 +543,21 @@ curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
 # Generate script (returns task ID) from that book; 409 if another one was uploaded since.
-# While lines of a finished script lack their speakers after a failed chunk (retry_lines in the reply and in
-# /api/project/status), the same settings ask the LLM only for these and change no other line
+# only_failed false: a new script, which replaces all lines
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
-  -d '{"source_id": "<from upload>"}'
+  -d '{"source_id": "<from upload>", "only_failed": false}'
 
-# The same with one narrator and no LLM; the reviews and personas then answer 409
+# only_failed true: ask the LLM again only for the lines that lost their speakers in failed chunks (retry_lines in
+# /api/project/status; retry_skips is how many a retry leaves) and keep every other line; 409 when there are none
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
-  -d '{"source_id": "<from upload>", "single_speaker": true, "speaker_name": "Narrator"}'
+  -d '{"source_id": "<from upload>", "only_failed": true}'
+
+# A new script with one narrator and no LLM; the reviews and personas then answer 409
+curl -X POST http://127.0.0.1:4200/api/generate_script \
+  -H "Content-Type: application/json" \
+  -d '{"source_id": "<from upload>", "only_failed": false, "single_speaker": true, "speaker_name": "Narrator"}'
 
 # Convert a book with one narrator to a multi-voice book, keeping its lines and clips; NARRATOR gets the narrator's voice
 curl -X POST http://127.0.0.1:4200/api/project/narration \
@@ -590,7 +595,7 @@ curl http://127.0.0.1:4200/api/routes
 ### Chunk Management
 Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; a new script or a review makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
 
-The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again with the same settings asks the LLM only for those that are left.
+The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; a retry (`only_failed` of `/api/generate_script`) asks the LLM again for those that are left.
 
 Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
 
@@ -723,7 +728,7 @@ BASE = "http://127.0.0.1:4200"
 with open("mybook.txt", "rb") as f:
     book = requests.post(f"{BASE}/api/upload", files={"file": f}).json()
 
-requests.post(f"{BASE}/api/generate_script", json={"source_id": book["source_id"]})
+requests.post(f"{BASE}/api/generate_script", json={"source_id": book["source_id"], "only_failed": False})
 
 # Poll for completion
 import time
@@ -774,7 +779,7 @@ const { source_id } = await upload.json();
 await fetch(`${BASE}/api/generate_script`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ source_id }),
+  body: JSON.stringify({ source_id, only_failed: false }),
 });
 
 // Poll for completion

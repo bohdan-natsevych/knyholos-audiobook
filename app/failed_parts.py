@@ -21,6 +21,10 @@ from utils import get_speaker, read_json, read_json_list
 #                "lines": [the entries that replace this Part]}].
 CHECKPOINT = "script_progress.json"
 QUOTED_CHARS = 60
+# CLAUDE CODE: How much text on each side of a part tells it from another one with the same words, in characters.
+REACH = 3000
+EDITED = "edited since the script was written"
+NOT_TOLD_APART = "the app cannot tell it from another part of the script with the same words"
 
 
 class Part(NamedTuple):
@@ -85,40 +89,89 @@ def _content(lines):
     return frozenset(sources), tuple((instruct, "".join(parts)) for instruct, parts in texts), tuple(pauses)
 
 
+def _neighbours(lines, first, end):
+    """The texts before and behind the lines from `first` to `end`, nearest first and those before written
+    backwards, until they have more than REACH characters. A line break stands for the end of the lines."""
+    sides = []
+    for places, direction in ((range(first - 1, -1, -1), -1), (range(end, len(lines)), 1)):
+        texts, length = [], 0
+        for k in places:
+            if length > REACH:
+                break
+            texts.append(_compact(lines[k])[::direction])
+            length += len(texts[-1])
+        else:
+            texts.append("\n")
+        sides.append([text for text in texts if text])
+    return sides
+
+
+def _shared(texts, others):
+    """How many of the `texts` the text of the `others` starts with; both are a side of _neighbours."""
+    joined, count, position = "".join(others), 0, 0
+    for text in texts:
+        if position + len(text) > REACH or not joined.startswith(text, position):
+            break
+        count, position = count + 1, position + len(text)
+    return count
+
+
+def _by_neighbours(script, entries, rows, same):
+    """{run of `same`, rows with the same content: the one of `entries` with that content that they were made
+    from}: the only one that has the most lines in common with them on each side. None without one, or when it
+    is that of other rows too."""
+    around = [_neighbours(script, *run) for run in entries]
+    found = []
+    for run in same:
+        # CLAUDE CODE: Per side, how many lines each of the entries has in common with the run.
+        before, behind = zip(*(map(_shared, _neighbours(rows, *run), sides) for sides in around))
+        best = [k for k in range(len(entries)) if before[k] == max(before) and behind[k] == max(behind)]
+        found.append(best[0] if len(best) == 1 else None)
+    return {run: entries[k] if k is not None and found.count(k) == 1 else None for run, k in zip(same, found)}
+
+
 def _paired(script, runs, rows):
-    """{(first, end) of marked rows: that of the entries they were made from}, `runs` being those of all marked
-    entries. Rows that were edited have none.
-    CLAUDE CODE: The same words can be in several parts of a chunk. These are paired in reading order, but only
-    while the rows have all of them: an edited one would shift the others."""
-    of_script, of_rows = defaultdict(list), defaultdict(list)
+    """({(first, end) of marked rows: that of the entries they were made from}, {(first, end) of other marked
+    rows: why their entries are not known}); `runs` are those of all marked entries."""
+    of_script, of_rows, pairs, unknown = defaultdict(list), defaultdict(list), {}, {}
     for run in runs:
         of_script[_content(script[slice(*run)])].append(run)
     for run in groups(rows, lambda row: row.get("fallback")):
         of_rows[_content(rows[slice(*run)])].append(run)
-    pairs = {}
     for content, same in of_rows.items():
-        entries = of_script[content] if content is not None else []
-        pairs.update(zip(same, entries if len(entries) == len(same) else [None] * len(same)))
-    return dict(sorted(pairs.items()))
+        entries = of_script.get(content, []) if content is not None else []
+        if not entries:
+            unknown.update(dict.fromkeys(same, EDITED))
+        elif len(entries) == len(same):
+            pairs.update(zip(same, entries))
+        else:
+            # CLAUDE CODE: One of the parts with these words was edited, so their order does not tell them apart.
+            for run, found in _by_neighbours(script, entries, rows, same).items():
+                if found:
+                    pairs[run] = found
+                else:
+                    unknown[run] = NOT_TOLD_APART
+    return pairs, unknown
 
 
-def find(script: list[dict], rows: list[dict]) -> tuple[list[Part], list[tuple[int, int]]]:
-    """(the parts that a retry may replace; (first, end) of the lost rows that are no longer what the script has
-    there). `rows` are the Editor's, [] without any. A line that got a character or is marked "Speaker is fine"
-    is in neither."""
+def find(script: list[dict], rows: list[dict]) -> tuple[list[Part], list[tuple[int, int, str]]]:
+    """(the parts that a retry may replace; (first, end, why) of the lost rows that it has to leave as they are:
+    EDITED or NOT_TOLD_APART). `rows` are the Editor's, [] without any. A line that got a character or is marked
+    "Speaker is fine" is in neither."""
     runs = groups(script, lambda entry: entry.get("fallback"))
-    lines, pairs = (rows, _paired(script, runs, rows)) if rows else (script, {run: run for run in runs})
-    parts, edited = [], []
-    for (first, end), entries in pairs.items():
+    lines, (pairs, unknown) = (rows, _paired(script, runs, rows)) if rows else (script, (dict(zip(runs, runs)), {}))
+    parts, kept = [], []
+    for first, end in sorted([*pairs, *unknown]):
         lost = groups(lines, lost_its_speaker, first, end)
-        if entries is None:
-            edited += lost
+        if (first, end) in unknown:
+            kept += [(*run, unknown[first, end]) for run in lost]
             continue
         starts = [0]
         for line in lines[first:end]:
             starts.append(starts[-1] + len(_compact(line)))
-        parts += [Part(entries, (starts[a - first], starts[b - first]), (a, b) if rows else None) for a, b in lost]
-    return parts, edited
+        parts += [Part(pairs[first, end], (starts[a - first], starts[b - first]), (a, b) if rows else None)
+                  for a, b in lost]
+    return parts, kept
 
 
 def cut(entries: list[dict], start: int, end: float = math.inf) -> list[dict]:

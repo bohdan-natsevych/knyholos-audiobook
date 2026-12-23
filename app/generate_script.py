@@ -297,9 +297,9 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
                 "\"also called\" lists other ways the text refers to that person:\n" + guide_text
             )
 
-    if chunk_num == 1:
+    if chunk_num == 1 and not previous_source:
         context_parts.append("(Beginning of text)")
-    elif chunk_num == total_chunks:
+    elif chunk_num == total_chunks and not next_source:
         context_parts.append("(End of text)")
     else:
         context_parts.append(f"(Part {chunk_num} of {total_chunks})")
@@ -506,7 +506,7 @@ def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, p
                   f"Its text goes into the script as NARRATOR lines; the run goes on.")
             return _unscripted_entries(chunk)
         print(f"  Chunk {label} was rejected ({e}); retrying it as two smaller parts.")
-        behind_first = "\n\n".join([halves[1], next_source]) if next_source else None
+        behind_first = None if next_source is None else "\n\n".join([halves[1], next_source]).strip()
         first_marks = second_marks = None
         if marks is not None:
             cut = len("".join(halves[0].split()))
@@ -820,24 +820,25 @@ def _as_script(entries):
             for e in entries]
 
 
-def _lost_lines(checkpoint_path, root_dir, fingerprint):
-    """The lines that a run with this fingerprint asks the LLM for again: those without their speakers in the
-    finished script that a run with the same fingerprint wrote. [] when the run writes a new script."""
+def _failed_parts(checkpoint_path, root_dir, fingerprint):
+    """(the script, the Editor's rows, the parts that a retry asks for, the rows without their speakers that it
+    leaves: failed_parts.find) when a run with this fingerprint wrote the script, else four empty lists."""
     checkpoint = failed_parts.finished_checkpoint(checkpoint_path)
     if not checkpoint or checkpoint["fingerprint"] != fingerprint:
-        return []
+        return [], [], [], []
     script, rows = failed_parts.script_and_rows(root_dir)
-    return text_integrity.fallback_lines(rows or script)
+    return script, rows, *failed_parts.find(script, rows)
 
 
-def failed_lines_to_retry(root_dir: str, config: dict, book_path: str) -> int:
-    """How many lines Generate Script would ask the LLM for again in the project `root_dir` with these settings
-    (effective); 0 when it would write a new script. Raises ProjectFileError for a file that cannot be used."""
+def failed_lines(root_dir: str, config: dict, book_path: str) -> tuple[int, int]:
+    """(how many lines without their speakers a retry in the project `root_dir` with these settings (effective)
+    asks the LLM for, how many it leaves as they are); (0, 0) when the script was written with other ones.
+    Raises ProjectFileError for a file that cannot be used."""
     generation = config["generation"]
     try:
         guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
     except ProjectFileError:
-        return 0    # the run builds the guide again
+        return 0, 0     # the run would build the guide again
     try:
         book = read_book(book_path)
     except ValueError as e:
@@ -845,27 +846,29 @@ def failed_lines_to_retry(root_dir: str, config: dict, book_path: str) -> int:
     fingerprint = _script_fingerprint(book, generation["chunk_size"], config["llm"]["model_name"],
                                       *config_store.stage_prompts(config, default_prompts, log=False),
                                       _sampling(config), guide, config["language"])
-    return len(_lost_lines(os.path.join(root_dir, failed_parts.CHECKPOINT), root_dir, fingerprint))
+    script, _, parts, kept = _failed_parts(os.path.join(root_dir, failed_parts.CHECKPOINT), root_dir, fingerprint)
+    asked = sum(part.rows[1] - part.rows[0] if part.rows else
+                len(failed_parts.cut(script[slice(*part.entries)], *part.chars)) for part in parts)
+    return asked, sum(end - first for first, end, _ in kept)
 
 
 def _sampling(config):
     return {name: config["generation"][name] for name in config_store.SAMPLING_SETTINGS}
 
 
-def retry_finished_script(client, model_name, chunks, marks, character_guide, system_prompt,
+def retry_finished_script(client, model_name, found, chunks, marks, character_guide, system_prompt,
                           user_prompt_template, sampling, language):
-    """Ask the LLM again for the parts of the finished script that have no speakers. The answers go into the
-    checkpoint only: the app puts them into the script and the Editor's rows (failed_parts), which nothing else
-    here changes. Exits with 1 when parts are left."""
+    """Ask the LLM again for the parts of the finished script that have no speakers; `found` is what
+    _failed_parts returned. The answers go into the checkpoint only: the app puts them into the script and the
+    Editor's rows (failed_parts), which nothing else here changes. Exits with 1 when parts are left."""
     checkpoint = failed_parts.finished_checkpoint(SCRIPT_PROGRESS_PATH)
     stats, results = {**new_stats(), **checkpoint["stats"]}, []
-    script, rows = failed_parts.script_and_rows(data_dir())
-    parts, edited = failed_parts.find(script, rows)
+    script, rows, parts, kept = found
     scripter = _Scripter(client, model_name, chunks, marks, character_guide, language, stats,
                          system_prompt=system_prompt, user_prompt_template=user_prompt_template, **sampling)
-    print(f"\nThe script is finished, but {len(parts) + len(edited)} part(s) of it have lost their speakers. "
+    print(f"\nThe script is finished, but {len(parts) + len(kept)} part(s) of it have lost their speakers. "
           f"Asking the LLM again for {len(parts)} of them; every other line stays as it is.")
-    not_done = [f"{failed_parts.place(rows, *lines)}: edited since the script was written" for lines in edited]
+    not_done = [f"{failed_parts.place(rows, first, end)}: {why}" for first, end, why in kept]
     lines, moved = list(rows or script), 0
     for number, part in enumerate(parts, 1):
         run = script[slice(*part.entries)]
@@ -880,8 +883,8 @@ def retry_finished_script(client, model_name, chunks, marks, character_guide, sy
             entries, left = scripter.retry(old, around, lines[:first], lines)
         except LLMCallError as e:
             print(f"Validation stats: {json.dumps(stats)}")
-            print(f"Error: the LLM API failed on {place}: {e}. The parts before it are done; run Generate Script "
-                  "again to go on.")
+            print(f"Error: the LLM API failed on {place}: {e}. The parts before it are done; retry the others with "
+                  "Generate Script (same settings).")
             sys.exit(1)
         if left:
             not_done.append(f"{place}: {left}")
@@ -899,8 +902,8 @@ def retry_finished_script(client, model_name, chunks, marks, character_guide, sy
         print(f"\nPARTIAL SCRIPT: {len(not_done)} part(s) are left without speakers:")
         for line in not_done:
             print(f"  {line}")
-        print("Give these lines their speakers in the Editor or mark Speaker is fine, or run Generate Script again "
-              "(same settings) to ask for those that were not edited. See logs/llm_responses.log for the rejected "
+        print("Give these lines their speakers in the Editor or mark Speaker is fine, or retry those that a reply "
+              "was rejected for with Generate Script (same settings). See logs/llm_responses.log for the rejected "
               "replies.")
         sys.exit(1)
 
@@ -941,7 +944,8 @@ def main():
     parser.add_argument("--instruct", default="Neutral narration.",
                         help="Voice direction used in single-speaker mode.")
     parser.add_argument("--only-failed", action="store_true",
-                        help="Exit with 1 instead of writing a new script when there are no failed parts to retry.")
+                        help="Ask the LLM only for the failed parts of the finished script instead of writing a new "
+                             "script; exit with 1 when there are none.")
     args = parser.parse_args()
 
     app_config_path = config_path()
@@ -1019,14 +1023,15 @@ def main():
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide, language)
     marks = chunk_marks(book_content, items, language)
-    if read_or_exit(_lost_lines, SCRIPT_PROGRESS_PATH, data_dir(), fingerprint):
-        retry_finished_script(client, model_name, chunks, marks, character_guide, system_prompt,
+    if args.only_failed:
+        found = read_or_exit(_failed_parts, SCRIPT_PROGRESS_PATH, data_dir(), fingerprint)
+        if not any(found[2:]):
+            print("Error: the script has no failed parts that can be asked for alone: none are left, or the book, the "
+                  "settings or the character guide are no longer those it was written with. It stays as it is.")
+            sys.exit(1)
+        retry_finished_script(client, model_name, found, chunks, marks, character_guide, system_prompt,
                               user_prompt_template, sampling, language)
         return
-    if args.only_failed:
-        print("Error: the book, the settings or the character guide are no longer those of the script, so its "
-              "failed parts cannot be asked for alone. The script stays as it is.")
-        sys.exit(1)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
                                system_prompt, user_prompt_template, sampling, language, marks=marks)
 
@@ -1044,8 +1049,8 @@ def main():
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {len(chunks)} chunks have parts that could not be turned into a "
               f"script that matches their text: chunk(s) {', '.join(map(str, failed))}. The text of these parts is "
               f"in the script as NARRATOR lines.")
-        print("Run Generate Script again (same settings) to retry only these parts; every other line stays as it "
-              "is then. See logs/llm_responses.log for the rejected replies.")
+        print("Generate Script (same settings) can retry only these parts: every other line stays as it is then. "
+              "See logs/llm_responses.log for the rejected replies.")
         sys.exit(1)
     os.remove(SCRIPT_PROGRESS_PATH)
 
