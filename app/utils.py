@@ -189,6 +189,13 @@ def read_or_exit(read, *args):
         sys.exit(1)
 
 
+def multi_voice_or_exit(root_dir):
+    """End a stage script that is for books with several voices when the project has one narrator."""
+    if read_or_exit(read_narration, root_dir)["mode"] == "single":
+        print(f"Error: {ONE_NARRATOR}")
+        sys.exit(1)
+
+
 def atomic_json_write(data, target_path, max_retries=5):
     """Atomically write JSON data using a temp file and os.replace.
 

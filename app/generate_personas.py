@@ -18,7 +18,7 @@ import config_store
 import persona_prompts
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
-                   read_json_object, read_or_exit)
+                   multi_voice_or_exit, read_json_object, read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
 
@@ -1012,10 +1012,13 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     return best["path"], best["text"], check
 
 
-def _clear_ref_check(root, voice_entry):
-    """Close the voice's text check and delete the takes it kept."""
-    check = voice_entry.pop("ref_check", None) or {}
-    _remove_files(os.path.join(root, take["audio"]) for take in check.get("takes") or [] if take.get("audio"))
+def _clear_ref_check(root, voice_config, speaker):
+    """Close the speaker's text check and delete the takes that no other voice keeps."""
+    check = voice_config.get(speaker, {}).pop("ref_check", None) or {}
+    kept = {take.get("audio") for voice in voice_config.values()
+            for take in (voice.get("ref_check") or {}).get("takes") or []}
+    _remove_files(os.path.join(root, take["audio"]) for take in check.get("takes") or []
+                  if take.get("audio") and take["audio"] not in kept)
 
 
 def _set_designed_voice_text(root, filename, text):
@@ -1066,8 +1069,11 @@ def resolve_ref_check(root, voice_config, speaker, take, use):
     # in use (the same audio) is not copied, so they stay done.
     if not (os.path.exists(ref_path) and filecmp.cmp(take_path, ref_path, shallow=False)):
         shutil.copyfile(take_path, ref_path)
-    entry["ref_text"] = text
-    _clear_ref_check(root, entry)
+    # CLAUDE CODE: The narration of a converted book uses the clip of its former narrator.
+    for name, voice in voice_config.items():
+        if os.path.normpath(voice.get("ref_audio") or "") == os.path.normpath(entry["ref_audio"]):
+            voice["ref_text"] = text
+            _clear_ref_check(root, voice_config, name)
     _set_designed_voice_text(root, os.path.basename(ref_path), text)
 
 
@@ -1109,7 +1115,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             raise RuntimeError(f"copied reference clip {dest_path} is empty")
 
         voice_entry = voice_config.get(speaker, {})
-        _clear_ref_check(root, voice_entry)
+        _clear_ref_check(root, voice_config, speaker)
         voice_entry.update({
             "type": "clone",
             "ref_audio": os.path.relpath(dest_path, root).replace('\\\\', '/'),
@@ -1144,8 +1150,10 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
                 except Exception:
                     manifest = []
 
-            stale_entries = [entry for entry in manifest if entry.get("name") == speaker]
-            manifest = [entry for entry in manifest if entry.get("name") != speaker]
+            in_use = {os.path.basename(voice.get("ref_audio") or "") for voice in voice_config.values()}
+            stale_entries = [entry for entry in manifest
+                             if entry.get("name") == speaker and entry.get("filename") not in in_use]
+            manifest = [entry for entry in manifest if entry not in stale_entries]
             for stale in stale_entries:
                 stale_filename = stale.get("filename") or ""
                 if stale_filename:
@@ -1556,6 +1564,7 @@ def main():
     voice_config_path = os.path.join(root, "voice_config.json")
     config = read_or_exit(config_store.effective, config_path())
     read_or_exit(read_json_object, voice_config_path)
+    multi_voice_or_exit(root)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
     try:

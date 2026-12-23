@@ -898,10 +898,17 @@ def test_upload_epub():
 
 
 def test_refused_uploads_keep_the_book():
-    """An EPUB without one of its chapters, and names that no file can have."""
-    book = epub_book(["ch1.xhtml", "ch2.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>One.</p></body></html>"})
+    """An EPUB without one of its chapters, with an unreadable or an encrypted one, and names that no file can have."""
+    files = {"OEBPS/ch1.xhtml": "<html><body><p>One.</p></body></html>"}
+    book = epub_book(["ch1.xhtml", "ch2.xhtml"], files)
+    garbled = epub_book(["ch1.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>Раз.</p></body></html>".encode("cp1251")})
+    protected = epub_book(["ch1.xhtml"], {**files, "META-INF/encryption.xml": (
+        '<encryption xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData><enc:CipherData>'
+        '<enc:CipherReference URI="OEBPS/ch1.xhtml"/></enc:CipherData></enc:EncryptedData></encryption>')})
     config, projects = get("/api/config").json(), get("/api/projects").json()
     uploads = [(f"{TEST_PREFIX}incomplete.epub", book, "OEBPS/ch2.xhtml"),
+               (f"{TEST_PREFIX}garbled.epub", garbled, "OEBPS/ch1.xhtml (its text is not utf-8)"),
+               (f"{TEST_PREFIX}protected.epub", protected, "copy-protected"),
                (f"{TEST_PREFIX}{'x' * 300}.txt", b"New.", "too long")]
     if shared["local"] and os.name == "nt":
         uploads += [("a?.txt", b"New.", "a?.txt"), ("NUL", b"New.", "NUL")]
@@ -1072,6 +1079,8 @@ def require_one_narrator(name):
         raise TestFailure("Refused work changed the project")
     if {line["speaker"] for line in lines if line.get("text")} != {name}:
         raise TestFailure(f"Not every line is {name}'s: {lines}")
+    if (checks := get("/api/speaker_checks").json()) != {"available": True, "flags": []}:
+        raise TestFailure(f"The lines of one narrator got speaker checks: {checks}")
 
 
 def test_single_narrator_book_refuses_review_and_personas():
@@ -1089,6 +1098,7 @@ def test_conversion_needs_a_known_mode():
 
 
 def test_conversion_allows_review():
+    assert_status(post("/api/save_voice_config", json={"narrator": RYAN}), 200)
     lines = get("/api/chunks").json()
     r = post("/api/project/narration", json={"mode": "multi"})
     assert_status(r, 200)
@@ -1098,6 +1108,14 @@ def test_conversion_allows_review():
         raise TestFailure(f"Unexpected answer: {r.json()}, its backup: {listed}")
     if get("/api/project/status").json()["narration"] != narration or get("/api/chunks").json() != lines:
         raise TestFailure("The conversion must change the mode and no line")
+    if not get("/api/speaker_checks").json()["flags"]:
+        raise TestFailure("The lines of the former narrator got no speaker checks")
+    # The review gives narration the label NARRATOR, which has the narrator's voice now.
+    assert_status(post("/api/chunks/0", json={"speaker": "NARRATOR"}), 200)
+    routes = get("/api/routes").json()
+    assert_status(post("/api/chunks/0", json={"speaker": lines[0]["speaker"]}), 200)
+    if routes["NARRATOR"] != routes["narrator"] or "engine" not in routes["NARRATOR"]:
+        raise TestFailure(f"NARRATOR did not get the narrator's voice: {routes}")
 
     llm = get("/api/config").json()["llm"]
     with answering_server(400, "application/json", b'{"error": {"message": "no model here"}}') as (url, asked):

@@ -17,10 +17,10 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_passage,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_spans, words, words_beyond)
-from utils import (ONE_NARRATOR, atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model,
-                   read_json_object, read_narration, read_or_exit)
+from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
+                   read_json_object, read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
-from speaker_checks import check_lines, load_inputs, single_voice
+from speaker_checks import check_lines, load_inputs
 from paths import config_path, data_dir, data_path
 
 REVIEW_PROGRESS_PATH = data_path("review_progress.json")
@@ -354,10 +354,9 @@ def speaker_flags(entries, book_text, guide, aliases, language):
         return {}
     index = [i for i, e in enumerate(entries) if not is_structure(e)]
     lines = [entries[i] for i in index]
-    if single_voice(lines):
-        return {}
     flags = {}
-    for f in check_lines(lines, book_text, guide, aliases, language=language):
+    one_label = len({line.get("speaker", "") for line in lines}) == 1
+    for f in check_lines(lines, book_text, guide, aliases, language=language, one_label=one_label):
         flags.setdefault(index[f["index"]], []).append(f)
     return flags
 
@@ -595,9 +594,7 @@ def main():
     config = read_or_exit(config_store.effective, app_config_path)
     # CLAUDE CODE: The speaker checks read the aliases in it.
     read_or_exit(read_json_object, data_path("voice_config.json"))
-    if read_or_exit(read_narration, data_dir())["mode"] == "single":
-        print(f"Error: {ONE_NARRATOR}")
-        sys.exit(1)
+    multi_voice_or_exit(data_dir())
 
     # Locate annotated_script.json
     script_path = data_path("annotated_script.json")

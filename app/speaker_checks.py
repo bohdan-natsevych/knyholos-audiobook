@@ -453,13 +453,7 @@ def _known_in_english_book(label, book_words):
     return all(book_words & {w, w + "s", w + "es", w.removesuffix("s"), w.removesuffix("es")} for w in words(label))
 
 
-def single_voice(lines):
-    """True when every line of a script has the same label (single-speaker mode,
-    "Narrator" or a typed name): one voice reads the book, so no label needs checking."""
-    return len({line.get("speaker", "") for line in lines}) <= 1
-
-
-def check_lines(lines, book_text, guide=None, aliases=None, *, language):
+def check_lines(lines, book_text, guide=None, aliases=None, *, language, one_label=False):
     """Flags for script lines ({speaker, text}, in book order) of a book in `language`.
 
     Each flag is {index, kind, reason, speaker, parts, paragraph_speakers}: `speaker` is
@@ -468,7 +462,9 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language):
     other character lines in the book paragraphs of a speech_in_narration line's speech
     (the same speaker, when the line is the middle of a speech). Kinds:
     narration_as_character, speech_in_narration, mixed_line, attribution, gender,
-    unknown_label. `aliases` maps a label to the label whose voice it uses."""
+    unknown_label. `aliases` maps a label to the label whose voice it uses. With `one_label`
+    the label of the lines names no speaker (all have the one of a single narrator): they are
+    only flagged as speech, or as narration unless the label is NARRATOR."""
     plain = _plain_chars(book_text)[0]
     if language == "English":
         plain, codes = english_speech_codes(plain)
@@ -503,7 +499,7 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language):
         position += n
         if not any(b is not None for b in located):
             continue
-        character = speaker != NARRATOR
+        character = speaker != NARRATOR and not one_label
         kinds, last = [], None
         for b in located:
             if b is not None:
@@ -521,7 +517,7 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language):
             flags.append({"index": i, "kind": kind, "reason": reason, "speaker": suggested, "parts": parts,
                           "paragraph_speakers": []})
 
-        if character and not any(kinds):
+        if speaker != NARRATOR and all(b is None or code(b) == NARRATION for b in located):
             flag("narration_as_character", "the book has no speech marker here: narration?", NARRATOR)
         elif character and not all(kinds):
             flag("mixed_line", "part of the line is narration in the book",
@@ -562,6 +558,8 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language):
             if expected in ("male", "female") and heard and heard != expected:
                 flag("gender", f"the book uses {heard} forms for this speaker; the guide says {expected}")
 
+    if one_label:
+        return flags
     for f in flags:
         if f["kind"] == "speech_in_narration":
             f["paragraph_speakers"] = sorted({

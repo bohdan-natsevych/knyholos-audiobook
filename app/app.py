@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import contextlib
 import dataclasses
 import os
@@ -904,10 +905,42 @@ class EpubError(ValueError):
 MAX_EPUB_TEXT_BYTES = 200_000_000
 MAX_EPUB_PACKAGE_BYTES = 20_000_000     # each XML file that says where the text is
 
+_XML_ENCODING = re.compile(rb"""\s*<\?xml\b[^>]*?\bencoding\s*=\s*["']([\w.:-]+)""")
+_META_ENCODING = re.compile(rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:-]+)""", re.IGNORECASE)
+
+
+def _decode_document(data: bytes) -> str:
+    """The text of an XHTML or HTML file by its byte order mark, else by the encoding that it names,
+    else by UTF-8. EpubError when that is not its encoding."""
+    named, encoding = None, "utf-8"
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8):]
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        named = _XML_ENCODING.match(data)
+        if not named:
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                # CLAUDE CODE: Only here: XHTML readers ignore the tag, so nobody sees a wrong one in a UTF-8 file.
+                named = _META_ENCODING.search(data)
+        if named:
+            encoding = named[1].decode()
+    with contextlib.suppress(LookupError, UnicodeError):
+        # CLAUDE CODE: As browsers do: a file that names ISO-8859-1 can have the quotation marks of Windows-1252.
+        text = data.decode("cp1252" if codecs.lookup(encoding).name == "iso8859-1" else encoding)
+        # CLAUDE CODE: UTF-16 read as UTF-8 has a "\0" beside each letter; a file that wrongly names UTF-16
+        # becomes Chinese letters without a tag. Neither is an error for decode().
+        if "\0" not in text and (not named or "<" in text):
+            return text
+    raise EpubError(f"its text is not {encoding}")
+
 
 def epub_chapters(path: str) -> list[tuple[str, str]]:
     """[(file in the EPUB, its text)] of the documents in the EPUB's reading order (the spine of its
-    package), without those that have no text. EpubError when the package or one of them is missing."""
+    package), without those that have no text. EpubError when the package or one of them is missing, or
+    cannot be read."""
     with zipfile.ZipFile(path) as zf:
         files = {_epub_file_name(info): info for info in zf.infolist()}
 
@@ -935,6 +968,13 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
         manifest = {item.get("id"): (item.get("href") or "", item.get("media-type") or "")
                     for item in package.iterfind(f".//{ns}item")}
 
+        encrypted = set()
+        if "META-INF/encryption.xml" in files:
+            encryption = read_xml("META-INF/encryption.xml")
+            for reference in encryption.iter("{http://www.w3.org/2001/04/xmlenc#}CipherReference"):
+                name = posixpath.normpath(unquote(reference.get("URI") or "").lstrip("/"))
+                encrypted.add(unicodedata.normalize("NFC", name))
+
         documents, missing = [], []
         for itemref in package.iterfind(f".//{ns}itemref"):
             item_id = itemref.get("idref")
@@ -954,16 +994,22 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
                 logger.info(f"EPUB: {name} is in the reading order again: read once")
             else:
                 documents.append(name)
-        if missing:
-            raise EpubError(f"the EPUB is incomplete. Missing: {'; '.join(missing)}")
+        # CLAUDE CODE: Only these: many books without copy protection have obfuscated fonts.
+        if encrypted.intersection(documents):
+            raise EpubError("the book is copy-protected: its text is encrypted")
         size = sum(files[name].file_size for name in documents)
         if size > MAX_EPUB_TEXT_BYTES:
             raise EpubError(f"its text is too large ({size / 1e6:.0f} MB)")
 
         chapters = []
         for name in documents:
+            try:
+                document = _decode_document(read(name))
+            except EpubError as e:
+                missing.append(f"{name} ({e})")
+                continue
             extractor = _HTMLTextExtractor()
-            extractor.feed(read(name).decode("utf-8", errors="replace"))
+            extractor.feed(document)
             # CLAUDE CODE: Windows saves "\r\n" in a text as a blank line, which ends a paragraph.
             # The parser also makes an "\r" of "&#13;", which can stand before "\r\n".
             text = re.sub(r'\r+\n', '\n', extractor.get_text()).strip()
@@ -971,6 +1017,8 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
                 chapters.append((name, text))
             else:
                 logger.info(f"EPUB: {name} has no text")
+        if missing:
+            raise EpubError(f"the EPUB is incomplete. Missing or unreadable: {'; '.join(missing)}")
     return chapters
 
 
@@ -1925,13 +1973,19 @@ class NarrationRequest(BaseModel):
 @app.post("/api/project/narration")
 async def set_narration(request: NarrationRequest):
     """Convert a book with one narrator to a multi-voice book, which can be reviewed and get personas.
-    Its lines and clips stay as they are."""
+    Its lines and clips stay as they are. NARRATOR, the label that the review gives the narration, gets
+    the narrator's voice unless it has one."""
     _require_project_ready()
     _require_project_idle()
     narration, backup = _narration(), None
     if narration["mode"] != request.mode:
         _require_settings()
         backup = _backup_before("before converting to a multi-voice book")
+        voices = read_json_object(VOICE_CONFIG_PATH)
+        voice = routing.chosen_voice(narration["narrator"], voices)
+        if voice and not routing.chosen_voice("NARRATOR", voices):
+            atomic_json_write({**voices, "NARRATOR": voice}, VOICE_CONFIG_PATH)
+        # CLAUDE CODE: Last, so that a stop before it leaves a book that can be converted.
         save_narration(DATA_DIR, request.mode, narration["narrator"])
     return {"narration": _narration(), "backup": backup}
 

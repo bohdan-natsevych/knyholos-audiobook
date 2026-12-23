@@ -3670,7 +3670,7 @@
         }
 
         async function convertToMultiVoice() {
-            if (!await showConfirm(`The book becomes a multi-voice book, which can be reviewed and get personas. Its lines and clips stay as they are. ${BACKUP_FIRST}`)) return;
+            if (!await showConfirm(`The book becomes a multi-voice book, which can be reviewed and get personas. Its lines and clips stay as they are, and NARRATOR gets the narrator's voice if it has none. ${BACKUP_FIRST}`)) return;
             try {
                 showBackup(await API.post('/api/project/narration', { mode: 'multi' }));
                 showToast('This is now a multi-voice book.', 'success');

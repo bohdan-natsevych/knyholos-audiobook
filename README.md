@@ -276,14 +276,14 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
 
 ### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, in the reading order that the EPUB gives. An EPUB with missing chapters is refused with the names of the missing files, and so is a file name that the file system cannot keep; the current book stays. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
+Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, in the reading order that the EPUB gives. An EPUB with chapters that are missing or cannot be read in their encoding is refused with the names of these files, and so are a copy-protected EPUB and a file name that the file system cannot keep; the current book stays. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
 - Speaker identification (NARRATOR vs character names), including Russian dash-led dialogue. The default annotation and review prompts separate intervening narration from the same character's resumed speech; persona matching keeps Cyrillic names in their original script.
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
 Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
-**Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
+**Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
 **Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
 1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
@@ -538,7 +538,7 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 ### Script Generation
 ```bash
 # Upload text file (supports .txt, .md, .epub); the reply's source_id names this book text.
-# 400 for an incomplete EPUB or an unusable file name: the detail says what is wrong, the current book stays
+# 400 for an incomplete or copy-protected EPUB or an unusable file name: the detail says what is wrong, the current book stays
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
@@ -552,7 +552,7 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "single_speaker": true, "speaker_name": "Narrator"}'
 
-# Convert a book with one narrator to a multi-voice book, keeping its lines and clips
+# Convert a book with one narrator to a multi-voice book, keeping its lines and clips; NARRATOR gets the narrator's voice
 curl -X POST http://127.0.0.1:4200/api/project/narration \
   -H "Content-Type: application/json" \
   -d '{"mode": "multi"}'

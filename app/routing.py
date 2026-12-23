@@ -50,6 +50,19 @@ def canonical_speaker(speaker: str, voice_config: dict) -> str:
         chain.append(alias)
 
 
+_VOICE_CHOICE = {"custom": "voice", "clone": "ref_audio", "design": "description"}
+
+
+def chosen_voice(speaker: str, voice_config: dict) -> dict | None:
+    """The settings of the voice that `speaker` uses, None while none is chosen. Nothing may render it
+    all the same: resolve() says that."""
+    try:
+        voice = voice_config.get(canonical_speaker(speaker, voice_config)) or {}
+    except RouteError:
+        return None
+    return voice if voice.get(_VOICE_CHOICE.get(voice.get("type"), "type")) else None
+
+
 def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     """The route of `speaker`'s lines for these voice settings (voice_config.json) and settings
     (config_store.effective). Raises RouteError when nothing can render them: no other engine or

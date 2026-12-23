@@ -21,7 +21,7 @@ import routing
 import script_check
 import text_integrity
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_book,
-                   read_json_list, read_json_object, replace_with_retries, source_id)
+                   read_json_list, read_json_object, read_narration, replace_with_retries, save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
@@ -575,8 +575,8 @@ class ProjectManager:
 
     def speaker_checks(self):
         """speaker_checks.check_lines flags of the Editor's lines, each with the line's
-        `uid` and `id`, leaving out lines marked fine (`speaker_ok`); None when the
-        uploaded book is gone (the checks read its dialogue marks)."""
+        `uid` and `id`, leaving out lines marked fine (`speaker_ok`); [] for a book with one
+        narrator, None when the uploaded book is gone (the checks read its dialogue marks)."""
         return self.prepare_speaker_checks()()
 
     def prepare_speaker_checks(self):
@@ -587,14 +587,15 @@ class ProjectManager:
         book_text, guide, aliases = speaker_checks.load_inputs(self.root_dir)
         if not book_text:
             return lambda: None
+        if read_narration(self.root_dir)["mode"] == "single":
+            return lambda: []
         chunks = self.load_chunks()
         language = self._load_config()["language"]
 
         def check():
             lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
-            if speaker_checks.single_voice(lines):
-                return []
-            flags = speaker_checks.check_lines(lines, book_text, guide, aliases, language=language)
+            one_label = len({line["speaker"] for line in lines}) == 1
+            flags = speaker_checks.check_lines(lines, book_text, guide, aliases, language=language, one_label=one_label)
             return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
                     for f in flags if not chunks[f["index"]].get("speaker_ok")]
         return check
@@ -715,14 +716,15 @@ class ProjectManager:
     def relabel_speaker(self, old, new):
         """Give every line labelled `old` the label `new`; returns how many changed.
         Failed lines become pending; done lines stay done until refresh_stale finds their
-        clip's voice changed (another label of the same voice keeps the clip)."""
+        clip's voice changed (another label of the same voice keeps the clip). The narrator
+        of a book with one narrator stays its narrator."""
         old, new = old.strip(), new.strip()
         if not new or new == old:
             raise ValueError("The new label must differ from the old one and not be empty")
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return 0
-            chunks = self._read_chunks()
+            chunks, narration = self._read_chunks(), read_narration(self.root_dir)
             changed = [c for c in chunks if c["speaker"] == old]
             for chunk in changed:
                 chunk["speaker"] = new
@@ -732,6 +734,8 @@ class ProjectManager:
                     chunk.pop("error", None)
             if changed:
                 atomic_json_write(chunks, self.chunks_path)
+                if narration == {"mode": "single", "narrator": old}:
+                    save_narration(self.root_dir, "single", new)
             return len(changed)
 
     def clip_review(self, index):

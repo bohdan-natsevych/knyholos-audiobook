@@ -15,6 +15,7 @@ import hashlib
 import http.server
 import inspect
 import io
+import itertools
 import json
 import logging
 import os
@@ -223,10 +224,12 @@ class DataRootTests(unittest.TestCase):
                                "tts.mode: external is not available in this release. Save Settings again"))),
                 *((command, "voice_config.json", "{broken", "voice_config.json is unreadable")
                   for command in (review, personas)),
-                *((command, "state.json", "{broken", "state.json is unreadable") for command in (script, single, review)),
-                (review, "state.json", '{"narration": "single"}', "state.json is unreadable"),
-                (review, "state.json", '{"narration": {"mode": "single", "narrator": "A"}}',
-                 "This book has one narrator: convert it to a multi-voice book first\\.")):
+                *((command, "state.json", "{broken", "state.json is unreadable")
+                  for command in (script, single, review, personas)),
+                *((command, "state.json", *case) for command in (review, personas) for case in (
+                    ('{"narration": "single"}', "state.json is unreadable"),
+                    ('{"narration": {"mode": "single", "narrator": "A"}}',
+                     "This book has one narrator: convert it to a multi-voice book first\\.")))):
             with self.subTest(command=command, name=name, content=content):
                 before = {**files, "config.json": "{}", "voice_config.json": "{}", name: content}
                 for name in os.listdir(self.tmp):
@@ -1095,6 +1098,29 @@ class SpeakerCheckTests(unittest.TestCase):
         lines = _lines(("NARRATOR", "Деврам Севик назвал своего рыцаря “Аквила из Пепла”."),
                        ("АРХИМАНДРИТ", "«Пора»"), ("NARRATOR", "– раздался голос архимандрита."))
         self.assertEqual(_flags(lines, book, self.GUIDE), [])
+
+    def test_one_label_on_every_line_names_no_speaker(self):
+        """The lines of a book that one narrator read: each has at most one hint, which gives no speech to them."""
+        for language, book in (
+                ("Russian", "– Где ключ? – спросила Вера. – Я его не вижу.\n\nОна ждала.\n\n– Под ковром.\n\n"
+                            "Он шепнул: «Тише».\n"),
+                ("English", "“Where is the key?” asked Vera. “I miss it.”\n\nShe waited.\n\n“Under the rug.”\n\n"
+                            "The sign said “Quiet”.\n")):
+            speech, narration, answer, quotation = book.strip().split("\n\n")
+            asked = "– спросила Вера." if language == "Russian" else "asked Vera."
+            guide = [{"label": "ВЕРА" if language == "Russian" else "VERA", "also_called": [], "gender": "female"}]
+            for label in ("Narrator", guide[0]["label"], "NARRATOR"):
+                flags = speaker_checks.check_lines(
+                    _lines(*((label, text) for text in (speech, narration, answer, quotation))), book, guide,
+                    language=language, one_label=True)
+                with self.subTest(language, label=label):
+                    self.assertEqual([(f["index"], f["kind"], f["speaker"], f["paragraph_speakers"]) for f in flags], [
+                        (0, "speech_in_narration", None, []),
+                        *([(1, "narration_as_character", "NARRATOR", [])] if label != "NARRATOR" else []),
+                        (2, "speech_in_narration", None, [])])
+                    self.assertEqual([(p["speaker"], p["text"]) for p in flags[0]["parts"]], [
+                        (None, speech.split(asked)[0].strip()), ("NARRATOR", asked), (None, speech.split(asked)[1].strip())])
+                    self.assertIsNone(flags[-1]["parts"])
 
     def test_attribution_that_names_another_character_is_flagged(self):
         book = "   – Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать.\n"
@@ -2408,9 +2434,6 @@ class ReviewTests(unittest.TestCase):
                 ("АРХИМАНДРИТ", "Дом,"), ("NARRATOR", "– произнёс архимандрит."))]
         flags = review_script.speaker_flags(entries, book, guide, {}, "Russian")
         self.assertEqual(sorted(flags), [2])
-        # Single-speaker mode labels every line with one name, "Narrator" by default.
-        one_voice = [structure_entry(SCENE_BREAK)] + [dict(e, speaker="Narrator") for e in entries[1:]]
-        self.assertEqual(review_script.speaker_flags(one_voice, book, guide, {}, "Russian"), {})
         self.assertEqual(review_script.speaker_flags(entries, "", guide, {}, "Russian"), {})
         hints = review_script.batch_hints(entries, 1, len(entries), flags, guide)
         self.assertIn("SPEAKER CHECKS", hints)
@@ -2420,6 +2443,19 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("АРХИМАНДРИТ", roles)
         self.assertIn("ИЕРОНИМА", roles)
         self.assertEqual(review_script.batch_hints(entries, 1, 2, flags, guide), "")
+
+    def test_the_hints_of_a_converted_book_are_short(self):
+        """One line for each entry: whose speech it is, or that it is narration."""
+        book = "– Где ключ? – спросила Вера. – Я его не вижу.\n\nОна долго ждала ответа.\n\n– Под ковром.\n"
+        entries = [structure_entry(SCENE_BREAK)] + [
+            {"speaker": "Narrator", "text": text, "instruct": "n"} for text in book.strip().split("\n\n")]
+        flags = review_script.speaker_flags(entries, book, [], {}, "Russian")
+        self.assertEqual(review_script.batch_hints(entries, 0, 4, flags, []).splitlines()[1:], [
+            '- entry 2 (Narrator) "– Где ключ? – спросила Вера. – Я его не вижу.": the book marks part of this line as '
+            'speech; parts: whose?: "– Где ключ?" | NARRATOR: "– спросила Вера." | whose?: "– Я его не вижу."',
+            '- entry 3 (Narrator) "Она долго ждала ответа.": the book has no speech marker here: narration?; '
+            'suggested speaker: NARRATOR',
+            '- entry 4 (Narrator) "– Под ковром.": the book marks this as speech: whose?'])
 
     def test_saved_guide_entries_for_one_person_are_merged_for_the_review(self):
         tmp = tempfile.mkdtemp()
@@ -3091,10 +3127,13 @@ class ReviewRunTests(unittest.TestCase):
         with open(self.progress_path, "rb") as f:
             return f.read()
 
-    def review(self, reply, model="m", parallel=1, window=1, language="Russian", **generation):
+    def review(self, reply, model="m", parallel=1, window=1, language="Russian", prompts=None, **generation):
         """(exit code, output) of a review run; reply(batch number) gives the reply's texts, or
-        whole entries, or raises openai.APIError. `generation` adds settings."""
+        whole entries, or raises openai.APIError. `generation` adds settings; the requests' prompts
+        are appended to `prompts`."""
         def create(**kwargs):
+            if prompts is not None:
+                prompts.append(kwargs["messages"][1]["content"])
             batch = int(re.search(r"Batch (\d+) of", kwargs["messages"][1]["content"]).group(1))
             content = json.dumps([e if isinstance(e, dict) else _entries(e)[0] for e in reply(batch)],
                                  ensure_ascii=False)
@@ -3155,6 +3194,35 @@ class ReviewRunTests(unittest.TestCase):
         self.assertEqual(self.review(reply)[0], 0)
         self.assertEqual([(e["speaker"], e["text"]) for e in self.script()],
                          [("ВЕРА", chunks[0]), ("", ""), ("ВЕРА", chunks[1])])
+
+    def test_a_reviewed_conversion_reads_the_narration_with_the_narrators_voice(self):
+        """ВЕРА tells the book; the review gives her narration to NARRATOR and a line to КЕЛ."""
+        import app as app_module
+        self.write("annotated_script.json", [dict(e, src=0, speaker="ВЕРА") for e in _entries(*self.LINES)])
+        clip = os.path.join(self.root, "vera.wav")
+        sf.write(clip, np.zeros(2400, dtype=np.float32), 24000)
+        voice = {"type": "clone", "ref_audio": "vera.wav", "ref_text": "Один, два."}
+        self.write("voice_config.json", {"ВЕРА": voice, "КЕЛ": {"type": "custom", "voice": "Ryan"}})
+        book = os.path.join(self.root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("\n\n".join([*self.LINES[:5], "– " + self.LINES[5]]))
+        self.write("state.json", {"input_file_path": book, "narration": {"mode": "single", "narrator": "ВЕРА"}})
+        prompts = []
+        with mock.patch.multiple(app_module, DATA_DIR=self.root, CONFIG_PATH=os.path.join(self.root, "config.json"),
+                                 VOICE_CONFIG_PATH=os.path.join(self.root, "voice_config.json")):
+            asyncio.run(app_module.set_narration(app_module.NarrationRequest(mode="multi")))
+        code, output = self.review(lambda batch: [
+            {"speaker": "КЕЛ" if text == self.LINES[5] else "NARRATOR", "text": text, "instruct": "n"}
+            for text in self.lines(batch)], prompts=prompts)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([p.count("narration?; suggested speaker: NARRATOR") for p in prompts], [2, 2, 1])
+        self.assertIn(f'- entry 2 (ВЕРА) "{self.LINES[5]}": the book marks this as speech: whose?', prompts[2])
+
+        pm = project.ProjectManager(self.root)
+        self.assertEqual([c["speaker"] for c in pm.load_chunks()], ["NARRATOR", "КЕЛ"])
+        voices, config = pm._load_voice_config(), pm._load_config()
+        self.assertEqual(voices["NARRATOR"], voice)
+        self.assertEqual(routing.resolve("NARRATOR", voices, config), routing.resolve("ВЕРА", voices, config))
 
     def test_fallback_mark_stays_on_the_narration_of_a_reviewed_entry(self):
         script = [dict(e, src=0, **({"fallback": True} if k in (0, 1, 3, 4) else {}))
@@ -4140,6 +4208,41 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(os.stat(ref).st_mtime_ns, 1_000_000_000)
         self.assertNotIn("ref_check", entry)
 
+    def test_a_fix_reaches_every_voice_with_the_clip(self):
+        root, voice_config = self._saved_low_match_voice()
+        voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
+        voice_config["B"] = {"type": "clone", "ref_audio": "clone_voices/b.wav", "ref_text": "Б."}
+        generate_personas.resolve_ref_check(root, voice_config, "NARRATOR", take=1, use="heard")
+        self.assertEqual(voice_config["NARRATOR"], voice_config["МЕЕХАЛА"])
+        self.assertEqual((voice_config["NARRATOR"]["ref_text"], voice_config["B"]["ref_text"]), ("Здесь мама!", "Б."))
+        self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
+
+    def test_a_new_persona_leaves_the_clip_that_another_voice_uses(self):
+        # Clips are named by their time, which the clock of Windows can give twice.
+        patcher = mock.patch.object(generate_personas.time, "time_ns", side_effect=itertools.count(1))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        root, voice_config = self._saved_low_match_voice()
+        shared = voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
+        kept = [shared["ref_audio"], *(take["audio"] for take in shared["ref_check"]["takes"])]
+
+        def redesign(speaker):
+            good = os.path.join(root, "good.wav")
+            sf.write(good, np.full(2400, 500, dtype=np.int16), 24000)
+            with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (good, "Новый текст.", None)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(generate_personas._save_generated_preview(
+                    root, None, voice_config, speaker, "Girl, 6.", "Новый текст."))
+        redesign("МЕЕХАЛА")
+        self.assertNotEqual(voice_config["МЕЕХАЛА"]["ref_audio"], shared["ref_audio"])
+        self.assertEqual([path for path in kept if not os.path.isfile(os.path.join(root, path))], [])
+        # The library still has the clip, so its card in the Voices tab can show it.
+        with open(os.path.join(root, "designed_voices", "manifest.json"), encoding="utf-8") as f:
+            self.assertIn(os.path.basename(shared["ref_audio"]), [voice["filename"] for voice in json.load(f)])
+        redesign("NARRATOR")
+        redesign("МЕЕХАЛА")
+        self.assertEqual([path for path in kept if os.path.exists(os.path.join(root, path))], [])
+
     def test_fix_is_refused_without_an_open_check_or_after_the_clip_changed(self):
         root, voice_config = self._saved_low_match_voice()
         with self.assertRaisesRegex(ValueError, "take"):
@@ -4385,8 +4488,72 @@ class EpubImportTests(unittest.TestCase):
         manifest = [("one", "Text/ch1.xhtml", XHTML), ("two", "Text/ch%202.xhtml", XHTML), ("four", "Text/ch4.xhtml", XHTML),
                     ("five", "", XHTML)]
         self.assertEqual(self.refused(_epub(files, manifest, ["one", "two", "three", "four", "five"])),
-                         "the EPUB is incomplete. Missing: OEBPS/Text/ch 2.xhtml; three (no file in the manifest); "
+                         "the EPUB is incomplete. Missing or unreadable: OEBPS/Text/ch 2.xhtml; three (no file in the manifest); "
                          "OEBPS/Text/ch4.xhtml; five (no file in the manifest)")
+
+    def test_a_document_is_read_in_its_encoding(self):
+        text = "“Пора”, – сказал Кел."
+        xml = '<?xml version="1.0" encoding="{}"?>\n'
+        meta = '<html><head><meta charset="{}"/></head><body><p>' + text + "</p></body></html>"
+        http = ('<html><head><META http-equiv="Content-Type" content="text/html; charset={}"></head><body><p>' + text
+                + "</p></body></html>")
+        for name, page, encoding in (
+                ("UTF-8", _page(text), "utf-8"), ("UTF-8 with a mark", xml.format("utf-8") + _page(text), "utf-8-sig"),
+                ("UTF-16", xml.format("UTF-16") + _page(text), "utf-16"),
+                ("UTF-16 without a declaration", "\ufeff" + _page(text), "utf-16-be"),
+                ("the mark before the declaration", xml.format("windows-1251") + _page(text), "utf-8-sig"),
+                ("the XML declaration", xml.format("windows-1251") + _page(text), "cp1251"),
+                ("single quotes", xml.format("Windows-1251").replace('"', "'") + _page(text), "cp1251"),
+                ("a meta tag", meta.format("windows-1251"), "cp1251"),
+                ("a meta tag of HTML 4", http.format("windows-1251"), "cp1251"),
+                # A reader of XHTML ignores the tag, so nobody sees that it is wrong.
+                ("a wrong meta tag in UTF-8", meta.format("windows-1251"), "utf-8"),
+                ("the declaration before the meta tag", xml.format("windows-1251") + meta.format("koi8-r"), "cp1251")):
+            epub = _epub({"OEBPS/ch1.xhtml": page.encode(encoding)}, [("a", "ch1.xhtml", XHTML)], ["a"])
+            with self.subTest(name):
+                self.assertEqual(self.chapters(epub), ([("OEBPS/ch1.xhtml", text)], []))
+        # The quotation marks of Windows-1252, which ISO-8859-1 does not have.
+        epub = _epub({"OEBPS/ch1.xhtml": (xml.format("ISO-8859-1") + _page("“Time”, said Kel.")).encode("cp1252")},
+                     [("a", "ch1.xhtml", XHTML)], ["a"])
+        self.assertEqual(self.chapters(epub)[0], [("OEBPS/ch1.xhtml", "“Time”, said Kel.")])
+
+    def test_documents_that_cannot_be_decoded_refuse_the_book(self):
+        def declared(encoding, saved):
+            return f'<?xml version="1.0" encoding="{encoding}"?>{_page("Пора.")}'.encode(saved)
+        documents = (("OEBPS/1.xhtml (its text is not utf-8)", _page("Пора.").encode("cp1251")),
+                     ("OEBPS/2.xhtml (its text is not UTF-8)", declared("UTF-8", "cp1251")),
+                     ("OEBPS/3.xhtml (its text is not ascii)", declared("ascii", "utf-8")),
+                     ("OEBPS/4.xhtml (its text is not x-unknown)", declared("x-unknown", "utf-8")),
+                     ("OEBPS/5.xhtml (its text is not UTF-16)", declared("UTF-16", "utf-8")),
+                     ("OEBPS/9.xhtml (its text is not UTF-16)", declared("UTF-16", "utf-8") + b"\n"),
+                     ("OEBPS/6.xhtml (its text is not utf-8)", _page("Time.").encode("utf-16-le")),
+                     ("OEBPS/7.xhtml (its text is not utf-16)", "\ufeffПора.".encode("utf-16-le") + b"!"),
+                     ("OEBPS/8.xhtml (its text is not base64)", declared("base64", "utf-8")))
+        files = {name.split(" ")[0]: content for name, content in documents}
+        files["OEBPS/ok.xhtml"] = _page("One.")
+        manifest = [(os.path.basename(name), os.path.basename(name), XHTML) for name in files]
+        self.assertEqual(self.refused(_epub(files, manifest, ["ok.xhtml", "gone", *(m[0] for m in manifest[:-1])])),
+                         "the EPUB is incomplete. Missing or unreadable: gone (no file in the manifest); "
+                         + "; ".join(name for name, _ in documents))
+
+    def test_a_copy_protected_book_is_refused(self):
+        def encrypted(*uris):
+            return ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+                    'xmlns:enc="http://www.w3.org/2001/04/xmlenc#">' + "".join(
+                        f'<enc:EncryptedData><enc:CipherData><enc:CipherReference URI="{uri}"/></enc:CipherData>'
+                        '</enc:EncryptedData>' for uri in uris) + "</encryption>")
+        files = {"OEBPS/ch 1.xhtml": b"\x00\xff", "OEBPS/ch2.xhtml": _page("Two."), "OEBPS/notes.xhtml": _page("Notes.")}
+        manifest = [("a", "ch%201.xhtml", XHTML), ("b", "ch2.xhtml", XHTML), ("notes", "notes.xhtml", XHTML),
+                    ("gone", "gone.xhtml", XHTML)]
+        for uris in (("OEBPS/ch%201.xhtml",), ("OEBPS/font.otf", "OEBPS/ch2.xhtml"), ("/OEBPS/ch2.xhtml",)):
+            with self.subTest(uris=uris):
+                epub = _epub({**files, "META-INF/encryption.xml": encrypted(*uris)}, manifest, ["a", "b", "gone"])
+                self.assertEqual(self.refused(epub), "the book is copy-protected: its text is encrypted")
+        # Embedded fonts are often obfuscated; a file outside the reading order is not read.
+        epub = _epub({**files, "META-INF/encryption.xml": encrypted("OEBPS/font.otf", "OEBPS/notes.xhtml")}, manifest, ["b"])
+        self.assertEqual(self.chapters(epub)[0], [("OEBPS/ch2.xhtml", "Two.")])
+        self.assertIn("META-INF/encryption.xml is no XML",
+                      self.refused(_epub({**files, "META-INF/encryption.xml": "<encryption"}, manifest, ["b"])))
 
     def test_a_package_that_is_missing_or_unreadable_refuses_the_book(self):
         def without(name, content=None):
@@ -6057,6 +6224,15 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.pm.relabel_speaker(old, new)
 
+    def test_a_relabelled_narrator_stays_the_narrator(self):
+        self.pm.load_chunks()
+        for mode, old, new, narrator in (("single", "NARRATOR", "Ольга", "Ольга"), ("single", "A", "B", "Ольга"),
+                                         ("single", "nobody", "B", "Ольга"), ("multi", "Ольга", "NARRATOR", "Ольга")):
+            with self.subTest(mode=mode, old=old):
+                utils.save_narration(self.root, mode, utils.read_narration(self.root)["narrator"])
+                self.pm.relabel_speaker(old, new)
+                self.assertEqual(utils.read_narration(self.root), {"mode": mode, "narrator": narrator})
+
     def test_a_label_is_stored_without_outer_spaces(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
@@ -6130,18 +6306,23 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(apply(current, changes), inserted)
         self.assertIsNone(self.pm.chunk_list_changes(inserted, "unknown")[1])
 
-    def test_single_speaker_script_gets_no_speaker_checks(self):
+    def test_only_a_multi_voice_book_gets_speaker_checks(self):
         book = os.path.join(self.root, "book.txt")
         with open(book, "w", encoding="utf-8") as f:
-            f.write("   – Сагиттар, – произнёс Император голосом.\n   – Мой король?\n")
-        with open(os.path.join(self.root, "state.json"), "w", encoding="utf-8") as f:
-            json.dump({"input_file_path": book}, f)
-        # Single-speaker mode labels every line with one name, "Narrator" by default.
-        with open(self.pm.script_path, "w", encoding="utf-8") as f:
-            json.dump([{"speaker": "Narrator", "text": "– Сагиттар, – произнёс Император голосом.", "instruct": ""},
-                       {"speaker": "Narrator", "text": "– Мой король?", "instruct": ""}], f)
-        self.pm.load_chunks()
-        self.assertEqual(self.pm.speaker_checks(), [])
+            f.write("   – Где ключ? – спросила Вера.\n   – Под ковром.\n")
+        utils.atomic_json_write({"input_file_path": book}, os.path.join(self.root, "state.json"))
+        for labels in (("Ольга", "Ольга"), ("Ольга", "ВЕРА")):
+            with self.subTest(labels=labels):
+                utils.atomic_json_write([
+                    {"speaker": labels[0], "text": "– Где ключ? – спросила Вера.", "instruct": ""},
+                    {"speaker": labels[1], "text": "– Под ковром.", "instruct": ""}], self.pm.script_path)
+                self.pm.load_chunks()
+                utils.save_narration(self.root, "single", "Ольга")
+                self.assertEqual(self.pm.speaker_checks(), [])
+                utils.save_narration(self.root, "multi", "Ольга")
+                self.assertIn((0, "speech_in_narration" if labels[1] == "Ольга" else "mixed_line"),
+                              [(f["id"], f["kind"]) for f in self.pm.speaker_checks()])
+                os.remove(self.pm.chunks_path)
 
     def test_speaker_checks_need_the_book(self):
         self.pm.load_chunks()
@@ -7850,6 +8031,44 @@ class ProjectApiTests(unittest.TestCase):
         self.open(result["backup"])
         self.assertEqual(self.narration(), {"mode": "single", "narrator": "Ольга"})
 
+    def test_the_narrators_voice_becomes_the_voice_of_the_narration(self):
+        ryan, clone = {"type": "custom", "voice": "Ryan"}, {
+            "type": "clone", "ref_audio": "clone_voices/a.wav", "ref_text": "Один.", "character_style": "warm"}
+        for name, voices, narration in (
+                ("a copy", {"A": clone}, clone),
+                ("the voice behind an alias", {"A": {"alias_of": "C", **ryan}, "C": clone}, clone),
+                ("a voice without a route", {"A": {"type": "lora", "adapter_id": "x"}}, {"type": "lora", "adapter_id": "x"}),
+                ("no voice chosen for the narration", {"A": clone, "NARRATOR": {"type": "clone", "ref_audio": ""}}, clone),
+                ("the narration has a voice", {"A": clone, "NARRATOR": ryan}, ryan),
+                ("the narration has the voice of an alias", {"A": clone, "NARRATOR": {"alias_of": "B"}, "B": ryan},
+                 {"alias_of": "B"}),
+                ("the narrator has no voice", {"A": {"type": "custom", "voice": ""}}, None),
+                ("aliases in a circle", {"A": {"alias_of": "C"}, "C": {"alias_of": "A"}}, None),
+                ("no voices", {}, None)):
+            with self.subTest(name):
+                utils.atomic_json_write(voices, self.pm.voice_config_path)
+                utils.save_narration(self.root, "single", "A")
+                self.convert()
+                self.assertEqual(json.loads(self.read("voice_config.json")),
+                                 {**voices, "NARRATOR": narration} if narration else voices)
+
+    def test_a_conversion_keeps_the_clips(self):
+        self.pm.generate_chunks_batch([0, 1], -1, 2)
+        utils.save_narration(self.root, "single", "A")
+        before = self.pm.refresh_stale()
+        self.assertEqual([c["status"] for c in before], ["done", "done"])
+        self.convert()
+        self.assertEqual(self.pm.refresh_stale(), before)
+
+    def test_a_stop_in_a_conversion_leaves_a_book_with_one_narrator(self):
+        utils.save_narration(self.root, "single", "A")
+        with mock.patch.object(self.app, "save_narration", side_effect=OSError(errno.ENOSPC, "No space")), \
+                self.assertRaises(OSError):
+            self.convert()
+        self.assertEqual((self.narration()["mode"], len(self.revisions())), ("single", 1))
+        self.assertEqual(self.convert()["narration"]["mode"], "multi")
+        self.assertEqual(json.loads(self.read("voice_config.json")), _custom_voices("A", "B", "NARRATOR"))
+
     def test_the_narration_mode_belongs_to_the_project(self):
         self.save("cast")
         same = self.upload(b"One narrator.")["source_id"]
@@ -7880,7 +8099,7 @@ class ProjectApiTests(unittest.TestCase):
             names += [("a?.txt", "Invalid argument"), ("a.t?t", "Invalid argument"), ("a?.epub", "Invalid argument"),
                       ("NUL", "would not keep it"), ("book:1.txt", "would not keep it"), ("book.txt.", "would not keep it")]
         for content, name, reason in ((incomplete, "book.epub", "Failed to process EPUB: the EPUB is incomplete. "
-                                                                "Missing: OEBPS/ch2.xhtml"),
+                                                                "Missing or unreadable: OEBPS/ch2.xhtml"),
                                       *((b"New.", *named) for named in names)):
             with self.subTest(name):
                 self.assertIn(reason, self.refused(400, self.upload, content, name))
