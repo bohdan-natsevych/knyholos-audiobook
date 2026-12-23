@@ -1194,6 +1194,36 @@ def test_save_voice_config_needs_a_speaker_name():
         raise TestFailure(f"The refusal does not say that a name is missing: {r.text}")
 
 
+def test_alias_cycle_and_unknown_target_422():
+    a, b, c = (f"{TEST_PREFIX}alias_{name}" for name in "abc")
+    assert_status(post("/api/save_voice_config", json={a: RYAN, b: {"alias_of": a}, c: {"type": "custom"}}), 200)
+    try:
+        for voices, speaker, reason in (({b: {"alias_of": f"{TEST_PREFIX}nobody"}}, b, f"no speaker {TEST_PREFIX}nobody"),
+                                        ({a: {"alias_of": b}}, a, "circle"),
+                                        ({b: {"alias_of": c}, a: RYAN}, b, f"{c} has no voice")):
+            r = post("/api/save_voice_config", json=voices)
+            assert_status(r, 422, f"{voices}")
+            if not r.json()["detail"].startswith(f"{speaker}: ") or reason not in r.json()["detail"]:
+                raise TestFailure(f"The refusal does not name the speaker and the reason: {r.text}")
+        assert_status(post("/api/save_voice_config", json={c: {"alias_of": b}}), 200, "a chain that ends at a voice")
+    finally:
+        assert_status(post("/api/save_voice_config", json={s: {"alias_of": None} for s in (a, b, c)}), 200)
+
+
+def test_voices_list_similar_speakers():
+    require_chunks()
+    before = [chunk["speaker"] for chunk in get("/api/chunks").json()[:2]]
+    try:
+        for index, speaker in enumerate(("XYLOPHA", "MRS. XYLOPHA")):
+            assert_status(post(f"/api/chunks/{index}", json={"speaker": speaker}), 200)
+        similar = {v["name"]: v["similar"] for v in get("/api/voices").json()}
+        if similar["XYLOPHA"] != ["MRS. XYLOPHA"] or similar["MRS. XYLOPHA"] != []:
+            raise TestFailure(f"Unexpected similar speakers: {similar}")
+    finally:
+        for index, speaker in enumerate(before):
+            post(f"/api/chunks/{index}", json={"speaker": speaker})
+
+
 def save_voices(voice):
     """Give every speaker of the Editor's lines this voice."""
     assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
@@ -2830,6 +2860,7 @@ def run_all_tests():
     run_test("get_voices", test_get_voices)
     run_test("save_voice_config", test_save_voice_config)
     run_test("save_voice_config_needs_a_speaker_name", test_save_voice_config_needs_a_speaker_name)
+    run_test("alias_cycle_and_unknown_target_422", test_alias_cycle_and_unknown_target_422)
     run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
     run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
@@ -2854,6 +2885,7 @@ def run_all_tests():
     run_test("check_review_invalid", test_check_review_invalid)
     run_test("speaker_checks", test_speaker_checks)
     run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
+    run_test("voices_list_similar_speakers", test_voices_list_similar_speakers)
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
     run_test("speaker_ok_invalid", test_speaker_ok_invalid)
     run_test("relabel_speaker", test_relabel_speaker)

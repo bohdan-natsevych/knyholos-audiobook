@@ -1859,9 +1859,11 @@
         }
 
         // CLAUDE CODE: Call it after the alias of a card changes.
-        function updateRefusedType(card) {
+        function updateAliasTexts(card) {
+            const alias = card.querySelector('.alias-select').value;
             const text = card.querySelector('.voice-type-refused');
-            if (text) text.textContent = refusedTypeText(text.dataset.type, card.querySelector('.alias-select').value);
+            if (text) text.textContent = refusedTypeText(text.dataset.type, alias);
+            card.querySelector('.similar-speakers')?.classList.toggle('d-none', alias !== '');
         }
 
         function createVoiceCard(voice, index) {
@@ -1884,6 +1886,7 @@
                                         return names.map(n => `<option value="${escapeHtml(n)}" ${config.alias_of === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
                                     })()}
                                 </select>
+                                ${voice.similar.length ? `<div class="form-text small text-warning similar-speakers">May be the same person as ${escapeHtml(voice.similar.join(' or '))}. If so, choose that speaker here.</div>` : ''}
                             </div>
                             <div class="col-md-9">
                                 ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused" data-type="${escapeHtml(config.type)}">${escapeHtml(refusedTypeText(config.type, config.alias_of))}</div>` : ''}
@@ -2161,7 +2164,7 @@
                 updatePersonaPickCount();
                 return;
             }
-            updateRefusedType(e.target.closest('.voice-card'));
+            updateAliasTexts(e.target.closest('.voice-card'));
             debouncedSaveVoices();
         });
         document.getElementById('voices-list').addEventListener('input', () => {
@@ -3941,7 +3944,7 @@
                         const aliasSel = card.querySelector('.alias-select');
                         if (aliasSel) {
                             aliasSel.value = selectedAlias || '';
-                            updateRefusedType(card);
+                            updateAliasTexts(card);
                             // Trigger save via existing auto-save debounce
                             debouncedSaveVoices();
                         }

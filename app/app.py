@@ -1272,8 +1272,11 @@ async def get_voices():
     if not voices_list:
         return []
 
+    from generate_personas import similar_speakers
+
     # Combine with config
     voice_config = read_json_object(VOICE_CONFIG_PATH)
+    similar = similar_speakers([name for name in voices_list if not (voice_config.get(name) or {}).get("alias_of")])
 
     missing_speakers = {voice_name for voice_name in voices_list if voice_name not in voice_config}
 
@@ -1283,6 +1286,7 @@ async def get_voices():
         result.append({
             "name": voice_name,
             "config": config,
+            "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
             "persona_pending": voice_name in missing_speakers
         })
     return result
@@ -1373,6 +1377,18 @@ def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
             return next((v.get("language") for v in _load_manifest(manifest) if v["filename"] == filename), None)
     return None
 
+def _require_alias_voice(speaker: str, voices: dict) -> None:
+    """422 when the alias of `speaker` leads to no voice."""
+    try:
+        owner = routing.canonical_speaker(speaker, voices)
+    except routing.RouteError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if routing.chosen_voice(speaker, voices):
+        return
+    known = owner in voices or owner in {line["speaker"] for line in load_speaker_lines(DATA_DIR)}
+    raise HTTPException(status_code=422, detail=f"{speaker}: its alias leads to {owner}, but " + (
+        f"{owner} has no voice: choose one for {owner} first" if known else f"there is no speaker {owner}"))
+
 @app.post("/api/save_voice_config")
 async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     _require_project_ready()
@@ -1382,6 +1398,7 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     # they display, so a full replace would wipe fields written by persona
     # generation (e.g. ref_text of a design voice). A field sent as null is
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
+    new_aliases = []
     for voice_name, config in config_data.items():
         voice_name = voice_name.strip()
         if not voice_name:
@@ -1390,8 +1407,14 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
         sent = config.model_dump(exclude_unset=True)
         if "ref_audio" in sent and sent["ref_audio"] != entry.get("ref_audio"):
             entry["ref_language"] = _reference_language(sent["ref_audio"])
+        if sent.get("alias_of") and sent["alias_of"] != entry.get("alias_of"):
+            new_aliases.append(voice_name)
         entry.update(sent)
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}
+    # CLAUDE CODE: Only of the aliases that this save sets. The Voices tab sends all its cards, and an
+    # alias that lost its voice since must not stop the others; the route of its lines names it.
+    for voice_name in new_aliases:
+        _require_alias_voice(voice_name, current_config)
 
     atomic_json_write(current_config, VOICE_CONFIG_PATH)
 

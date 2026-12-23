@@ -1,17 +1,66 @@
 import test_support  # noqa: F401  (first: points the data root at a temp folder)
 
+import contextlib
+import io
 import unittest
 
-from generate_personas import _resolve_to_canonical
+from generate_personas import name_matches, normalize_speaker_name, same_spelling_aliases, similar_speakers
 
 
 class PersonaNameTests(unittest.TestCase):
     def test_cyrillic_surname_resolves_to_original_roster_label(self):
         surname = "\u041e\u0440\u043b\u043e\u0432"
         full_name = "\u0421\u0435\u0440\u0433\u0435\u0439 " + surname
-        self.assertEqual(_resolve_to_canonical(surname.upper(), ["NARRATOR", full_name]), full_name)
+        self.assertEqual(name_matches(surname.upper(), ["NARRATOR", full_name]), [full_name])
 
     def test_distinct_names_are_not_aliases_because_of_shared_letters(self):
         anna = "\u0410\u043d\u043d\u0430"
         zhanna = "\u0416\u0430\u043d\u043d\u0430"
-        self.assertIsNone(_resolve_to_canonical(anna, [zhanna]))
+        self.assertEqual(name_matches(anna, [zhanna]), [])
+
+    def test_honorifics_keep_people_apart(self):
+        for one, other in (("MR. HOLMES", "MRS. HOLMES"), ("MR. JOHN HOLMES", "MRS. JOHN HOLMES"),
+                           ("ГОСПОДИН ПЕТРОВ", "ГОСПОЖА ПЕТРОВА"), ("ГРАФ ОРЛОВ", "КНЯЗЬ ОРЛОВ")):
+            for roster in ([one, other], [other, one]):
+                for name in roster:
+                    with self.subTest(name, roster=roster):
+                        self.assertEqual(name_matches(name.title(), ["NARRATOR", *roster]), [name])
+            self.assertEqual(name_matches(one, [other]), [])
+            self.assertEqual(name_matches(other, [one]), [])
+        # A title is no spare word: the name with it is not the label without it.
+        for name, label in (("Mrs. Holmes", "HOLMES"), ("Dr. John Watson", "JOHN WATSON"),
+                            ("Капитан Орлов", "ОРЛОВ")):
+            with self.subTest(name):
+                self.assertEqual(name_matches(name, [label]), [])
+                self.assertEqual(name_matches(label, [name]), [name])
+
+    def test_a_full_name_goes_before_a_longer_one(self):
+        self.assertEqual(name_matches("ann", ["MARY ANN", "ANN LEE", "ANN"]), ["ANN"])
+        self.assertEqual(name_matches("ДЖАЯ Д’АРК", ["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"]), ["ДЖАЯ Д’АРК"])
+        self.assertEqual(name_matches("Mr.Holmes", ["MRS. HOLMES", "MR. HOLMES"]), ["MR. HOLMES"])
+        self.assertEqual(name_matches("Орлов Сергей", ["ИВАН ОРЛОВ", "СЕРГЕЙ ОРЛОВ"]), ["СЕРГЕЙ ОРЛОВ"])
+
+    def test_ambiguous_match_is_reported_not_merged(self):
+        for names, label in ((["MR. HOLMES", "HOLMES", "MRS. HOLMES"], "HOLMES"),
+                             (["СЕРГЕЙ ОРЛОВ", "ОРЛОВ", "ИВАН ОРЛОВ"], "ОРЛОВ")):
+            one, _, other = names
+            with self.subTest(label):
+                self.assertEqual(name_matches(label, [one, other]), [one, other])
+                self.assertEqual(similar_speakers(names), {label: [one, other]})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(same_spelling_aliases(names, names), {})
+                self.assertEqual(out.getvalue().count("Check:"), 1)
+                self.assertIn(f"Check: {label} may be {one} or {other}", out.getvalue())
+
+    def test_the_teller_of_a_book_is_only_themselves(self):
+        names = ["I", "WILLIAM I", "Я", "МАДАМ Я", "NARRATOR", "NARRATOR (OLD)"]
+        self.assertEqual(similar_speakers(names), {})
+        for label in ("I", "Я"):
+            self.assertEqual(name_matches(label.lower(), names), [label])
+            self.assertEqual(name_matches(label, [n for n in names if n != label]), [])
+
+    def test_every_label_has_a_normalized_name(self):
+        names = ["ОРЛОВ", "Я", "ЁЖ", "I", "KRRJ-1211", "???", "!!!"]
+        self.assertEqual(len({normalize_speaker_name(name) for name in names} - {""}), len(names))
+        self.assertEqual(name_matches("???", names[-2:]), ["???"])

@@ -95,76 +95,49 @@ def extract_json_object(text):
 
 
 def normalize_speaker_name(name):
+    """The words of a name in lower case, without punctuation; a name of punctuation alone stays as it
+    is. Titles are words of the name: MR. HOLMES and MRS. HOLMES are two people."""
     if not isinstance(name, str):
         return ""
-    s = unicodedata.normalize("NFC", name.strip().lower())
-    # Remove common honorifics and punctuation for alias heuristics
-    s = re.sub(r'^(mr|mrs|ms|miss|dr|prof|sir|lady|lord)\.?\s+', '', s)
-    # CLAUDE CODE: Keeps letters of every alphabet; with a-z only, Cyrillic
-    # labels normalized to "" and never matched.
-    s = "".join(ch for ch in s if ch.isalnum() or ch.isspace())
-    s = re.sub(r'\s+', ' ', s).strip()
-    return s
+    # CLAUDE CODE: isalnum() keeps the letters of every alphabet.
+    letters = "".join(ch for ch in unicodedata.normalize("NFC", name).lower() if ch.isalnum() or ch.isspace())
+    return " ".join(letters.split()) or name.strip()
 
 
-def _token_jaccard(a: str, b: str) -> float:
-    """Jaccard similarity on normalized name tokens."""
-    norm_a = normalize_speaker_name(a)
-    norm_b = normalize_speaker_name(b)
-    if not norm_a or not norm_b:
-        return 0.0
-    tokens_a = set(norm_a.split())
-    tokens_b = set(norm_b.split())
-    if not tokens_a or not tokens_b:
-        return 0.0
-    intersection = tokens_a.intersection(tokens_b)
-    union = tokens_a.union(tokens_b)
-    return len(intersection) / len(union)
+def _spelling_key(name):
+    return normalize_speaker_name(name).replace(" ", "")
 
 
-def _resolve_to_canonical(raw_name: str, allowed: list, threshold=0.4) -> str | None:
-    """Map a raw name to the closest canonical label, or None.
+def name_matches(name, labels):
+    """The labels that `name` can stand for: the one spelled the same apart from case, punctuation and
+    spaces, else every label that has all words of `name` (ОРЛОВ: СЕРГЕЙ ОРЛОВ).
 
-    Tries:
-    1. Exact match after normalization.
-    2. Whole-name match within a longer label.
-    3. Token Jaccard similarity.
-    """
-    if not raw_name:
-        return None
-
-    norm_raw = normalize_speaker_name(raw_name)
-    if not norm_raw:
-        return None
-
-    # Step 1: Exact match after normalization
-    for name in allowed:
-        if normalize_speaker_name(name) == norm_raw:
-            return name
-
-    raw_label = f" {norm_raw} "
-    for name in allowed:
-        norm_name = normalize_speaker_name(name)
-        label = f" {norm_name} "
-        if norm_name and (label in raw_label or raw_label in label):
-            return name
-
-    # Step 3: Token Jaccard similarity
-    best_name = None
-    best_score = 0.0
-    for name in allowed:
-        score = _token_jaccard(raw_name, name)
-        if score > best_score:
-            best_score = score
-            best_name = name
-
-    if best_score >= threshold:
-        return best_name
-
-    return None
+    No word of `name` is dropped to match, so MRS. HOLMES is neither MR. HOLMES nor HOLMES. A single
+    letter, such as the I of a book told in the first person, is only itself, not a part of WILLIAM I."""
+    key = _spelling_key(name)
+    if name in labels:
+        return [name]
+    same = next((label for label in labels if key and _spelling_key(label) == key), None)
+    if same or len(key) < 2:
+        return [same] if same else []
+    own = set(normalize_speaker_name(name).split())
+    return [label for label in labels if own <= set(normalize_speaker_name(label).split())]
 
 
 _NARRATOR_LABELS = frozenset({"NARRATOR", "NARRATION", "NARRATIVE"})
+
+
+def similar_speakers(names):
+    """{name: [other names that may be the same person]} (name_matches), without the narrator."""
+    names = [name for name in names if name.upper() not in _NARRATOR_LABELS]
+    found = {name: name_matches(name, [other for other in names if other != name]) for name in names}
+    return {name: others for name, others in found.items() if others}
+
+
+def _report_similar(name, labels, reason):
+    """The user decides in the Voices tab whether `name` is one of `labels`: nothing is merged."""
+    print(f"Check: {name} may be {' or '.join(labels)} ({reason}). If so, choose that speaker under "
+          f"\"Alias of\" on {name}'s card in the Voices tab, so that both use one voice.")
 
 
 def _collect_narrator_context(script, speaker, window=4):
@@ -227,7 +200,8 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
         "Your task is to analyze these speakers globally and identify which labels represent the same character (aliases/variants) "
         "and which are truly distinct characters. Group them under a single canonical name (preferably the most complete or common name).\n\n"
         "Rules:\n"
-        "1. Identify duplicates, minor spelling variations, honorific variations (e.g., 'Mr. Darcy' and 'Darcy'), and nickname vs full name relationships.\n"
+        "1. Identify duplicates, minor spelling variations, and nickname vs full name relationships. "
+        "A title belongs to the name: 'Mr. Hartley' and 'Mrs. Hartley' are two people, and 'Hartley' is one of them only where the lines show which.\n"
         "2. For each input speaker label, specify its resolved canonical name.\n"
         "3. If a speaker is unique and has no other aliases, its canonical name should just be itself.\n"
         "4. You can also map a speaker label to one of the existing configured characters listed below if it is a match.\n\n"
@@ -235,9 +209,9 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
         "Return ONLY one JSON object where keys are the original input speaker labels, and values are their resolved canonical names.\n"
         "Example shape:\n"
         "{\n"
-        "  \"DARCY\": \"MR. DARCY\",\n"
-        "  \"ELIZABETH BENNET\": \"ELIZABETH BENNET\",\n"
-        "  \"LIZZY\": \"ELIZABETH BENNET\"\n"
+        "  \"OWEN\": \"OWEN HARTLEY\",\n"
+        "  \"BEATRICE HARTLEY\": \"BEATRICE HARTLEY\",\n"
+        "  \"BEA\": \"BEATRICE HARTLEY\"\n"
         "}\n\n"
         f"Speakers to analyze:\n\n{formatted_speakers}"
     )
@@ -687,35 +661,24 @@ def apply_guide_aliases(selected_speakers, script_speakers, voice_config, guide)
     return remaining, auto_aliases
 
 
-def _spelling_key(name):
-    return "".join(ch for ch in unicodedata.normalize("NFC", str(name)).lower() if ch.isalnum())
-
-
 def same_spelling_aliases(speakers, names):
     """{speaker: name} for speakers that are another name of `names` spelled the same apart
-    from case, punctuation and spaces (ДЖАЯ Д’АРК / ДЖАЯ Д'АРК).
+    from case, punctuation and spaces (ДЖАЯ Д’АРК / ДЖАЯ Д'АРК). Each pair is aliased one way only.
 
-    Other similar names are only reported ("Check: ..."): a name inside a longer label
-    (ДАРК in ДЖАЯ Д'АРК) or the same name after an honorific (MR. / MRS. HOLMES) can be
-    another person, so the user decides in the Voices tab (Alias). Each pair is aliased
-    one way only."""
+    Similar names are only reported ("Check: ..."): a name inside a longer label
+    (ДАРК in ДЖАЯ Д'АРК) can be another person."""
     aliases = {}
-    reported = set()
     for speaker in speakers:
         if speaker.upper() in _NARRATOR_LABELS:
             continue
         key = _spelling_key(speaker)
-        others = [n for n in names if n != speaker and n not in aliases]
-        same = next((n for n in others if key and _spelling_key(n) == key), None)
+        same = next((n for n in names if n != speaker and n not in aliases and _spelling_key(n) == key), None)
         if same:
             print(f"Alias: {speaker} -> {same} (the same label spelled differently).")
             aliases[speaker] = same
-            continue
-        close = _resolve_to_canonical(speaker, others, threshold=0.8)
-        if close and frozenset((speaker, close)) not in reported:
-            reported.add(frozenset((speaker, close)))
-            print(f"Check: speaker {speaker} may be {close} (similar name). If it is, set {speaker}'s "
-                  f"Alias to {close} in the Voices tab so both use one voice.")
+    for name, labels in similar_speakers([n for n in names if n not in aliases]).items():
+        if name in speakers:
+            _report_similar(name, labels, "similar names")
     return aliases
 
 
@@ -740,18 +703,27 @@ def report_same_person_candidates(speakers, script_speakers, guide):
     """Print speakers that may be another speaking character under a second label.
 
     These are not merged: a rank or role can name different people in different
-    scenes, so the user decides in the Voices tab (Alias). Short forms of a
-    full name are merged before this (guide_aliases)."""
+    scenes. Short forms of a full name are merged before this (guide_aliases)."""
     for speaker, labels in same_person_candidates(speakers, guide).items():
-        if not any(label in script_speakers for label in labels):
-            continue
-        if len(labels) == 1:
-            print(f"Check: speaker {speaker} may be {labels[0]} (the character guide lists "
-                  f"'{speaker.lower()}' among {labels[0]}'s names). If it is, set {speaker}'s Alias to "
-                  f"{labels[0]} in the Voices tab so both use one voice.")
-        else:
-            print(f"Check: speaker {speaker} is ambiguous; the character guide uses '{speaker.lower()}' "
-                  f"for {', '.join(labels)}. It gets its own voice unless you set an Alias.")
+        if any(label in script_speakers for label in labels):
+            _report_similar(speaker, labels, "the character guide lists that name for "
+                                             + ("them" if len(labels) > 1 else "this character"))
+
+
+def _persona_owners(labels, voice_config, guide):
+    """{label: the speaker whose persona gets what the script tells of `label`}: itself, or the speaker
+    it is an alias of as another spelling or form of that name (same_spelling_aliases, guide_aliases).
+    Any other alias can be another person with the same voice."""
+    from character_guide import guide_label_for
+    entries = list((guide or {}).values())
+
+    def owner(label, seen=()):
+        alias = (voice_config.get(label) or {}).get("alias_of")
+        if alias and alias not in (*seen, label) and (
+                _spelling_key(alias) == _spelling_key(label) or guide_label_for(label, entries) == alias):
+            return owner(alias, (*seen, label))
+        return label
+    return {label: owner(label) for label in labels}
 
 
 def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=None):
@@ -826,10 +798,11 @@ def _fallback_batch_characters(batch_start, batch):
 EVIDENCE_QUOTE_MAX_CHARS = 240
 
 
-def _copy_batch_entries(character, speaker, batch_start, batch, allowed_speakers):
+def _copy_batch_entries(character, speaker, batch_start, batch, owners):
     """Replace the entry numbers in a discovery reply's evidence and sample_lines with
     the text of those entries, so a reference file holds only the book's own words.
-    Numbers outside the batch are dropped, and so are sample lines another speaker says.
+    Numbers outside the batch are dropped, and so are sample lines another speaker says
+    (`owners`: _persona_owners).
     A quote instead of a number stands for the first entry that has its words."""
     texts = [" " + " ".join(_text_words(_entry_text(entry))) + " " for entry in batch]
 
@@ -853,7 +826,7 @@ def _copy_batch_entries(character, speaker, batch_start, batch, allowed_speakers
     character["evidence"] = [{"entry_index": number, "quote": _entry_text(entry)[:EVIDENCE_QUOTE_MAX_CHARS]}
                              for number, entry in entries(character.get("evidence"))]
     character["sample_lines"] = [_entry_text(entry) for _, entry in entries(character.get("sample_lines"))
-                                 if _resolve_to_canonical(get_speaker(entry), allowed_speakers) == speaker]
+                                 if owners.get(get_speaker(entry)) == speaker]
 
 
 def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None, ref_passages=""):
@@ -1206,6 +1179,10 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             if os.path.exists(stale_ref):
                 os.remove(stale_ref)
 
+    # CLAUDE CODE: The LLM's names are compared with every label of the script, so that a name that is
+    # the label of a speaker outside this run is not taken for a similar one in it.
+    owners = _persona_owners(dict.fromkeys([*samples, *selected_speakers]), voice_config, guide)
+    unclear = set()
     batches = list(_batch_entries(script, args.batch_size))
     print(f"Advanced persona generation enabled.")
     print(f"Writing per-character reference files to: {ref_dir}")
@@ -1256,15 +1233,18 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             speaker = str(character.get("name") or character.get("speaker") or character.get("speaker_label") or "").strip()
             if not speaker:
                 continue
-            
-            # Map raw/fuzzy name to allowed canonical speaker labels
-            canonical_speaker = _resolve_to_canonical(speaker, selected_speakers)
-            if not canonical_speaker:
+
+            found = list(dict.fromkeys(owners[label] for label in name_matches(speaker, owners)))
+            if len(found) > 1 and speaker not in unclear:
+                unclear.add(speaker)
+                print(f"Check: {speaker} may be {' or '.join(found)}; what the LLM found out about "
+                      f"{speaker} is left out.")
+            if len(found) != 1 or found[0] not in selected_speakers:
                 continue
-            
-            character["name"] = canonical_speaker
-            _copy_batch_entries(character, canonical_speaker, batch_start, batch, selected_speakers)
-            _append_character_ref(ref_dir, canonical_speaker, batch_number, character)
+
+            character["name"] = found[0]
+            _copy_batch_entries(character, found[0], batch_start, batch, owners)
+            _append_character_ref(ref_dir, found[0], batch_number, character)
 
         progress["discovery_batches_done"] = batch_number
         checkpoint()
@@ -1415,8 +1395,12 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
                 if resolved_name != speaker:
                     # LLM identified this as an alias!
                     all_possible = list(voice_config.keys()) + remaining_speakers
-                    canonical_target = _resolve_to_canonical(resolved_name, all_possible, threshold=0.6)
-                    if canonical_target and canonical_target != speaker:
+                    matches = name_matches(resolved_name, dict.fromkeys(all_possible))
+                    canonical_target = matches[0] if len(matches) == 1 else None
+                    if len(matches) > 1:
+                        print(f"Check: {resolved_name} may be {' or '.join(matches)}; the LLM gave this name to "
+                              f"{speaker}, which gets its own voice.")
+                    elif canonical_target and canonical_target != speaker:
                         print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
                         resolved_aliases[speaker] = canonical_target
                     else:

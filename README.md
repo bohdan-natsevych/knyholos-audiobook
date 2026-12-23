@@ -303,7 +303,7 @@ After script generation, voices are automatically loaded from the annotated scri
 **Persona Generation:**
 Click **Generate Personas** to automatically assign voices to all characters. The LLM analyzes dialogue in the script and produces a voice description and sample text for each speaker. These are fed to the VoiceDesign model to generate reference audio, which is saved and assigned as a clone voice. The result is a fully-voiced cast with no manual configuration.
 
-Several takes are designed per speaker (**Voice Takes per Persona**); each is trimmed and transcribed by Whisper, and the take whose speech best matches its text is kept. The speaker's short `voice_traits` (stable voice, no mood) become its character style. Facts come from the character guide; speakers the guide lists as another character's name are logged as "Check: ..." for you to alias, never merged automatically.
+Several takes are designed per speaker (**Voice Takes per Persona**); each is trimmed and transcribed by Whisper, and the take whose speech best matches its text is kept. The speaker's short `voice_traits` (stable voice, no mood) become its character style. Facts come from the character guide. Speakers that may be the same person under two labels (the guide lists one as a name of the other, or one name is part of the other: "HOLMES" and "MR. HOLMES") are logged as "Check: ..." for you to alias, never merged automatically; the voice card names speakers with similar names too. Titles count: "MR. HOLMES" and "MRS. HOLMES" are two people.
 
 - **Standard mode** — Processes all speakers at once
 - **Advanced mode** — Toggle "Advanced" to control batch size (default 40) for large casts. In advanced mode, speakers are processed in discovery batches, with the LLM receiving dialogue samples to infer voice characteristics
@@ -314,7 +314,7 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 - Age variants (e.g., "YOUNG ELENA" → "ELENA")
 - Reducing the number of voices to configure
 
-Aliases resolve transitively (A → B → C uses C's config) with cycle detection.
+Aliases resolve transitively (A → B → C uses C's config). A new alias must lead to a speaker that has a voice; one that leads to no voice, to an unknown speaker or in a circle is refused.
 
 **Custom Voice Mode:**
 - Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian

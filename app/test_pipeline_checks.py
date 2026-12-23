@@ -4082,11 +4082,10 @@ class PersonaTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             aliases = generate_personas.same_spelling_aliases(names[3:], names)
-        # ДАРК is a boy, not the baroness; MRS. HOLMES is not MR. HOLMES.
         self.assertEqual(aliases, {"ДЖАЯ Д’АРК": "ДЖАЯ Д'АРК"})
-        for speaker, other in (("ДАРК", "ДЖАЯ Д'АРК"), ("MRS. HOLMES", "MR. HOLMES"),
-                               ("ВАЛЬДОР", "КОНСТАНТИН ВАЛЬДОР")):
-            self.assertIn(f"Check: speaker {speaker} may be {other}", out.getvalue())
+        # ДАРК is a boy, not the baroness, so the user decides; MRS. HOLMES cannot be MR. HOLMES.
+        self.assertEqual([line.split(" (")[0] for line in out.getvalue().splitlines() if "Check:" in line],
+                         ["Check: ДАРК may be ДЖАЯ Д'АРК", "Check: ВАЛЬДОР may be КОНСТАНТИН ВАЛЬДОР"])
 
     def test_two_spellings_of_one_label_do_not_alias_each_other(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -4258,6 +4257,103 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertEqual(save.call_args.args[4], "A calm man.")
         self.assertEqual(progress["speakers_done"], ["A"])
+
+    def _discover(self, reply, lines, selected=None, voices=None, batches=1, guide=None):
+        """({speaker: (features, sample lines)} of the reference files that discovery writes when the LLM
+        answers every batch with `reply`, what the run prints). `lines`: (speaker, text) of the script."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        client = FakeClient(lambda messages: (json.dumps(reply), "stop"))
+        script = [{"speaker": speaker, "text": text} for speaker, text in lines] * batches
+        samples = {speaker: [text] for speaker, text in lines}
+        selected = selected or list(samples)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            generate_personas.run_advanced_persona_generation(
+                script, selected, samples, voices or {}, client, "m", None, root,
+                types.SimpleNamespace(batch_size=len(lines)), {"discovery_batches_done": 0, "speakers_done": []},
+                lambda: None, 100, guide=guide, stop_after="discovery")
+        found = {}
+        for speaker in selected:
+            ref = generate_personas._load_character_ref(os.path.join(root, "persona_refs"), speaker)
+            if ref.get("observations"):
+                found[speaker] = ref["features"], ref["sample_lines"]
+        return found, out.getvalue()
+
+    def test_discovery_keeps_people_with_one_surname_apart(self):
+        for people in (("MR. HOLMES", "MRS. HOLMES"), ("ГОСПОДИН ПЕТРОВ", "ГОСПОЖА ПЕТРОВА")):
+            lines = [(name, f"The line of {name}.") for name in people]
+            facts = {name: ([f"fact of {name}"], [text]) for name, text in lines}
+            reply = {name.title(): {"features": [f"fact of {name}"], "sample_lines": [0, 1]} for name in people}
+            for order in (lines, lines[::-1]):
+                with self.subTest(order=order):
+                    self.assertEqual(self._discover(reply, order)[0], facts)
+            # A run for one of them, or for a label that only shares the surname, takes nothing of the other.
+            with self.subTest("one selected", people=people):
+                self.assertEqual(self._discover(reply, lines, [people[1]])[0], {people[1]: facts[people[1]]})
+                surname = people[0].split()[1]
+                self.assertEqual(self._discover(reply, [*lines, (surname, "Mine.")], [surname])[0], {})
+
+    def test_discovery_reports_a_name_that_two_speakers_may_have(self):
+        lines = [("MR. HOLMES", "One."), ("MRS. HOLMES", "Two.")]
+        found, log = self._discover({"Holmes": {"features": ["tall"]}}, lines, batches=2)
+        self.assertEqual(found, {})
+        self.assertEqual(log.count("Check: Holmes may be MR. HOLMES or MRS. HOLMES"), 1)
+        # Two spellings of one label are one speaker.
+        found, log = self._discover({"Holmes": {"features": ["tall"]}}, [("MR HOLMES", "One."), ("MR. HOLMES", "Two.")],
+                                    ["MR. HOLMES"], {"MR HOLMES": {"alias_of": "MR. HOLMES", "alias_source": "spelling"}})
+        self.assertEqual((found, "Check:" in log), ({"MR. HOLMES": (["tall"], [])}, False))
+
+    def test_discovery_of_a_name_form_belongs_to_its_speaker(self):
+        lines = [("СЕРГЕЙ ОРЛОВ", "Раз."), ("ОРЛОВ", "Два."), ("ЮНГА", "Три.")]
+        reply = {name: {"features": [name], "sample_lines": [0, 1, 2]} for name, _ in lines}
+        guide = {"СЕРГЕЙ ОРЛОВ": {"label": "СЕРГЕЙ ОРЛОВ", "also_called": ["Орлов"]}}
+        voices = {name: {"alias_of": "СЕРГЕЙ ОРЛОВ", "alias_source": "guide"} for name in ("ОРЛОВ", "ЮНГА")}
+        # ЮНГА only borrows the voice.
+        self.assertEqual(self._discover(reply, lines, ["СЕРГЕЙ ОРЛОВ"], voices, guide=guide)[0],
+                         {"СЕРГЕЙ ОРЛОВ": (["СЕРГЕЙ ОРЛОВ", "ОРЛОВ"], ["Раз.", "Два."])})
+
+    def test_the_teller_of_a_book_gets_a_persona(self):
+        lines = [("Я", "Я пришёл один."), ("МАДАМ Я", "Кто там?"), ("I", "Me."), ("WILLIAM I", "The king.")]
+        reply = {name: {"features": [name], "sample_lines": [0, 1, 2, 3]} for name, _ in lines}
+        self.assertEqual(self._discover(reply, lines)[0], {name: ([name], [text]) for name, text in lines})
+        self.assertEqual(self._discover({"I": {"features": ["x"]}}, lines[3:])[0], {})
+        script = [{"speaker": "Я", "text": "Я пришёл один, и никто меня не встретил на пустой станции. " * 8}]
+        candidates, from_narration = generate_personas.ref_candidates([script[0]["text"]], script, "Я")
+        self.assertTrue(candidates and not from_narration)
+
+    def test_the_guide_keeps_people_with_one_surname_apart(self):
+        guide = {"MR. HOLMES": {"label": "MR. HOLMES", "also_called": ["Holmes"]},
+                 "MRS. HOLMES": {"label": "MRS. HOLMES", "also_called": ["the landlady"]}}
+        speakers = ["MRS. HOLMES", "HOLMES", "MR. HOLMES", "MISS HOLMES"]
+        self.assertEqual(generate_personas.guide_aliases(speakers, speakers, guide), {"HOLMES": "MR. HOLMES"})
+        guide["MRS. HOLMES"]["also_called"].append("Holmes")
+        self.assertEqual(generate_personas.guide_aliases(speakers, speakers, guide), {})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            generate_personas.report_same_person_candidates(speakers, speakers, guide)
+        self.assertIn("Check: HOLMES may be MR. HOLMES or MRS. HOLMES", out.getvalue())
+
+    def test_the_llm_aliases_a_speaker_only_to_one_name(self):
+        """--alias-check: a name of its reply that two speakers may have gives no alias."""
+        speakers = ["MR. HOLMES", "MRS. HOLMES", "THE DETECTIVE", "THE COOK"]
+        answer = {"mr. holmes": "MR. HOLMES", "mrs. holmes": "MRS. HOLMES", "THE DETECTIVE": "Holmes",
+                  "THE COOK": "Mrs. Holmes"}
+        prompts, out, voices = [], io.StringIO(), {}
+
+        def reply(messages):
+            prompts.append(messages[1]["content"])
+            return json.dumps(answer if len(prompts) == 1 else {"description": "x"}), "stop"
+        with mock.patch.object(generate_personas, "_save_generated_preview", return_value=True) as save, \
+                mock.patch.object(generate_personas.time, "sleep"), contextlib.redirect_stdout(out):
+            generate_personas.run_basic_persona_generation(
+                speakers, {s: ["A line."] for s in speakers}, {}, voices, FakeClient(reply), "m", None, "",
+                types.SimpleNamespace(alias_check=True), {"speakers_done": []}, lambda: None, 100, "",
+                "{speaker}{narrator_context}{sample_lines}{ref_candidates}", design_opts={"language": "English"})
+        self.assertEqual({s: v["alias_of"] for s, v in voices.items() if v.get("alias_of")}, {"THE COOK": "MRS. HOLMES"})
+        self.assertEqual([call.args[3] for call in save.call_args_list], speakers[:3])
+        self.assertIn("Check: Holmes may be MR. HOLMES or MRS. HOLMES", out.getvalue())
+        self.assertNotRegex(prompts[0], "(?i)darcy|bennet|lizzy")
 
     def test_discovery_quotes_are_copied_from_the_numbered_entries(self):
         root = tempfile.mkdtemp()
@@ -5752,6 +5848,22 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("NOBODY", self.refused("LOST", voices))
         reason = self.refused("ONE", voices)
         self.assertIn("ONE -> TWO -> ONE", reason)
+
+    def test_an_alias_chain_has_one_voice_however_it_is_rendered(self):
+        self.voices.update({"A": {"alias_of": "B", "type": "custom", "voice": "Serena"}, "B": {"alias_of": "C"},
+                            "C": {"type": "custom", "voice": "Ryan"}})
+        for name in self.renders(None, []):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                pm, used = self.project(["A", "B", "C"], check_clips=False), []
+
+                def generate_voice(text, instruct, speaker, voice_config, output_path):
+                    used.append((speaker, routing.resolve(speaker, voice_config, pm.engine.config).engine))
+                    return _Engine.generate_voice(pm.engine, text, instruct, speaker, voice_config, output_path)
+                with mock.patch.object(pm.engine, "generate_voice", generate_voice):
+                    self.renders(pm, [0, 1, 2])[name]()
+                self.assertEqual(set(used), {("C", "qwen_custom")})
+                self.assertEqual({c["status"] for c in pm.load_chunks()}, {"done"})
+                os.remove(pm.chunks_path)
 
     def test_routing_loads_no_engine(self):
         loaded = subprocess.run([sys.executable, "-c", "import routing, sys; print(*sys.modules)"], cwd=paths.APP_DIR,
@@ -8095,6 +8207,51 @@ class ProjectApiTests(unittest.TestCase):
         asyncio.run(app.save_voice_config({"B": app.VoiceConfigItem(alias_of="A")}))
         self.assertEqual(json.loads(self.read("voice_config.json"))["B"], {**lora, "alias_of": "A"})
         self.assertEqual(asyncio.run(app.get_routes())["B"]["engine"], "qwen_custom")
+
+    def test_a_new_alias_must_lead_to_a_voice(self):
+        app, item = self.app, self.app.VoiceConfigItem
+        stored = {**_custom_voices("A"), "B": {"type": "custom"}, "C": {"alias_of": "A"}, "D": {"alias_of": "C"},
+                  "LOST": {"alias_of": "GONE"}, "ONE": {"alias_of": "TWO"}, "TWO": {"alias_of": "ONE"}}
+        utils.atomic_json_write(stored, app.VOICE_CONFIG_PATH)
+
+        def save(aliases, **voices):
+            asyncio.run(app.save_voice_config({**{s: item(alias_of=alias) for s, alias in aliases.items()}, **voices}))
+        for aliases, speaker, reason in (
+                ({"C": "NOBODY"}, "C", "no speaker NOBODY"), ({"D": "LOST"}, "D", "no speaker GONE"),
+                ({"C": "D"}, "C", "circle: C -> D -> C"), ({"A": "D"}, "A", "circle: A -> D -> C -> A"),
+                ({"C": "ONE"}, "C", "circle"), ({"C": "B"}, "C", "B has no voice"),
+                ({"NEW": "a"}, "NEW", "no speaker a"), ({"C": "A", "D": "B"}, "D", "B has no voice")):
+            with self.subTest(aliases):
+                detail = self.refused(422, save, aliases)
+                self.assertTrue(detail.startswith(f"{speaker}: ") and reason in detail, detail)
+                self.assertEqual(json.loads(self.read("voice_config.json")), stored)
+        # What the Voices tab sends for all its cards: the aliases that were broken before stop no save.
+        same = {speaker: voice["alias_of"] for speaker, voice in stored.items() if "alias_of" in voice}
+        save(same, A=item(type="custom", voice="Serena"))
+        self.assertEqual(json.loads(self.read("voice_config.json")), {**stored, "A": {"type": "custom", "voice": "Serena"}})
+        # The voice may come with the same save, and an alias can be taken off.
+        save({"C": "B", "ONE": None, "LOST": " A "}, B=item(type="custom", voice="Ryan"))
+        voices = json.loads(self.read("voice_config.json"))
+        self.assertEqual((voices["C"]["alias_of"], "alias_of" in voices["ONE"]), ("B", False))
+        self.assertEqual({s: routing.canonical_speaker(s, voices) for s in ("D", "TWO", "LOST")},
+                         {"D": "B", "TWO": "ONE", "LOST": "A"})
+        # A voice that is taken away later leaves the alias; the route says so.
+        save({}, B=item(type="custom", voice=None))
+        with self.assertRaisesRegex(routing.RouteError, "alias of B, which has none"):
+            routing.resolve("D", json.loads(self.read("voice_config.json")), config_store.effective(self.config))
+
+    def test_the_voices_tab_lists_the_speakers_with_similar_names(self):
+        app = self.app
+        names = ["HOLMES", "MR. HOLMES", "MRS. HOLMES", "ОРЛОВ", "СЕРГЕЙ ОРЛОВ", "Я"]
+        utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in names], app.CHUNKS_PATH)
+
+        def similar():
+            return {v["name"]: v["similar"] for v in asyncio.run(app.get_voices()) if v["similar"]}
+        utils.atomic_json_write({}, app.VOICE_CONFIG_PATH)
+        self.assertEqual(similar(), {"HOLMES": ["MR. HOLMES", "MRS. HOLMES"], "ОРЛОВ": ["СЕРГЕЙ ОРЛОВ"]})
+        # A speaker with an alias is decided, and is no candidate for others.
+        utils.atomic_json_write({"MRS. HOLMES": {"alias_of": "Я"}, "ОРЛОВ": {"alias_of": "СЕРГЕЙ ОРЛОВ"}}, app.VOICE_CONFIG_PATH)
+        self.assertEqual(similar(), {"HOLMES": ["MR. HOLMES"]})
 
     def test_a_project_with_deferred_voices_and_settings_opens(self):
         app = self.app
