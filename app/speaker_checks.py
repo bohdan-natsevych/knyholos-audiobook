@@ -17,7 +17,7 @@ import re
 
 from book_structure import heading_text, is_scene_break
 from character_guide import guide_label_for, merge_name_forms
-from script_check import _paragraphs, _plain_chars, word_spans, words
+from script_check import _DASHES, _paragraphs, _plain_chars, word_spans, words
 from utils import read_book, read_json_object
 
 NARRATOR = "NARRATOR"
@@ -241,7 +241,7 @@ def _quotations(line):
     """[(start, end, closed)] of the quotations of one paragraph of an English book, marks included. `closed` is
     False for the last one when it runs on in the next paragraph, and None when its closing mark can be an
     apostrophe. Quotations inside a quotation are part of it. None when the marks do not pair up."""
-    if _UNKNOWN_IN_ENGLISH.search(line) or line.lstrip()[:1] in tuple("–—-"):
+    if _UNKNOWN_IN_ENGLISH.search(line) or line.lstrip()[:1] in tuple(_DASHES):
         return None
     doubles, outside = _double_quotations(line), line
     if doubles is None:
@@ -308,7 +308,8 @@ def english_speech_codes(text):
     CLAUDE CODE: A quotation that a paragraph leaves open goes on up to the one that has its closing mark or
     starts with its opening mark again, and all between is QUOTE. That holds for the marks that the text uses
     for speech. Any other opening mark, or one in a paragraph that cannot be read, counts as open only
-    when a later paragraph closes it: 'Enry has one too."""
+    when a later paragraph closes it: 'Enry has one too. A paragraph that starts with speech in those
+    marks and closes all its quotations ends the wait for any other mark."""
     codes, paragraphs = bytearray([QUOTE]) * len(text), _paragraphs(text)
     if paragraphs is None:
         return text, codes
@@ -328,6 +329,8 @@ def english_speech_codes(text):
         if open_mark and speech != open_mark and not (found is None and _closes_earlier(line, open_mark)):
             continue
         open_mark = None
+        if speech in speech_marks and all(closed for *_, closed in found):
+            doubtful = {mark: since for mark, since in doubtful.items() if mark in speech_marks}
         for mark in [mark for mark in doubtful if mark == speech or found is None and _closes_earlier(line, mark)]:
             since = doubtful.pop(mark)
             if mark != speech:

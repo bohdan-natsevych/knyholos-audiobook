@@ -1916,6 +1916,19 @@ class BookMarkTests(unittest.TestCase):
                 self.assertIn(dropped, book)
                 self.assertEqual(self.restored(book, dropped), [])
 
+    def test_speech_after_any_dash_is_not_restored(self):
+        for dash in "―‒−⸺":
+            with self.subTest(dash=dash):
+                book = f"{dash}Where is he? asked Elena.\n\n{dash}No.\n\n{dash}Then we go home, said Marcus."
+                self.assertEqual(self.restored(book, "No."), [])
+
+    def test_a_stray_mark_far_behind_an_unreadable_paragraph_hides_nothing(self):
+        book = "\n\n".join(["Elena said‘Sit down’ to him.", "“Come in,” said Elena.", "Marcus sat down.",
+                             "“Thank you,” said Marcus.", "“There, sir—and there!”’", "He went out."])
+        self.assertEqual(self.restored(book, "Marcus sat down."), ["Marcus sat down."])
+        flags = speaker_checks.check_lines(_lines(("NARRATOR", "Come in,")), book, language="English")
+        self.assertEqual([f["kind"] for f in flags], ["speech_in_narration"])
+
     def test_an_open_quotation_of_an_english_book_lasts_until_it_closes(self):
         letter = "\n\n".join(["Elena unfolded it.", "“{}ear John,", "I am well.", "I saw “The Folly” today.",
                              "“The Folly” is empty.", "Come soon, all of you.", "Mary.”", "Marcus nodded.",
