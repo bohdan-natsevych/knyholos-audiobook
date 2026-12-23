@@ -19,10 +19,9 @@ import math
 import os
 import re
 
-import openai
-
 from paths import data_path
 from script_check import words
+from speaker_names import same_spelling, spelling_key
 from utils import ProjectFileError, atomic_json_write, read_json_object
 
 GUIDE_PATH = data_path("character_guide.json")
@@ -94,8 +93,11 @@ def load_for(data_dir: str, source_id: str | None, enabled: bool) -> list[dict]:
         return []
     path = os.path.join(data_dir, "character_guide.json")
     saved = read_json_object(path)
-    if saved.get("source_id") != source_id:
-        return []
+    return _characters(path, saved) if saved.get("source_id") == source_id else []
+
+
+def _characters(path, saved):
+    """The guide entries of the file `saved`. Raises ProjectFileError without a list of them."""
     guide = saved.get("guide")
     if not (isinstance(guide, list) and all(isinstance(e, dict) and e.get("label") for e in guide)):
         raise ProjectFileError(path, "no list of characters with labels")
@@ -133,15 +135,14 @@ def _load_progress(fingerprint):
     if not os.path.exists(GUIDE_PATH):
         return 0, []
     try:
-        with open(GUIDE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
-        print(f"Warning: ignoring unreadable character guide ({e})")
+        data = read_json_object(GUIDE_PATH)
+        if data.get("fingerprint") != fingerprint:
+            print("Ignoring character guide made from a different book, section size, model or prompt.")
+            return 0, []
+        return int(data.get("sections_done", 0)), _characters(GUIDE_PATH, data)
+    except (OSError, ProjectFileError):
+        print("Warning: character_guide.json cannot be used; building it again.")
         return 0, []
-    if data.get("fingerprint") != fingerprint:
-        print("Ignoring character guide made from a different book, section size, model or prompt.")
-        return 0, []
-    return int(data.get("sections_done", 0)), list(data.get("guide", []))
 
 
 def _save_progress(source_id, fingerprint, sections_done, total_sections, guide):
@@ -254,6 +255,9 @@ def build_character_guide(client, model_name, source_id, book_content, split_int
 def _read_sections(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
                    section_chars, max_tokens, language, max_retries):
     """The guide from the LLM's reading of the book section by section, resumed from saved progress."""
+    # CLAUDE CODE: Not at the top: the app imports this module for the guide's readers, without an LLM.
+    import openai
+
     # Balanced sections: e.g. a 150k-char book with 110k sections gives 2 x ~75k, not 110k + 40k.
     n_sections = max(1, math.ceil(len(book_content) / section_chars))
     sections = split_into_chunks(book_content, max_size=math.ceil(len(book_content) / n_sections) + 2000)
@@ -361,34 +365,37 @@ _TELLERS = (["i"], ["я"])
 
 def _is_name_form(name_words, label):
     """Whether a name that the guide lists for the character `label` is a form of that label: one of the
-    two contains the other's words. The I of the teller is one too."""
-    own, other = set(name_words), set(words(label))
-    return own < other or own > other or name_words in _TELLERS
+    two contains the other's words. The I of a teller is no part of a name such as WILLIAM I."""
+    label_words = words(label)
+    own, other = set(name_words), set(label_words)
+    return (own < other or own > other) and name_words not in _TELLERS and label_words not in _TELLERS
 
 
 def merge_name_forms(guide):
-    """Fold an entry into the one character that lists its label among its names
-    when the label is a form of that character's name (_is_name_form: СЕВИК into ДЕВРАМ
-    СЕВИК, whose "also called" has "Севик"). In place; returns {folded label: kept label}.
+    """Fold an entry into the one before it whose label is spelled the same (АРТЕМ into АРТЁМ), or into
+    the one character that lists its label among its names when the label is a form of that
+    character's name (_is_name_form: СЕВИК into ДЕВРАМ СЕВИК, whose "also called" has "Севик").
+    In place; returns {folded label: kept label}.
 
     The guide LLM can only merge through "replaces", which names entries of the
     current guide, so two entries made in one reply, or a missed "replaces",
     leave one person under two labels and two voices. A role shared by several
-    characters or a description ("девочка") is not a form of the name and stays.
+    characters or a description ("девочка") is not a form of the name and stays, and
+    so does an entry I: every teller of a book says "I" of themselves.
     """
     merged = {}
     folded = True
     while folded:
         folded = False
-        for entry in guide:
+        for position, entry in enumerate(guide):
             key = words(entry["label"])
-            owners = [o for o in guide if o is not entry
-                      and any(words(name) == key for name in o.get("also_called", []))]
-            if len(owners) != 1:
-                continue
-            owner = owners[0]
-            if not _is_name_form(key, owner["label"]):
-                continue
+            owner = next((o for o in guide[:position] if spelling_key(o["label"]) == spelling_key(entry["label"])), None)
+            if owner is None:
+                owners = [o for o in guide if o is not entry
+                          and any(words(name) == key for name in o.get("also_called", []))]
+                if len(owners) != 1 or not _is_name_form(key, owners[0]["label"]):
+                    continue
+                owner = owners[0]
             _add_aliases(owner, entry.get("also_called", [])
                          + [" ".join(t.capitalize() for t in entry["label"].split())])
             if owner.get("gender", "unknown") == "unknown" and entry.get("gender"):
@@ -407,17 +414,22 @@ def merge_name_forms(guide):
 def guide_label_for(speaker, guide):
     """The guide label that `speaker` is another form of the name of, or None.
 
-    Only a name form is resolved: the guide lists `speaker` among the names of
-    exactly one character, and it is a form of that label (_is_name_form: ВАЛЬДОР /
-    КОНСТАНТИН ВАЛЬДОР either way). Roles, nicknames and descriptions
-    can mean different people in different scenes, so they are left to the LLM.
+    Only another spelling of the label (АРТЕМ / АРТЁМ) and a name form are resolved: the
+    guide lists `speaker` among the names of exactly one character, and it is a form of that
+    label (_is_name_form: ВАЛЬДОР / КОНСТАНТИН ВАЛЬДОР either way) or the I of the teller.
+    Roles, nicknames and descriptions can mean different people in different scenes, so they
+    are left to the LLM.
     """
     key = words(speaker)
-    if not key or speaker == "NARRATOR" or any(e["label"] == speaker for e in guide or []):
+    labels = [e["label"] for e in guide or []]
+    if not key or speaker == "NARRATOR" or speaker in labels:
         return None
+    same = same_spelling(speaker, labels)
+    if same:
+        return same[0]
     matches = [e["label"] for e in guide or []
                if any(words(name) == key for name in e.get("also_called", []))]
-    return matches[0] if len(matches) == 1 and _is_name_form(key, matches[0]) else None
+    return matches[0] if len(matches) == 1 and (key in _TELLERS or _is_name_form(key, matches[0])) else None
 
 
 def guide_role_candidates(speaker, guide):

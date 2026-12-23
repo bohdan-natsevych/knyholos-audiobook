@@ -9,7 +9,6 @@ import filecmp
 import shutil
 import tempfile
 import hashlib
-import unicodedata
 import openai
 from openai import OpenAI
 import soundfile as sf
@@ -20,6 +19,7 @@ from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
                    multi_voice_or_exit, project_book, read_json_object, read_or_exit)
 from script_check import words as _text_words
+from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, similar_speakers, spelling_key
 from paths import config_path, data_dir
 
 PERSONA_PROGRESS_FILE = "persona_progress.json"
@@ -94,46 +94,6 @@ def extract_json_object(text):
         return None
 
 
-def normalize_speaker_name(name):
-    """The words of a name in lower case, without punctuation; a name of punctuation alone stays as it
-    is. Titles are words of the name: MR. HOLMES and MRS. HOLMES are two people."""
-    if not isinstance(name, str):
-        return ""
-    # CLAUDE CODE: isalnum() keeps the letters of every alphabet.
-    letters = "".join(ch for ch in unicodedata.normalize("NFC", name).lower() if ch.isalnum() or ch.isspace())
-    return " ".join(letters.split()) or name.strip()
-
-
-def _spelling_key(name):
-    return normalize_speaker_name(name).replace(" ", "")
-
-
-def name_matches(name, labels):
-    """The labels that `name` can stand for: the one spelled the same apart from case, punctuation and
-    spaces, else every label that has all words of `name` (ОРЛОВ: СЕРГЕЙ ОРЛОВ).
-
-    No word of `name` is dropped to match, so MRS. HOLMES is neither MR. HOLMES nor HOLMES. A single
-    letter, such as the I of a book told in the first person, is only itself, not a part of WILLIAM I."""
-    key = _spelling_key(name)
-    if name in labels:
-        return [name]
-    same = next((label for label in labels if key and _spelling_key(label) == key), None)
-    if same or len(key) < 2:
-        return [same] if same else []
-    own = set(normalize_speaker_name(name).split())
-    return [label for label in labels if own <= set(normalize_speaker_name(label).split())]
-
-
-_NARRATOR_LABELS = frozenset({"NARRATOR", "NARRATION", "NARRATIVE"})
-
-
-def similar_speakers(names):
-    """{name: [other names that may be the same person]} (name_matches), without the narrator."""
-    names = [name for name in names if name.upper() not in _NARRATOR_LABELS]
-    found = {name: name_matches(name, [other for other in names if other != name]) for name in names}
-    return {name: others for name, others in found.items() if others}
-
-
 def _report_similar(name, labels, reason):
     """The user decides in the Voices tab whether `name` is one of `labels`: nothing is merged."""
     print(f"Check: {name} may be {' or '.join(labels)} ({reason}). If so, choose that speaker under "
@@ -141,7 +101,7 @@ def _report_similar(name, labels, reason):
 
 
 def _collect_narrator_context(script, speaker, window=4):
-    """Up to `window` unique narrator lines (any label in _NARRATOR_LABELS) within
+    """Up to `window` unique narrator lines (any label in NARRATOR_LABELS) within
     `window` entries of the speaker's lines, nearest first: the line right after each
     of the speaker's lines, then the one right before, then two entries away, and so on.
 
@@ -157,7 +117,7 @@ def _collect_narrator_context(script, speaker, window=4):
                 if not 0 <= j < len(script):
                     continue
                 entry_text = _entry_text(script[j])
-                if (get_speaker(script[j]).upper() in _NARRATOR_LABELS and entry_text
+                if (get_speaker(script[j]).upper() in NARRATOR_LABELS and entry_text
                         and entry_text not in context_lines):
                     context_lines.append(entry_text)
                     if len(context_lines) >= window:
@@ -349,7 +309,7 @@ def ref_candidates(lines, script, speaker, limit=REF_CANDIDATES_MAX):
         return easy + _spread([p for p in own if _hard_to_hear(p)], limit - len(easy)), False
 
     def narration(j):
-        return get_speaker(script[j]).upper() in _NARRATOR_LABELS
+        return get_speaker(script[j]).upper() in NARRATOR_LABELS
 
     found = []
     for idx, entry in enumerate(script):
@@ -614,7 +574,7 @@ def same_person_candidates(speakers, guide):
     from script_check import words
     found = {}
     for speaker in speakers:
-        if speaker in guide or speaker.upper() in _NARRATOR_LABELS:
+        if speaker in guide or speaker.upper() in NARRATOR_LABELS:
             continue
         key = words(speaker)
         matches = [label for label, entry in guide.items()
@@ -634,7 +594,7 @@ def guide_aliases(speakers, script_speakers, guide):
     entries = list(guide.values())
     aliases = {}
     for speaker in speakers:
-        if speaker.upper() in _NARRATOR_LABELS:
+        if speaker.upper() in NARRATOR_LABELS:
             continue
         label = guide_label_for(speaker, entries)
         if label and label in script_speakers:
@@ -669,10 +629,10 @@ def same_spelling_aliases(speakers, names):
     (ДАРК in ДЖАЯ Д'АРК) can be another person."""
     aliases = {}
     for speaker in speakers:
-        if speaker.upper() in _NARRATOR_LABELS:
+        if speaker.upper() in NARRATOR_LABELS:
             continue
-        key = _spelling_key(speaker)
-        same = next((n for n in names if n != speaker and n not in aliases and _spelling_key(n) == key), None)
+        key = spelling_key(speaker)
+        same = next((n for n in names if n != speaker and n not in aliases and spelling_key(n) == key), None)
         if same:
             print(f"Alias: {speaker} -> {same} (the same label spelled differently).")
             aliases[speaker] = same
@@ -717,13 +677,27 @@ def _persona_owners(labels, voice_config, guide):
     from character_guide import guide_label_for
     entries = list((guide or {}).values())
 
+    def same_person(label, alias, source):
+        return spelling_key(alias) == spelling_key(label) or guide_label_for(label, entries) == alias or (
+            source == "guide" and bool(name_matches(label, [alias]) or name_matches(alias, [label])))
+
     def owner(label, seen=()):
-        alias = (voice_config.get(label) or {}).get("alias_of")
-        if alias and alias not in (*seen, label) and (
-                _spelling_key(alias) == _spelling_key(label) or guide_label_for(label, entries) == alias):
+        entry = voice_config.get(label) or {}
+        alias = entry.get("alias_of")
+        if alias and alias not in (*seen, label) and same_person(label, alias, entry.get("alias_source")):
             return owner(alias, (*seen, label))
         return label
     return {label: owner(label) for label in labels}
+
+
+def _speaker_of_reply(name, owners):
+    """(the speaker that a name in an LLM's reply stands for, None), or (None, the speakers that it only
+    may stand for). `owners`: _persona_owners. Only a label spelled the same counts: the Holmes of a reply
+    can be somebody who does not speak, and not MRS. HOLMES."""
+    def speakers(labels):
+        return list(dict.fromkeys(owners[label] for label in labels))
+    same = speakers(same_spelling(name, owners))
+    return (same[0], None) if len(same) == 1 else (None, speakers(name_matches(name, owners)))
 
 
 def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=None):
@@ -1179,10 +1153,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             if os.path.exists(stale_ref):
                 os.remove(stale_ref)
 
-    # CLAUDE CODE: The LLM's names are compared with every label of the script, so that a name that is
-    # the label of a speaker outside this run is not taken for a similar one in it.
     owners = _persona_owners(dict.fromkeys([*samples, *selected_speakers]), voice_config, guide)
-    unclear = set()
+    left_out = set()
     batches = list(_batch_entries(script, args.batch_size))
     print(f"Advanced persona generation enabled.")
     print(f"Writing per-character reference files to: {ref_dir}")
@@ -1234,17 +1206,18 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             if not speaker:
                 continue
 
-            found = list(dict.fromkeys(owners[label] for label in name_matches(speaker, owners)))
-            if len(found) > 1 and speaker not in unclear:
-                unclear.add(speaker)
-                print(f"Check: {speaker} may be {' or '.join(found)}; what the LLM found out about "
-                      f"{speaker} is left out.")
-            if len(found) != 1 or found[0] not in selected_speakers:
+            label, similar = _speaker_of_reply(speaker, owners)
+            if not label and spelling_key(speaker) not in left_out:
+                left_out.add(spelling_key(speaker))
+                print((f"Check: {speaker} may be {' or '.join(similar)} (a name of the LLM's reply)" if similar
+                       else f"{speaker} is no speaker of the script (a name of the LLM's reply)")
+                      + f"; what the reply says about {speaker} is left out.")
+            if label not in selected_speakers:
                 continue
 
-            character["name"] = found[0]
-            _copy_batch_entries(character, found[0], batch_start, batch, owners)
-            _append_character_ref(ref_dir, found[0], batch_number, character)
+            character["name"] = label
+            _copy_batch_entries(character, label, batch_start, batch, owners)
+            _append_character_ref(ref_dir, label, batch_number, character)
 
         progress["discovery_batches_done"] = batch_number
         checkpoint()
@@ -1274,7 +1247,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         lines = samples.get(speaker, [])
         candidates, from_narration = ref_candidates(lines, script, speaker)
         parsed = None
-        if narrator_description and speaker in _NARRATOR_LABELS:
+        if narrator_description and speaker in NARRATOR_LABELS:
             print(f"Using generation.narrator_voice_description for {speaker}")
             description = narrator_description
             ref_text = pick_ref_text(samples.get(speaker, []))
@@ -1387,19 +1360,17 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
             normalized_mapping = {}
             for k, v in batch_mapping.items():
                 if k and v:
-                    normalized_mapping[normalize_speaker_name(k)] = v
+                    normalized_mapping[spelling_key(k)] = v
 
+            owners = _persona_owners(dict.fromkeys([*voice_config, *remaining_speakers]), voice_config, guide)
             for speaker in remaining_speakers:
-                norm_speaker = normalize_speaker_name(speaker)
-                resolved_name = normalized_mapping.get(norm_speaker, speaker)
+                resolved_name = normalized_mapping.get(spelling_key(speaker), speaker)
                 if resolved_name != speaker:
                     # LLM identified this as an alias!
-                    all_possible = list(voice_config.keys()) + remaining_speakers
-                    matches = name_matches(resolved_name, dict.fromkeys(all_possible))
-                    canonical_target = matches[0] if len(matches) == 1 else None
-                    if len(matches) > 1:
-                        print(f"Check: {resolved_name} may be {' or '.join(matches)}; the LLM gave this name to "
-                              f"{speaker}, which gets its own voice.")
+                    canonical_target, similar = _speaker_of_reply(resolved_name, owners)
+                    if similar:
+                        print(f"Check: {resolved_name} may be {' or '.join(similar)} (the LLM's name for {speaker}); "
+                              f"{speaker} gets its own voice.")
                     elif canonical_target and canonical_target != speaker:
                         print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
                         resolved_aliases[speaker] = canonical_target
@@ -1432,7 +1403,7 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
         try:
             print(f"Generating persona for: {speaker} ({len(lines)} lines samples)")
 
-            if narrator_description and speaker in _NARRATOR_LABELS:
+            if narrator_description and speaker in NARRATOR_LABELS:
                 print(f"Using generation.narrator_voice_description for {speaker}")
                 if _save_generated_preview(root, engine, voice_config, speaker,
                                            narrator_description, pick_ref_text(lines), design_opts):
@@ -1594,6 +1565,8 @@ def main():
         if selected_speakers else {}
     if guide:
         print(f"Using the character guide ({len(guide)} characters) for persona facts.")
+    if selected_speakers:
+        # CLAUDE CODE: Also without a guide: the aliases it gave before hold.
         selected_speakers, auto_aliases = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
         if auto_aliases:
             voice_saver.save(voice_config)

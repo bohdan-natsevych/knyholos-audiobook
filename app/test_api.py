@@ -1216,9 +1216,10 @@ def test_voices_list_similar_speakers():
     try:
         for index, speaker in enumerate(("XYLOPHA", "MRS. XYLOPHA")):
             assert_status(post(f"/api/chunks/{index}", json={"speaker": speaker}), 200)
-        similar = {v["name"]: v["similar"] for v in get("/api/voices").json()}
-        if similar["XYLOPHA"] != ["MRS. XYLOPHA"] or similar["MRS. XYLOPHA"] != []:
-            raise TestFailure(f"Unexpected similar speakers: {similar}")
+        assert_status(post("/api/save_voice_config", json={"XYLOPHA": RYAN, "MRS. XYLOPHA": {"type": "custom"}}), 200)
+        voices = {v["name"]: (v["similar"], v["has_voice"]) for v in get("/api/voices").json()}
+        if (voices["XYLOPHA"], voices["MRS. XYLOPHA"]) != ((["MRS. XYLOPHA"], True), ([], False)):
+            raise TestFailure(f"Unexpected similar speakers or voices: {voices}")
     finally:
         for index, speaker in enumerate(before):
             post(f"/api/chunks/{index}", json={"speaker": speaker})
@@ -1621,6 +1622,12 @@ def test_speaker_checks_read_the_guide_of_the_book():
             error = get("/api/project/status").json()["error"] or ""
             if r.json().get("file") != "character_guide.json" or "character_guide.json" not in error:
                 raise TestFailure(f"The damaged guide is not named: {r.text}, {error}")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"source_id": current_source_id()}, f)
+        error = get("/api/project/status").json()["error"] or ""
+        assert_status(get("/api/speaker_checks"), 409)
+        if "character_guide.json" not in error:
+            raise TestFailure(f"A guide without characters is not named: {error}")
     finally:
         if os.path.exists(path):
             os.remove(path)

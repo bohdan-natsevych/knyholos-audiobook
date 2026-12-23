@@ -1866,6 +1866,29 @@
             card.querySelector('.similar-speakers')?.classList.toggle('d-none', alias !== '');
         }
 
+        // CLAUDE CODE: The options of a list "Alias of" for `speaker`. A speaker without a voice cannot be
+        // chosen. The alias it has now is always there, also one that is no speaker of the lines (a saved
+        // voice), since saving a card sends what its list shows.
+        function aliasOptions(speaker, current) {
+            const others = (window._voicesData || []).filter(v => v.name !== speaker);
+            if (current && !others.some(v => v.name === current)) others.push({ name: current, has_voice: true });
+            return '<option value="">-- None --</option>' + others.map(v =>
+                `<option value="${escapeHtml(v.name)}"${v.name === current ? ' selected' : ''}${v.has_voice ? '' : ' disabled'}>${escapeHtml(v.name)}${v.has_voice ? '' : ' (no voice yet)'}</option>`).join('');
+        }
+
+        // CLAUDE CODE: After a save, which can give a speaker a voice or take it away. The cards stay as
+        // they are, since the user may be typing in one.
+        async function refreshAliasLists() {
+            const saved = new Map((await API.get('/api/voices')).map(v => [v.name, v.has_voice]));
+            const changed = (window._voicesData || []).filter(v => saved.has(v.name) && saved.get(v.name) !== v.has_voice);
+            if (!changed.length) return;
+            changed.forEach(v => { v.has_voice = saved.get(v.name); });
+            document.querySelectorAll('.voice-card').forEach(card => {
+                const select = card.querySelector('.alias-select');
+                select.innerHTML = aliasOptions(card.dataset.voice, select.value);
+            });
+        }
+
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
@@ -1880,11 +1903,7 @@
                                 ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What Whisper heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
-                                    <option value="">-- None --</option>
-                                    ${(() => {
-                                        const names = (window._voicesNames || []).filter(n => n !== voice.name);
-                                        return names.map(n => `<option value="${escapeHtml(n)}" ${config.alias_of === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
-                                    })()}
+                                    ${aliasOptions(voice.name, config.alias_of)}
                                 </select>
                                 ${voice.similar.length ? `<div class="form-text small text-warning similar-speakers">May be the same person as ${escapeHtml(voice.similar.join(' or '))}. If so, choose that speaker here.</div>` : ''}
                             </div>
@@ -2038,7 +2057,7 @@
                 savedVoiceChange = voiceChange;
                 document.getElementById('voice-save-status').innerHTML = '';
             }
-            // Cache simple names for alias dropdowns
+            // Cache simple names for the Editor's speaker lists
             window._voicesNames = voices.map(v => v.name);
             // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
             window._personaPicks = new Set([...(window._personaPicks || [])].filter(n => window._voicesNames.includes(n)));
@@ -2132,6 +2151,7 @@
         // that the changes get into the project they belong to.
         async function savePendingVoices() {
             const statusEl = document.getElementById('voice-save-status');
+            if (savedVoiceChange === voiceChange) return;
             while (savedVoiceChange !== voiceChange) {
                 clearTimeout(_voiceSaveTimer);
                 if (!document.querySelector('.voice-card')) return;
@@ -2146,6 +2166,7 @@
                 statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
                 setTimeout(() => { if (savedVoiceChange === voiceChange) statusEl.innerHTML = ''; }, 2000);
             }
+            try { await refreshAliasLists(); } catch (e) { /* the voices are saved; the tab loads the lists again */ }
         }
 
         function updatePersonaPickCount() {
@@ -3989,27 +4010,12 @@
 
                 // Populate alias dropdown
                 const aliasSelect = document.getElementById('design-alias-select');
-                aliasSelect.innerHTML = '<option value="">-- None --</option>';
-                const names = (window._voicesNames || []).filter(n => n !== voice.name);
-                names.forEach(n => {
-                    const opt = document.createElement('option');
-                    opt.value = n;
-                    opt.text = n;
-                    aliasSelect.appendChild(opt);
-                });
-
-                // Try to read existing alias from voices config
+                let alias = '';
                 try {
-                    const voices = await API.get('/api/voices');
-                    const entry = voices.find(v => v.name === voice.name);
-                    if (entry && entry.config && entry.config.alias_of) {
-                        aliasSelect.value = entry.config.alias_of;
-                    } else {
-                        aliasSelect.value = '';
-                    }
-                } catch (e) {
-                    aliasSelect.value = '';
-                }
+                    const entry = (await API.get('/api/voices')).find(v => v.name === voice.name);
+                    alias = entry?.config.alias_of || '';
+                } catch (e) { /* no alias is chosen */ }
+                aliasSelect.innerHTML = aliasOptions(voice.name, alias);
 
                 // Update preview audio and current preview file
                 const audio = document.getElementById('design-preview-audio');

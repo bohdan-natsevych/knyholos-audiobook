@@ -314,7 +314,7 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 - Age variants (e.g., "YOUNG ELENA" → "ELENA")
 - Reducing the number of voices to configure
 
-Aliases resolve transitively (A → B → C uses C's config). A new alias must lead to a speaker that has a voice; one that leads to no voice, to an unknown speaker or in a circle is refused.
+Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
 
 **Custom Voice Mode:**
 - Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian

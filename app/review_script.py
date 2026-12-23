@@ -626,17 +626,19 @@ def main():
 
     window = max(1, args.context_window) if args.context_window and args.context_window > 0 else 0
     language = config["language"]
+    book_text, guide, aliases = read_or_exit(load_inputs, data_dir(),
+                                             generation_config["character_guide_section_chars"] > 0)
     settings = {
         "format": REVIEW_FORMAT_VERSION, "model": model_name, "system_prompt": review_sys,
         "user_prompt": review_usr, "sampling": sampling, "batch_size": batch_size,
         "context_window": window, "merge_narrators": merge_narrators_enabled,
-        "check": CHECK_VERSION, "language": language,
+        "check": CHECK_VERSION, "language": language, "guide": guide,
     }
     settings_sha = _sha(settings)
 
     # CLAUDE CODE: A previous partial review leaves a record of the batches it
     # could not review. If the script is still exactly what that review wrote
-    # (and the settings are the same), only those ranges are reviewed again.
+    # (and the settings and the guide are the same), only those ranges are reviewed again.
     retry = _load_json(REVIEW_FAILED_PATH)
     spans = None
     if retry and retry.get("script_sha") == _sha(entries) and retry.get("settings_sha") == settings_sha:
@@ -661,8 +663,6 @@ def main():
         print('Error: the script has no saved book passages (script_sources.json, or "src" on its entries): '
               'generate the script again.')
         sys.exit(1)
-    book_text, guide, aliases = read_or_exit(load_inputs, data_dir(),
-                                             generation_config["character_guide_section_chars"] > 0)
     print(f"Using the book passages of {len(source_chunks)} script chunks and a character guide of "
           f"{len(guide)} characters as review evidence")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
@@ -674,7 +674,7 @@ def main():
         print("Book file not found (state.json); reviewing without speaker checks and character guide")
 
     fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
-                        "sources": source_chunks, "guide": guide, "speaker_flags": flags})
+                        "sources": source_chunks, "speaker_flags": flags})
     progress = _load_json(REVIEW_PROGRESS_PATH)
     results, stats = [], new_stats()
     resumed = bool(progress) and progress.get("fingerprint") == fingerprint

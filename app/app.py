@@ -36,6 +36,8 @@ import paths
 import project_store
 import routing
 import text_integrity
+from character_guide import load_for
+from speaker_names import similar_speakers
 
 # Import ProjectManager
 from project import ProjectManager, throughput_text
@@ -1272,8 +1274,6 @@ async def get_voices():
     if not voices_list:
         return []
 
-    from generate_personas import similar_speakers
-
     # Combine with config
     voice_config = read_json_object(VOICE_CONFIG_PATH)
     similar = similar_speakers([name for name in voices_list if not (voice_config.get(name) or {}).get("alias_of")])
@@ -1287,6 +1287,7 @@ async def get_voices():
             "name": voice_name,
             "config": config,
             "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
+            "has_voice": routing.chosen_voice(voice_name, voice_config) is not None,
             "persona_pending": voice_name in missing_speakers
         })
     return result
@@ -2030,14 +2031,19 @@ async def get_project_status():
         narration = _narration()
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
-    for read, path in ((config_store.load, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
-                       (read_json_object, os.path.join(DATA_DIR, "character_guide.json")),
-                       (read_json_object, project_manager.text_check_path)):
+
+    def read_guide():
+        """As its readers do: only while it is switched on."""
+        source = _current_source()
+        load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
+    for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_json_object(VOICE_CONFIG_PATH), read_guide,
+                 lambda: read_json_object(project_manager.text_check_path)):
         try:
-            read(path)
+            read()
         except (ProjectFileError, OSError) as e:
             errors.append(str(e))
-    return {"interrupted_open": interrupted, "lines": lines, "narration": narration, "error": " ".join(errors) or None}
+    return {"interrupted_open": interrupted, "lines": lines, "narration": narration,
+            "error": " ".join(dict.fromkeys(errors)) or None}
 
 class NarrationRequest(BaseModel):
     mode: Literal["multi"]

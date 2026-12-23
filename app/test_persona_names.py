@@ -2,9 +2,15 @@ import test_support  # noqa: F401  (first: points the data root at a temp folder
 
 import contextlib
 import io
+import os
+import subprocess
+import sys
 import unittest
+from unittest import mock
 
-from generate_personas import name_matches, normalize_speaker_name, same_spelling_aliases, similar_speakers
+import speaker_names
+from generate_personas import same_spelling_aliases
+from speaker_names import name_matches, normalize_speaker_name, same_spelling, similar_speakers
 
 
 class PersonaNameTests(unittest.TestCase):
@@ -27,18 +33,36 @@ class PersonaNameTests(unittest.TestCase):
                         self.assertEqual(name_matches(name.title(), ["NARRATOR", *roster]), [name])
             self.assertEqual(name_matches(one, [other]), [])
             self.assertEqual(name_matches(other, [one]), [])
-        # A title is no spare word: the name with it is not the label without it.
+        # A title is no spare word: the name with it is not the label without it, and the name without it
+        # only may be the label with it.
         for name, label in (("Mrs. Holmes", "HOLMES"), ("Dr. John Watson", "JOHN WATSON"),
                             ("Капитан Орлов", "ОРЛОВ")):
             with self.subTest(name):
-                self.assertEqual(name_matches(name, [label]), [])
-                self.assertEqual(name_matches(label, [name]), [name])
+                self.assertEqual((same_spelling(name, [label]), same_spelling(label, [name])), ([], []))
+                self.assertEqual((name_matches(name, [label]), name_matches(label, [name])), ([], [name]))
 
     def test_a_full_name_goes_before_a_longer_one(self):
         self.assertEqual(name_matches("ann", ["MARY ANN", "ANN LEE", "ANN"]), ["ANN"])
         self.assertEqual(name_matches("ДЖАЯ Д’АРК", ["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"]), ["ДЖАЯ Д’АРК"])
         self.assertEqual(name_matches("Mr.Holmes", ["MRS. HOLMES", "MR. HOLMES"]), ["MR. HOLMES"])
         self.assertEqual(name_matches("Орлов Сергей", ["ИВАН ОРЛОВ", "СЕРГЕЙ ОРЛОВ"]), ["СЕРГЕЙ ОРЛОВ"])
+
+    def test_yo_and_ye_are_one_letter(self):
+        self.assertEqual(same_spelling("Артем", ["АННА", "АРТЁМ"]), ["АРТЁМ"])
+        self.assertEqual(name_matches("Артем", ["АРТЁМ ЛАПИН"]), ["АРТЁМ ЛАПИН"])
+        self.assertEqual(similar_speakers(["АРТЁМ", "АРТЕМ"]), {"АРТЁМ": ["АРТЕМ"], "АРТЕМ": ["АРТЁМ"]})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(same_spelling_aliases(["АРТЁМ", "АРТЕМ"], ["АРТЁМ", "АРТЕМ"]), {"АРТЁМ": "АРТЕМ"})
+
+    def test_the_voices_tab_compares_names_quickly(self):
+        names = [f"ГОСТЬ {n}" for n in range(300)]
+        with mock.patch.object(speaker_names, "normalize_speaker_name", wraps=normalize_speaker_name) as normalize:
+            self.assertEqual(similar_speakers(["ГОСТЬ", *names]), {"ГОСТЬ": names})
+        self.assertEqual(normalize.call_count, 301)
+        loaded = subprocess.run([sys.executable, "-c", "import speaker_names, character_guide, sys; print(*sys.modules)"],
+                                cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True,
+                                check=True).stdout.split()
+        self.assertEqual({"openai", "torch", "soundfile", "generate_personas"} & set(loaded), set())
 
     def test_ambiguous_match_is_reported_not_merged(self):
         for names, label in ((["MR. HOLMES", "HOLMES", "MRS. HOLMES"], "HOLMES"),

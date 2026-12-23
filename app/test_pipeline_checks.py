@@ -2315,13 +2315,72 @@ class CharacterGuideTests(unittest.TestCase):
                 later = [entries[1], {"label": named, "also_called": [teller, "Hartley"], "gender": "unknown"}]
                 self.assertEqual(character_guide.guide_label_fixes(lines, later), {teller: named})
                 self.assertEqual([e["speaker"] for e in lines], [named, other, "NARRATOR"])
+                # An entry of its own is another teller.
                 guide = [entries[0], *later]
-                self.assertEqual(character_guide.merge_name_forms(guide), {teller: named})
-                self.assertEqual([(e["label"], e.get("gender")) for e in guide], [(other, None), (named, "male")])
+                self.assertEqual(character_guide.merge_name_forms(guide), {})
+                self.assertIsNone(character_guide.guide_label_for(teller, guide))
                 # Two people tell the book: the passage decides.
                 both = [{"label": label, "also_called": [teller]} for label in (named, other)]
                 self.assertIsNone(character_guide.guide_label_for(teller, both))
                 self.assertEqual(character_guide.guide_role_candidates(teller, both), [named, other])
+
+    def _guide_of(self, *replies):
+        """The labels of the guide that build_character_guide makes of these replies, one for each section."""
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        replies = [json.dumps(reply) for reply in replies]
+        book = "\n\n".join(f"Section {n} is a story of its own. " * 100 for n in range(len(replies)))
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            guide = character_guide.build_character_guide(
+                FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", book,
+                lambda text, max_size: text.split("\n\n"), generate_script.clean_json_string,
+                len(book) // len(replies), 8192, "English")
+        self.assertEqual(replies, [])
+        self.assertEqual(utils.read_json(path)["guide"], guide)
+        return guide
+
+    def test_two_tellers_of_a_frame_story_stay_two_people(self):
+        marlow = {"label": "MARLOW", "also_called": ["I", "Charlie Marlow"], "gender": "male", "about": "Tells his voyage."}
+        passenger = {"label": "I", "also_called": [], "gender": "unknown", "about": "Listens to Marlow on deck."}
+        named = {"label": "HARTLEY", "also_called": [], "gender": "male", "about": "Tells part one.", "replaces": ["I"]}
+        second = dict(passenger, gender="female", about="Tells part two.")
+        for name, replies, first, about in (
+                ("in one reply", [[marlow, passenger]], "MARLOW", passenger["about"]),
+                ("in one reply, the other order", [[passenger, marlow]], "MARLOW", passenger["about"]),
+                ("in two sections", [[marlow], [passenger]], "MARLOW", passenger["about"]),
+                ("after a name was revealed", [[passenger], [named], [second]], "HARTLEY", second["about"])):
+            with self.subTest(name):
+                guide = {e["label"]: e for e in self._guide_of(*replies)}
+                self.assertEqual(set(guide), {first, "I"})
+                self.assertEqual(guide["I"]["about"], about)
+                self.assertNotIn(about, guide[first]["about"])
+                lines = [{"speaker": "I"}, {"speaker": first}]
+                self.assertEqual(character_guide.guide_label_fixes(lines, list(guide.values())), {})
+        # Without an entry of its own, the I of the script is the character who is called so.
+        self.assertEqual(character_guide.guide_label_for("I", self._guide_of([passenger], [named])), "HARTLEY")
+
+    def test_a_label_spelled_with_ye_is_the_one_with_yo(self):
+        artyom = {"label": "АРТЁМ", "also_called": ["сын"], "gender": "male", "about": "Рыбак."}
+        self.assertEqual(character_guide.guide_label_for("АРТЕМ", [artyom]), "АРТЁМ")
+        self.assertEqual(character_guide.guide_role_candidates("АРТЕМ", [artyom]), [])
+        guide = self._guide_of([artyom], [dict(artyom, label="АРТЕМ", also_called=["Тёма"])])
+        self.assertEqual([(e["label"], e["about"]) for e in guide], [("АРТЁМ", "Рыбак.")])
+        self.assertTrue({"сын", "Тёма"} <= set(guide[0]["also_called"]))
+
+    def test_an_unusable_guide_file_is_built_again(self):
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        fingerprint = character_guide._fingerprint("id", "Text.", 110000, "m", 8192, "English")
+        for content in ("{broken", "[]", json.dumps({"fingerprint": fingerprint, "sections_done": 1, "guide": "x"})):
+            with self.subTest(content):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                out = io.StringIO()
+                with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(out):
+                    guide = character_guide.build_character_guide(
+                        FakeClient(lambda messages: ('[{"label": "ANNA"}]', "stop")), "m", "id", "Text.",
+                        generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "English")
+                self.assertEqual([e["label"] for e in guide], ["ANNA"])
+                self.assertIn("building it again", out.getvalue())
+                self.assertEqual(utils.read_json(path)["guide"], guide)
 
     def test_similar_names_roles_and_descriptions_are_not_merged(self):
         guide = [{"label": "ЯРИК", "also_called": ["Ярик Остиан"]},
@@ -2491,6 +2550,22 @@ class GuideOfTheBookTests(unittest.TestCase):
                 self.assertEqual(any("Keeps an inn." in p for p in prompts), facts)
                 with open(self.path("voice_config.json"), encoding="utf-8") as f:
                     self.assertEqual({s: v["alias_of"] for s, v in json.load(f).items() if "alias_of" in v}, aliases)
+
+    def test_an_alias_of_the_guide_is_kept_without_the_guide(self):
+        self.LINES_B = [*self.LINES_B[:4], ("ВЕРА ИЛЬИНА", "Поздно,"), self.LINES_B[5]]
+        for source, compiled in (("guide", ["ВЕРА ИЛЬИНА", "NARRATOR", "ХОЗЯЙКА"]),
+                                 (None, ["ВЕРА", "NARRATOR", "ХОЗЯЙКА", "ВЕРА ИЛЬИНА"])):
+            with self.subTest(alias_source=source):
+                self.save_script()
+                utils.atomic_json_write({"ВЕРА": {"alias_of": "ВЕРА ИЛЬИНА", **({"alias_source": source} if source else {})}},
+                                        self.path("voice_config.json"))
+                self.run_stage(generate_personas, "--advanced", "--compile-only")
+                progress = utils.read_json(self.path("persona_progress.json"))
+                self.assertEqual(set(progress["compiled"]), set(compiled))
+                # What the LLM says about ВЕРА goes to the speaker whose name it is a form of.
+                ref = generate_personas._load_character_ref(self.path("persona_refs"), compiled[0])
+                self.assertEqual(ref["features"], ["calm"])
+                os.remove(self.path("persona_progress.json"))
 
     def test_a_script_run_builds_the_guide_of_its_own_book(self):
         girl = {"label": "ВЕРА", "gender": "female", "about": "A girl."}
@@ -3649,6 +3724,30 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(self.progress_path))
                 self.write("annotated_script.json", script)
 
+    def test_failed_parts_are_retried_only_with_the_guide_of_the_review_before(self):
+        book, script = os.path.join(self.root, "book.txt"), self.script()
+        with open(book, "w", encoding="utf-8") as f:
+            f.write(" ".join(self.LINES))
+        self.write("state.json", {"input_file_path": book})
+        for name, before, after in (("the same guide", (110000, "Old."), (110000, "Old.")),
+                                    ("switched on", (0, "Old."), (110000, "Old.")),
+                                    ("switched off", (110000, "Old."), (0, "Old.")),
+                                    ("built again", (110000, "Old."), (110000, "New.")),
+                                    ("built again while it is off", (0, "Old."), (0, "New."))):
+            with self.subTest(name):
+                self.write("annotated_script.json", script)
+                asked = []
+
+                def review(settings, reply):
+                    size, about = settings
+                    self.write("character_guide.json", {"source_id": utils.source_id(book), "guide": [
+                        {"label": "АННА", "also_called": [], "gender": "female", "about": about}]})
+                    return self.review(reply, character_guide_section_chars=size)[0]
+                self.assertEqual(review(before, lambda b: self.lines(b) if b < 3 else ["Другие слова."]), 1)
+                retried = name in ("the same guide", "built again while it is off")
+                self.assertEqual(review(after, lambda b: asked.append(b) or self.lines(3 if retried else b)), 0)
+                self.assertEqual(asked, [1] if retried else [1, 2, 3])
+
     def test_a_failure_names_the_batch_the_next_run_starts_with(self):
         third_failed = threading.Event()
 
@@ -4294,24 +4393,37 @@ class PersonaTests(unittest.TestCase):
                 surname = people[0].split()[1]
                 self.assertEqual(self._discover(reply, [*lines, (surname, "Mine.")], [surname])[0], {})
 
-    def test_discovery_reports_a_name_that_two_speakers_may_have(self):
-        lines = [("MR. HOLMES", "One."), ("MRS. HOLMES", "Two.")]
-        found, log = self._discover({"Holmes": {"features": ["tall"]}}, lines, batches=2)
-        self.assertEqual(found, {})
-        self.assertEqual(log.count("Check: Holmes may be MR. HOLMES or MRS. HOLMES"), 1)
-        # Two spellings of one label are one speaker.
-        found, log = self._discover({"Holmes": {"features": ["tall"]}}, [("MR HOLMES", "One."), ("MR. HOLMES", "Two.")],
-                                    ["MR. HOLMES"], {"MR HOLMES": {"alias_of": "MR. HOLMES", "alias_source": "spelling"}})
-        self.assertEqual((found, "Check:" in log), ({"MR. HOLMES": (["tall"], [])}, False))
+    def test_discovery_leaves_out_a_name_that_is_no_label(self):
+        guide = {"SHERLOCK HOLMES": {"label": "SHERLOCK HOLMES", "also_called": ["Holmes"]}}
+        for name, speakers, message in (
+                ("Holmes", ["MR. HOLMES", "MRS. HOLMES"], "Check: Holmes may be MR. HOLMES or MRS. HOLMES ("),
+                ("Holmes", ["MRS. HOLMES", "NARRATOR"], "Check: Holmes may be MRS. HOLMES ("),
+                ("Anna", ["MOTHER OF ANNA"], "Check: Anna may be MOTHER OF ANNA ("),
+                ("Sherlock Holmes", ["HOLMES"], "Sherlock Holmes is no speaker of the script"),
+                ("Moriarty", ["HOLMES"], "Moriarty is no speaker of the script")):
+            with self.subTest(name, speakers=speakers):
+                found, log = self._discover({name: {"features": ["six years old"]}, name.upper(): {"features": ["tall"]}},
+                                            [(speaker, "A line.") for speaker in speakers], batches=2, guide=guide)
+                self.assertEqual(found, {})
+                self.assertEqual((log.count(message), log.count("is left out")), (1, 1), log)
+
+    def test_discovery_knows_the_other_spellings_of_a_label(self):
+        lines = [("MR HOLMES", "One."), ("MR. HOLMES", "Two."), ("АРТЁМ", "Три.")]
+        voices = {"MR HOLMES": {"alias_of": "MR. HOLMES", "alias_source": "spelling"}}
+        found, log = self._discover({"Mr. Holmes": {"features": ["tall"]}, "Артем": {"features": ["рыбак"]}}, lines,
+                                    ["MR. HOLMES", "АРТЁМ"], voices)
+        self.assertEqual(found, {"MR. HOLMES": (["tall"], []), "АРТЁМ": (["рыбак"], [])})
+        self.assertNotIn("left out", log)
 
     def test_discovery_of_a_name_form_belongs_to_its_speaker(self):
         lines = [("СЕРГЕЙ ОРЛОВ", "Раз."), ("ОРЛОВ", "Два."), ("ЮНГА", "Три.")]
         reply = {name: {"features": [name], "sample_lines": [0, 1, 2]} for name, _ in lines}
         guide = {"СЕРГЕЙ ОРЛОВ": {"label": "СЕРГЕЙ ОРЛОВ", "also_called": ["Орлов"]}}
         voices = {name: {"alias_of": "СЕРГЕЙ ОРЛОВ", "alias_source": "guide"} for name in ("ОРЛОВ", "ЮНГА")}
-        # ЮНГА only borrows the voice.
-        self.assertEqual(self._discover(reply, lines, ["СЕРГЕЙ ОРЛОВ"], voices, guide=guide)[0],
-                         {"СЕРГЕЙ ОРЛОВ": (["СЕРГЕЙ ОРЛОВ", "ОРЛОВ"], ["Раз.", "Два."])})
+        # ЮНГА only borrows the voice. The alias holds also while the guide is switched off.
+        for entries in (guide, {}):
+            self.assertEqual(self._discover(reply, lines, ["СЕРГЕЙ ОРЛОВ"], voices, guide=entries)[0],
+                             {"СЕРГЕЙ ОРЛОВ": (["СЕРГЕЙ ОРЛОВ", "ОРЛОВ"], ["Раз.", "Два."])})
 
     def test_the_teller_of_a_book_gets_a_persona(self):
         lines = [("Я", "Я пришёл один."), ("МАДАМ Я", "Кто там?"), ("I", "Me."), ("WILLIAM I", "The king.")]
@@ -4334,11 +4446,10 @@ class PersonaTests(unittest.TestCase):
             generate_personas.report_same_person_candidates(speakers, speakers, guide)
         self.assertIn("Check: HOLMES may be MR. HOLMES or MRS. HOLMES", out.getvalue())
 
-    def test_the_llm_aliases_a_speaker_only_to_one_name(self):
-        """--alias-check: a name of its reply that two speakers may have gives no alias."""
-        speakers = ["MR. HOLMES", "MRS. HOLMES", "THE DETECTIVE", "THE COOK"]
-        answer = {"mr. holmes": "MR. HOLMES", "mrs. holmes": "MRS. HOLMES", "THE DETECTIVE": "Holmes",
-                  "THE COOK": "Mrs. Holmes"}
+    def test_the_llm_aliases_a_speaker_only_to_a_label(self):
+        """--alias-check: a name of its reply that is only a part of labels gives no alias."""
+        speakers = ["MRS. HOLMES", "THE DETECTIVE", "THE COOK"]
+        answer = {"mrs. holmes": "MRS. HOLMES", "THE DETECTIVE": "Holmes", "THE COOK": "Mrs. Holmes"}
         prompts, out, voices = [], io.StringIO(), {}
 
         def reply(messages):
@@ -4351,8 +4462,8 @@ class PersonaTests(unittest.TestCase):
                 types.SimpleNamespace(alias_check=True), {"speakers_done": []}, lambda: None, 100, "",
                 "{speaker}{narrator_context}{sample_lines}{ref_candidates}", design_opts={"language": "English"})
         self.assertEqual({s: v["alias_of"] for s, v in voices.items() if v.get("alias_of")}, {"THE COOK": "MRS. HOLMES"})
-        self.assertEqual([call.args[3] for call in save.call_args_list], speakers[:3])
-        self.assertIn("Check: Holmes may be MR. HOLMES or MRS. HOLMES", out.getvalue())
+        self.assertEqual([call.args[3] for call in save.call_args_list], speakers[:2])
+        self.assertIn("Check: Holmes may be MRS. HOLMES (", out.getvalue())
         self.assertNotRegex(prompts[0], "(?i)darcy|bennet|lizzy")
 
     def test_discovery_quotes_are_copied_from_the_numbered_entries(self):
@@ -7691,6 +7802,26 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertIsNone(asyncio.run(app.get_project_status())["error"])
         self.assertEqual(self.pm.load_chunks(), chunks)
 
+    def test_the_status_names_a_guide_that_its_readers_refuse(self):
+        app = self.app
+
+        def error():
+            return asyncio.run(app.get_project_status())["error"]
+        entries = [{"label": "ANNA", "also_called": []}]
+        for content, refused in (({"source_id": self.source_id, "guide": entries}, False), ([], True),
+                                 ({"source_id": self.source_id}, True), ({"source_id": "another"}, False)):
+            with self.subTest(content):
+                utils.atomic_json_write(content, os.path.join(self.root, "character_guide.json"))
+                for enabled in (110000, 0):
+                    utils.atomic_json_write({"generation": {"character_guide_section_chars": enabled}}, self.config)
+                    if refused and enabled:
+                        self.assertRegex(error(), "^character_guide.json is unreadable")
+                        with self.assertRaises(utils.ProjectFileError):
+                            asyncio.run(app.get_speaker_checks())
+                    else:
+                        self.assertIsNone(error())
+                        asyncio.run(app.get_speaker_checks())
+
     def test_an_invalid_config_is_shown_and_saved_again(self):
         app = self.app
         uid = self.pm.load_chunks()[0]["uid"]
@@ -8252,6 +8383,15 @@ class ProjectApiTests(unittest.TestCase):
         # A speaker with an alias is decided, and is no candidate for others.
         utils.atomic_json_write({"MRS. HOLMES": {"alias_of": "Я"}, "ОРЛОВ": {"alias_of": "СЕРГЕЙ ОРЛОВ"}}, app.VOICE_CONFIG_PATH)
         self.assertEqual(similar(), {"HOLMES": ["MR. HOLMES"]})
+
+    def test_the_voices_tab_knows_which_speakers_have_a_voice(self):
+        app = self.app
+        voices = {"RYAN": {"type": "custom", "voice": "Ryan"}, "EMPTY": {"type": "custom"}, "NONE": {},
+                  "ALIAS": {"alias_of": "RYAN"}, "TO NONE": {"alias_of": "EMPTY"}, "ONE": {"alias_of": "TWO"},
+                  "TWO": {"alias_of": "ONE"}, "LOST": {"alias_of": "GONE"}, "DESIGN": {"type": "design", "description": "Low."}}
+        utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in [*voices, "NEW"]], app.CHUNKS_PATH)
+        utils.atomic_json_write(voices, app.VOICE_CONFIG_PATH)
+        self.assertEqual({v["name"] for v in asyncio.run(app.get_voices()) if v["has_voice"]}, {"RYAN", "ALIAS", "DESIGN"})
 
     def test_a_project_with_deferred_voices_and_settings_opens(self):
         app = self.app
