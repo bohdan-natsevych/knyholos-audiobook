@@ -16,6 +16,7 @@ import soundfile as sf
 import clip_check
 import config_store
 import drama3_tts
+import failed_parts
 import paths
 import routing
 import script_check
@@ -125,7 +126,8 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
     An entry longer than its limit is split at sentence or clause boundaries.
     A scene break record ends the current chunk and sets scene_break_after on
     it; a heading record becomes its own chunk with "heading": true. Text is
-    never merged across either. A chunk with text of an entry marked "fallback" has the mark.
+    never merged across either. A chunk has the "src" of all its entries as a list. Entries marked
+    "fallback" are not merged with others, and their chunks have the mark.
     """
     chunks = []
     current = None
@@ -159,6 +161,7 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
             pause_after = entry.get("pause_after") if n == len(pieces) - 1 else None
             # Don't merge structural text (titles, chapter headings, dedications)
             if (current is not None and speaker == current["speaker"] and instruct == current["instruct"]
+                    and bool(entry.get("fallback")) == bool(current.get("fallback"))
                     and not _is_structural_text(current["text"]) and not _is_structural_text(text)
                     and len(current["text"]) + 1 + len(text) <= limit):
                 current["text"] = current["text"] + " " + text
@@ -168,8 +171,10 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
             else:
                 flush()
                 current = _make_chunk(speaker, text, instruct, pause_after)
-            if entry.get("fallback"):
-                current["fallback"] = True
+                if entry.get("fallback"):
+                    current["fallback"] = True
+            if "src" in entry and entry["src"] not in current.setdefault("src", []):
+                current["src"].append(entry["src"])
     flush()
     return chunks
 
@@ -820,27 +825,97 @@ class ProjectManager:
     def load_chunks(self):
         """The lines of chunks.json, built from annotated_script.json when there is none yet;
         [] without either. Raises ProjectFileError for a file that cannot be used."""
-        if os.path.exists(self.chunks_path):
-            with self._chunks_lock:
+        with self._chunks_lock:
+            if os.path.exists(self.chunks_path):
                 return self._read_chunks()
-
-        if os.path.exists(self.script_path):
-            script = read_json_list(self.script_path)
-            config = self._load_config()
-            chunks = group_into_chunks(script, max_chars=config["tts"]["max_chunk_chars"],
-                                       text_limit=self._chunk_text_limit(config))
-
-            # Initialize chunk status
-            for i, chunk in enumerate(chunks):
-                chunk["uid"] = _new_uid()
-                chunk["id"] = i
-                chunk["status"] = "pending" # pending, generating, done, error
-                chunk["audio_path"] = None
-
-            self.save_chunks(chunks)
+            if not os.path.exists(self.script_path):
+                return []
+            chunks = self._numbered(self._new_rows(read_json_list(self.script_path), self._load_config()))
+            atomic_json_write(chunks, self.chunks_path)
             return chunks
 
-        return []
+    def _new_rows(self, entries, config):
+        """The script's `entries` as new lines, whose "id" _numbered gives them."""
+        rows = group_into_chunks(entries, max_chars=config["tts"]["max_chunk_chars"],
+                                 text_limit=self._chunk_text_limit(config))
+        for row in rows:
+            row["uid"] = _new_uid()
+            row["status"] = "pending" # pending, generating, done, error
+            row["audio_path"] = None
+        return rows
+
+    @staticmethod
+    def _numbered(chunks):
+        """The lines with their positions as "id"."""
+        for i, chunk in enumerate(chunks):
+            chunk["id"] = i
+        return chunks
+
+    def put_retried_parts(self):
+        """Put the answers that a retry of the failed parts of the script left in its checkpoint (failed_parts)
+        into the lines and the script. The lines of a part get new uids, all others stay as they are.
+        Returns {"replaced", "new": how many lines (entries without lines) went and came, "left": the
+        failed_parts.place of each part that was edited since the retry read it, which stays}, or None when
+        nothing waits. Raises ProjectFileError or OSError with everything left waiting.
+
+        CLAUDE CODE: The order of the writes (the lines, the script, the checkpoint) lets the next call finish
+        what a stop between them left, so call this at startup and after an open too. A script that is no longer
+        the one the retry read has the answers already, or was replaced. Lines that are all gone from the file
+        were replaced, and the script is what is missing."""
+        checkpoint_path = os.path.join(self.root_dir, failed_parts.CHECKPOINT)
+        checkpoint = failed_parts.finished_checkpoint(checkpoint_path)
+        if not checkpoint or "retried" not in checkpoint:
+            return None
+        report = {"replaced": 0, "new": 0, "left": []}
+        with self._chunks_lock:
+            script = read_json_list(self.script_path) if os.path.exists(self.script_path) else []
+            rows = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            if failed_parts.digest(script) == checkpoint["script"]:
+                results = checkpoint["retried"]
+                if rows:
+                    if any(r["rows"] is None for r in results):
+                        results = checkpoint["retried"] = failed_parts.with_rows(results, script, rows)
+                        atomic_json_write(checkpoint, checkpoint_path)
+                    rows, results = self._put_into_rows(rows, results, report)
+                else:
+                    report["replaced"] = sum(len(failed_parts.cut(script[slice(*r["entries"])], *r["chars"]))
+                                             for r in results)
+                    report["new"] = sum(len(r["lines"]) for r in results)
+                script = failed_parts.put_into_script(script, results)
+                atomic_json_write(script, self.script_path)
+            if any(line.get("fallback") for line in rows or script):
+                atomic_json_write({k: v for k, v in checkpoint.items() if k not in ("script", "retried")},
+                                  checkpoint_path)
+            else:
+                os.remove(checkpoint_path)
+        return report
+
+    def _put_into_rows(self, rows, results, report):
+        """Write the lines with those of `results` in place of their parts, for put_retried_parts, and count in its
+        `report`. Returns (the lines, the results that the script gets too). Caller holds _chunks_lock."""
+        config, position = self._load_config(), {row["uid"]: k for k, row in enumerate(rows)}
+        put, places = [], []
+        for r in results:
+            old = r["rows"]
+            found = [position[uid] for uid, *_ in old or [] if uid in position]
+            if old is None:
+                report["left"].append(failed_parts.quoted(r["lines"]))
+            elif not found:
+                put.append(r)       # an earlier call replaced them
+            elif [failed_parts.row_state(row) for row in rows[found[0]:found[0] + len(old)]] == old:
+                put.append(r)
+                places.append((found[0], found[0] + len(old), self._new_rows(r["lines"], config)))
+            else:
+                report["left"].append(failed_parts.place(rows, found[0], found[-1] + 1))
+        for first, end, new in sorted(places, key=lambda p: p[0], reverse=True):
+            if rows[end - 1].get("scene_break_after"):
+                new[-1]["scene_break_after"] = True
+            report["replaced"] += end - first
+            report["new"] += len(new)
+            rows[first:end] = new
+        if places:
+            atomic_json_write(self._numbered(rows), self.chunks_path)
+        return rows, put
 
     def _chunk_text_limit(self, config):
         """CLAUDE CODE: text_limit for group_into_chunks when the engine of clone voices has a

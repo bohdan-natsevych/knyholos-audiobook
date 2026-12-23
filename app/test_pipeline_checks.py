@@ -1414,7 +1414,7 @@ class BookStructureTests(unittest.TestCase):
 
 class ScriptGenerationTests(unittest.TestCase):
     def setUp(self):
-        self.progress_path = os.path.join(_fresh_data_dir(self), "progress.json")
+        self.progress_path = os.path.join(_fresh_data_dir(self), "script_progress.json")
 
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
@@ -1491,7 +1491,7 @@ class ScriptGenerationTests(unittest.TestCase):
         stats = self.stats(output)
         self.assertEqual((stats["repaired_words"], stats["accepted_first_try"], stats["rejected_text"]), (1, 2, 0))
 
-    def test_repaired_words_count_once_their_chunk_is_accepted(self):
+    def test_repaired_words_count_with_the_lines_that_have_them(self):
         items, dropped = [("text", self.MISPRINT + "\n\nBeta two goes here.")], ["two "]
 
         def reply(messages):
@@ -1502,7 +1502,7 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("«путям» -> «путями»", output)    # in the first half
         self.assertIn("    - missing words: 'two'", output)
         self.assertNotIn("changed words", output)
-        self.assertEqual((self.stats(output)["repaired_words"], self.stats(output)["unscripted_chunks"]), (0, 1))
+        self.assertEqual((self.stats(output)["repaired_words"], self.stats(output)["unscripted_chunks"]), (1, 1))
         dropped.clear()
         _, output = self.script_run(FakeClient(reply), items)
         self.assertEqual((self.stats(output)["repaired_words"], self.stats(output)["unscripted_chunks"]), (1, 0))
@@ -1766,12 +1766,10 @@ class ScriptGenerationTests(unittest.TestCase):
             self.assertEqual([e["text"] for e in entries], [*self.PARTS, "– Omega five."])
             return [e["text"] for e in entries if e.get("_script_failed")]
         self.assertEqual(failed({"Beta", "Gamma"}), list(self.PARTS[1:3]))
-        self.assertEqual(failed({"Alpha", "Beta", "Delta"}), list(self.PARTS[1:3]))
-        self.assertEqual(failed({"Delta"}), [self.PARTS[3]])
-        # Beta has as many words as Delta.
-        self.assertEqual(failed({"Beta"}), [self.PARTS[3]])
-        self.assertEqual(failed({"Alpha", "Beta", "Gamma", "Delta"}), [self.PARTS[3]])
-        self.assertEqual(failed(set()), [])
+        self.assertEqual(failed({"Beta", "Gamma"}), list(self.PARTS[1:3]))
+        self.assertEqual(failed({"Alpha", "Beta", "Delta"}), [self.PARTS[1]])   # only the failed part is asked for
+        self.assertEqual(failed({"Beta"}), [self.PARTS[1]])
+        self.assertEqual(failed({"Alpha", "Gamma", "Delta"}), [])
 
     def main_run(self, reply, book, *arguments, language=None):
         """(exit code, output lines, written script) of generate_script.main() on the text `book`."""
@@ -1813,10 +1811,11 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("Text check: 1 line(s) lost their speakers in a failed script chunk.", output)
 
         failing.clear()
-        code, output, script = self.main_run(reply, book)
-        self.assertEqual((code, [e for e in script if "fallback" in e]), (0, []))
-        self.assertNotIn("lost their speakers", " ".join(output))
-        self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
+        self.assertEqual(self.main_run(reply, book)[0], 0)
+        project.ProjectManager(os.path.dirname(self.progress_path)).put_retried_parts()     # as the app does
+        self.assertEqual(self.read("annotated_script.json"),
+                         [{k: v for k, v in {**e, "instruct": "n"}.items() if k != "fallback"} if "fallback" in e else e
+                          for e in script])
 
     def test_replies_are_checked_in_the_language_of_the_settings(self):
         book = "The captain counted 42 ships before the night fell over the cold and quiet harbour."
@@ -1912,6 +1911,477 @@ class ScriptGenerationTests(unittest.TestCase):
                 "single speaker": (None, "--single-speaker", "--speaker-name", " ALPHA ")}.items():
             with self.subTest(name):
                 self.assertEqual([e["speaker"] for e in self.main_run(reply, book, *arguments)[2]], ["ALPHA"])
+
+
+class ScriptRetryTests(unittest.TestCase):
+    """Generate Script with the settings of a finished script that has parts the LLM could not
+    script: it asks only for these parts, and the app puts the answers into the lines."""
+
+    PARTS = (("Alpha opens the old gate.", "Anna waits for him behind the wall."),
+             ("– Beta calls from the yard.", "– Gamma answers from the roof.", "– Delta keeps quiet as ever.",
+              "– Epsilon laughs at both of them."),
+             ("– Zeta closes the heavy gate.", "Night falls over the empty yard."))
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.checkpoint = os.path.join(self.root, "script_progress.json")
+        self.use_book("\n\n***\n\n".join("\n\n".join(part) for part in self.PARTS))
+        self.configure()
+        for patcher in (mock.patch.multiple(generate_script, SCRIPT_PROGRESS_PATH=self.checkpoint,
+                                            SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json")),
+                        mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": os.path.join(self.root, "config.json")})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.pm = project.ProjectManager(self.root)
+
+    def use_book(self, text):
+        self.book = os.path.join(self.root, "book.txt")
+        with open(self.book, "w", encoding="utf-8") as f:
+            f.write(text)
+        utils.atomic_json_write({"input_file_path": self.book}, os.path.join(self.root, "state.json"))
+
+    def configure(self, **generation):
+        self.write("config.json", {"generation": {"character_guide_section_chars": 0, "chunk_size": 500, **generation},
+                                   "tts": {"check_clips": False}})
+
+    def write(self, name, data):
+        utils.atomic_json_write(data, os.path.join(self.root, name))
+
+    def read(self, name):
+        with open(os.path.join(self.root, name), encoding="utf-8") as f:
+            return json.load(f)
+
+    def script_stage(self, *failing, arguments=(), stop_at=None, down_at=None):
+        """(exit code, output) of generate_script.main(). The LLM gives each paragraph to its first word, and a
+        wrong reply to a source with a word of `failing`; at `stop_at` the process ends, at `down_at` the server
+        is down. `asked` has the source and the context of each request, a retry of the same source once."""
+        self.asked = {}
+
+        def reply(messages):
+            source = _source(messages)
+            self.asked[source] = messages[1]["content"].split("SOURCE TEXT:", 1)[0]
+            if stop_at and stop_at in source:
+                raise KeyboardInterrupt
+            if down_at and down_at in source:
+                raise RuntimeError("server is down")
+            if any(word in source for word in failing):
+                return json.dumps(_entries("Wrong text entirely.")), "stop"
+            return json.dumps([{"speaker": script_check.words(p)[0].upper(), "text": p, "instruct": "i"}
+                               for p in source.split("\n") if p.strip()], ensure_ascii=False), "stop"
+        out, code = io.StringIO(), 0
+        with mock.patch.object(generate_script, "OpenAI", lambda **kwargs: FakeClient(reply)), \
+                mock.patch.object(sys, "argv", ["generate_script.py", self.book, *arguments]), \
+                contextlib.redirect_stdout(out):
+            try:
+                generate_script.main()
+            except SystemExit as e:
+                code = e.code
+            except KeyboardInterrupt:
+                code = "stopped"
+        return code, out.getvalue()
+
+    def generate(self, *failing, **kwargs):
+        """script_stage and what the app does when it has ended: (exit code, output, report of put_retried_parts)."""
+        code, output = self.script_stage(*failing, **kwargs)
+        return code, output, self.pm.put_retried_parts()
+
+    def script(self):
+        return self.read("annotated_script.json")
+
+    def lines(self, lines):
+        return [(line["speaker"], line["text"], bool(line.get("fallback"))) for line in lines if line["text"]]
+
+    def lost(self, lines):
+        return [line["text"] for line in text_integrity.fallback_lines(lines)]
+
+    def scripted(self, *failed):
+        """The lines of a script whose parts with a word of `failed` have no speaker."""
+        return [("NARRATOR", p, True) if any(word in p for word in failed) else
+                (script_check.words(p)[0].upper(), p, False) for part in self.PARTS for p in part]
+
+    def row(self, word):
+        """The position of the row that has `word`."""
+        [k] = [k for k, row in enumerate(self.pm.load_chunks()) if word in row["text"]]
+        return k
+
+    def assert_text_is_whole(self):
+        self.assertEqual(self.pm.text_check(force=True)["discrepancies"], [])
+
+    def test_retry_keeps_reviewed_regions(self):
+        code, output, report = self.generate("Beta", "Zeta")
+        self.assertEqual((code, report, self.lines(self.script())), (1, None, self.scripted("Beta", "Zeta")))
+        # The review gave a line before the failed part and one beside it, in the same chunk, other speakers.
+        reviewed = self.script()
+        for entry in reviewed:
+            if "Alpha" in entry["text"] or "Gamma" in entry["text"]:
+                entry.update(speaker="REVIEWED", instruct="reviewed")
+        self.write("annotated_script.json", reviewed)
+        state, sources = self.read("state.json"), self.read("script_sources.json")
+
+        code, output, report = self.generate("Zeta")
+        self.assertEqual((code, self.lost(self.script())), (1, [self.PARTS[2][0]]), output)
+        code, output, report = self.generate()
+        self.assertEqual(list(self.asked), [self.PARTS[2][0]])
+        self.assertEqual(code, 0, output)
+        after = self.script()
+        self.assertEqual([e for e in after if e.get("speaker") not in ("BETA", "ZETA")],
+                         [e for e in reviewed if not e.get("fallback")])
+        self.assertEqual(self.lines(after), [("REVIEWED", t, f) if "Alpha" in t or "Gamma" in t else (s, t, f)
+                                             for s, t, f in self.scripted()])
+        self.assertEqual((self.read("state.json"), self.read("script_sources.json")), (state, sources))
+        self.assertFalse(os.path.exists(self.checkpoint))
+        self.assert_text_is_whole()
+
+    def test_retry_keeps_editor_rows_of_other_sources(self):
+        self.generate("Beta")
+        rows = self.pm.load_chunks()
+        for row in rows:
+            if not row.get("fallback"):
+                row.update(status="done", audio_path=f"voicelines/{row['uid']}.wav", render_sig="x")
+        rows[0].update(speaker="EDITED", pause_after=700)
+        self.pm.save_chunks(rows)
+        code, output, report = self.generate()
+        self.assertEqual((code, report), (0, {"replaced": 1, "new": 1, "left": []}), output)
+        after = self.pm.load_chunks()
+        self.assertEqual([row for row in after if row["speaker"] != "BETA"], [row for row in rows if not row.get("fallback")])
+        [new] = [row for row in after if row["speaker"] == "BETA"]
+        self.assertEqual({k: v for k, v in new.items() if k != "uid"},
+                         {"speaker": "BETA", "text": self.PARTS[1][0], "instruct": "i", "id": 2, "src": [1],
+                          "status": "pending", "audio_path": None})
+        self.assertNotIn(new["uid"], [row["uid"] for row in rows])
+        self.assertEqual(self.lines(self.script()), self.scripted())     # the script has the same replacement
+        self.assert_text_is_whole()
+
+    def test_retry_stops_on_edited_failed_rows(self):
+        def split():
+            k = self.row("Beta")
+            self.pm.insert_chunk(k)
+            self.pm.update_chunk(k, {"text": "– Beta calls"})
+            self.pm.update_chunk(k + 1, {"text": "from the yard."})
+        edits = {"text": lambda: self.pm.update_chunk(self.row("Beta"), {"text": "– Beta shouts from the yard."}),
+                 "direction": lambda: self.pm.update_chunk(self.row("Beta"), {"instruct": "Loud."}),
+                 "pause": lambda: self.pm.update_chunk(self.row("Beta"), {"pause_after": 900}),
+                 "empty line": lambda: self.pm.insert_chunk(self.row("Beta")), "split": split}
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self.script_stage("Beta", "Zeta", arguments=["--single-speaker"])   # forgets the last subtest
+                self.generate("Beta", "Zeta")
+                self.pm.load_chunks()
+                edit()
+                edited = [row for row in self.pm.load_chunks() if row["speaker"] != "ZETA"]
+                code, output, report = self.generate()
+                self.assertEqual((code, list(self.asked)), (1, [self.PARTS[2][0]]), output)
+                self.assertRegex(output, r"line(s 3-4| 3) \(«– Beta.*edited since")
+                self.assertIn(("ZETA", self.PARTS[2][0], False), self.lines(self.pm.load_chunks()))
+                self.assertEqual([{**row, "id": 0} for row in self.pm.load_chunks() if row["speaker"] != "ZETA"],
+                                 [{**row, "id": 0} for row in edited if "Zeta" not in row["text"]])
+                self.assertEqual(self.lines(self.script()), self.scripted("Beta"))
+
+    def test_a_deleted_failed_row_stays_deleted(self):
+        self.generate("Beta", "Zeta")
+        self.pm.load_chunks()
+        self.pm.delete_chunk(self.row("Beta"))
+        code, output, report = self.generate()
+        self.assertEqual((code, list(self.asked)), (0, [self.PARTS[2][0]]), output)
+        self.assertEqual(self.lines(self.pm.load_chunks()), [line for line in self.scripted() if "Beta" not in line[1]])
+        [missing] = self.pm.text_check()["discrepancies"]
+        self.assertEqual((missing["kind"], missing["book_text"]), ("missing", "Beta calls from the yard."))
+
+    LONG = tuple(f"– {name} says {' '.join([word] * 38)}." for name, word in
+                 (("Beta", "river"), ("Gamma", "stone"), ("Delta", "candle")))
+
+    def test_a_failed_row_with_its_speaker_is_resolved(self):
+        self.PARTS = (("Alpha opens the old gate.",), self.LONG, ("Night falls over the empty yard.",))
+        self.configure(chunk_size=2000)
+        self.use_book("\n\n***\n\n".join("\n\n".join(part) for part in self.PARTS))
+        for name, resolve in {
+                "a character": lambda k: self.pm.update_chunk(k, {"speaker": "BOB"}),
+                "speaker is fine": lambda k: self.pm.set_speaker_ok(k, True)}.items():
+            with self.subTest(name):
+                self.script_stage(arguments=["--single-speaker"])
+                self.generate("Beta", "Gamma", "Delta")
+                self.assertEqual(len(self.lost(self.pm.load_chunks())), 3)
+                resolve(self.row("Gamma"))
+                resolved = self.pm.load_chunks()[self.row("Gamma")]
+                code, output, report = self.generate()
+                self.assertEqual((code, list(self.asked)), (0, [self.LONG[0], self.LONG[2]]), output)
+                self.assertEqual(self.pm.load_chunks()[self.row("Gamma")], resolved)
+                self.assertEqual(self.lines(self.pm.load_chunks()),
+                                 [(resolved["speaker"], self.LONG[1], True) if line[1] == self.LONG[1] else line
+                                  for line in self.scripted()])
+                self.assertEqual(self.lines(self.script()), self.scripted("Gamma"))
+                self.assert_text_is_whole()
+                # The mark is still there: given back to the narrator, the line can be asked for again.
+                self.pm.update_chunk(self.row("Gamma"), {"speaker": "NARRATOR"})
+                self.pm.set_speaker_ok(self.row("Gamma"), False)
+                self.assertEqual(self.generate()[0], 0)
+                self.assertEqual(list(self.asked), [self.LONG[1]])
+                self.assertEqual(self.lines(self.pm.load_chunks()), self.scripted())
+
+    def test_a_retry_asks_with_the_text_around_the_part(self):
+        self.generate("Gamma")
+        self.pm.load_chunks()
+        self.pm.update_chunk(self.row("Beta"), {"speaker": "RENAMED"})
+        self.generate()
+        [(source, context)] = self.asked.items()
+        self.assertEqual(source, self.PARTS[1][1])
+        previous, before, after = re.split("SOURCE TEXT JUST (?:BEFORE|AFTER) THIS PART", context)
+        self.assertIn('{"speaker": "RENAMED", "text": "– Beta calls', previous)
+        self.assertIn(self.PARTS[1][0], before)
+        self.assertNotIn(self.PARTS[1][1], context)
+        self.assertIn("\n\n".join(self.PARTS[1][2:]), after)
+        self.assertIn(self.PARTS[2][0], after)
+
+    def test_a_part_is_asked_for_as_the_book_prints_it(self):
+        chunks = ["Лодка стояла у берега. – Кто там? – крикнул рыбак. Никто не отозвался.",
+                  "– Кто там? –\nповторил он тише. «Наверное, ветер», – подумал он."]
+        entries = [{"speaker": "X", "text": text, "src": src} for src, text in (
+            (0, "Лодка стояла у берега."), (0, "Кто там?"), (0, "крикнул рыбак."), (0, "Никто не отозвался."),
+            (1, "Кто там?"), (1, "повторил он тише."), (1, "Наверное, ветер"), (1, "подумал он."))]
+        for first, end, texts in ((0, 1, ["Лодка стояла у берега."]), (1, 2, ["– Кто там?"]), (2, 3, ["– крикнул рыбак."]),
+                                  (3, 5, ["Никто не отозвался.", "– Кто там? –"]), (5, 6, ["повторил он тише."]),
+                                  (6, 7, ["«Наверное, ветер»,"]), (7, 8, ["– подумал он."]), (0, 8, chunks)):
+            with self.subTest(texts):
+                spans = generate_script._book_spans(entries[first:end], entries[:first], entries[end:], chunks, "Russian")
+                self.assertEqual([chunks[k][a:b].strip() for k, a, b in spans], texts)
+
+    def test_a_part_with_other_words_than_the_book_stays(self):
+        self.generate("Beta", "Zeta")
+        script = self.script()
+        script[3]["text"] = "– Beta calls nobody from the yard."
+        self.write("annotated_script.json", script)
+        code, output, report = self.generate()
+        self.assertEqual((code, list(self.asked)), (1, [self.PARTS[2][0]]), output)
+        self.assertRegex(output, "part of chunk 2 \\(«– Beta calls nobody.*is not in the book")
+        self.assertEqual(self.script()[3], script[3])
+
+    def test_a_part_gets_fewer_lines_without_a_speaker_or_stays(self):
+        self.generate("Beta", "Gamma", "Delta", "Epsilon")
+        self.assertEqual(self.lines(self.script()), self.scripted("Beta", "Gamma", "Delta", "Epsilon"))
+        code, output, report = self.generate("Beta", "Delta")
+        self.assertEqual((code, self.lines(self.script())), (1, self.scripted("Beta", "Delta")), output)
+        saved = [self.read(name) for name in ("annotated_script.json", "script_progress.json")]
+        code, output, report = self.generate("Beta", "Delta")
+        self.assertEqual((code, report, self.lines(self.script())), (1, None, self.scripted("Beta", "Delta")))
+        self.assertEqual(self.read("annotated_script.json"), saved[0])
+        self.assertIn("– Beta", output.split("PARTIAL SCRIPT")[1])
+        self.assertIn("– Delta", output.split("PARTIAL SCRIPT")[1])
+        self.assertEqual(self.generate()[0], 0)
+        self.assertEqual(self.lines(self.script()), self.scripted())
+        self.assert_text_is_whole()
+
+    def test_the_review_can_split_and_merge_failed_lines(self):
+        self.generate("Beta", "Gamma", "Epsilon")
+        script = self.script()
+        beta = next(k for k, e in enumerate(script) if "Beta" in e["text"])
+        epsilon = next(k for k, e in enumerate(script) if "Epsilon" in e["text"])
+        fallback = {"speaker": "NARRATOR", "instruct": "reviewed", "src": 1, "fallback": True}
+        script[epsilon:epsilon + 1] = [{**fallback, "text": "Epsilon laughs"}, {**fallback, "text": "at both of them."}]
+        script[beta:beta + 2] = [{**fallback, "text": "Beta calls from the yard. Gamma answers from the roof."}]
+        self.write("annotated_script.json", script)
+        for with_rows in (False, True):
+            with self.subTest(with_rows=with_rows):
+                self.write("annotated_script.json", script)
+                if with_rows:
+                    self.pm.load_chunks()
+                checkpoint = self.read("script_progress.json")
+                code, output, report = self.generate()
+                self.assertEqual((code, list(self.asked)), (0, ["\n\n".join(self.PARTS[1][:2]), self.PARTS[1][3]]), output)
+                self.assertEqual(self.lines(self.script()), self.scripted())
+                if with_rows:
+                    self.assertEqual(self.lines(self.pm.load_chunks()), self.scripted())
+                self.assert_text_is_whole()
+                self.write("script_progress.json", checkpoint)
+
+    def test_a_part_of_two_chunks_and_the_same_words_in_two_parts(self):
+        same = "– Beta says again and again the same old thing."
+        paragraphs = [f"Line{'x' * n} stands here on its own and waits for the next one to come." for n in range(1, 25)]
+        paragraphs[2] = paragraphs[4] = paragraphs[20] = same
+        self.PARTS = (paragraphs,)
+        self.use_book("\n\n".join(paragraphs))
+        chunks = [value for _, value in generate_script.book_items(utils.read_book(self.book), 500, "Russian")]
+        last = chunks[0].split("\n\n")[-1]
+        first = chunks[1].split("\n\n")[0]
+        failing = (same, last, first)
+        self.generate(*failing)
+        lost = self.lost(self.script())
+        self.assertEqual(sorted(lost), sorted(p for p in paragraphs if p in failing))
+        rows = self.pm.load_chunks()
+        self.assertTrue(any(len(row["src"]) == 2 for row in rows))
+        code, output, report = self.generate()
+        self.assertEqual((code, self.lines(self.pm.load_chunks())), (0, self.scripted()), output)
+        self.assertEqual(self.lines(self.script()), self.scripted())
+        for entry in self.script():
+            self.assertIn(entry["text"], chunks[entry["src"]])
+        self.assert_text_is_whole()
+
+    def test_a_retry_keeps_the_scene_break_behind_the_part(self):
+        self.generate("Epsilon")
+        rows = self.pm.load_chunks()
+        self.assertEqual([row["text"] for row in rows if row.get("scene_break_after")], [self.PARTS[0][1], self.PARTS[1][3]])
+        self.generate()
+        self.assertEqual([(row["speaker"], row["text"]) for row in self.pm.load_chunks() if row.get("scene_break_after")],
+                         [("ANNA", self.PARTS[0][1]), ("EPSILON", self.PARTS[1][3])])
+
+    def test_a_retry_with_nothing_left_or_other_settings_writes_a_new_script(self):
+        everything = ["\n\n".join(part) for part in self.PARTS]
+        self.generate("Beta")
+        self.pm.load_chunks()
+        self.pm.update_chunk(self.row("Beta"), {"speaker": "BOB"})
+        self.assertEqual(self.failed_lines(), 0)
+        code, output, report = self.generate("Beta")
+        self.assertEqual((code, report, list(self.asked)[0], os.path.exists(self.pm.chunks_path)),
+                         (1, None, everything[0], False))
+        self.pm.load_chunks()
+        self.assertEqual(self.failed_lines(), 1)
+        self.configure(temperature=0.9)
+        self.assertEqual(self.failed_lines(), 0)
+        names = ("annotated_script.json", "chunks.json", "script_progress.json", "script_sources.json", "state.json")
+        before = [self.read(name) for name in names]
+        code, output = self.script_stage(arguments=["--only-failed"])
+        self.assertEqual((code, self.asked, [self.read(name) for name in names]), (1, {}, before))
+        self.assertIn("Error: ", output)
+        self.assertEqual((self.generate()[0], list(self.asked)), (0, everything))
+
+    def failed_lines(self):
+        return generate_script.failed_lines_to_retry(self.root, self.pm._load_config(), self.book)
+
+    def test_the_app_knows_how_many_lines_a_retry_asks_for(self):
+        self.assertEqual(self.failed_lines(), 0)
+        self.script_stage("Beta", "Zeta", down_at="Zeta")
+        self.assertEqual(self.failed_lines(), 0)        # an unfinished script
+        self.generate("Beta", "Zeta")
+        self.assertEqual(self.failed_lines(), 2)
+        self.pm.load_chunks()
+        self.pm.set_speaker_ok(self.row("Beta"), True)
+        self.assertEqual(self.failed_lines(), 1)
+        code, output = self.script_stage(arguments=["--only-failed"])
+        self.assertEqual((code, list(self.asked)), (0, [self.PARTS[2][0]]), output)
+
+    def test_what_was_scripted_before_a_stop_is_put_in(self):
+        for name, stop, code in (("the process ends", {"stop_at": "Zeta"}, "stopped"),
+                                 ("the server is down", {"down_at": "Zeta"}, 1)):
+            for rows in (False, True):
+                with self.subTest(name, rows=rows):
+                    self.script_stage(arguments=["--single-speaker"])
+                    self.generate("Beta", "Zeta")
+                    if rows:
+                        self.pm.load_chunks()
+                    result = self.generate(**stop)
+                    self.assertEqual((result[0], result[2]), (code, {"replaced": 1, "new": 1, "left": []}), result[1])
+                    self.assertEqual(self.lines(self.script()), self.scripted("Zeta"))
+                    self.assertEqual(self.lines(self.pm.load_chunks()), self.scripted("Zeta"))
+                    self.assert_text_is_whole()
+                    self.assertEqual((self.generate()[0], list(self.asked)), (0, [self.PARTS[2][0]]))
+                    self.assertEqual(self.lines(self.script()), self.scripted())
+
+    def test_every_stop_between_the_writes_is_finished_later(self):
+        """A stop before each write of put_retried_parts, with rows that were there before the retry, that were
+        built while it ran, and without rows; the rest of the parts can still be asked for."""
+        real_write, real_remove = project.atomic_json_write, os.remove
+
+        def put(stop_before=None):
+            """Runs put_retried_parts up to its write number `stop_before`; returns the names of the writes."""
+            writes = []
+
+            def step(path):
+                if len(writes) == stop_before:
+                    raise KeyboardInterrupt
+                writes.append(os.path.basename(path))
+
+            def write(data, path, *args, **kwargs):
+                step(path)
+                real_write(data, path, *args, **kwargs)
+
+            def remove(path, *args, **kwargs):
+                if path == self.checkpoint:
+                    step(path)
+                real_remove(path, *args, **kwargs)
+            with mock.patch.object(project, "atomic_json_write", write), mock.patch.object(os, "remove", remove), \
+                    contextlib.suppress(KeyboardInterrupt):
+                project.ProjectManager(self.root).put_retried_parts()
+            return writes
+
+        def content():
+            rows = [{k: v for k, v in row.items() if k != "uid"} for row in self.read("chunks.json")] \
+                if os.path.exists(self.pm.chunks_path) else None
+            return rows, self.script(), os.path.exists(self.checkpoint) and self.read("script_progress.json")
+
+        script, checkpoint = "annotated_script.json", "script_progress.json"
+        for name, before, during, writes in (
+                ("rows", True, False, ["chunks.json", script, checkpoint]),
+                ("rows built meanwhile", False, True, [checkpoint, "chunks.json", script, checkpoint]),
+                ("no rows", False, False, [script, checkpoint])):
+            for failing in ((), ("Zeta",)):
+                self.script_stage(arguments=["--single-speaker"])
+                self.generate("Beta", "Gamma", "Zeta")
+                if before:
+                    self.pm.load_chunks()
+                self.script_stage(*failing)
+                if during:
+                    self.pm.load_chunks()
+                saved = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, saved)
+                shutil.copytree(self.root, saved, dirs_exist_ok=True)
+
+                self.assertEqual(put(), writes)
+                expected = content()
+                self.assertEqual(self.lines(expected[1]), self.scripted(*failing))
+                self.assertEqual(bool(expected[2]), bool(failing))
+                self.assert_text_is_whole()
+                for stop in range(len(writes) + 1):
+                    with self.subTest(name, failing=failing, stop=stop):
+                        for file in ("chunks.json", script, checkpoint):
+                            if os.path.exists(os.path.join(self.root, file)):
+                                real_remove(os.path.join(self.root, file))
+                        shutil.copytree(saved, self.root, dirs_exist_ok=True)
+                        self.assertEqual(put(stop), writes[:stop])
+                        self.assert_text_is_whole()
+                        put()       # the next start of the app
+                        self.assertEqual(content(), expected)
+                        self.assertEqual(put(), [])
+                        self.assertEqual(content(), expected)
+
+    def test_rows_changed_before_the_results_are_put_in_stay(self):
+        """The app could not put the results in when the retry ended, and the user went on."""
+        self.generate("Beta", "Gamma", "Zeta")
+        self.pm.load_chunks()
+        code, output = self.script_stage()
+        for index, data in ((self.row("Beta"), {"text": "– Beta shouts."}),):
+            self.pm.update_chunk(index, data)
+        report = self.pm.put_retried_parts()
+        self.assertEqual((report["replaced"], report["new"], len(report["left"])), (1, 1, 1))
+        self.assertIn("line 3 («– Beta shouts.»)", report["left"][0])
+        self.assertEqual(self.lines(self.pm.load_chunks()),
+                         [("NARRATOR", "– Beta shouts.", True) if "Beta" in line[1] else line
+                          for line in self.scripted("Beta") if "Gamma" not in line[1]])
+        self.assertEqual(self.lines(self.script()), self.scripted("Beta", "Gamma"))
+
+    def test_results_of_another_script_are_dropped(self):
+        self.generate("Beta")
+        self.script_stage()
+        script = self.script()
+        script[0]["speaker"] = "REVIEWED"       # a review that ran before the results were put in
+        self.write("annotated_script.json", script)
+        self.assertEqual(self.pm.put_retried_parts(), {"replaced": 0, "new": 0, "left": []})
+        self.assertEqual(self.script(), script)
+        self.assertIsNone(self.pm.put_retried_parts())
+        self.assertEqual((self.generate()[0], list(self.asked)), (0, [self.PARTS[1][0]]))
+        self.assertEqual(self.script()[0]["speaker"], "REVIEWED")
+
+    def test_a_first_script_that_stops_before_its_checkpoint_is_written_again(self):
+        real = generate_script.atomic_json_write
+
+        def write(data, path, *args, **kwargs):
+            if path == self.checkpoint and "entries" not in data:
+                raise KeyboardInterrupt
+            real(data, path, *args, **kwargs)
+        with mock.patch.object(generate_script, "atomic_json_write", write):
+            self.assertEqual(self.script_stage("Beta")[0], "stopped")
+        self.assert_text_is_whole()
+        self.assertEqual(self.lines(self.script()), self.scripted("Beta"))
+        self.assertEqual((self.failed_lines(), self.generate()[0], list(self.asked)), (0, 0, [self.PARTS[1][0]]))
+        self.assertEqual(self.lines(self.script()), self.scripted())
 
 
 class BookMarkTests(unittest.TestCase):
@@ -2060,9 +2530,11 @@ class BookMarkTests(unittest.TestCase):
             return json.dumps(_entries("Другое." if wrong else source), ensure_ascii=False), "stop"
         entries, _ = run(FakeClient(first_fails))
         self.assertTrue(any(e.get("_script_failed") for e in entries))
+        shutil.copy(progress, progress + ".failed")
         entries, output = run(self.dropping("– Погиб."))
-        self.assertIn("Retrying the 1 chunk", output)
+        self.assertIn("Retrying the 1 part", output)
         self.assertTrue(any(e.get("_script_failed") for e in entries), output)
+        shutil.copy(progress + ".failed", progress)
         entries, output = run(self.dropping("сразу спросил Вальдор."))
         self.assertFalse(any(e.get("_script_failed") for e in entries), output)
         self.assertIn("сразу спросил Вальдор.", [e["text"] for e in entries])
@@ -5535,7 +6007,14 @@ class GroupingTests(unittest.TestCase):
         entries[3]["instruct"] = "other"
         chunks = project.group_into_chunks(entries)
         self.assertGreater(len(chunks), 3)
-        self.assertEqual([c.get("fallback") for c in chunks], [True] * (len(chunks) - 1) + [None])
+        self.assertEqual([c.get("fallback") for c in chunks], [None] + [True] * (len(chunks) - 2) + [None])
+
+    def test_rows_have_the_sources_of_their_entries(self):
+        entries = [{**entry, "src": src} for entry, src in zip(_entries(
+            "One sentence.", "Another one.", "Long text goes on. " * 40, "Last one."), (0, 1, 1, 2))]
+        entries[3]["instruct"] = "other"
+        chunks = project.group_into_chunks([structure_entry(HEADING, "Глава 1"), *entries])
+        self.assertEqual([c.get("src") for c in chunks], [None, [0, 1], [1], [1], [2]])
 
     def test_a_label_with_outer_spaces_is_the_same_speaker(self):
         entries = _entries("This is the first sentence.", "This is the second sentence.")
@@ -8085,6 +8564,117 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertEqual(call()["status"], "started")
         self.run_tasks(tasks)
         self.assertRegex(" ".join(self.app.process_state["audio"]["logs"]), "Merge complete: .*PARTIAL PREVIEW: 1 of 2")
+
+    def script_stage(self, failing=(), arguments=()):
+        """The exit code of the script stage on the project; the LLM's reply to a text with a word of `failing` is wrong."""
+        def reply(messages):
+            source = _source(messages)
+            return json.dumps(_entries("Wrong.") if any(word in source for word in failing) else
+                              [{"speaker": "BOB", "text": source, "instruct": "i"}]), "stop"
+        with mock.patch.multiple(generate_script, OpenAI=lambda **kwargs: FakeClient(reply),
+                                 SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json"),
+                                 SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json")), \
+                mock.patch.object(sys, "argv", ["generate_script.py", *arguments]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                generate_script.main()
+            except SystemExit as e:
+                return e.code
+        return 0
+
+    def generate_voices(self, failing=(), put=None):
+        """(the reply of Generate Script with voices, the arguments of its process, the log of the task). `put`
+        replaces put_retried_parts while the task runs."""
+        tasks, arguments = self.app.BackgroundTasks(), []
+
+        def process(command, *args, **kwargs):
+            arguments.extend(command[3:])
+            return self.script_stage(failing, command[3:])
+        reply = asyncio.run(self.app.generate_script(tasks, self.app.GenerateScriptRequest(source_id=self.source_id)))
+        with mock.patch.object(self.app, "_stream_subprocess_to_logs", process), \
+                mock.patch.object(self.app, "TASK_LOGS_DIR", os.path.join(self.root, "logs")), \
+                mock.patch.object(self.pm, "put_retried_parts", put or self.pm.put_retried_parts):
+            self.run_tasks(tasks)
+        return reply, arguments[1:], self.app.process_state["script"]["logs"]
+
+    def partial_script(self):
+        """A script whose line "Two." has lost its speaker, with a clip of its other line; returns its rows."""
+        utils.atomic_json_write({"tts": {"check_clips": False}, "generation": {"character_guide_section_chars": 0}},
+                                self.config)
+        _, arguments, logs = self.generate_voices(failing=["Two"])
+        self.assertEqual((arguments, logs[-1]), ([], "Task script failed with return code 1."))
+        rows = self.pm.load_chunks()
+        self.assertEqual([(row["speaker"], row["text"]) for row in rows], [("BOB", "One."), ("NARRATOR", "Two.")])
+        rows[0].update(status="done", audio_path="voicelines/one.wav", speaker="EDITED")
+        self.pm.save_chunks(rows)
+        return rows
+
+    def retry_lines(self):
+        return asyncio.run(self.app.get_project_status())["retry_lines"]
+
+    def test_generate_script_asks_again_only_for_the_failed_lines(self):
+        self.assertEqual(self.retry_lines(), 0)
+        rows = self.partial_script()
+        self.assertEqual(self.retry_lines(), 1)
+        reply, arguments, logs = self.generate_voices(failing=["Two"])
+        self.assertEqual((reply["retry_lines"], arguments, logs[-1]),
+                         (1, ["--only-failed"], "Task script failed with return code 1."))
+        self.assertEqual(self.pm.load_chunks(), rows)
+        reply, arguments, logs = self.generate_voices()
+        self.assertEqual((reply["retry_lines"], arguments), (1, ["--only-failed"]))
+        self.assertEqual(self.saved_chunks(reply["backup"]), rows)
+        self.assertEqual([re.sub(r"\d+ line", "N line", line) for line in logs], [
+            "N line(s) without their speakers were replaced by N line(s); every other line and its clip stay as they were.",
+            "Text check: the lines have every word of the book.", "Task script completed successfully."])
+        after = self.pm.load_chunks()
+        self.assertEqual((after[0], after[1]["speaker"], self.retry_lines()), (rows[0], "BOB", 0))
+        reply, arguments, _ = self.generate_voices()      # nothing is left to retry: a new script
+        self.assertEqual((reply["retry_lines"], arguments, self.pm.load_chunks()[0]["speaker"]), (0, [], "BOB"))
+
+    def test_one_narrator_is_never_a_retry(self):
+        self.partial_script()
+        self.assertEqual(self.generate()["retry_lines"], 0)
+        self.assertNotIn("--only-failed", self.tasks.tasks[0].args[0])
+
+    def test_answers_that_wait_are_put_in_before_anything_replaces_the_lines(self):
+        for name in ("startup", "generate", "review", "contextual review"):
+            with self.subTest(name):
+                rows = self.partial_script()
+                locked = mock.Mock(side_effect=PermissionError(13, "in use"))
+                _, _, logs = self.generate_voices(put=locked)
+                self.assertRegex(logs[-1], "^Error: .*in use")
+                with mock.patch.object(self.pm, "put_retried_parts", locked):
+                    self.assertIn("in use", self.refused(409, self.generate))
+                self.assertEqual(self.pm.load_chunks(), rows)
+                tasks = self.app.BackgroundTasks()
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    if name == "startup":
+                        self.app._resume_lines("Startup")
+                        self.assertIn("Startup: 1 line(s) without their speakers were replaced by 1 line(s)", out.getvalue())
+                    elif name == "generate":
+                        request = self.app.GenerateScriptRequest(source_id=self.source_id)
+                        self.assertEqual(asyncio.run(self.app.generate_script(tasks, request))["retry_lines"], 0)
+                    elif name == "review":
+                        asyncio.run(self.app.review_script(tasks))
+                    else:
+                        asyncio.run(self.app.review_script_contextual(self.app.ContextualReviewRequest(), tasks))
+                self.assertEqual([row["speaker"] for row in self.pm.load_chunks()], ["EDITED", "BOB"])
+                with open(self.app.SCRIPT_PATH, encoding="utf-8") as f:
+                    self.assertEqual([e["speaker"] for e in json.load(f)], ["BOB", "BOB"])
+                for state in self.app.process_state.values():
+                    state["running"] = False
+
+    def test_a_line_that_was_edited_before_the_answer_came_fails_the_task(self):
+        self.partial_script()
+        real = self.pm.put_retried_parts
+
+        def edited_first():
+            self.pm.update_chunk(1, {"text": "Two!"})
+            return real()
+        _, _, logs = self.generate_voices(put=edited_first)
+        self.assertIn("line 2 («Two!») was edited since the LLM was asked for it and stays as it is.", logs)
+        self.assertRegex(logs[-1], "^Error: 1 part")
+        self.assertEqual([row["text"] for row in self.pm.load_chunks()], ["One.", "Two!"])
 
     def test_an_export_is_of_the_lines_that_were_checked(self):
         tasks = self.app.BackgroundTasks()

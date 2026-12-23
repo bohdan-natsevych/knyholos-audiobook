@@ -14,7 +14,7 @@ from openai import OpenAI
 from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
-                          corrected_places, count_restored_runs, entry_origins, entry_problems, locate_passage,
+                          corrected_places, count_restored_runs, entry_origins, entry_problems, locate_in_chunks,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_spans, words, words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
@@ -278,34 +278,14 @@ def source_evidence(batch, book_passage, guide, language):
 
 def batch_book_passage(batch_entries, source_chunks, before=(), after=(), *, language):
     """The BookPassage `batch_entries` were made from, or None when their "src" chunks do not have
-    it (script_check.locate_passage). `before` and `after` are the script entries around them.
+    it (script_check.locate_in_chunks). `before` and `after` are the script entries around them.
     Book text between two batches that none of these entries has is in no batch's passage, but
     its words are around those of both."""
-    ids = [e.get("src") for e in batch_entries]
-    if not all(isinstance(i, int) and 0 <= i < len(source_chunks) for i in ids):
-        return None
-
-    def reach(edge, chunk, step):
-        """The farthest chunk that text of the entry `edge` of `chunk` can come from: an entry
-        made from several chunks has the src of one of them."""
-        room = len(words(edge.get("text", "")))
-        while 0 <= chunk + step < len(source_chunks):
-            chunk += step
-            room -= len(words(source_chunks[chunk]))
-            if room <= 0:
-                break
-        return chunk
-    first, last = reach(batch_entries[0], min(ids), -1), reach(batch_entries[-1], max(ids), 1)
-
-    def near(entries):
-        return [e for e in entries if first <= e.get("src", -1) <= last]
-    source = "\n\n".join(source_chunks[first:last + 1])
-    located = locate_passage(source, batch_entries, before=near(before), after=near(after), language=language)
+    located = locate_in_chunks(batch_entries, source_chunks, before, after, language=language)
     if not located:
         return None
-    start, end, around = located
-    preceding = "\n\n".join([*source_chunks[:first], source[:start]])[-PRECEDING_SOURCE_CHARS:]
-    return BookPassage(source[start:end], around, preceding)
+    preceding = "\n\n".join([*source_chunks[:located.chunk], located.source[:located.start]])[-PRECEDING_SOURCE_CHARS:]
+    return BookPassage(located.source[located.start:located.end], located.around, preceding)
 
 
 def _relevant_cast(batch, text, guide, language):

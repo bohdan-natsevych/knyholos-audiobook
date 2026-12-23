@@ -1717,7 +1717,7 @@
             }
 
             try {
-                if (!await confirmReplacingLines('Generate Script')) return;
+                if (!await confirmReplacingLines('Generate Script', !singleSpeaker)) return;
                 showBackup(await API.post('/api/generate_script', body));
                 pollLogs('script', 'script-logs');
             } catch (e) {
@@ -2403,7 +2403,7 @@
             const rows = new Map(cachedChunks.map(c => [c.uid, c.id]));
             const place = '<span class="text-danger fw-bold" title="The words of the lines stand here">&#9662;</span>';
             const lost = result.fallback_rows.length ? `
-                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again tries that part of the book again. Lines ${lineLinksHtml(result.fallback_rows, rows)}</div>` : '';
+                <div class="border-bottom pb-2 mb-2">${result.fallback_rows.length} line(s) lost their speakers in a failed script chunk. They are not rendered until you relabel them or mark <b>Speaker is fine</b>; generating the script again with the same settings asks the LLM only for them and leaves every other line as it is. Lines ${lineLinksHtml(result.fallback_rows, rows)}</div>` : '';
             return lost + (result.discrepancies.map(d => `
                 <div class="border-bottom pb-2 mb-2">
                     <div>
@@ -3582,10 +3582,14 @@
 
         const BACKUP_FIRST = 'The current project is saved as a backup first. Only the 10 newest automatic backups are kept; Save Project keeps the current book for good. Continue?';
 
-        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
-        async function confirmReplacingLines(action) {
-            const { lines, error } = await API.get('/api/project/status');
+        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none. `canRetry`: the
+        // action replaces only the lines that lost their speakers while there are any (retry_lines).
+        async function confirmReplacingLines(action, canRetry = false) {
+            const { lines, retry_lines, error } = await API.get('/api/project/status');
             if (lines === 0) return true;
+            if (canRetry && retry_lines) {
+                return showConfirm(`${action} asks the LLM again only for the ${retry_lines} line(s) that lost their speakers in failed script chunks. Every other line and its clip stay as they are. ${BACKUP_FIRST}`);
+            }
             // CLAUDE CODE: lines is null when they cannot be read.
             return showConfirm(lines === null
                 ? `${error} ${action} replaces the Editor's lines. ${BACKUP_FIRST}`

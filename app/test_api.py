@@ -206,18 +206,20 @@ def remove_data_root(data_dir):
 
 @contextlib.contextmanager
 def answering_server(status, content_type, body):
-    """An HTTP server that gives every POST this answer: (its URL, the paths it was asked for)."""
+    """An HTTP server that gives every POST this answer: (its URL, the paths it was asked for). `body` can be
+    a function of the request's body."""
     asked = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            request = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             asked.append(self.path)
+            answer = body(request) if callable(body) else body
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(answer)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(answer)
 
         def log_message(self, *args):
             pass
@@ -2034,6 +2036,67 @@ def test_one_narrator_renders_without_llm_and_designer():
             remove_data_root(root)
 
 
+def test_generate_script_again_asks_only_for_the_failed_lines():
+    """On a server of its own, with an LLM that cannot script one paragraph at first."""
+    global BASE_URL
+    shared_url, failing, asked = BASE_URL, ["mill"], []
+
+    def reply(request):
+        source = json.loads(request)["messages"][1]["content"].split("SOURCE TEXT:", 1)[1].strip()
+        asked.append(source)
+        entries = [{"speaker": "OLGA", "text": "Wrong." if any(word in source for word in failing) else paragraph,
+                    "instruct": "Calm."} for paragraph in source.split("\n\n")]
+        return json.dumps({"id": "1", "object": "chat.completion", "created": 1, "model": "m", "choices": [{
+            "index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": json.dumps(entries)}}]}).encode()
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    def generate():
+        asked.clear()
+        started = ok(post("/api/generate_script", json={"source_id": current_source_id()}))
+        if not wait_for_task("script", 120, poll_interval=0.2):
+            raise TestFailure("generate_script did not complete within 120s")
+        return started, ok(get("/api/status/script"))["logs"], ok(get("/api/chunks"))
+
+    process, BASE_URL, root = start_test_server(None)
+    try:
+        with answering_server(200, "application/json", reply) as (llm, _):
+            ok(post("/api/config", json={"language": "English", "llm": {"base_url": f"{llm}/v1", "model_name": "m"},
+                                         "tts": {"check_clips": False}, "generation": {"character_guide_section_chars": 0}}))
+            ok(upload_text(f"{TEST_PREFIX}retry.txt", b"The rain fell all day.\n\nThe old mill stood still.\n\n"
+                                                      b"Nobody came to the door."))
+            started, logs, before = generate()
+            lost = [c for c in before if c.get("fallback")]
+            if started["retry_lines"] != 0 or "return code 1" not in logs[-1] or [c["text"] for c in lost] != ["The old mill stood still."]:
+                raise TestFailure(f"Unexpected first script: {started}, {logs[-3:]}, {before}")
+            ok(post("/api/chunks/0", json={"instruct": "Edited."}))
+            before = ok(get("/api/chunks"))
+            if (count := ok(get("/api/project/status"))["retry_lines"]) != 1:
+                raise TestFailure(f"Expected one line to retry, got {count}")
+
+            failing.clear()
+            started, logs, after = generate()
+            if started["retry_lines"] != 1 or not listed_project(started["backup"]) or "successfully" not in logs[-1]:
+                raise TestFailure(f"Unexpected retry: {started}, {logs[-5:]}")
+            if asked != ["The old mill stood still."]:
+                raise TestFailure(f"The LLM was asked for {asked}")
+            kept = [c for c in before if not c.get("fallback")]
+            if [c for c in after if c["uid"] in {k["uid"] for k in kept}] != kept:
+                raise TestFailure(f"The retry changed other lines: {before} -> {after}")
+            if [(c["speaker"], c["text"]) for c in after if c not in kept] != [("OLGA", "The old mill stood still.")]:
+                raise TestFailure(f"Unexpected lines after the retry: {after}")
+            check = ok(get("/api/text_check"))
+            if check["discrepancies"] or check["fallback_rows"] or ok(get("/api/project/status"))["retry_lines"]:
+                raise TestFailure(f"The retry left something: {check}")
+    finally:
+        BASE_URL = shared_url
+        stop_server(process)
+        remove_data_root(root)
+
+
 def test_unreachable_drama3_fails_the_line():
     """The line fails with what to do; no other engine renders it."""
     require_chunks()
@@ -2382,7 +2445,7 @@ def test_open_recovers_from_unreadable_chunks():
         raise TestFailure(f"The backup of the damaged project is not listed: {r.json()}")
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
-    if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()),
+    if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "retry_lines": 0,
                   "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
@@ -2916,6 +2979,8 @@ def run_all_tests():
     run_test("routes_endpoint", test_routes_endpoint)
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
     run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
+    run_test("generate_script_again_asks_only_for_the_failed_lines",
+             test_generate_script_again_asks_only_for_the_failed_lines)
     run_test("unreachable_drama3_fails_the_line", test_unreachable_drama3_fails_the_line)
     run_test("reference_in_another_language_has_no_route", test_reference_in_another_language_has_no_route)
 

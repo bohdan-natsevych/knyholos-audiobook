@@ -7,13 +7,14 @@ import hashlib
 import itertools
 import config_store
 import default_prompts
+import failed_parts
 import text_integrity
 from openai import OpenAI
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
-from character_guide import guide_label_fixes
+from character_guide import guide_label_fixes, load_for
 from paths import config_path, data_dir, data_path
-from utils import (MULTI_VOICE, atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, read_book,
-                   read_json_object, read_or_exit, save_narration, source_id)
+from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
+                   is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -239,9 +240,9 @@ class ChunkRejected(Exception):
 # CLAUDE CODE: A chunk whose replies are all rejected is retried as two halves,
 # down to this many levels (at most 2**3 = 8 parts per chunk).
 MAX_SPLIT_DEPTH = 3
-SCRIPT_FORMAT_VERSION = "script-v5"
-# CLAUDE CODE: Source text before a chunk that the LLM sees as context, so a
-# dialogue that crosses the chunk boundary keeps its speakers.
+SCRIPT_FORMAT_VERSION = "script-v6"
+# CLAUDE CODE: Source text before a chunk (and, for a failed part of one, behind it) that the LLM
+# sees as context, so a dialogue that crosses the boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
 SCRIPT_SOURCES_PATH = data_path("script_sources.json")
 # CLAUDE CODE: What a run counts about the LLM's replies; kept in the script checkpoint.
@@ -266,8 +267,21 @@ def _source_tail(text, max_chars=PREVIOUS_SOURCE_CHARS):
     return tail
 
 
+def _source_head(text, max_chars=PREVIOUS_SOURCE_CHARS):
+    """The first paragraphs of `text` within max_chars (cut at a sentence end if needed)."""
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    head = text[:max_chars]
+    for sep in ("\n\n", "\n", ". ", " "):
+        cut = head.rfind(sep)
+        if cut != -1:
+            return head[:cut + 1].strip()
+    return head
+
+
 def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
-                       previous_source=None):
+                       previous_source=None, next_source=None):
     context_parts = []
 
     # CLAUDE CODE: The guide is built from the whole book before the first chunk,
@@ -311,6 +325,10 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
             "\nSOURCE TEXT JUST BEFORE THIS PART (already converted; context only, never include it in "
             "your output). Use it to tell who is speaking when dialogue continues into this part:\n"
             + _source_tail(previous_source))
+    if next_source:
+        context_parts.append(
+            "\nSOURCE TEXT JUST AFTER THIS PART (context only, never include it in your output). Use it to tell "
+            "who is speaking when the dialogue goes on behind this part:\n" + _source_head(next_source))
 
     return usr_template.format(context="\n".join(context_parts), chunk=chunk)
 
@@ -330,13 +348,13 @@ def parse_script_reply(text):
 
 def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
                   system_prompt=None, user_prompt_template=None, character_guide=None, label=None,
-                  previous_source=None, *, language, max_tokens, temperature, top_p, top_k, min_p,
+                  previous_source=None, next_source=None, *, language, max_tokens, temperature, top_p, top_k, min_p,
                   presence_penalty, banned_tokens, stats=None, marks=None, part=False, accepted=None):
     """Return script entries for `chunk` that have every word of it (script_check.text_problems,
     `language` = the `language` setting). `stats` (new_stats) counts the replies. `marks`
     are the chunk's (chunk_marks). `part` says `chunk` is a part of a book chunk. `accepted`
     (new_stats) gets the restored runs and repaired words of an accepted reply: they count
-    only once the whole book chunk is accepted.
+    only when its entries are kept.
 
     Raises LLMCallError when the API keeps failing and ChunkRejected when every
     reply was cut off, unreadable, missing a field or not a word-for-word copy
@@ -349,7 +367,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     sys_prompt = system_prompt or default_prompts.load(language)[0]
     usr_template = user_prompt_template or default_prompts.load(language)[1]
     user_prompt = _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
-                                     previous_source)
+                                     previous_source, next_source)
     label = label or f"{chunk_num}/{total_chunks}"
 
     last_problems = []
@@ -471,14 +489,16 @@ def _unscripted_entries(text):
 
 
 def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None,
-                           depth=0, label=None, previous_source=None, marks=None, **kwargs):
+                           depth=0, label=None, previous_source=None, next_source=None, marks=None, part=False,
+                           **kwargs):
     """process_chunk, retrying a rejected chunk as two smaller halves (recursively). The smallest
     parts that are still rejected are _unscripted_entries."""
     label = label or f"{chunk_num}/{total_chunks}"
     try:
         return process_chunk(client, model_name, chunk, chunk_num, total_chunks,
                              previous_entries=previous_entries, label=label,
-                             previous_source=previous_source, marks=marks, part=depth > 0, **kwargs)
+                             previous_source=previous_source, next_source=next_source, marks=marks,
+                             part=part or depth > 0, **kwargs)
     except ChunkRejected as e:
         halves = split_in_half(chunk) if depth < MAX_SPLIT_DEPTH else None
         if not halves:
@@ -486,6 +506,7 @@ def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, p
                   f"Its text goes into the script as NARRATOR lines; the run goes on.")
             return _unscripted_entries(chunk)
         print(f"  Chunk {label} was rejected ({e}); retrying it as two smaller parts.")
+        behind_first = "\n\n".join([halves[1], next_source]) if next_source else None
         first_marks = second_marks = None
         if marks is not None:
             cut = len("".join(halves[0].split()))
@@ -493,13 +514,13 @@ def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, p
         first = generate_chunk_entries(client, model_name, halves[0], chunk_num, total_chunks,
                                        previous_entries=previous_entries, depth=depth + 1,
                                        label=f"{label}.1", previous_source=previous_source,
-                                       marks=first_marks, **kwargs)
+                                       next_source=behind_first, marks=first_marks, **kwargs)
         # Unscripted text would show the LLM its dialogue as narration.
         scripted = [e for e in first if not e.get(_FAILED_MARK)]
         second = generate_chunk_entries(client, model_name, halves[1], chunk_num, total_chunks,
                                         previous_entries=(previous_entries or []) + scripted, depth=depth + 1,
                                         label=f"{label}.2", previous_source=halves[0],
-                                        marks=second_marks, **kwargs)
+                                        next_source=next_source, marks=second_marks, **kwargs)
         return first + second
 
 
@@ -543,7 +564,7 @@ def chunk_marks(book_content, items, language):
     return result
 
 
-SCRIPT_PROGRESS_PATH = data_path("script_progress.json")
+SCRIPT_PROGRESS_PATH = data_path(failed_parts.CHECKPOINT)
 
 
 def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, user_prompt_template,
@@ -569,7 +590,8 @@ def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, use
 
 
 def _load_script_progress(fingerprint):
-    """Return (completed_items, entries, stats) from a matching checkpoint, else (0, [], None)."""
+    """Return (completed_items, entries, stats) from the matching checkpoint of an unfinished script,
+    else (0, [], None)."""
     if not os.path.exists(SCRIPT_PROGRESS_PATH):
         return 0, [], None
     try:
@@ -580,6 +602,8 @@ def _load_script_progress(fingerprint):
         return 0, [], None
     if progress.get("fingerprint") != fingerprint:
         print("Ignoring script checkpoint made from a different book, model, prompt or settings.")
+        return 0, [], None
+    if progress.get("script_written"):
         return 0, [], None
     return (int(progress.get("completed_items", 0)), list(progress.get("entries", [])),
             {**new_stats(), **progress.get("stats", {})})
@@ -612,9 +636,104 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
     print(f"Output saved to: {output_path}")
 
 
-def _unscripted_words(entries):
-    from script_check import words
-    return sum(len(words(e["text"])) for e in entries if e.get(_FAILED_MARK))
+def _book_spans(entries, before, after, chunks, language):
+    """[(chunk, start, end)]: the characters of the book's text `chunks` that `entries`, a part of the script
+    between `before` and `after`, were made from. None unless the entries have exactly the words there."""
+    from script_check import _CLOSING_PUNCTUATION, locate_in_chunks, text_problems, word_spans, words
+
+    located = locate_in_chunks(entries, chunks, before, after, language=language)
+    if not located or text_problems(located.source[located.start:located.end], entries, language):
+        return None
+    source, spans = located.source, word_spans(located.source)
+
+    def border(left, right):
+        """Where the text is parted between a word that ends at `left` and the next one, which starts at
+        `right`: at a line break, else behind the punctuation that ends the first."""
+        gap = source[left:right]
+        return left + (gap.index("\n") if "\n" in gap else len(gap) - len(gap.lstrip(_CLOSING_PUNCTUATION)))
+    ends = [end for _, end in spans if end <= located.start]
+    starts = [start for start, _ in spans if start >= located.end]
+    first = border(ends[-1], located.start) if ends else 0
+    last = border(located.end, starts[0]) if starts else len(source)
+    found, position = [], 0
+    for k in range(located.chunk, len(chunks)):
+        start, end = max(first - position, 0), min(last - position, len(chunks[k]))
+        if start < end and words(chunks[k][start:end]):
+            found.append((k, start, end))
+        position += len(chunks[k]) + len("\n\n")
+    return found
+
+
+class _Scripter:
+    """Asks the LLM for the script of the text `chunks` of a book in `language`. `marks` is chunk_marks of the
+    book; `stats` (new_stats) counts the replies; `settings` are the prompts and the sampling of process_chunk."""
+
+    def __init__(self, client, model_name, chunks, marks, character_guide, language, stats, **settings):
+        self.client, self.model_name, self.chunks, self.marks = client, model_name, chunks, marks
+        self.character_guide, self.language, self.stats, self.settings = character_guide, language, stats, settings
+
+    def _ask(self, k, before, lines, accepted, span=None):
+        """The entries of chunk `k`, or of its characters `span` (start, end), a failed part: the LLM gets the
+        text behind that too. `before` are the lines before it, `lines` those of the whole script; `accepted`
+        see process_chunk."""
+        chunk = self.chunks[k]
+        start, end = span or (0, len(chunk))
+        text, marks = chunk[start:end].strip(), None
+        if self.marks:
+            first = len("".join(chunk[:start].split()))
+            marks = self.marks[k][first:first + len("".join(text.split()))]
+        # Unscripted text would show the LLM its dialogue as narration.
+        spoken = [line for line in before if not is_structure(line) and not line.get("heading")
+                  and not line.get(_FAILED_MARK) and not text_integrity.lost_its_speaker(line)]
+        entries = generate_chunk_entries(
+            self.client, self.model_name, text, k + 1, len(self.chunks), previous_entries=spoken or None,
+            character_guide=self.character_guide, language=self.language, marks=marks, part=span is not None,
+            previous_source="\n\n".join([*self.chunks[:k][-1:], chunk[:start]]),
+            next_source="\n\n".join([chunk[end:], *self.chunks[k + 1:k + 2]]).strip() if span else None,
+            stats=self.stats, accepted=accepted, **self.settings)
+        # CLAUDE CODE: Fixed per chunk so a misspelled label is not passed on to
+        # later chunks through the "Characters in this book" roster.
+        known_labels = {line["speaker"] for line in lines if line.get("speaker")}
+        known_labels.update(g["label"] for g in self.character_guide or [])
+        for old, new in fix_mixed_script_speakers(entries, known_labels).items():
+            print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+        for old, new in guide_label_fixes(entries, self.character_guide).items():
+            print(f"  Speaker label {old} -> {new} (character guide)")
+        print(f"  Got {len(entries)} entries")
+        # CLAUDE CODE: Each entry's "src" is the index of its text chunk in
+        # script_sources.json, so the review can show the LLM the source passage.
+        for entry in entries:
+            entry["src"] = k
+        return entries
+
+    def _count(self, accepted):
+        for name, count in accepted.items():
+            self.stats[name] += count
+
+    def script(self, k, before):
+        """The entries of chunk `k`; `before` are those of the chunks before it."""
+        accepted = new_stats()
+        entries = self._ask(k, before, before, accepted)
+        self._count(accepted)
+        return entries
+
+    def retry(self, part, around, before, lines):
+        """(the entries that replace `part`, consecutive entries without their speaker; why some of its text still
+        has none, or None). The first is None when nothing changes: a retry has to leave fewer words without a
+        speaker. `around` are the script's entries (before, behind) the part, `before` and `lines` see _ask."""
+        from script_check import words
+
+        spans = _book_spans(part, *around, self.chunks, self.language)
+        if spans is None:
+            return None, "its text is not in the book as it stands in the script"
+        entries, accepted = [], new_stats()
+        for k, *span in spans:
+            entries += self._ask(k, before + entries, lines + entries, accepted, span)
+        left = [e for e in entries if e.get(_FAILED_MARK)]
+        if sum(len(words(e["text"])) for e in left) >= sum(len(words(e["text"])) for e in part):
+            return None, "the LLM's replies did not match the text again"
+        self._count(accepted)
+        return entries, f"{len(left)} line(s) of it still have no speaker" if left else None
 
 
 def script_items(client, model_name, items, fingerprint, character_guide, system_prompt,
@@ -625,23 +744,20 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
     the book.
 
     Parts of a chunk that stay rejected do not stop the run: their text becomes NARRATOR
-    entries marked _FAILED_MARK, and a later run with the same checkpoint retries only the
-    chunks that have them. A retry that leaves as many words of its chunk unscripted changes
-    nothing. An LLM API error ends the run (exit 1), progress saved. Either way the run prints
-    its "Validation stats" (STAT_NAMES).
+    entries marked _FAILED_MARK, and a later run with the same checkpoint retries only these
+    parts (_Scripter.retry). An LLM API error ends the run (exit 1), progress saved. Either way
+    the run prints its "Validation stats" (STAT_NAMES).
     """
-    total_chunks = sum(1 for kind, _ in items if kind == "text")
+    chunks = [value for kind, value in items if kind == "text"]
     completed_items, all_entries, stats = _load_script_progress(fingerprint)
     # A checkpoint of other settings, or an unreadable one, stays until a text chunk of this run is done.
     may_save = stats is not None or not os.path.exists(SCRIPT_PROGRESS_PATH)
     stats = stats or new_stats()
-    retry = {e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)}
+    scripter = _Scripter(client, model_name, chunks, marks, character_guide, language, stats,
+                         system_prompt=system_prompt, user_prompt_template=user_prompt_template, **sampling)
     if completed_items:
         print(f"Resuming from checkpoint: {completed_items}/{len(items)} parts already done "
               f"({len(all_entries)} entries)")
-    if retry:
-        print(f"Retrying the {len(retry)} chunk(s) a previous run could not script completely: "
-              + ", ".join(map(str, sorted(retry))))
 
     def save_progress():
         """Save the checkpoint when may_save; returns whether it did."""
@@ -657,82 +773,133 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         }, SCRIPT_PROGRESS_PATH)
         return True
 
-    def print_stats():
-        print(f"Validation stats: {json.dumps(stats)}")
-
     chunk_num = 0
-    previous_source = None
-    for i, (kind, value) in enumerate(items, 1):
-        if kind == "text":
-            chunk_num += 1
-        retrying = kind == "text" and chunk_num in retry
-        if i <= completed_items and not retrying:
+    try:
+        failed = failed_parts.groups(all_entries, lambda e: e.get(_FAILED_MARK))
+        if failed:
+            print(f"Retrying the {len(failed)} part(s) a previous run could not script")
+        moved = 0
+        for first, end in failed:
+            first, end = first + moved, end + moved
+            part, before, behind = all_entries[first:end], all_entries[:first], all_entries[end:]
+            chunk_num = part[0]["src"] + 1
+            print(f"Retrying a part of chunk {chunk_num}/{len(chunks)}: {failed_parts.quoted(part)}")
+            entries, left = scripter.retry(part, (before, behind), before, all_entries)
+            if left:
+                print(f"  {left}")
+            if entries:
+                all_entries[first:end] = entries
+                moved += len(entries) - len(part)
+            save_progress()
+
+        chunk_num = sum(1 for kind, _ in items[:completed_items] if kind == "text")
+        for kind, value in items[completed_items:]:
             if kind == "text":
-                previous_source = value
-            continue
-
-        if kind != "text":
-            entries = [structure_entry(kind, value)]
-        else:
-            print(f"Processing chunk {chunk_num}/{total_chunks} ({len(value)} chars)...")
-            # CLAUDE CODE: Each entry's "src" is the index of its text chunk in
-            # script_sources.json, so the review can show the LLM the source passage.
-            # Unscripted text would show the LLM its dialogue as narration.
-            spoken = [e for e in all_entries if not is_structure(e) and not e.get(_FAILED_MARK)
-                      and e.get("src", -1) < chunk_num - 1]
-            accepted = new_stats()
-            try:
-                entries = generate_chunk_entries(
-                    client, model_name, value, chunk_num, total_chunks,
-                    previous_entries=spoken or None,
-                    system_prompt=system_prompt,
-                    user_prompt_template=user_prompt_template,
-                    character_guide=character_guide,
-                    previous_source=previous_source,
-                    language=language,
-                    **sampling,
-                    stats=stats,
-                    marks=marks[chunk_num - 1] if marks else None,
-                    accepted=accepted,
-                )
-            except LLMCallError as e:
-                saved = save_progress()
-                print_stats()
-                print(f"Error: the LLM API failed on chunk {chunk_num}/{total_chunks}: {e}. "
-                      + ("Progress is saved; run Generate Script again to resume from this chunk." if saved else
-                         "Nothing was saved; the earlier checkpoint, which cannot be used here, is kept."))
-                sys.exit(1)
-            complete = not any(e.get(_FAILED_MARK) for e in entries)
-            if complete:
-                for name, count in accepted.items():
-                    stats[name] += count
-            # CLAUDE CODE: Fixed per chunk so a misspelled label is not passed on to
-            # later chunks through the "Characters in this book" roster.
-            known_labels = {e.get("speaker") for e in all_entries if e.get("speaker")}
-            known_labels.update(g["label"] for g in character_guide or [])
-            for old, new in fix_mixed_script_speakers(entries, known_labels).items():
-                print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
-            for old, new in guide_label_fixes(entries, character_guide).items():
-                print(f"  Speaker label {old} -> {new} (character guide)")
-            print(f"  Got {len(entries)} entries")
-            for entry in entries:
-                entry["src"] = chunk_num - 1
-            previous_source = value
-
-        if retrying:
-            positions = [k for k, e in enumerate(all_entries) if e.get("src") == chunk_num - 1]
-            earlier = all_entries[positions[0]:positions[-1] + 1]
-            if not complete and _unscripted_words(earlier) <= _unscripted_words(entries):
-                print("  The retry has no fewer words without a speaker; the lines of the earlier run stay.")
+                chunk_num += 1
+                print(f"Processing chunk {chunk_num}/{len(chunks)} ({len(value)} chars)...")
+                all_entries += scripter.script(chunk_num - 1, all_entries)
+                may_save = True
             else:
-                all_entries[positions[0]:positions[-1] + 1] = entries
-        else:
-            all_entries.extend(entries)
-        completed_items = max(completed_items, i)
-        may_save = may_save or kind == "text"
-        save_progress()
-    print_stats()
+                all_entries.append(structure_entry(kind, value))
+            completed_items += 1
+            save_progress()
+    except LLMCallError as e:
+        saved = save_progress()
+        print(f"Validation stats: {json.dumps(stats)}")
+        print(f"Error: the LLM API failed on chunk {chunk_num}/{len(chunks)}: {e}. "
+              + ("Progress is saved; run Generate Script again to resume from this chunk." if saved else
+                 "Nothing was saved; the earlier checkpoint, which cannot be used here, is kept."))
+        sys.exit(1)
+    print(f"Validation stats: {json.dumps(stats)}")
     return all_entries
+
+
+def _as_script(entries):
+    """Entries as the script has them: with "fallback" for _FAILED_MARK."""
+    return [{**{k: v for k, v in e.items() if k != _FAILED_MARK}, "fallback": True} if e.get(_FAILED_MARK) else e
+            for e in entries]
+
+
+def _lost_lines(checkpoint_path, root_dir, fingerprint):
+    """The lines that a run with this fingerprint asks the LLM for again: those without their speakers in the
+    finished script that a run with the same fingerprint wrote. [] when the run writes a new script."""
+    checkpoint = failed_parts.finished_checkpoint(checkpoint_path)
+    if not checkpoint or checkpoint["fingerprint"] != fingerprint:
+        return []
+    script, rows = failed_parts.script_and_rows(root_dir)
+    return text_integrity.fallback_lines(rows or script)
+
+
+def failed_lines_to_retry(root_dir: str, config: dict, book_path: str) -> int:
+    """How many lines Generate Script would ask the LLM for again in the project `root_dir` with these settings
+    (effective); 0 when it would write a new script. Raises ProjectFileError for a file that cannot be used."""
+    generation = config["generation"]
+    guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
+    try:
+        book = read_book(book_path)
+    except ValueError as e:
+        raise ProjectFileError(book_path, str(e)) from e
+    fingerprint = _script_fingerprint(book, generation["chunk_size"], config["llm"]["model_name"],
+                                      *config_store.stage_prompts(config, default_prompts, log=False),
+                                      _sampling(config), guide, config["language"])
+    return len(_lost_lines(os.path.join(root_dir, failed_parts.CHECKPOINT), root_dir, fingerprint))
+
+
+def _sampling(config):
+    return {name: config["generation"][name] for name in config_store.SAMPLING_SETTINGS}
+
+
+def retry_finished_script(client, model_name, chunks, marks, character_guide, system_prompt,
+                          user_prompt_template, sampling, language):
+    """Ask the LLM again for the parts of the finished script that have no speakers. The answers go into the
+    checkpoint only: the app puts them into the script and the Editor's rows (failed_parts), which nothing else
+    here changes. Exits with 1 when parts are left."""
+    checkpoint = failed_parts.finished_checkpoint(SCRIPT_PROGRESS_PATH)
+    stats, results = {**new_stats(), **checkpoint["stats"]}, []
+    script, rows = failed_parts.script_and_rows(data_dir())
+    parts, edited = failed_parts.find(script, rows)
+    scripter = _Scripter(client, model_name, chunks, marks, character_guide, language, stats,
+                         system_prompt=system_prompt, user_prompt_template=user_prompt_template, **sampling)
+    print(f"\nThe script is finished, but {len(parts) + len(edited)} part(s) of it have lost their speakers. "
+          f"Asking the LLM again for {len(parts)} of them; every other line stays as it is.")
+    not_done = [f"{failed_parts.place(rows, *lines)}: edited since the script was written" for lines in edited]
+    lines, moved = list(rows or script), 0
+    for number, part in enumerate(parts, 1):
+        run = script[slice(*part.entries)]
+        old = failed_parts.cut(run, *part.chars)
+        place = (failed_parts.place(rows, *part.rows) if rows else
+                 f"part of chunk {old[0].get('src', -1) + 1} ({failed_parts.quoted(old)})")
+        print(f"Part {number}/{len(parts)}: {place}")
+        around = (script[:part.entries[0]] + failed_parts.cut(run, 0, part.chars[0]),
+                  failed_parts.cut(run, part.chars[1]) + script[part.entries[1]:])
+        first, end = (position + moved for position in part.rows or part.entries)
+        try:
+            entries, left = scripter.retry(old, around, lines[:first], lines)
+        except LLMCallError as e:
+            print(f"Validation stats: {json.dumps(stats)}")
+            print(f"Error: the LLM API failed on {place}: {e}. The parts before it are done; run Generate Script "
+                  "again to go on.")
+            sys.exit(1)
+        if left:
+            not_done.append(f"{place}: {left}")
+        if entries:
+            lines[first:end] = entries
+            moved += len(entries) - (end - first)
+            results.append(failed_parts.result(part, rows, _as_script(entries)))
+        stats["unscripted_chunks"] = len({e["src"] for e in failed_parts.put_into_script(script, results)
+                                          if text_integrity.lost_its_speaker(e)})
+        atomic_json_write({"fingerprint": checkpoint["fingerprint"], "script_written": True, "stats": stats,
+                           **({"script": failed_parts.digest(script), "retried": results} if results else {})},
+                          SCRIPT_PROGRESS_PATH)
+    print(f"Validation stats: {json.dumps(stats)}")
+    if not_done:
+        print(f"\nPARTIAL SCRIPT: {len(not_done)} part(s) are left without speakers:")
+        for line in not_done:
+            print(f"  {line}")
+        print("Give these lines their speakers in the Editor or mark Speaker is fine, or run Generate Script again "
+              "(same settings) to ask for those that were not edited. See logs/llm_responses.log for the rejected "
+              "replies.")
+        sys.exit(1)
 
 
 def run_single_speaker(book_content, speaker_name, instruct, language, chunk_size):
@@ -770,6 +937,8 @@ def main():
                         help="Speaker name used in single-speaker mode (default: Narrator).")
     parser.add_argument("--instruct", default="Neutral narration.",
                         help="Voice direction used in single-speaker mode.")
+    parser.add_argument("--only-failed", action="store_true",
+                        help="Exit with 1 instead of writing a new script when there are no failed parts to retry.")
     args = parser.parse_args()
 
     app_config_path = config_path()
@@ -807,7 +976,7 @@ def main():
     # Load generation settings
     generation_config = config["generation"]
     chunk_size = generation_config["chunk_size"]
-    sampling = {name: generation_config[name] for name in config_store.SAMPLING_SETTINGS}
+    sampling = _sampling(config)
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
@@ -824,9 +993,9 @@ def main():
     # Split into chunks at natural boundaries; scene breaks and headings become
     # structure records that are not sent to the LLM.
     items = book_items(book_content, chunk_size, language)
-    total_chunks = sum(1 for kind, _ in items if kind == "text")
-    print(f"Split into {total_chunks} chunks at paragraph/sentence boundaries "
-          f"and {len(items) - total_chunks} scene breaks/headings")
+    chunks = [value for kind, value in items if kind == "text"]
+    print(f"Split into {len(chunks)} chunks at paragraph/sentence boundaries "
+          f"and {len(items) - len(chunks)} scene breaks/headings")
 
     character_guide = None
     guide_section_chars = generation_config["character_guide_section_chars"]
@@ -846,26 +1015,34 @@ def main():
 
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide, language)
+    marks = chunk_marks(book_content, items, language)
+    if read_or_exit(_lost_lines, SCRIPT_PROGRESS_PATH, data_dir(), fingerprint):
+        retry_finished_script(client, model_name, chunks, marks, character_guide, system_prompt,
+                              user_prompt_template, sampling, language)
+        return
+    if args.only_failed:
+        print("Error: the book, the settings or the character guide are no longer those of the script, so its "
+              "failed parts cannot be asked for alone. The script stays as it is.")
+        sys.exit(1)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
-                               system_prompt, user_prompt_template, sampling,
-                               language, marks=chunk_marks(book_content, items, language))
+                               system_prompt, user_prompt_template, sampling, language, marks=marks)
 
     if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")
         sys.exit(1)
 
     failed = sorted({e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)})
-    script = [{**{k: v for k, v in e.items() if k != _FAILED_MARK}, "fallback": True} if e.get(_FAILED_MARK) else e
-              for e in all_entries]
-    _write_script_output(script, book_content, language, [value for kind, value in items if kind == "text"],
-                         MULTI_VOICE)
+    _write_script_output(_as_script(all_entries), book_content, language, chunks, MULTI_VOICE)
     if failed:
-        # The checkpoint stays, with the failed chunks marked, so the next run retries only them.
-        print(f"\nPARTIAL SCRIPT: {len(failed)} of {total_chunks} chunks have parts that could not be turned into a "
+        # CLAUDE CODE: Only now, since the entries are nowhere else before. After a stop in between, the next
+        # run asks for the failed parts of these entries and writes the script again.
+        stats = _load_script_progress(fingerprint)[2]
+        atomic_json_write({"fingerprint": fingerprint, "script_written": True, "stats": stats}, SCRIPT_PROGRESS_PATH)
+        print(f"\nPARTIAL SCRIPT: {len(failed)} of {len(chunks)} chunks have parts that could not be turned into a "
               f"script that matches their text: chunk(s) {', '.join(map(str, failed))}. The text of these parts is "
               f"in the script as NARRATOR lines.")
-        print("Run Generate Script again (same settings) to retry only these chunks. See logs/llm_responses.log "
-              "for the rejected replies.")
+        print("Run Generate Script again (same settings) to retry only these parts; every other line stays as it "
+              "is then. See logs/llm_responses.log for the rejected replies.")
         sys.exit(1)
     os.remove(SCRIPT_PROGRESS_PATH)
 

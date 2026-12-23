@@ -234,12 +234,22 @@ def lines_digest(lines: list[dict]) -> str:
     return hashlib.sha256(json.dumps(pairs).encode("ascii")).hexdigest()
 
 
+def lost_its_speaker(line: dict) -> bool:
+    """A line of a script chunk that the LLM could not script ("fallback") while its speaker is the
+    narrator and not marked fine. A line that got a character keeps the mark, so it is one again when
+    it is given back to the narrator."""
+    return bool(line.get("fallback") and line.get("speaker") == "NARRATOR" and not line.get("speaker_ok")
+                and not line.get("heading") and (line.get("text") or "").strip())
+
+
 def fallback_lines(lines: list[dict]) -> list[dict]:
-    """The lines of a script chunk that the LLM could not script ("fallback") while their speaker
-    is the narrator and not marked fine. A line that got a character keeps the mark, so it is
-    one again when it is given back to the narrator."""
-    return [line for line in lines if line.get("fallback") and line.get("speaker") == "NARRATOR"
-            and not line.get("speaker_ok") and not line.get("heading") and (line.get("text") or "").strip()]
+    """Those of the lines that lost_its_speaker."""
+    return [line for line in lines if lost_its_speaker(line)]
+
+
+def lost_speakers(count: int) -> str:
+    """How many lines lost_its_speaker, for a log."""
+    return f"Text check: {count} line(s) lost their speakers in a failed script chunk."
 
 
 def report(book_text: str | None, lines: list[dict], language: str | None) -> str:
@@ -247,7 +257,7 @@ def report(book_text: str | None, lines: list[dict], language: str | None) -> st
     result = (summary(book_discrepancies(book_text, lines, language)) if book_text
               else "Text check: not done, the book file is missing.")
     lost = len(fallback_lines(lines))
-    return result + (f"\nText check: {lost} line(s) lost their speakers in a failed script chunk." if lost else "")
+    return result + (f"\n{lost_speakers(lost)}" if lost else "")
 
 
 def summary(discrepancies: list[dict]) -> str:

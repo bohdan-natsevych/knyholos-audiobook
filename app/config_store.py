@@ -191,13 +191,14 @@ def shipped_prompts(language: str) -> dict[str, str]:
             for setting, prompt in zip(module.SETTINGS, module.load(language))}
 
 
-def stage_prompts(config: dict, module) -> tuple[str, ...]:
+def stage_prompts(config: dict, module, log: bool = True) -> tuple[str, ...]:
     """The prompts of a stage with these settings (effective), whose prompt module is `module`: the user's own,
-    else those of the book's language. Prints where each one is from."""
+    else those of the book's language. Prints where each one is from, unless `log` is off."""
     language, own = config["language"], config["prompts"]
-    print("Prompts: " + "; ".join(
-        f"{setting} from {'the settings' if own[setting] else f'prompts/{language}/{module.__name__}.txt'}"
-        for setting in module.SETTINGS))
+    if log:
+        print("Prompts: " + "; ".join(
+            f"{setting} from {'the settings' if own[setting] else f'prompts/{language}/{module.__name__}.txt'}"
+            for setting in module.SETTINGS))
     return tuple(own[setting] or prompt for setting, prompt in zip(module.SETTINGS, module.load(language)))
 
 

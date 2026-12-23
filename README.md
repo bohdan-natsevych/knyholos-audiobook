@@ -281,7 +281,7 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
-Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only these parts, also after a review or edits in the Editor. Every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited; with other settings, or when no line without its speaker is left, a new script replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
 **Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
@@ -542,7 +542,9 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
-# Generate script (returns task ID) from that book; 409 if another one was uploaded since
+# Generate script (returns task ID) from that book; 409 if another one was uploaded since.
+# While lines of a finished script lack their speakers after a failed chunk (retry_lines in the reply and in
+# /api/project/status), the same settings ask the LLM only for these and change no other line
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>"}'
@@ -586,9 +588,9 @@ curl http://127.0.0.1:4200/api/routes
 ```
 
 ### Chunk Management
-Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; generating or reviewing the script makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
+Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; a new script or a review makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
 
-The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again retries the failed chunks.
+The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; generating the script again with the same settings asks the LLM only for those that are left.
 
 Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
 
@@ -904,6 +906,7 @@ Alexandria/
 │   ├── tts.py                 # TTS engine
 │   ├── train_lora.py          # LoRA training (not available in this release)
 │   ├── generate_script.py     # LLM script annotation
+│   ├── failed_parts.py        # The parts of a script that the LLM could not script, for their retry
 │   ├── script_check.py        # Word-for-word checks of LLM replies
 │   ├── text_integrity.py      # Comparison of the whole book with the lines
 │   ├── book_structure.py      # Scene breaks and headings

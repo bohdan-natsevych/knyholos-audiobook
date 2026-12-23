@@ -193,6 +193,42 @@ def locate_passage(source_text, entries, before=(), after=(), *, language):
     return spans[first][0], spans[end - 1][1], tuple(w for i, w in enumerate(source) if i not in known)
 
 
+class LocatedText(NamedTuple):
+    """Text of some of a script's source chunks: `source` is that of the chunk `chunk` and those behind it, joined
+    by blank lines, and `start`, `end` and `around` are locate_passage's."""
+    chunk: int
+    source: str
+    start: int
+    end: int
+    around: tuple
+
+
+def locate_in_chunks(entries, source_chunks, before=(), after=(), *, language):
+    """The LocatedText that `entries` were made from, or None when the chunks of their "src" do not have it
+    (locate_passage). `before` and `after` are the script entries around them."""
+    ids = [e.get("src") for e in entries]
+    if not all(isinstance(i, int) and 0 <= i < len(source_chunks) for i in ids):
+        return None
+
+    def reach(edge, chunk, step):
+        """The farthest chunk that text of the entry `edge` of `chunk` can come from: an entry
+        made from several chunks has the src of one of them."""
+        room = len(words(edge.get("text", "")))
+        while 0 <= chunk + step < len(source_chunks):
+            chunk += step
+            room -= len(words(source_chunks[chunk]))
+            if room <= 0:
+                break
+        return chunk
+    first, last = reach(entries[0], min(ids), -1), reach(entries[-1], max(ids), 1)
+
+    def near(others):
+        return [e for e in others if first <= e.get("src", -1) <= last]
+    source = "\n\n".join(source_chunks[first:last + 1])
+    located = locate_passage(source, entries, before=near(before), after=near(after), language=language)
+    return LocatedText(first, source, *located) if located else None
+
+
 # CLAUDE CODE: Dialogue dashes and quotation marks at the edges of restored text.
 _EDGE_MARKS = "–—-«»„“”\"' "
 # Punctuation that ends a restored run with its last word.
