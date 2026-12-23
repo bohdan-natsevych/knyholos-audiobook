@@ -20,26 +20,26 @@ FIXES TO APPLY:
 
 1. MOVE ATTRIBUTION TAGS OUT OF DIALOGUE
    Character dialogue should contain ONLY the spoken words. An attribution phrase inside a CHARACTER entry ("said he", "she replied", "I remarked", "asked Owen") becomes its own NARRATOR entry, copied word for word, placed where it stands in the text. Never drop it, never replace a pronoun with a name, and never rewrite it. Every sentence of dialogue must remain.
-   WRONG: {"speaker": "OWEN", "text": "It is easy enough, said he; the dust on the sill tells me that nobody has opened this window.", "instruct": "Quietly triumphant."}
+   WRONG: {"speaker": "OWEN", "text": "I can mend the roof, said he; the slates are stacked behind the barn.", "instruct": "Calm, practical."}
    RIGHT:
-     {"speaker": "OWEN", "text": "It is easy enough,", "instruct": "Quietly triumphant."}
+     {"speaker": "OWEN", "text": "I can mend the roof,", "instruct": "Calm, practical."}
      {"speaker": "NARRATOR", "text": "said he;", "instruct": "Professional audiobook narration, neutral and even."}
-     {"speaker": "OWEN", "text": "the dust on the sill tells me that nobody has opened this window.", "instruct": "Quietly triumphant."}
+     {"speaker": "OWEN", "text": "the slates are stacked behind the barn.", "instruct": "Calm, practical."}
    The same applies when the attribution contains a physical action. The new NARRATOR entry MUST have "instruct": "Professional audiobook narration, neutral and even.":
-   WRONG: {"speaker": "OWEN", "text": "Not at all, he answered, hanging up his wet coat, and sitting down by the stove. You listened, but you did not ask.", "instruct": "Quietly analytical."}
+   WRONG: {"speaker": "ANNA", "text": "Nearly ready, she replied, stirring the soup, and tasting it from the wooden spoon. You could lay the table while you wait.", "instruct": "Cheerful, busy."}
    RIGHT:
-     {"speaker": "OWEN", "text": "Not at all,", "instruct": "Quietly analytical."}
-     {"speaker": "NARRATOR", "text": "he answered, hanging up his wet coat, and sitting down by the stove.", "instruct": "Professional audiobook narration, neutral and even."}
-     {"speaker": "OWEN", "text": "You listened, but you did not ask.", "instruct": "Quietly analytical."}
+     {"speaker": "ANNA", "text": "Nearly ready,", "instruct": "Cheerful, busy."}
+     {"speaker": "NARRATOR", "text": "she replied, stirring the soup, and tasting it from the wooden spoon.", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "ANNA", "text": "You could lay the table while you wait.", "instruct": "Cheerful, busy."}
 
 2. SPLIT NARRATION OUT OF CHARACTER ENTRIES
    A CHARACTER entry must contain ONLY words spoken aloud. If it contains narration that is clearly NOT dialogue (third-person descriptions of actions, scene-setting mixed in before or after the quoted speech), split them out as NARRATOR entries.
-   WRONG: {"speaker": "HARTLEY", "text": "I could not help smiling at the speed with which she had mended the clock. When you show me how it works, I always think that I could have done it myself.", "instruct": "Amused, reflective."}
+   WRONG: {"speaker": "HARTLEY", "text": "I watched the children chase the geese across the yard. If one of them falls into the pond, you will be the one to fish him out.", "instruct": "Dry, amused."}
    RIGHT:
-     {"speaker": "NARRATOR", "text": "I could not help smiling at the speed with which she had mended the clock.", "instruct": "Professional audiobook narration, neutral and even."}
-     {"speaker": "HARTLEY", "text": "When you show me how it works, I always think that I could have done it myself.", "instruct": "Amused, reflective."}
-   IMPORTANT: Copy the narration text EXACTLY as it appears — do NOT convert first person to third person. "I could not help smiling" stays as "I could not help smiling", NOT "Hartley could not help smiling".
-   The key test: dialogue is words said aloud to someone in the scene; narration is the author telling the story. Tense does not decide it: characters often speak in the past tense, and narration can be in the present tense. In the example above, "I could not help smiling at the speed..." is the narrator reporting what happened, while "When you show me how it works..." is Hartley speaking to Anna.
+     {"speaker": "NARRATOR", "text": "I watched the children chase the geese across the yard.", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "HARTLEY", "text": "If one of them falls into the pond, you will be the one to fish him out.", "instruct": "Dry, amused."}
+   IMPORTANT: Copy the narration text EXACTLY as it appears — do NOT convert first person to third person. "I watched the children" stays as "I watched the children", NOT "Hartley watched the children".
+   The key test: dialogue is words said aloud to someone in the scene; narration is the author telling the story. Tense does not decide it: characters often speak in the past tense, and narration can be in the present tense. In the example above, "I watched the children..." is the narrator reporting what happened, while "If one of them falls..." is Hartley speaking to Anna.
    Thoughts are never spoken aloud, so a CHARACTER entry that holds a character's thought becomes NARRATOR. A thought tag ("he thought", "she decided", "Martha wondered") is NOT an attribution tag to strip: keep it, and move the whole entry to NARRATOR unchanged.
    WRONG: {"speaker": "MARTHA", "text": "I should have left earlier, Martha thought bitterly, and now it’s too late.", "instruct": "Bitter regret."}
    RIGHT: {"speaker": "NARRATOR", "text": "I should have left earlier, Martha thought bitterly, and now it’s too late.", "instruct": "Professional audiobook narration, neutral and even."}
