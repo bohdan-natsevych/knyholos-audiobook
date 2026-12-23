@@ -2213,6 +2213,19 @@
         let isRenderingAll = false;
         let cachedChunks = []; // Cache to track changes
 
+        // CLAUDE CODE: Requests about a line name it by the uid of the row that the user sees (its tr's
+        // data-uid), never by a position or a list loaded later. rowUid: the uid of the row an element is in.
+        const rowUid = el => el.closest('tr').dataset.uid;
+        const lineRow = uid => document.querySelector(`#chunks-table-body > tr[data-uid="${CSS.escape(uid)}"]`);
+
+        // CLAUDE CODE: Shows why a request about a line failed. When the server has no such line (any more), the
+        // table shows lines of an older list and is loaded anew; returns whether it was.
+        function showLineError(what, error) {
+            showToast(`${what}: ${error.message}`, 'error');
+            if (error.reply?.line_gone) reloadLines();
+            return !!error.reply?.line_gone;
+        }
+
         function buildSpeakerSelect(chunk) {
             const current = (chunk.speaker || '').trim();
             const names = Array.isArray(window._voicesNames) ? window._voicesNames : [];
@@ -2222,7 +2235,7 @@
                 ? `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)} (custom)</option>`
                 : '';
 
-            return `<select class="form-select form-select-sm" onchange="updateChunk(${chunk.id}, 'speaker', this.value)">${unknownOption}${options}</select>`;
+            return `<select class="form-select form-select-sm" onchange="updateChunk(rowUid(this), 'speaker', this.value)">${unknownOption}${options}</select>`;
         }
 
         // Check if any audio is currently playing
@@ -2244,7 +2257,7 @@
                               chunk.status === 'error' ? 'danger' : 'secondary';
             let html = `<span class="badge bg-${statusColor}">${escapeHtml(chunk.status)}</span>`;
             const check = chunk.check || {};
-            const reviewBtn = `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="reviewClip(${chunk.id})" title="Compare the line with what was heard">Review</button>`;
+            const reviewBtn = `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="reviewClip(rowUid(this))" title="Compare the line with what was heard">Review</button>`;
             if (chunk.status === 'error' && chunk.error) {
                 html += `<div class="small text-danger mt-1" title="${escapeHtml(chunk.error)}">${escapeHtml(clipText(chunk.error, 160))}</div>`;
             }
@@ -2294,7 +2307,7 @@
             const items = lostItem + flags.map(f => {
                 let html = `<div><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(f.reason)}`;
                 if (f.speaker && f.speaker !== chunk.speaker) {
-                    html += ` <button class="btn btn-outline-warning btn-sm py-0 px-1" data-speaker="${escapeHtml(f.speaker)}" onclick="useSuggestedSpeaker(${chunk.id}, this.dataset.speaker)" title="Set the speaker to ${escapeHtml(f.speaker)}">${escapeHtml(f.speaker)}</button>`;
+                    html += ` <button class="btn btn-outline-warning btn-sm py-0 px-1" data-speaker="${escapeHtml(f.speaker)}" onclick="useSuggestedSpeaker(rowUid(this), this.dataset.speaker)" title="Set the speaker to ${escapeHtml(f.speaker)}">${escapeHtml(f.speaker)}</button>`;
                 }
                 if ((f.paragraph_speakers || []).length) {
                     html += `<div class="text-muted">other speech in this paragraph: ${escapeHtml(f.paragraph_speakers.join(', '))}</div>`;
@@ -2304,35 +2317,35 @@
                 }
                 return html + '</div>';
             }).join('');
-            return `<div class="small text-warning-emphasis mt-1">${items}<button class="btn btn-outline-secondary btn-sm py-0 mt-1" onclick="markSpeakerOk(${chunk.id})" title="The speaker is right: stop flagging this line until its speaker or text changes">Speaker is fine</button></div>`;
+            return `<div class="small text-warning-emphasis mt-1">${items}<button class="btn btn-outline-secondary btn-sm py-0 mt-1" onclick="markSpeakerOk(rowUid(this))" title="The speaker is right: stop flagging this line until its speaker or text changes">Speaker is fine</button></div>`;
         }
 
         function refreshSpeakerCheckCells() {
-            const byId = new Map(cachedChunks.map(c => [String(c.id), c]));
-            document.querySelectorAll('#chunks-table-body > tr[data-id]').forEach(tr => {
-                const chunk = byId.get(tr.dataset.id);
+            const byUid = new Map(cachedChunks.map(c => [c.uid, c]));
+            document.querySelectorAll('#chunks-table-body > tr[data-uid]').forEach(tr => {
+                const chunk = byUid.get(tr.dataset.uid);
                 const cell = tr.querySelector('.speaker-check-cell');
                 if (chunk && cell) cell.innerHTML = speakerCheckHtml(chunk);
             });
             reviewNavRefresh();
         }
 
-        window.useSuggestedSpeaker = async (id, speaker) => {
-            const chunk = cachedChunks.find(c => c.id === id);
-            const select = document.querySelector(`tr[data-id="${id}"] > td:nth-child(2) > select`);
+        window.useSuggestedSpeaker = async (uid, speaker) => {
+            const chunk = cachedChunks.find(c => c.uid === uid);
+            const select = lineRow(uid)?.querySelector(CHUNK_FIELDS.speaker);
             if (chunk && select) select.outerHTML = buildSpeakerSelect({ ...chunk, speaker });
-            await updateChunk(id, 'speaker', speaker);
+            await updateChunk(uid, 'speaker', speaker);
         };
 
-        window.markSpeakerOk = async (id) => {
+        window.markSpeakerOk = async (uid) => {
             try {
-                const chunk = await API.post(`/api/chunks/${id}/speaker_ok`, { ok: true });
+                const chunk = await API.post(`/api/chunks/${encodeURIComponent(uid)}/speaker_ok`, { ok: true });
                 speakerFlags.delete(chunk.uid);
                 fallbackRows.delete(chunk.uid);
                 refreshSpeakerCheckCells();
                 loadTextCheck();
             } catch (e) {
-                showToast('Failed to mark the speaker as fine: ' + e.message, 'error');
+                showLineError('Failed to mark the speaker as fine', e);
             }
         };
 
@@ -2446,9 +2459,9 @@
         }
 
         function refreshTextCheckCells() {
-            const byId = new Map(cachedChunks.map(c => [String(c.id), c]));
-            document.querySelectorAll('#chunks-table-body > tr[data-id]').forEach(tr => {
-                const chunk = byId.get(tr.dataset.id);
+            const byUid = new Map(cachedChunks.map(c => [c.uid, c]));
+            document.querySelectorAll('#chunks-table-body > tr[data-uid]').forEach(tr => {
+                const chunk = byUid.get(tr.dataset.uid);
                 const cell = tr.querySelector('.text-check-cell');
                 if (chunk && cell) cell.innerHTML = textCheckRowHtml(chunk);
             });
@@ -2475,7 +2488,7 @@
 
         window.goToLine = (uid) => {
             const order = cachedChunks.findIndex(c => c.uid === uid);
-            const row = order >= 0 && document.querySelector(`#chunks-table-body > tr[data-id="${cachedChunks[order].id}"]`);
+            const row = order >= 0 && lineRow(uid);
             if (!row) return;
             reviewNavCurrent.editor = { key: uid, order };
             showReviewItem(row);
@@ -2496,7 +2509,7 @@
         function showSkippedLines(chunks, skipped) {
             chunks.filter(c => skipped.includes(c.uid)).forEach(c => {
                 updateChunkRow(c, c);
-                document.querySelector(`#chunks-table-body > tr[data-id="${c.id}"]`)?.classList.remove('table-info');
+                lineRow(c.uid)?.classList.remove('table-info');
             });
             if (skipped.length) showToast(`${skipped.length} line(s) without a known speaker are not rendered: choose a speaker or mark Speaker is fine.`, 'warning', 8000);
         }
@@ -2507,15 +2520,15 @@
             ).join(' ');
         }
 
-        window.reviewClip = async (id) => {
+        window.reviewClip = async (uid) => {
             let review;
             try {
-                review = await API.get(`/api/chunks/${id}/check_review`);
+                review = await API.get(`/api/chunks/${encodeURIComponent(uid)}/check_review`);
             } catch (e) {
-                showToast('Review failed: ' + e.message, 'error');
+                showLineError('Review failed', e);
                 return;
             }
-            document.getElementById('clipReviewTitle').textContent = `Review clip: line #${id} (${review.speaker || ''})`;
+            document.getElementById('clipReviewTitle').textContent = `Review clip: line #${review.id} (${review.speaker || ''})`;
             document.getElementById('clipReviewPlayer').innerHTML = review.audio_path ?
                 chunkAudioHtml(review).replace('chunk-audio', 'review-audio').replace('width: 200px', 'width: 100%') : '';
             document.getElementById('clipReviewLine').innerHTML = reviewWordsHtml(review.line);
@@ -2527,7 +2540,7 @@
             acceptBtn.classList.toggle('d-none', !review.can_accept);
             acceptBtn.onclick = async () => {
                 modal.hide();
-                await acceptClip(id);
+                await acceptClip(uid);
             };
             modalEl.addEventListener('hidden.bs.modal', () => {
                 const audio = modalEl.querySelector('audio');
@@ -2540,12 +2553,12 @@
             return chunks.some(c => c.status === 'generating' || c.status === 'checking');
         }
 
-        window.acceptClip = async (id) => {
+        window.acceptClip = async (uid) => {
             try {
-                await API.post(`/api/chunks/${id}/accept`, {});
+                await API.post(`/api/chunks/${encodeURIComponent(uid)}/accept`, {});
                 await loadChunks(false);
             } catch (e) {
-                showToast('Accept failed: ' + e.message, 'error');
+                showLineError('Accept failed', e);
             }
         };
 
@@ -2555,12 +2568,12 @@
         // serves an unchanged clip.
         function chunkAudioHtml(chunk) {
             const src = `/${chunk.audio_path}?v=${encodeURIComponent(chunk.clip_version || '')}`;
-            return `<audio class="chunk-audio" data-id="${chunk.id}" controls preload="none" src="${src}" style="width: 200px; height: 30px;" onplay="stopOthers(${chunk.id})"></audio>`;
+            return `<audio class="chunk-audio" controls preload="none" src="${src}" style="width: 200px; height: 30px;" onplay="stopOthers(this)"></audio>`;
         }
 
         // Update only changed rows instead of full redraw; prev is the row's last known chunk
         function updateChunkRow(chunk, prev) {
-            const tr = document.querySelector(`tr[data-id="${chunk.id}"]`);
+            const tr = lineRow(chunk.uid);
             if (!tr) return false;
 
             // Update status badge and clip check result
@@ -2588,7 +2601,7 @@
                     if (existingProgress && !existingBtn) {
                         const btn = document.createElement('button');
                         btn.className = 'btn btn-sm btn-primary';
-                        btn.onclick = () => generateChunk(chunk.id);
+                        btn.onclick = () => generateChunk(chunk.uid);
                         btn.innerHTML = '<i class="fas fa-play"></i> Gen';
                         actionContainer.replaceChild(btn, existingProgress);
                     }
@@ -2644,14 +2657,14 @@
             loadTextCheck();
         }
 
-        // CLAUDE CODE: For lines that were or may have been replaced. Edits name a line by the number
-        // of its row, so no row of the old lines may stay.
+        // CLAUDE CODE: For lines that were or may have been replaced: no row of the old ones stays.
         function reloadLines() {
             const tbody = document.getElementById('chunks-table-body');
             const field = document.activeElement;
+            _lastDeleted = null;    // a first line would come back before the new lines
             if (tbody.contains(field)) {
                 // CLAUDE CODE: Removing the field that is being typed in fires its change event, which
-                // would save the text in the line that has the row's number now.
+                // would save a half-typed text, or fail because the line is gone.
                 field.onchange = null;
                 if (field.value !== field.defaultValue && field.matches('input, textarea')) {
                     showToast('What you were typing in the Editor was not saved: its lines were loaded again.', 'warning');
@@ -2729,16 +2742,18 @@
                     return;
                 }
 
-                // Check if we can do incremental update
+                // CLAUDE CODE: The rows can only be updated in place while the table shows these very lines:
+                // other lines need not be more or fewer.
                 let redrawn = false;
-                const canIncrement = !forceFullRedraw &&
-                                    cachedChunks.length === chunks.length &&
-                                    tbody.children.length === chunks.length;
+                const rows = tbody.children;
+                const canIncrement = !forceFullRedraw && rows.length === chunks.length
+                                    && chunks.every((chunk, i) => rows[i].dataset.uid === chunk.uid);
 
                 if (canIncrement) {
                     // Incremental update - only update changed rows
-                    chunks.forEach((chunk, i) => {
-                        const cached = cachedChunks[i];
+                    const cachedByUid = new Map(cachedChunks.map(c => [c.uid, c]));
+                    chunks.forEach(chunk => {
+                        const cached = cachedByUid.get(chunk.uid);
                         if (!cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
                                 || cached.clip_version !== chunk.clip_version || cached.error !== chunk.error
                                 || JSON.stringify(cached.check || null) !== JSON.stringify(chunk.check || null)) {
@@ -2756,20 +2771,20 @@
                             `<div class="progress" style="width: 100px; height: 20px;">
                                 <div class="progress-bar progress-bar-striped progress-bar-animated bg-warning" role="progressbar" style="width: 100%"></div>
                              </div>` :
-                            `<button class="btn btn-sm btn-primary" onclick="generateChunk(${chunk.id})"><i class="fas fa-play"></i> Gen</button>`;
+                            `<button class="btn btn-sm btn-primary" onclick="generateChunk(rowUid(this))"><i class="fas fa-play"></i> Gen</button>`;
 
                         return `
-                            <tr data-id="${chunk.id}" class="chunk-row">
+                            <tr data-uid="${escapeHtml(chunk.uid)}" class="chunk-row">
                                 <td class="text-center align-middle" style="white-space:nowrap;">
-                                    <button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="Expand/collapse"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(${chunk.id})" title="Insert line below"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(${chunk.id})" title="Delete line"><i class="fas fa-trash" style="color:#dc3545;"></i></button>
+                                    <button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="Expand/collapse"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(rowUid(this))" title="Insert line below"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(rowUid(this))" title="Delete line"><i class="fas fa-trash" style="color:#dc3545;"></i></button>
                                 </td>
                                 <td>${buildSpeakerSelect(chunk)}<div class="speaker-check-cell">${speakerCheckHtml(chunk)}</div></td>
-                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(${chunk.id}, 'text', this.value)">${escapeHtml(chunk.text)}</textarea><div class="text-check-cell">${textCheckRowHtml(chunk)}</div></td>
+                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(rowUid(this), 'text', this.value)">${escapeHtml(chunk.text)}</textarea><div class="text-check-cell">${textCheckRowHtml(chunk)}</div></td>
                                 <td>
-                                    <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(${chunk.id}, 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
+                                    <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(rowUid(this), 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
                                     <div class="chunk-pause-row d-none mt-1 align-items-center gap-1">
                                         <small class="text-muted text-nowrap">Pause after (ms):</small>
-                                        <input type="number" class="form-control form-control-sm chunk-pause-after" style="width:80px;" value="${chunk.pause_after ?? ''}" placeholder="default" min="0" step="50" onchange="updateChunk(${chunk.id}, 'pause_after', this.value === '' ? null : parseInt(this.value))">
+                                        <input type="number" class="form-control form-control-sm chunk-pause-after" style="width:80px;" value="${chunk.pause_after ?? ''}" placeholder="default" min="0" step="50" onchange="updateChunk(rowUid(this), 'pause_after', pauseValue(this))">
                                     </div>
                                 </td>
                                 <td class="chunk-status">${statusCellHtml(chunk)}</td>
@@ -2834,26 +2849,26 @@
             });
         };
 
-        window.insertChunkAfter = async (id) => {
+        window.insertChunkAfter = async (uid) => {
             try {
-                await API.post(`/api/chunks/${id}/insert`, {});
+                await API.post(`/api/chunks/${encodeURIComponent(uid)}/insert`, {});
                 await loadChunks(true);
             } catch (e) {
-                showToast('Failed to insert line: ' + e.message, 'error');
+                showLineError('Failed to insert line', e);
             }
         };
 
         let _lastDeleted = null;
         let _undoTimer = null;
 
-        window.deleteChunk = async (id) => {
+        window.deleteChunk = async (uid) => {
             try {
-                const res = await fetch(`/api/chunks/${id}`, { method: 'DELETE' });
+                const res = await fetch(`/api/chunks/${encodeURIComponent(uid)}`, { method: 'DELETE' });
                 await API._handleError(res);
                 const data = await res.json();
 
                 // Store for undo
-                _lastDeleted = { chunk: data.deleted, at_index: id };
+                _lastDeleted = { chunk: data.deleted, after_uid: data.after_uid };
                 clearTimeout(_undoTimer);
 
                 // Show toast with undo action
@@ -2879,7 +2894,7 @@
 
                 await loadChunks(true);
             } catch (e) {
-                showToast('Failed to delete line: ' + e.message, 'error');
+                showLineError('Failed to delete line', e);
             }
         };
 
@@ -2890,10 +2905,7 @@
             }
 
             try {
-                await API.post('/api/chunks/restore', {
-                    chunk: _lastDeleted.chunk,
-                    at_index: _lastDeleted.at_index
-                });
+                await API.post('/api/chunks/restore', _lastDeleted);
 
                 // Dismiss the toast
                 const el = document.getElementById(toastId);
@@ -2907,14 +2919,14 @@
                 showToast('Line restored', 'success');
                 await loadChunks(true);
             } catch (e) {
-                showToast('Undo failed: ' + e.message, 'error');
+                showLineError('Undo failed', e);
             }
         };
 
-        window.stopOthers = (id) => {
+        window.stopOthers = (player) => {
             if (isPlayingSequence) return; // Sequence player handles its own logic
             document.querySelectorAll('audio').forEach(audio => {
-                if (audio.dataset.id != id) {
+                if (audio !== player) {
                     audio.pause();
                 }
             });
@@ -3003,14 +3015,14 @@
             }
         };
 
-        window.updateChunk = async (id, field, value) => {
+        window.updateChunk = async (uid, field, value) => {
             try {
                 const data = {};
                 data[field] = value;
-                await API.post(`/api/chunks/${id}`, data);
+                await API.post(`/api/chunks/${encodeURIComponent(uid)}`, data);
                 // Don't reload entire table to preserve focus, but maybe update status badge if needed
                 // For now, next loadChunks will show updated status (pending)
-                const chunk = cachedChunks.find(c => c.id === id);
+                const chunk = cachedChunks.find(c => c.uid === uid);
                 if (chunk) chunk[field] = value;
                 if (field === 'speaker' || field === 'text') {
                     loadSpeakerChecks();
@@ -3018,21 +3030,24 @@
                 }
             } catch (e) {
                 console.error("Update failed", e);
-                showToast('Failed to update chunk: ' + e.message, 'error');
-                showSavedValue(id, field, value);
+                if (!showLineError('Failed to update chunk', e)) showSavedValue(uid, field, value);
             }
         };
 
         const CHUNK_FIELDS = { speaker: 'td:nth-child(2) > select', text: '.chunk-text',
                                instruct: '.chunk-instruct', pause_after: '.chunk-pause-after' };
 
+        // The pause of a line: none (null) means the default of the settings.
+        const pauseValue = input => input.value === '' ? null : parseInt(input.value);
+
         // CLAUDE CODE: Puts the saved value of a field back into its row, unless the user has
         // changed it again since `refused` was sent.
-        function showSavedValue(id, field, refused) {
-            const chunk = cachedChunks.find(c => c.id === id);
-            const input = document.querySelector(`#chunks-table-body > tr[data-id="${id}"]`)?.querySelector(CHUNK_FIELDS[field]);
-            if (!chunk || !input) return;
-            const shown = field !== 'pause_after' ? input.value : input.value === '' ? null : parseInt(input.value);
+        function showSavedValue(uid, field, refused) {
+            const chunk = cachedChunks.find(c => c.uid === uid);
+            const input = lineRow(uid)?.querySelector(CHUNK_FIELDS[field]);
+            if (!input) return;
+            if (!chunk) return reloadLines();   // the row is of an older list
+            const shown = field === 'pause_after' ? pauseValue(input) : input.value;
             if (shown !== refused) return;
             // CLAUDE CODE: The saved speaker may be missing from the list that is shown.
             if (field === 'speaker') input.outerHTML = buildSpeakerSelect(chunk);
@@ -3040,44 +3055,22 @@
         }
 
         // Save all pending edits from a row before generation
-        async function saveRowEdits(id) {
-            const tr = document.querySelector(`tr[data-id="${id}"]`);
+        async function saveRowEdits(uid) {
+            const tr = lineRow(uid);
             if (!tr) return;
-
-            const inputs = tr.querySelectorAll('input, textarea');
-            const data = {};
-
-            inputs.forEach(input => {
-                const changeHandler = input.getAttribute('onchange');
-                if (changeHandler) {
-                    // Extract field name from onchange="updateChunk(id, 'field', this.value)"
-                    const match = changeHandler.match(/updateChunk\(\d+,\s*'(\w+)'/);
-                    if (match) {
-                        data[match[1]] = input.value;
-                    }
-                }
+            const field = name => tr.querySelector(CHUNK_FIELDS[name]);
+            await API.post(`/api/chunks/${encodeURIComponent(uid)}`, {
+                text: field('text').value, instruct: field('instruct').value, pause_after: pauseValue(field('pause_after')),
             });
-
-            // Coerce pause_after: empty string means clear the override
-            if ('pause_after' in data) {
-                data.pause_after = data.pause_after === '' ? null : parseInt(data.pause_after);
-            }
-
-            // Save all fields at once
-            if (Object.keys(data).length > 0) {
-                console.log(`Saving chunk ${id} with data:`, data);
-                await API.post(`/api/chunks/${id}`, data);
-                console.log(`Chunk ${id} saved successfully`);
-            }
         }
 
-        window.generateChunk = async (id) => {
+        window.generateChunk = async (uid) => {
             try {
                 // First, save any pending edits in this row
-                await saveRowEdits(id);
+                await saveRowEdits(uid);
 
                 // Skip empty lines
-                const tr = document.querySelector(`tr[data-id="${id}"]`);
+                const tr = lineRow(uid);
                 if (tr) {
                     const textArea = tr.querySelector('.chunk-text');
                     if (textArea && !textArea.value.trim()) {
@@ -3105,13 +3098,12 @@
                     }
                 }
 
-                await API.post(`/api/chunks/${id}/generate`, {});
+                await API.post(`/api/chunks/${encodeURIComponent(uid)}/generate`, {});
 
                 // Start polling with incremental updates (no full redraw)
                 setTimeout(() => loadChunks(false), 1000);
             } catch (e) {
-                showToast("Failed to start generation: " + e.message, 'error');
-                loadChunks(true); // Revert UI with full redraw
+                if (!showLineError('Failed to start generation', e)) loadChunks(true); // Revert UI with full redraw
                 showTextCheckRefusal(e);
             }
         };
@@ -3284,8 +3276,8 @@
 
                 // Mark all chunks as generating in UI
                 const indices = toProcess.map(c => c.id);
-                for (const id of indices) {
-                    const tr = document.querySelector(`tr[data-id="${id}"]`);
+                for (const { uid } of toProcess) {
+                    const tr = lineRow(uid);
                     if (tr) {
                         tr.classList.add('table-info');
                         const badge = tr.querySelector('.badge');
@@ -3367,8 +3359,8 @@
 
                 // Mark all chunks as generating in UI
                 const indices = toProcess.map(c => c.id);
-                for (const id of indices) {
-                    const tr = document.querySelector(`tr[data-id="${id}"]`);
+                for (const { uid } of toProcess) {
+                    const tr = lineRow(uid);
                     if (tr) {
                         tr.classList.add('table-info');
                         const badge = tr.querySelector('.badge');
@@ -4260,8 +4252,8 @@
         // Items of the tab in page order: {key, order, el}
         function reviewNavItems(tab) {
             if (tab === 'editor') {
-                const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-id]')].map(tr => [tr.dataset.id, tr]));
-                return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(String(c.id)), status: c.status }))
+                const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-uid]')].map(tr => [tr.dataset.uid, tr]));
+                return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(c.uid), status: c.status }))
                     .filter(item => (item.status === 'error' || speakerFlags.has(item.key)
                                      || rowDiscrepancies.has(item.key) || fallbackRows.has(item.key)) && item.el);
             }

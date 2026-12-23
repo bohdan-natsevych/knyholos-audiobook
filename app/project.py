@@ -253,6 +253,13 @@ class ExportBlocked(Exception):
     """Some spoken chunks have no matching, decodable audio."""
 
 
+class LineGone(Exception):
+    """No line has the uid that a request names: it was deleted, or its script was replaced."""
+
+    def __init__(self):
+        super().__init__("This line is no longer in the script, so nothing was changed. Load the lines again.")
+
+
 # CLAUDE CODE: Part of chunks_tag: code changes take effect only with a restart.
 _PROCESS_TAG = uuid.uuid4().hex
 # CLAUDE CODE: Longest time a clip check result waits in memory for a chunks.json write.
@@ -557,15 +564,11 @@ class ProjectManager:
         self._release_unchecked(self.clip_checker.drop_pending())
         return False
 
-    def accept_clip(self, index):
+    def accept_clip(self, uid):
         """Keep the clip of a line that failed the clip check (Whisper misheard it).
-        Returns (chunk, error message)."""
+        Returns (chunk, error message). Raises LineGone."""
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return None, "No chunks"
-            chunks = self._read_chunks()
-            if not (0 <= index < len(chunks)):
-                return None, "Invalid chunk index"
+            chunks, index = self._find_line(uid)
             chunk = chunks[index]
             if not check_failed(chunk):
                 return None, "This line has no failed clip check"
@@ -704,22 +707,18 @@ class ProjectManager:
                 return chunks
         return read_json_list(self.script_path) if os.path.exists(self.script_path) else []
 
-    def set_speaker_ok(self, index, ok):
+    def set_speaker_ok(self, uid, ok):
         """Mark a line's speaker as checked and fine (or clear the mark); update_chunk clears
-        it when the speaker or text changes. Returns (chunk, error message)."""
+        it when the speaker or text changes. Returns the line. Raises LineGone."""
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return None, "No chunks"
-            chunks = self._read_chunks()
-            if not (0 <= index < len(chunks)):
-                return None, "Invalid chunk index"
+            chunks, index = self._find_line(uid)
             chunk = chunks[index]
             if ok:
                 chunk["speaker_ok"] = True
             else:
                 chunk.pop("speaker_ok", None)
             atomic_json_write(chunks, self.chunks_path)
-            return chunk, None
+            return chunk
 
     def relabel_speaker(self, old, new):
         """Give every line labelled `old` the label `new`; returns how many changed.
@@ -747,13 +746,10 @@ class ProjectManager:
                     save_narration(self.root_dir, **{**narration, "relabelled": new})
             return len(changed)
 
-    def clip_review(self, index):
+    def clip_review(self, uid):
         """The clip check result of a line with its words compared to what was heard.
-        Returns (review, error message)."""
-        chunks = self.load_chunks()
-        if not (0 <= index < len(chunks)):
-            return None, "Invalid chunk index"
-        chunk = chunks[index]
+        Returns (review, error message). Raises LineGone."""
+        index, chunk = self.line(uid)
         check = chunk.get("check") or {}
         if "heard" not in check:
             return None, "This line has no clip check result"
@@ -833,6 +829,21 @@ class ProjectManager:
             chunks = self._numbered(self._new_rows(read_json_list(self.script_path), self._load_config()))
             atomic_json_write(chunks, self.chunks_path)
             return chunks
+
+    def _find_line(self, uid):
+        """(the lines of chunks.json, the position of the line `uid` in them); raises LineGone without it. Call it
+        with _chunks_lock held and write what it changes before the lock is released."""
+        chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+        for index, chunk in enumerate(chunks):
+            if chunk["uid"] == uid:
+                return chunks, index
+        raise LineGone
+
+    def line(self, uid):
+        """(position, line) of the line `uid`, to read. Raises LineGone."""
+        with self._chunks_lock:
+            chunks, index = self._find_line(uid)
+        return index, chunks[index]
 
     def _new_rows(self, entries, config):
         """The script's `entries` as new lines, whose "id" _numbered gives them."""
@@ -976,14 +987,10 @@ class ProjectManager:
             atomic_json_write(chunks, self.chunks_path)
             return missing
 
-    def insert_chunk(self, after_index):
-        """Insert an empty chunk after the given index. Returns the new chunk list."""
+    def insert_chunk(self, after_uid):
+        """Insert an empty line after the line `after_uid`. Returns the new list. Raises LineGone."""
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return None
-            chunks = self._read_chunks()
-            if not (0 <= after_index < len(chunks)):
-                return None
+            chunks, after_index = self._find_line(after_uid)
 
             # Copy speaker (and the mark that it is unsure) from the row we're splitting from
             source = chunks[after_index]
@@ -1007,38 +1014,39 @@ class ProjectManager:
             atomic_json_write(chunks, self.chunks_path)
             return chunks
 
-    def delete_chunk(self, index):
-        """Delete a chunk at the given index. Returns (deleted_chunk, updated_chunks) or None."""
+    def delete_chunk(self, uid):
+        """Delete the line `uid`. Returns (it, the uid of the line before it or None, the new list), or None for the
+        only line, which stays. The first two are what restore_chunk needs. Raises LineGone."""
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return None
-            chunks = self._read_chunks()
-            if not (0 <= index < len(chunks)):
-                return None
+            chunks, index = self._find_line(uid)
             if len(chunks) <= 1:
-                return None  # don't allow deleting the last chunk
+                return None
 
             deleted = chunks.pop(index)
+            after_uid = chunks[index - 1]["uid"] if index else None
 
             # Re-number all IDs
             for i, chunk in enumerate(chunks):
                 chunk["id"] = i
 
             atomic_json_write(chunks, self.chunks_path)
-            return deleted, chunks
+            return deleted, after_uid, chunks
 
-    def restore_chunk(self, at_index, chunk_data):
-        """Re-insert a deleted chunk at a specific index. Returns the updated chunk list.
+    def restore_chunk(self, after_uid, chunk_data):
+        """Put a deleted line back after the line `after_uid`, or before the first one (None). Returns the new list,
+        or None without any lines. Raises LineGone when the line `after_uid` is gone.
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
         line was deleted: it comes back pending, or its clip is checked again."""
         checks, config = [], None
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
+            if after_uid is not None:
+                chunks, before = self._find_line(after_uid)
+            elif os.path.exists(self.chunks_path):
+                chunks, before = self._read_chunks(), -1
+            else:
                 return None
-            chunks = self._read_chunks()
 
-            at_index = max(0, min(at_index, len(chunks)))
             chunk_data = {**chunk_data, "speaker": get_speaker(chunk_data)}
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
                 chunk_data["uid"] = _new_uid()
@@ -1047,7 +1055,7 @@ class ProjectManager:
             elif chunk_data.get("status") == "checking":
                 config = self._load_config()
                 checks = self._interrupted_check_jobs([chunk_data], config)
-            chunks.insert(at_index, chunk_data)
+            chunks.insert(before + 1, chunk_data)
 
             # Re-number all IDs
             for i, chunk in enumerate(chunks):
@@ -1058,9 +1066,10 @@ class ProjectManager:
             self._submit_checks(checks, config)
         return chunks
 
-    def update_chunk(self, index, data):
-        chunks = self.load_chunks()
-        if 0 <= index < len(chunks):
+    def update_chunk(self, uid, data):
+        """Change these fields of the line `uid`. Returns the line. Raises LineGone."""
+        with self._chunks_lock:
+            chunks, index = self._find_line(uid)
             chunk = chunks[index]
             if "speaker" in data:
                 data = {**data, "speaker": get_speaker(data)}
@@ -1085,9 +1094,8 @@ class ProjectManager:
                 chunk.pop("error", None)
                 chunk["status"] = self._status_after_edit(chunk)
 
-            self.save_chunks(chunks)
+            atomic_json_write(chunks, self.chunks_path)
             return chunk
-        return None
 
     # --- Render provenance ---------------------------------------------------
 
@@ -1257,24 +1265,25 @@ class ProjectManager:
         replace_with_retries(temp_path, dest, max_retries=8)
         return f"voicelines/{filename}"
 
-    def generate_chunk_audio(self, index):
-        chunks = self.load_chunks()
-        if not (0 <= index < len(chunks)):
-            return False, "Invalid chunk index"
-
-        chunk = chunks[index]
-        uid = chunk["uid"]
+    def generate_chunk_audio(self, uid):
+        """Render the line `uid` as it is now. Returns (True, its clip) or (False, why not)."""
         try:
             voice_config = self._load_voice_config()
             engine, config = self.engine_and_settings()
         except (ProjectFileError, OSError) as e:
             # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
-            print(f"Chunk {index} was not rendered: {e}")
+            print(f"Line {uid} was not rendered: {e}")
             return False, str(e)
         self._rendering.append(uid)
         try:
-            self._update_chunks_by_uid({uid: {"status": "generating"}})
-            return self._render_line(index, chunk, engine, voice_config, config)
+            with self._chunks_lock:
+                chunks, index = self._find_line(uid)
+                chunks[index]["status"] = "generating"
+                atomic_json_write(chunks, self.chunks_path)
+            return self._render_line(index, chunks[index], engine, voice_config, config)
+        except LineGone as e:
+            print(f"Line {uid} was not rendered: {e}")
+            return False, str(e)
         finally:
             self._rendering.remove(uid)
 
@@ -1661,7 +1670,7 @@ class ProjectManager:
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
-                executor.submit(self.generate_chunk_audio, idx): idx
+                executor.submit(self.generate_chunk_audio, uid_by_index[idx]): idx
                 for idx in indices
             }
 

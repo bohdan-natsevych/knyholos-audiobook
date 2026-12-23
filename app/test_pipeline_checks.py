@@ -103,6 +103,11 @@ def _custom_voices(*speakers):
     return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
 
 
+def uid_at(pm, index):
+    """The uid of the line at this position."""
+    return pm.load_chunks()[index]["uid"]
+
+
 def _guide_reply(*characters, told_by=None):
     """The reply of an LLM that reads the book for the character guide."""
     return json.dumps({"told_by": told_by, "characters": characters}, ensure_ascii=False)
@@ -2160,6 +2165,9 @@ class ScriptRetryTests(unittest.TestCase):
         [k] = [k for k, row in enumerate(self.pm.load_chunks()) if word in row["text"]]
         return k
 
+    def uid(self, word):
+        return uid_at(self.pm, self.row(word))
+
     def assert_text_is_whole(self):
         self.assertEqual(self.pm.text_check(force=True)["discrepancies"], [])
 
@@ -2211,13 +2219,13 @@ class ScriptRetryTests(unittest.TestCase):
     def test_retry_stops_on_edited_failed_rows(self):
         def split():
             k = self.row("Beta")
-            self.pm.insert_chunk(k)
-            self.pm.update_chunk(k, {"text": "– Beta calls"})
-            self.pm.update_chunk(k + 1, {"text": "from the yard."})
-        edits = {"text": lambda: self.pm.update_chunk(self.row("Beta"), {"text": "– Beta shouts from the yard."}),
-                 "direction": lambda: self.pm.update_chunk(self.row("Beta"), {"instruct": "Loud."}),
-                 "pause": lambda: self.pm.update_chunk(self.row("Beta"), {"pause_after": 900}),
-                 "empty line": lambda: self.pm.insert_chunk(self.row("Beta")), "split": split}
+            self.pm.insert_chunk(uid_at(self.pm, k))
+            self.pm.update_chunk(uid_at(self.pm, k), {"text": "– Beta calls"})
+            self.pm.update_chunk(uid_at(self.pm, k + 1), {"text": "from the yard."})
+        edits = {"text": lambda: self.pm.update_chunk(self.uid("Beta"), {"text": "– Beta shouts from the yard."}),
+                 "direction": lambda: self.pm.update_chunk(self.uid("Beta"), {"instruct": "Loud."}),
+                 "pause": lambda: self.pm.update_chunk(self.uid("Beta"), {"pause_after": 900}),
+                 "empty line": lambda: self.pm.insert_chunk(self.uid("Beta")), "split": split}
         for name, edit in edits.items():
             with self.subTest(name):
                 self.generate("Beta", "Zeta")
@@ -2235,7 +2243,7 @@ class ScriptRetryTests(unittest.TestCase):
     def test_a_deleted_failed_row_stays_deleted(self):
         self.generate("Beta", "Zeta")
         self.pm.load_chunks()
-        self.pm.delete_chunk(self.row("Beta"))
+        self.pm.delete_chunk(self.uid("Beta"))
         code, output, report = self.retry()
         self.assertEqual((code, list(self.asked)), (0, [self.PARTS[2][0]]), output)
         self.assertEqual(self.lines(self.pm.load_chunks()), [line for line in self.scripted() if "Beta" not in line[1]])
@@ -2250,8 +2258,8 @@ class ScriptRetryTests(unittest.TestCase):
         self.configure(chunk_size=2000)
         self.use_book("\n\n***\n\n".join("\n\n".join(part) for part in self.PARTS))
         for name, resolve in {
-                "a character": lambda k: self.pm.update_chunk(k, {"speaker": "BOB"}),
-                "speaker is fine": lambda k: self.pm.set_speaker_ok(k, True)}.items():
+                "a character": lambda k: self.pm.update_chunk(uid_at(self.pm, k), {"speaker": "BOB"}),
+                "speaker is fine": lambda k: self.pm.set_speaker_ok(uid_at(self.pm, k), True)}.items():
             with self.subTest(name):
                 self.generate("Beta", "Gamma", "Delta")
                 self.assertEqual(len(self.lost(self.pm.load_chunks())), 3)
@@ -2266,8 +2274,8 @@ class ScriptRetryTests(unittest.TestCase):
                 self.assertEqual(self.lines(self.script()), self.scripted("Gamma"))
                 self.assert_text_is_whole()
                 # The mark is still there: given back to the narrator, the line can be asked for again.
-                self.pm.update_chunk(self.row("Gamma"), {"speaker": "NARRATOR"})
-                self.pm.set_speaker_ok(self.row("Gamma"), False)
+                self.pm.update_chunk(self.uid("Gamma"), {"speaker": "NARRATOR"})
+                self.pm.set_speaker_ok(self.uid("Gamma"), False)
                 self.assertEqual(self.retry()[0], 0)
                 self.assertEqual(list(self.asked), [self.LONG[1]])
                 self.assertEqual(self.lines(self.pm.load_chunks()), self.scripted())
@@ -2275,7 +2283,7 @@ class ScriptRetryTests(unittest.TestCase):
     def test_a_retry_asks_with_the_text_around_the_part(self):
         self.generate("Gamma")
         self.pm.load_chunks()
-        self.pm.update_chunk(self.row("Beta"), {"speaker": "RENAMED"})
+        self.pm.update_chunk(self.uid("Beta"), {"speaker": "RENAMED"})
         self.retry()
         [(source, context)] = self.asked.items()
         self.assertEqual(source, self.PARTS[1][1])
@@ -2385,7 +2393,7 @@ class ScriptRetryTests(unittest.TestCase):
                 self.generate("Beta", "Zeta")
                 self.pm.load_chunks()
                 if name == "edited":
-                    self.pm.update_chunk(self.row("Beta"), {"text": "– Beta shouts."})
+                    self.pm.update_chunk(self.uid("Beta"), {"text": "– Beta shouts."})
                 elif name == "waiting answers":
                     self.script_stage(arguments=["--only-failed"])
                 elif name.startswith("damaged"):
@@ -2410,8 +2418,8 @@ class ScriptRetryTests(unittest.TestCase):
         names = ("annotated_script.json", "chunks.json", "script_progress.json", "script_sources.json", "state.json")
         self.generate("Beta")
         self.pm.load_chunks()
-        for name, change in {"nothing left": lambda: self.pm.update_chunk(self.row("Beta"), {"speaker": "BOB"}),
-                             "other settings": lambda: (self.pm.update_chunk(self.row("Beta"), {"speaker": "NARRATOR"}),
+        for name, change in {"nothing left": lambda: self.pm.update_chunk(self.uid("Beta"), {"speaker": "BOB"}),
+                             "other settings": lambda: (self.pm.update_chunk(self.uid("Beta"), {"speaker": "NARRATOR"}),
                                                         self.configure(temperature=0.9))}.items():
             with self.subTest(name):
                 self.assertEqual(self.failed_lines(), (1, 0))
@@ -2421,7 +2429,7 @@ class ScriptRetryTests(unittest.TestCase):
                 code, output = self.script_stage(arguments=["--only-failed"])
                 self.assertEqual((code, self.asked, [self.read(name) for name in names]), (1, {}, before))
                 self.assertIn("Error: ", output)
-                self.pm.update_chunk(self.row("Beta"), {"speaker": "NARRATOR"})
+                self.pm.update_chunk(self.uid("Beta"), {"speaker": "NARRATOR"})
 
     def failed_lines(self):
         """(how many lines a retry asks for, how many it leaves as they are)"""
@@ -2435,9 +2443,9 @@ class ScriptRetryTests(unittest.TestCase):
         self.assertEqual(self.failed_lines(), (3, 0))
         self.pm.load_chunks()
         self.assertEqual(self.failed_lines(), (3, 0))
-        self.pm.set_speaker_ok(self.row("Beta"), True)
+        self.pm.set_speaker_ok(self.uid("Beta"), True)
         self.assertEqual(self.failed_lines(), (2, 0))
-        self.pm.update_chunk(self.row("Delta"), {"text": "– Delta says nothing."})
+        self.pm.update_chunk(self.uid("Delta"), {"text": "– Delta says nothing."})
         self.assertEqual(self.failed_lines(), (1, 1))
         code, output, report = self.retry()
         self.assertEqual((code, list(self.asked)), (1, [self.PARTS[2][0]]), output)
@@ -2468,11 +2476,14 @@ class ScriptRetryTests(unittest.TestCase):
         text, direction = {"text": "– Beta stays silent."}, {"instruct": "Loud."}
 
         def edit(data):
-            return lambda k: self.pm.update_chunk(k, data)
+            return lambda k: self.pm.update_chunk(uid_at(self.pm, k), data)
+
+        def delete(k):
+            self.pm.delete_chunk(uid_at(self.pm, k))
         for name, paragraphs, changes, asked in (
                 *((f"{name} {k}", repeated, {2 * k: change}, [j for j in range(3) if j != k])
-                  for name, change in (("text", edit(text)), ("direction", edit(direction)),
-                                       ("deleted", self.pm.delete_chunk)) for k in range(3)),
+                  for name, change in (("text", edit(text)), ("direction", edit(direction)), ("deleted", delete))
+                  for k in range(3)),
                 ("two of them", repeated, {0: edit(text), 4: edit(direction)}, [1]),
                 ("and a line beside one", repeated, {0: edit(text), 1: edit(text)}, [1, 2]),
                 ("the same lines around them", [same, refrain, same, refrain, same], {2: edit(text)}, [0, 2])):
@@ -2502,7 +2513,7 @@ class ScriptRetryTests(unittest.TestCase):
         self.generate(same)
         self.pm.load_chunks()
         for k in (0, 1, 3):
-            self.pm.update_chunk(k, {"text": "– Nobody says a word."})
+            self.pm.update_chunk(uid_at(self.pm, k), {"text": "– Nobody says a word."})
         self.assertEqual(self.failed_lines(), (1, 2))
         rows = self.pm.load_chunks()
         code, output, report = self.retry()
@@ -2610,7 +2621,7 @@ class ScriptRetryTests(unittest.TestCase):
         self.pm.load_chunks()
         code, output = self.script_stage(arguments=["--only-failed"])
         for index, data in ((self.row("Beta"), {"text": "– Beta shouts."}),):
-            self.pm.update_chunk(index, data)
+            self.pm.update_chunk(uid_at(self.pm, index), data)
         report = self.pm.put_retried_parts()
         self.assertEqual((report["replaced"], report["new"], len(report["left"])), (1, 1, 1))
         self.assertIn("line 3 («– Beta shouts.»)", report["left"][0])
@@ -6897,7 +6908,7 @@ class RoutingTests(unittest.TestCase):
 
     def renders(self, pm, indices):
         """{name: call} of every way ProjectManager renders these lines."""
-        return {"line": lambda: [pm.generate_chunk_audio(i) for i in indices],
+        return {"line": lambda: [pm.generate_chunk_audio(uid_at(pm, i)) for i in indices],
                 "parallel": lambda: pm.generate_chunks_parallel(indices, 2),
                 "batch": lambda: pm.generate_chunks_batch(indices, -1, 4),
                 "halves": lambda: pm.generate_chunks_batch(indices, -1, 4, split_halves=True)}
@@ -7046,8 +7057,9 @@ class RoutingTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     pm.generate_chunks_batch([0], -1, 1)
                 utils.atomic_json_write({"CLONE": {**self.voices["CLONE"], **change}}, pm.voice_config_path)
-                pm.update_chunk(0, {"text": "Changed."})
-                self.assertEqual(pm.update_chunk(0, {"text": "This is line number 0."})["status"], "pending")
+                uid = uid_at(pm, 0)
+                pm.update_chunk(uid, {"text": "Changed."})
+                self.assertEqual(pm.update_chunk(uid, {"text": "This is line number 0."})["status"], "pending")
                 self.assertEqual(pm.lines_made_stale(_settings()), {"rendered_lines": 0, "stale_lines": 0})
                 utils.atomic_json_write(self.voices, pm.voice_config_path)
                 os.remove(pm.chunks_path)
@@ -7351,7 +7363,7 @@ class LanguageProfileTests(unittest.TestCase):
                                         self.path("annotated_script.json"))
                 pm = project.ProjectManager(self.root)
                 pm.engine = _Engine()
-                pm.generate_chunk_audio(0)
+                pm.generate_chunk_audio(uid_at(pm, 0))
                 pm.clip_checker.wait()
                 self.assertEqual(heard, [code] * 4)
                 os.remove(pm.chunks_path)
@@ -7569,7 +7581,7 @@ class ProjectTests(unittest.TestCase):
                         "refresh": self.pm.refresh_stale, "export": self.pm.export_plan,
                         "impact": lambda: self.pm.lines_made_stale(config),
                         "check clips": self.pm.check_existing_clips,
-                        "edit": lambda: self.pm.update_chunk(0, {"text": "Edited."}),
+                        "edit": lambda: self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Edited."}),
                         "render": lambda: self.pm.render_with_checks(
                             [0], lambda idx: self.pm.generate_chunks_batch(idx, -1, 1), 1),
                         "batch": lambda: self.pm.generate_chunks_batch([0, 1], -1, 2)}.items():
@@ -7602,13 +7614,13 @@ class ProjectTests(unittest.TestCase):
 
     def test_line_keeps_its_status_when_its_render_cannot_read_the_settings(self):
         self.pm.load_chunks()
-        self.pm.generate_chunk_audio(0)
+        self.pm.generate_chunk_audio(uid_at(self.pm, 0))
         before = self._chunks_bytes()
         for name in ("config.json", "voice_config.json"):
             repair = self._damage(name)
             with contextlib.redirect_stdout(io.StringIO()):
                 for index in (0, 1):
-                    ok, message = self.pm.generate_chunk_audio(index)
+                    ok, message = self.pm.generate_chunk_audio(uid_at(self.pm, index))
                     self.assertFalse(ok)
                     self.assertIn(f"{name} is unreadable", message)
                 results = self.pm.render_with_checks([1, 2], lambda idx: self.pm.generate_chunks_parallel(idx, 2), 2) \
@@ -7619,20 +7631,20 @@ class ProjectTests(unittest.TestCase):
 
     def test_insert_does_not_share_audio_files(self):
         self.pm.load_chunks()
-        self.pm.update_chunk(1, {"speaker": "A"})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"speaker": "A"})
         for i in range(3):
-            self.pm.generate_chunk_audio(i)
-        self.pm.insert_chunk(0)
-        self.pm.update_chunk(1, {"text": "New.", "speaker": "NARRATOR"})
-        self.pm.generate_chunk_audio(1)
+            self.pm.generate_chunk_audio(uid_at(self.pm, i))
+        self.pm.insert_chunk(uid_at(self.pm, 0))
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "New.", "speaker": "NARRATOR"})
+        self.pm.generate_chunk_audio(uid_at(self.pm, 1))
         paths = [c["audio_path"] for c in self.pm.load_chunks()]
         self.assertEqual(len(set(paths)), 4)
 
     def test_line_deleted_while_it_renders_comes_back_pending(self):
         uid = self.pm.load_chunks()[1]["uid"]
         self.pm._update_chunks_by_uid({uid: {"status": "generating"}})
-        deleted, _ = self.pm.delete_chunk(1)
-        restored = self.pm.restore_chunk(1, deleted)[1]
+        deleted, after, _ = self.pm.delete_chunk(uid)
+        restored = self.pm.restore_chunk(after, deleted)[1]
         self.assertEqual((restored["uid"], restored["status"]), (uid, "pending"))
         self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
 
@@ -7718,7 +7730,7 @@ class ProjectTests(unittest.TestCase):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
         self.assertEqual(self.pm.export_plan()[1], [])
-        self.pm.update_chunk(2, {"text": "Changed!"})
+        self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Changed!"})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
             json.dump({**_custom_voices("A"), "NARRATOR": {"type": "custom", "voice": "Other"}}, f)
         problems = self.pm.export_plan()[1]
@@ -7747,7 +7759,7 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(f.read(), before)
 
         # A line that is stale already and one whose clip is gone are not made stale by the setting.
-        self.pm.update_chunk(0, {"text": "Changed."})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Changed."})
         os.remove(os.path.join(self.root, self.pm.load_chunks()[2]["audio_path"]))
         self.assertEqual(self.pm.lines_made_stale(_settings("English")), {"rendered_lines": 1, "stale_lines": 1})
 
@@ -7762,19 +7774,19 @@ class ProjectTests(unittest.TestCase):
     def test_undone_edit_gives_the_line_its_clip_status_back(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        self.pm.update_chunk(0, {"text": "Changed."})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Changed."})
         self.assertEqual(self.pm.load_chunks()[0]["status"], "pending")
-        self.pm.update_chunk(0, {"text": "One.", "instruct": "calm", "speaker": "NARRATOR"})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"text": "One.", "instruct": "calm", "speaker": "NARRATOR"})
         self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
         # A failed, unaccepted clip check belongs to the clip and comes back with it.
         uid = self.pm.load_chunks()[1]["uid"]
         self.pm._update_chunks_by_uid({uid: {"status": "error", "check": {"ok": False, "reason": "ends early"}}})
-        self.pm.update_chunk(1, {"instruct": "calm"})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"instruct": "calm"})
         self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
-        self.pm.update_chunk(1, {"instruct": "tense"})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"instruct": "tense"})
         self.assertEqual(self.pm.load_chunks()[1]["status"], "error")
         # Saving unchanged fields (the Editor saves a row before rendering it) keeps the status.
-        self.pm.update_chunk(2, {"text": "Three!", "instruct": "", "speaker": "A"})
+        self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Three!", "instruct": "", "speaker": "A"})
         self.assertEqual(self.pm.load_chunks()[2]["status"], "done")
 
     def test_speaker_checks_skip_lines_marked_fine_until_speaker_or_text_changes(self):
@@ -7791,23 +7803,22 @@ class ProjectTests(unittest.TestCase):
         flags = self.pm.speaker_checks()
         self.assertEqual([(f["uid"], f["id"], f["kind"]) for f in flags], [(uid, 2, "speech_in_narration")])
 
-        self.assertIsNone(self.pm.set_speaker_ok(2, True)[1])
+        self.assertTrue(self.pm.set_speaker_ok(uid, True)["speaker_ok"])
         self.assertEqual(self.pm.speaker_checks(), [])
-        self.pm.update_chunk(2, {"instruct": "d", "speaker": "NARRATOR", "text": "Мой король?"})
+        self.pm.update_chunk(uid_at(self.pm, 2), {"instruct": "d", "speaker": "NARRATOR", "text": "Мой король?"})
         self.assertEqual(self.pm.speaker_checks(), [])  # nothing the check reads changed
-        self.pm.update_chunk(2, {"speaker": "ИМПЕРАТОР"})
-        self.pm.update_chunk(2, {"speaker": "NARRATOR"})
+        self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "ИМПЕРАТОР"})
+        self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NARRATOR"})
         self.assertEqual(len(self.pm.speaker_checks()), 1)
 
-        self.pm.set_speaker_ok(2, True)
-        self.pm.set_speaker_ok(2, False)
+        self.pm.set_speaker_ok(uid_at(self.pm, 2), True)
+        self.pm.set_speaker_ok(uid_at(self.pm, 2), False)
         self.assertEqual(len(self.pm.speaker_checks()), 1)
-        self.assertEqual(self.pm.set_speaker_ok(9, True), (None, "Invalid chunk index"))
 
     def test_relabel_renames_every_line_of_a_speaker(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        self.pm.set_speaker_ok(0, True)
+        self.pm.set_speaker_ok(uid_at(self.pm, 0), True)
         self.pm._update_chunks_by_uid({self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
             json.dump({**_custom_voices("NARRATOR", "A", "B"), "A2": {"type": "custom", "alias_of": "A"}}, f)
@@ -7843,11 +7854,11 @@ class ProjectTests(unittest.TestCase):
     def test_a_label_is_stored_without_outer_spaces(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        same = self.pm.update_chunk(2, {"speaker": " A "})
+        same = self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": " A "})
         self.assertEqual((same["speaker"], same["status"]), ("A", "done"))
-        self.assertEqual(self.pm.update_chunk(2, {"speaker": " B"})["speaker"], "B")
-        deleted, _ = self.pm.delete_chunk(2)
-        self.assertEqual(self.pm.restore_chunk(2, {**deleted, "speaker": "B "})[2]["speaker"], "B")
+        self.assertEqual(self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": " B"})["speaker"], "B")
+        deleted, after, _ = self.pm.delete_chunk(uid_at(self.pm, 2))
+        self.assertEqual(self.pm.restore_chunk(after, {**deleted, "speaker": "B "})[2]["speaker"], "B")
         self.assertEqual(self.pm.relabel_speaker(" B ", " C "), 1)
         self.assertEqual(self.pm.load_chunks()[2]["speaker"], "C")
         with self.assertRaises(ValueError):
@@ -7865,7 +7876,7 @@ class ProjectTests(unittest.TestCase):
         self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
         # A refresh looks at a reference file once per speaker, and once for its stat, however many lines use it.
         for _ in range(20):
-            self.pm.insert_chunk(0)
+            self.pm.insert_chunk(uid_at(self.pm, 0))
         self.pm._update_chunks_by_uid({c["uid"]: {"status": "done"} for c in self.pm.load_chunks()})
         with mock.patch("os.stat", wraps=os.stat) as stat:
             self.assertEqual([c["status"] for c in self.pm.refresh_stale()].count("done"), 3)
@@ -7878,7 +7889,7 @@ class ProjectTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f)
 
-        for change in (lambda: self.pm.update_chunk(0, {"text": "Changed."}),
+        for change in (lambda: self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Changed."}),
                        lambda: os.utime(ref, ns=(10 ** 18, 10 ** 18)),
                        lambda: write(voices_path, {"A": {"type": "clone", "ref_audio": "ref.wav", "seed": 1}}),
                        lambda: write(os.environ["ALEXANDRIA_CONFIG_PATH"], {"language": "English"})):
@@ -7911,14 +7922,14 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.chunk_list_changes(self.pm.refresh_stale(), version),
                          (version, {"order": None, "rows": []}))
 
-        self.pm.update_chunk(1, {"text": "Changed."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Changed."})
         current = self.pm.refresh_stale()
         new_version, changes = self.pm.chunk_list_changes(current, version)
         self.assertNotEqual(new_version, version)
         self.assertEqual(changes, {"order": None, "rows": [current[1]]})
 
         # An inserted line moves the rows after it (their ids change), so they are sent too.
-        self.pm.insert_chunk(0)
+        self.pm.insert_chunk(uid_at(self.pm, 0))
         inserted = self.pm.refresh_stale()
         _, changes = self.pm.chunk_list_changes(inserted, new_version)
         self.assertEqual(changes["order"], [c["uid"] for c in inserted])
@@ -7942,7 +7953,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(flags(), [])
         utils.save_narration(self.root, "multi", "Ольга", unreviewed=True)
         self.assertEqual(flags(), [(0, "speech_in_narration", None), (1, "speech_in_narration", None)])
-        self.pm.update_chunk(1, {"speaker": "ВЕРА"})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"speaker": "ВЕРА"})
         self.assertEqual(flags(), [(0, "speech_in_narration", None)])
         self.pm.relabel_speaker("Ольга", "Лена")
         self.assertEqual(flags(), [(0, "speech_in_narration", None)])
@@ -7973,7 +7984,7 @@ class ProjectTests(unittest.TestCase):
         with open(first, "rb") as f:
             before = f.read()
         os.link(first, kept)
-        self.pm.update_chunk(0, {"pause_after": 3000})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 3000})
         self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
         with open(kept, "rb") as f:
             self.assertEqual(f.read(), before)
@@ -8250,7 +8261,7 @@ class TextIntegrityTests(unittest.TestCase):
         with mock.patch.object(text_integrity, "book_discrepancies", side_effect=AssertionError):
             self.assertEqual(pm.text_check(), first)
             self.assertEqual(project.ProjectManager(self.root).text_check(), first)
-        pm.update_chunk(1, {"text": "Вечер был холодным."})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным."})
         changed = pm.text_check()
         self.assertGreater(changed["checked_at"], first["checked_at"])
         self.assertEqual((changed["unresolved"], [(d["kind"], d["approved"], d["note"], d["uids"])
@@ -8354,24 +8365,24 @@ class TextIntegrityTests(unittest.TestCase):
         marked = [c["uid"] for c in rows[-2:]]
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
         self.assertNotIn("fallback", self.stored())
-        pm.set_speaker_ok(len(rows) - 1, True)
+        pm.set_speaker_ok(uid_at(pm, len(rows) - 1), True)
         self.assertEqual(pm.text_check()["fallback_rows"], marked[:1])
-        pm.set_speaker_ok(len(rows) - 1, False)
-        pm.update_chunk(len(rows) - 1, {"text": "Огни погасли один за другим!"})
+        pm.set_speaker_ok(uid_at(pm, len(rows) - 1), False)
+        pm.update_chunk(uid_at(pm, len(rows) - 1), {"text": "Огни погасли один за другим!"})
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
-        pm.update_chunk(len(rows) - 2, {"speaker": "ВАЛЬДОР"})
+        pm.update_chunk(uid_at(pm, len(rows) - 2), {"speaker": "ВАЛЬДОР"})
         self.assertEqual(pm.text_check()["fallback_rows"], marked[1:])
         # Nobody has said that the narrator is right when the row gets it again.
-        pm.update_chunk(len(rows) - 2, {"speaker": "NARRATOR"})
+        pm.update_chunk(uid_at(pm, len(rows) - 2), {"speaker": "NARRATOR"})
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
         pm.relabel_speaker("NARRATOR", "РАССКАЗЧИК")
         self.assertEqual(pm.text_check()["fallback_rows"], [])
         pm.relabel_speaker("РАССКАЗЧИК", "NARRATOR")
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
         # "Speaker is fine" was said about the speaker the row had then.
-        for change in (lambda new: pm.update_chunk(len(rows) - 2, {"speaker": new}),
+        for change in (lambda new: pm.update_chunk(uid_at(pm, len(rows) - 2), {"speaker": new}),
                        lambda new: pm.relabel_speaker(pm.load_chunks()[-2]["speaker"], new)):
-            pm.set_speaker_ok(len(rows) - 2, True)
+            pm.set_speaker_ok(uid_at(pm, len(rows) - 2), True)
             self.assertEqual(pm.text_check()["fallback_rows"], marked[1:])
             change("ДОРН")
             change("NARRATOR")
@@ -8392,13 +8403,13 @@ class TextIntegrityTests(unittest.TestCase):
         rows = pm.load_chunks()
         self.assertEqual([bool(c.get("heading")) for c in rows], [True, False, False])
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
-        pm.insert_chunk(0)      # a row without text is no line
+        pm.insert_chunk(uid_at(pm, 0))      # a row without text is no line
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
-        pm.update_chunk(2, {"speaker": "ВАЛЬДОР"})
+        pm.update_chunk(uid_at(pm, 2), {"speaker": "ВАЛЬДОР"})
         self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
-        pm.update_chunk(2, {"speaker": "NARRATOR"})
+        pm.update_chunk(uid_at(pm, 2), {"speaker": "NARRATOR"})
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
-        pm.set_speaker_ok(2, True)
+        pm.set_speaker_ok(uid_at(pm, 2), True)
         self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
 
     def test_fallback_lines_are_counted_before_the_editor_opens(self):
@@ -8412,21 +8423,21 @@ class TextIntegrityTests(unittest.TestCase):
         pm.load_chunks()
         check = pm.text_check()
         self.assertEqual((check["fallback_lines"], len(check["fallback_rows"])), (2, 2))
-        pm.set_speaker_ok(len(pm.load_chunks()) - 1, True)
+        pm.set_speaker_ok(uid_at(pm, len(pm.load_chunks()) - 1), True)
         self.assertEqual(pm.text_check()["fallback_lines"], 1)
         self.assertEqual(self.project().text_check()["fallback_lines"], 0)
 
     def test_a_row_inserted_after_a_fallback_row_has_its_mark(self):
         pm = self.project([dict(line, **({"fallback": True} if k == 1 else {})) for k, line in enumerate(self.LINES)])
         row = pm.load_chunks()[1]
-        pm.insert_chunk(1)
+        pm.insert_chunk(uid_at(pm, 1))
         self.assertEqual(pm.text_check()["fallback_rows"], [row["uid"]])    # nothing to read in the new row yet
-        pm.update_chunk(1, {"text": "Вечер был холодным."})
-        pm.update_chunk(2, {"text": "Ветер стих."})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным."})
+        pm.update_chunk(uid_at(pm, 2), {"text": "Ветер стих."})
         check = pm.text_check()
         self.assertEqual((check["discrepancies"], check["fallback_rows"]),
                          ([], [c["uid"] for c in pm.load_chunks()[1:3]]))
-        pm.insert_chunk(0)
+        pm.insert_chunk(uid_at(pm, 0))
         self.assertNotIn("fallback", pm.load_chunks()[1])
 
     # --- Approvals --------------------------------------------------------------
@@ -8434,7 +8445,7 @@ class TextIntegrityTests(unittest.TestCase):
     def project_with_a_cut(self):
         """(ProjectManager, the id of its only discrepancy): row 1 lacks its second sentence."""
         pm = self.project()
-        pm.update_chunk(1, {"text": "Вечер был холодным."})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным."})
         [found] = pm.text_check()["discrepancies"]
         return pm, found["id"]
 
@@ -8454,7 +8465,7 @@ class TextIntegrityTests(unittest.TestCase):
                          ("a repeated sentence", text_integrity.lines_digest(pm.load_chunks()[1:3])))
         self.assertGreaterEqual(stored["approved_at"], approved["checked_at"])
         # Another discrepancy is not approved with it, and a new comparison keeps the approval.
-        pm.update_chunk(4, {"text": "Никто не ответил ей."})
+        pm.update_chunk(uid_at(pm, 4), {"text": "Никто не ответил ей."})
         unresolved, notes = self.approvals(pm.text_check())
         self.assertEqual((unresolved, len(notes), notes[cut]), (1, 2, (True, "a repeated sentence")))
         self.assertEqual(self.approvals(pm.text_check(force=True)), (unresolved, notes))
@@ -8464,18 +8475,18 @@ class TextIntegrityTests(unittest.TestCase):
             with self.subTest(checked_in_between=checked):
                 pm, cut = self.project_with_a_cut()
                 pm.approve_text_discrepancies([cut], "fine")
-                pm.update_chunk(1, {"text": "Вечер стал холодным."})
+                pm.update_chunk(uid_at(pm, 1), {"text": "Вечер стал холодным."})
                 if checked:
                     unresolved, notes = self.approvals(pm.text_check())
                     self.assertEqual((unresolved, len(notes), notes[cut]), (2, 2, (False, "")))
-                pm.update_chunk(1, {"text": "Вечер был холодным."})
+                pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным."})
                 self.assertEqual(self.approvals(pm.text_check()), (0, {cut: (True, "fine")}))
         # The words are the same, but it is another text than the one that was approved.
-        pm.update_chunk(1, {"text": "Вечер был холодным!"})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным!"})
         self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
         # The row after the missing words belongs to the discrepancy too.
-        pm.update_chunk(1, {"text": "Вечер был холодным."})
-        pm.update_chunk(2, {"text": "– Где Ясарик?!"})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным."})
+        pm.update_chunk(uid_at(pm, 2), {"text": "– Где Ясарик?!"})
         self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
         pm.approve_text_discrepancies([cut], "still fine")
         self.assertEqual(self.approvals(pm.text_check()), (0, {cut: (True, "still fine")}))
@@ -8501,11 +8512,11 @@ class TextIntegrityTests(unittest.TestCase):
             self.assertEqual(order(*there), 0)
         for beside in (4, 6):
             text = pm.load_chunks()[beside]["text"]
-            pm.update_chunk(beside, {"text": text + "!"})
+            pm.update_chunk(uid_at(pm, beside), {"text": text + "!"})
             self.assertEqual(pm.text_check()["unresolved"], 1, "a changed row beside it")
-            pm.update_chunk(beside, {"text": text})
+            pm.update_chunk(uid_at(pm, beside), {"text": text})
             self.assertEqual(pm.text_check()["unresolved"], 0)
-        pm.update_chunk(8, {"text": pm.load_chunks()[8]["text"] + "!"})
+        pm.update_chunk(uid_at(pm, 8), {"text": pm.load_chunks()[8]["text"] + "!"})
         self.assertEqual(pm.text_check()["unresolved"], 0, "a changed row elsewhere")
 
     def test_approval_survives_a_restart(self):
@@ -8529,7 +8540,7 @@ class TextIntegrityTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             pm.approve_text_discrepancies([cut, "0" * 16], "fine")
         self.assertEqual(self.stored(), before)
-        pm.update_chunk(1, {"text": "Вечер был холодным. Ветер стих."})
+        pm.update_chunk(uid_at(pm, 1), {"text": "Вечер был холодным. Ветер стих."})
         with self.assertRaises(KeyError):
             pm.approve_text_discrepancies([cut], "fine")
         with self.assertRaises(KeyError):
@@ -8649,17 +8660,19 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
         return caught.exception.detail
 
+    def request(self, method, url, body=None):
+        """The reply to an HTTP request, after the work that it started has ended."""
+        async def send():
+            transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
+                return await client.request(method, url, json=body)
+        return asyncio.run(send())
+
     def saved_chunks(self, name):
         with open(os.path.join(self.root, "projects", name, "files", "chunks.json"), encoding="utf-8") as f:
             return json.load(f)
 
     def test_a_prompt_file_that_cannot_be_used_is_named(self):
-        def request(method, url, **kwargs):
-            async def send():
-                transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
-                async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
-                    return await client.request(method, url, **kwargs)
-            return asyncio.run(send())
         with open(self.config, encoding="utf-8") as f:
             saved = f.read()
         for language in ("English", "Russian"):
@@ -8668,7 +8681,7 @@ class ProjectApiTests(unittest.TestCase):
                                           ("POST", "/api/config/impact", {"language": "English"}),
                                           ("GET", f"/api/default_prompts?language={language}", None)):
                     with self.subTest(url, broken=language):
-                        reply = request(method, url, json=body)
+                        reply = self.request(method, url, body)
                         self.assertEqual(reply.status_code, 409, reply.text)
                         self.assertIn(f"{path} must have 2 prompts", reply.json()["detail"])
                         self.assertEqual(reply.json()["file"], "review_prompts.txt")
@@ -8689,7 +8702,7 @@ class ProjectApiTests(unittest.TestCase):
                 "batch": lambda tasks: app.generate_batch_endpoint(batch, tasks),
                 "fast batch": lambda tasks: app.generate_batch_fast_endpoint(batch, tasks),
                 "check clips": lambda tasks: app.check_clips_endpoint(app.CheckClipsRequest(), tasks),
-                "line": lambda tasks: app.generate_chunk_endpoint(0, tasks)}.items():
+                "line": lambda tasks: app.generate_chunk_endpoint(uid_at(self.pm, 0), tasks)}.items():
             with self.subTest(name):
                 self.assertIsNone(app._project_busy())
                 tasks = app.BackgroundTasks()
@@ -8707,11 +8720,11 @@ class ProjectApiTests(unittest.TestCase):
         busy = []
 
         def edit_while_rendering(*args):
-            self.pm.update_chunk(0, {"text": "Edited."})   # the line now reads "pending"
+            self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Edited."})   # the line now reads "pending"
             busy.append(self.app._project_busy())
             return _Engine.generate_voice(self.pm.engine, *args)
 
-        asyncio.run(self.app.generate_chunk_endpoint(0, self.tasks))
+        asyncio.run(self.app.generate_chunk_endpoint(uid_at(self.pm, 0), self.tasks))
         with mock.patch.object(self.pm.engine, "generate_voice", edit_while_rendering), \
                 contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(self.tasks())
@@ -8869,7 +8882,7 @@ class ProjectApiTests(unittest.TestCase):
         self.assertTrue(shown["config"]["prompts"]["system_prompt"])
         self.assertIn(problems[0], asyncio.run(app.get_project_status())["error"])
         for what, call in {"text check": app.get_text_check, "lines": lambda: app.get_chunks(mock.Mock(headers={})),
-                           "render": lambda: app.generate_chunk_endpoint(1, self.tasks)}.items():
+                           "render": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), self.tasks)}.items():
             with self.subTest(what), self.assertRaises(config_store.ConfigError):
                 asyncio.run(call())
         self.assertEqual(json.loads(self.read("config.json")), stored)
@@ -8978,7 +8991,7 @@ class ProjectApiTests(unittest.TestCase):
         app, tasks = self.app, tasks or self.tasks
         batch = app.BatchGenerateRequest(indices=[0, 1])
         return {name: lambda call=call: asyncio.run(call()) for name, call in {
-            "line": lambda: app.generate_chunk_endpoint(1, tasks),
+            "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
             "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks)}.items()}
 
@@ -9000,7 +9013,7 @@ class ProjectApiTests(unittest.TestCase):
         return json.loads(reply.body)
 
     def test_an_interrupted_open_is_named_before_the_text_check(self):
-        self.pm.update_chunk(1, {"text": "Three."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Three."})
         calls = {**self.renders(), **self.exports(False), **{f"{n} preview": c for n, c in self.exports(True).items()}}
         utils.atomic_json_write({"revision": "r", "backup": None, "started_at": "x"},
                                 os.path.join(self.root, project_store.OPEN_JOURNAL))
@@ -9012,7 +9025,7 @@ class ProjectApiTests(unittest.TestCase):
     def test_open_discrepancies_stop_renders_and_exports(self):
         calls = {**self.renders(), **self.exports(False),
                  **{f"{name} preview": call for name, call in self.exports(True).items()}}
-        self.pm.update_chunk(1, {"text": "Three."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Three."})
         for name, call in calls.items():
             with self.subTest(name):
                 reply = self.refused_reply(call)
@@ -9032,7 +9045,7 @@ class ProjectApiTests(unittest.TestCase):
                 self.app._line_renders.clear()
 
     def test_lines_of_another_book_are_refused_with_what_helps(self):
-        self.pm.update_chunk(0, {"text": "Completely different words of another book."})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Completely different words of another book."})
         with mock.patch.object(text_integrity, "ALIGNED_WORDS", 1):
             for name, call in {**self.renders(), **self.exports(True)}.items():
                 with self.subTest(name):
@@ -9067,7 +9080,7 @@ class ProjectApiTests(unittest.TestCase):
         def approve(ids, note="fine"):
             return asyncio.run(app.approve_text_discrepancies(app.TextApprovalRequest(ids=ids, note=note)))
         self.assertIn("text discrepancy", self.refused(404, approve, ["0" * 16]))
-        self.pm.update_chunk(1, {"text": "Three."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Three."})
         found = self.pm.text_check()["discrepancies"][0]["id"]
         for note in ("", "  \n"):
             with self.subTest(note=note), self.assertRaises(ValueError):
@@ -9205,7 +9218,7 @@ class ProjectApiTests(unittest.TestCase):
             with self.subTest(name):
                 self.partial_script()
                 if name == "edited":
-                    self.pm.update_chunk(1, {"text": "Two!"})
+                    self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Two!"})
                     self.assertEqual(self.retry_lines(), (0, 1))
                     self.assertIn("1 failed line(s)", self.refused_retry())
                 elif name == "damaged lines":
@@ -9292,7 +9305,7 @@ class ProjectApiTests(unittest.TestCase):
         real = self.pm.put_retried_parts
 
         def edited_first():
-            self.pm.update_chunk(1, {"text": "Two!"})
+            self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Two!"})
             return real()
         _, _, logs = self.generate_voices(True, put=edited_first)
         self.assertIn("line 2 («Two!») was edited since the LLM was asked for it and stays as it is.", logs)
@@ -9311,9 +9324,10 @@ class ProjectApiTests(unittest.TestCase):
                 with self.subTest(name, allow_partial=allow_partial):
                     tasks = self.app.BackgroundTasks()
                     self.assertEqual(self.exports(allow_partial, tasks)[name]()["status"], "started")
-                    deleted = asyncio.run(self.app.delete_chunk(1))["deleted"]
+                    reply = asyncio.run(self.app.delete_chunk(uid_at(self.pm, 1)))
                     self.run_tasks(tasks)
-                    asyncio.run(self.app.restore_chunk(self.app.ChunkRestoreRequest(chunk=deleted, at_index=1)))
+                    asyncio.run(self.app.restore_chunk(self.app.ChunkRestoreRequest(
+                        chunk=reply["deleted"], after_uid=reply["after_uid"])))
                     self.assertIn(failed + "The lines changed while the export was starting: start it again.",
                                   self.app.process_state[task]["logs"])
                     self.assertFalse(os.path.exists(os.path.join(self.root, output)))
@@ -9343,20 +9357,20 @@ class ProjectApiTests(unittest.TestCase):
                     self.assertIn(f"B: {reply['route_errors']['B']}", reply["detail"])
         self.assertEqual((self.tasks.tasks, app._project_busy(), self.read("chunks.json")), ([], None, before))
         # The text gate comes first: a line that will be edited needs no voice yet.
-        self.pm.update_chunk(1, {"text": "Three."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Three."})
         for name, call in self.renders().items():
             with self.subTest(name, text="changed"):
                 self.assertIn("discrepancies", self.refused_reply(call))
-        self.pm.update_chunk(1, {"text": "Two."})
+        self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Two."})
         # Only the lines that are asked for need one.
         batch = app.BatchGenerateRequest(indices=[0])
-        for start in (lambda: app.generate_chunk_endpoint(0, self.tasks),
+        for start in (lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), self.tasks),
                       lambda: app.generate_batch_endpoint(batch, self.tasks)):
             self.assertEqual(asyncio.run(start())["status"], "started")
 
     def test_an_empty_line_needs_no_voice(self):
-        self.pm.insert_chunk(1)
-        self.pm.update_chunk(2, {"speaker": "NOBODY"})
+        self.pm.insert_chunk(uid_at(self.pm, 1))
+        self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NOBODY"})
         batch = self.app.BatchGenerateRequest(indices=[0, 1, 2])
         self.assertEqual(asyncio.run(self.app.generate_batch_endpoint(batch, self.tasks))["status"], "started")
 
@@ -9630,7 +9644,8 @@ class ProjectApiTests(unittest.TestCase):
                          {"A": ["error"], "B": ["error"]})
 
     def test_speaker_ok_or_relabel_clears_a_fallback(self):
-        for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(1, self.app.SpeakerOkRequest())),
+        for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(
+                                uid_at(self.pm, 1), self.app.SpeakerOkRequest())),
                             ("relabel", lambda: self.app.relabel_speaker(
                                 self.app.RelabelRequest(old="NARRATOR", new="B")))):
             with self.subTest(name):
@@ -9663,7 +9678,7 @@ class ProjectApiTests(unittest.TestCase):
                   **{name: lambda call=call: asyncio.run(call()) for name, call in {
                       "review": lambda: app.review_script(tasks),
                       "contextual review": lambda: app.review_script_contextual(app.ContextualReviewRequest(), tasks),
-                      "line": lambda: app.generate_chunk_endpoint(0, tasks),
+                      "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), tasks),
                       "batch": lambda: app.generate_batch_endpoint(batch, tasks),
                       "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
                       "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}}
@@ -9749,7 +9764,7 @@ class ProjectApiTests(unittest.TestCase):
     def test_backup_with_a_damaged_config_opens_without_the_settings(self):
         damaged = b"{broken"
         self.save("good")
-        self.pm.update_chunk(0, {"text": "Good work."})
+        self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Good work."})
         repair = self.damage("config.json", damaged.decode())
         backup = self.open("good")["backup"]
         repair()
@@ -9767,21 +9782,136 @@ class ProjectApiTests(unittest.TestCase):
 
     def line_changes(self):
         """{name: call} of every endpoint that changes lines or clips."""
-        app, tasks = self.app, self.tasks
+        app, tasks, uid = self.app, self.tasks, uid_at(self.pm, 0)
         batch = app.BatchGenerateRequest(indices=[0])
         return {name: lambda call=call: asyncio.run(call()) for name, call in {
-            "edit": lambda: app.update_chunk(0, app.ChunkUpdate(text="Edited.")),
-            "insert": lambda: app.insert_chunk(0),
-            "delete": lambda: app.delete_chunk(0),
-            "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, at_index=0)),
-            "accept": lambda: app.accept_chunk_clip(0),
-            "speaker ok": lambda: app.set_chunk_speaker_ok(0, app.SpeakerOkRequest()),
+            "edit": lambda: app.update_chunk(uid, app.ChunkUpdate(text="Edited.")),
+            "insert": lambda: app.insert_chunk(uid),
+            "delete": lambda: app.delete_chunk(uid),
+            "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, after_uid=uid)),
+            "accept": lambda: app.accept_chunk_clip(uid),
+            "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
             "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
             "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
-            "render": lambda: app.generate_chunk_endpoint(0, tasks),
+            "render": lambda: app.generate_chunk_endpoint(uid, tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
             "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
             "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}
+
+    @staticmethod
+    def line_requests(uid):
+        """{name: (method, path, body)} of every request about one line."""
+        line = f"/api/chunks/{uid}"
+        return {"edit": ("POST", line, {"text": "Edited."}), "delete": ("DELETE", line, None),
+                "insert": ("POST", f"{line}/insert", None), "render": ("POST", f"{line}/generate", None),
+                "check review": ("GET", f"{line}/check_review", None), "accept": ("POST", f"{line}/accept", {}),
+                "speaker ok": ("POST", f"{line}/speaker_ok", {"ok": True}),
+                "restore": ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": uid})}
+
+    def test_a_request_about_a_line_that_is_gone_changes_nothing(self):
+        gone = uid_at(self.pm, 1)
+        self.pm.delete_chunk(gone)
+        self.pm.insert_chunk(uid_at(self.pm, 0))    # another line has its position now
+        before, details = self.read("chunks.json"), set()
+        for name, request in self.line_requests(gone).items():
+            with self.subTest(name):
+                reply = self.request(*request)
+                self.assertEqual((reply.status_code, reply.json().get("line_gone")), (409, True), reply.text)
+                details.add(reply.json()["detail"])
+                self.assertEqual(self.read("chunks.json"), before)
+                self.assertIsNone(self.app._project_busy())
+        self.assertEqual(len(details), 1)
+        self.assertRegex(details.pop(), "no longer in the script.*nothing was changed.*[Ll]oad the lines again")
+        os.remove(self.app.CHUNKS_PATH)     # a new script has no rows yet
+        for name, request in self.line_requests(gone).items():
+            with self.subTest(name, rows=None):
+                self.assertEqual(self.request(*request).status_code, 409)
+                self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))
+
+    def test_a_request_changes_its_line_when_a_line_was_inserted_above(self):
+        rows = self.pm.load_chunks()
+        with open(os.path.join(self.root, "voicelines", "two.wav"), "wb") as f:
+            f.write(b"x")
+        rows[1].update(status="error", audio_path="voicelines/two.wav", check={"ok": False, "heard": "Two"})
+        uid = rows[1]["uid"]
+        changes = {"edit": {"text": "Edited."}, "render": {"status": "done"}, "accept": {"status": "done"},
+                   "speaker ok": {"speaker_ok": True}, "check review": {}}
+
+        def contents(lines):
+            return [{k: v for k, v in line.items() if k != "id"} for line in lines]
+        for name, request in self.line_requests(uid).items():
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.pm.save_chunks(rows)
+                self.pm.insert_chunk(rows[0]["uid"])
+                before = self.pm.load_chunks()
+                self.assertEqual(before[2]["uid"], uid)
+                reply = self.request(*request)
+                self.assertEqual(reply.status_code, 200, reply.text)
+                after = self.pm.load_chunks()
+                self.assertEqual([line["id"] for line in after], list(range(len(after))))
+                self.assertEqual(contents(after[:2]), contents(before[:2]))
+                if name in changes:
+                    self.assertEqual(len(after), 3)
+                    self.assertEqual({k: after[2].get(k) for k in changes[name]}, changes[name])
+                    if name == "check review":
+                        self.assertEqual((reply.json()["id"], after), (2, before))
+                elif name == "delete":
+                    self.assertEqual((len(after), reply.json()["after_uid"]), (2, before[1]["uid"]))
+                else:
+                    self.assertEqual(contents(after[2:3]), contents(before[2:]))
+                    self.assertEqual([line["text"] for line in after[3:]], ["" if name == "insert" else "Back."])
+
+    def test_a_deleted_line_comes_back_to_its_place(self):
+        self.pm.insert_chunk(uid_at(self.pm, 1))
+        before = self.pm.load_chunks()
+        for index in range(3):
+            with self.subTest(index):
+                reply = self.request("DELETE", f"/api/chunks/{before[index]['uid']}").json()
+                self.assertEqual(reply["after_uid"], before[index - 1]["uid"] if index else None)
+                body = {"chunk": reply["deleted"], "after_uid": reply["after_uid"]}
+                self.assertEqual(self.request("POST", "/api/chunks/restore", body).json(), {"status": "ok", "total": 3})
+                self.assertEqual(self.pm.load_chunks(), before)
+
+    def test_the_last_line_is_not_deleted(self):
+        self.pm.delete_chunk(uid_at(self.pm, 1))
+        before = self.read("chunks.json")
+        reply = self.request("DELETE", f"/api/chunks/{uid_at(self.pm, 0)}")
+        self.assertEqual((reply.status_code, self.read("chunks.json")), (400, before), reply.text)
+
+    def test_rows_that_change_before_a_line_render_starts(self):
+        one, two = (line["uid"] for line in self.pm.load_chunks())
+        with mock.patch.object(self.pm.engine, "generate_voice", wraps=self.pm.engine.generate_voice) as render:
+            asyncio.run(self.app.generate_chunk_endpoint(two, self.tasks))
+            self.pm.insert_chunk(one)
+            with contextlib.redirect_stdout(io.StringIO()):
+                asyncio.run(self.tasks())
+            self.assertEqual([call.args[0] for call in render.call_args_list], ["Two."])
+            self.assertEqual([line["status"] for line in self.pm.load_chunks()], ["pending", "pending", "done"])
+
+            tasks, clips = self.app.BackgroundTasks(), os.listdir(self.pm.voicelines_dir)
+            asyncio.run(self.app.generate_chunk_endpoint(two, tasks))
+            self.pm.delete_chunk(two)
+            before = self.read("chunks.json")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                asyncio.run(tasks())
+            self.assertEqual(render.call_count, 1)
+        self.assertRegex(log.getvalue(), f"{two} was not rendered: .*no longer in the script")
+        self.assertEqual((self.read("chunks.json"), os.listdir(self.pm.voicelines_dir)), (before, clips))
+        self.assertIsNone(self.app._project_busy())
+
+    def test_an_edit_keeps_what_a_render_stores_meanwhile(self):
+        one, two = (line["uid"] for line in self.pm.load_chunks())
+        render = threading.Thread(target=self.pm._update_chunks_by_uid, args=({one: {"status": "done"}},))
+
+        def status(chunk):
+            render.start()
+            render.join(.2)
+            return "pending"
+        with mock.patch.object(self.pm, "_status_after_edit", status):
+            self.pm.update_chunk(two, {"text": "Edited."})
+        render.join()
+        self.assertEqual([(line["text"], line["status"]) for line in self.pm.load_chunks()],
+                         [("One.", "done"), ("Edited.", "pending")])
 
     def voice_changes(self):
         app = self.app
@@ -11305,7 +11435,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
         def first_pass(idx):
             result = self.pm.generate_chunks_batch(idx, -1, 3)
-            self.pm.delete_chunk(0)   # the Editor deletes a row above while the render runs
+            self.pm.delete_chunk(uid_at(self.pm, 0))   # the Editor deletes a row above while the render runs
             return result
 
         with contextlib.redirect_stdout(io.StringIO()):
@@ -11336,9 +11466,9 @@ class ClipCheckRenderTests(unittest.TestCase):
 
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunk_audio(1)
+            self.pm.generate_chunk_audio(uid_at(self.pm, 1))
             self.assertTrue(started.wait(5))
-            self.pm.generate_chunk_audio(1)   # the Editor renders the line again
+            self.pm.generate_chunk_audio(uid_at(self.pm, 1))   # the Editor renders the line again
             release.set()
             self.pm.clip_checker.wait()
         chunk = self.pm.load_chunks()[1]
@@ -11352,18 +11482,17 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(len(self.pm.engine.calls), 4)   # first pass + 3 retries, the last in halves
         self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["ends early"])
         version = self.pm.load_chunks()[1]["clip_version"]
-        review, error = self.pm.clip_review(1)
+        review, error = self.pm.clip_review(uid_at(self.pm, 1))
         self.assertIsNone(error)
         self.assertTrue(review["can_accept"])
         self.assertEqual([s for _, s in review["line"]], ["same"] * 4 + ["missing"] * 4)
-        chunk, error = self.pm.accept_clip(1)
+        chunk, error = self.pm.accept_clip(uid_at(self.pm, 1))
         self.assertIsNone(error)
         self.assertEqual((chunk["status"], chunk["check"]["accepted"]), ("done", True))
         self.assertEqual(chunk["clip_version"], version)   # same clip: the Editor keeps its player
-        self.assertFalse(self.pm.clip_review(1)[0]["can_accept"])
-        self.assertIsNotNone(self.pm.clip_review(99)[1])
+        self.assertFalse(self.pm.clip_review(uid_at(self.pm, 1))[0]["can_accept"])
         self.assertEqual(self.pm.export_plan()[1], [])
-        self.assertIsNotNone(self.pm.accept_clip(0)[1])   # nothing to accept on a line that passed
+        self.assertIsNotNone(self.pm.accept_clip(uid_at(self.pm, 0))[1])   # nothing to accept on a line that passed
 
     def _drama3_voices(self):
         """Give every speaker a clone voice."""
@@ -11462,7 +11591,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                 with self.subTest(file=name, index=index), \
                         mock.patch.object(_Engine, "generate_voice", generate_voice), \
                         contextlib.redirect_stdout(io.StringIO()):
-                    self.assertTrue(self.pm.generate_chunk_audio(index)[0])
+                    self.assertTrue(self.pm.generate_chunk_audio(uid_at(self.pm, index))[0])
                     self.pm.clip_checker.wait()
                     repairs.pop()()
             self._assert_all_done()
@@ -11482,7 +11611,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self._config(check_clips=False)
         with mock.patch.object(_Engine, "generate_voice", generate_voice), \
                 contextlib.redirect_stdout(io.StringIO()):
-            single = threading.Thread(target=self.pm.generate_chunk_audio, args=(1,))
+            single = threading.Thread(target=self.pm.generate_chunk_audio, args=(uid_at(self.pm, 1),))
             single.start()
             self.assertTrue(rendering.wait(5))
             with self.assertRaises(MemoryError):
@@ -11529,12 +11658,12 @@ class ClipCheckRenderTests(unittest.TestCase):
 
     def test_line_comes_back_only_when_the_settings_can_be_read(self):
         pm = self._restart_with_unfinished_checks([0])
-        deleted, before = pm.delete_chunk(0)
+        deleted, after, before = pm.delete_chunk(uid_at(pm, 0))
         repair = self._damage("config.json")
-        self.assertRaises(utils.ProjectFileError, pm.restore_chunk, 0, deleted)
+        self.assertRaises(utils.ProjectFileError, pm.restore_chunk, after, deleted)
         self.assertEqual(pm.load_chunks(), before)
         repair()
-        pm.restore_chunk(0, deleted)
+        pm.restore_chunk(after, deleted)
         pm.clip_checker.wait()
         self._assert_all_done(pm)
 
@@ -11566,10 +11695,10 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertIn("voice_config.json", log.getvalue())
         self.assertEqual([c["status"] for c in pm.load_chunks()], ["checking"] * 3)
         self.assertRaises(utils.ProjectFileError, pm.refresh_stale)
-        pm.update_chunk(2, {"pause_after": 5})   # still waits
-        deleted, _ = pm.delete_chunk(0)
+        pm.update_chunk(uid_at(pm, 2), {"pause_after": 5})   # still waits
+        deleted, after, _ = pm.delete_chunk(uid_at(pm, 0))
         with contextlib.redirect_stdout(io.StringIO()):
-            pm.restore_chunk(0, deleted)
+            pm.restore_chunk(after, deleted)
         self.assertEqual((pm.load_chunks()[0]["status"], pm.clip_checker.pending(), self.wholes), ("checking", 0, []))
         repair()
         # A new clip of the line is not the one that waits.
@@ -11604,8 +11733,8 @@ class ClipCheckRenderTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 pm = self._restart_with_unfinished_checks([0])
                 self._config(check_clips=enabled)
-                deleted, _ = pm.delete_chunk(0)
-                pm.restore_chunk(0, deleted)
+                deleted, after, _ = pm.delete_chunk(uid_at(pm, 0))
+                pm.restore_chunk(after, deleted)
                 pm.clip_checker.wait()
                 self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * 3)
                 self.assertEqual(len(self.wholes), checks)

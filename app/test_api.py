@@ -939,6 +939,11 @@ def test_upload_epub_drops_markup():
         raise TestFailure(f"Markup or broken lines in the uploaded text: {saved!r}")
 
 
+def line_url(index, action=""):
+    """The address of a request about the line at this position, which names it by its uid."""
+    return f"/api/chunks/{get('/api/chunks').json()[index]['uid']}{action}"
+
+
 def upload_text(name, content):
     return post("/api/upload", files={"file": (name, io.BytesIO(content), "text/plain")})
 
@@ -1128,9 +1133,9 @@ def test_conversion_allows_review():
     if not get("/api/speaker_checks").json()["flags"]:
         raise TestFailure("The lines of the former narrator got no speaker checks")
     # The review gives narration the label NARRATOR, which has the narrator's voice now.
-    assert_status(post("/api/chunks/0", json={"speaker": "NARRATOR"}), 200)
+    assert_status(post(line_url(0), json={"speaker": "NARRATOR"}), 200)
     routes = get("/api/routes").json()
-    assert_status(post("/api/chunks/0", json={"speaker": lines[0]["speaker"]}), 200)
+    assert_status(post(line_url(0), json={"speaker": lines[0]["speaker"]}), 200)
     if routes["NARRATOR"] != routes["narrator"] or "engine" not in routes["NARRATOR"]:
         raise TestFailure(f"NARRATOR did not get the narrator's voice: {routes}")
 
@@ -1229,14 +1234,14 @@ def test_voices_list_similar_speakers():
     before = [chunk["speaker"] for chunk in get("/api/chunks").json()[:2]]
     try:
         for index, speaker in enumerate(("XYLOPHA", "MRS. XYLOPHA")):
-            assert_status(post(f"/api/chunks/{index}", json={"speaker": speaker}), 200)
+            assert_status(post(line_url(index), json={"speaker": speaker}), 200)
         assert_status(post("/api/save_voice_config", json={"XYLOPHA": RYAN, "MRS. XYLOPHA": {"type": "custom"}}), 200)
         voices = {v["name"]: (v["similar"], v["has_voice"]) for v in get("/api/voices").json()}
         if (voices["XYLOPHA"], voices["MRS. XYLOPHA"]) != ((["MRS. XYLOPHA"], True), ([], False)):
             raise TestFailure(f"Unexpected similar speakers or voices: {voices}")
     finally:
         for index, speaker in enumerate(before):
-            post(f"/api/chunks/{index}", json={"speaker": speaker})
+            post(line_url(index), json={"speaker": speaker})
 
 
 def save_voices(voice):
@@ -1309,7 +1314,7 @@ def test_update_chunk():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
 
-    r = post("/api/chunks/0", json={
+    r = post(line_url(0), json={
         "text": f"{TEST_PREFIX}updated_text",
         "instruct": f"{TEST_PREFIX}instruct"
     })
@@ -1320,10 +1325,10 @@ def test_update_chunk():
 
     # Restore original
     orig = shared.get("chunk0_original", {})
-    restored = post("/api/chunks/0", json=orig).json()
+    restored = post(line_url(0), json=orig).json()
     # CLAUDE CODE: Changing the text cleared the line's "speaker is fine" mark.
     if shared.get("chunk0_speaker_ok"):
-        post("/api/chunks/0/speaker_ok", json={"ok": True})
+        post(line_url(0, "/speaker_ok"), json={"ok": True})
     # Undoing the edit gives the line its clip back.
     if shared.get("chunk0_status") == "done" and restored.get("status") != "done":
         raise TestFailure(f"Line 0 is {restored.get('status')!r} after its edit was undone, was 'done'")
@@ -1341,14 +1346,14 @@ def test_get_chunks_not_modified():
     original_pause = r.json()[0].get("pause_after")
     assert_status(get("/api/chunks", headers={"If-None-Match": etag}), 304)
 
-    assert_status(post("/api/chunks/0", json={"pause_after": 1234}), 200)
+    assert_status(post(line_url(0), json={"pause_after": 1234}), 200)
     try:
         r = get("/api/chunks", headers={"If-None-Match": etag})
         assert_status(r, 200)
         if r.json()[0].get("pause_after") != 1234 or r.headers.get("ETag") == etag:
             raise TestFailure("A changed line did not give a new list and ETag")
     finally:
-        post("/api/chunks/0", json={"pause_after": original_pause})
+        post(line_url(0), json={"pause_after": original_pause})
 
 
 def test_get_chunks_changes_since():
@@ -1365,7 +1370,7 @@ def test_get_chunks_changes_since():
     if not isinstance(get("/api/chunks", params={"since": "unknown"}).json(), list):
         raise TestFailure("An unknown since= did not get the whole list")
 
-    assert_status(post("/api/chunks/0", json={"pause_after": 4321}), 200)
+    assert_status(post(line_url(0), json={"pause_after": 4321}), 200)
     try:
         changes = get("/api/chunks", params={"since": version}).json()
         if not isinstance(changes, dict) or changes.get("since") != version or changes.get("order") is not None:
@@ -1374,7 +1379,7 @@ def test_get_chunks_changes_since():
         if not row or row.get("pause_after") != 4321:
             raise TestFailure("The changed line is not among the rows sent")
     finally:
-        post("/api/chunks/0", json={"pause_after": first.get("pause_after")})
+        post(line_url(0), json={"pause_after": first.get("pause_after")})
 
 
 def test_unreadable_chunks_gives_409():
@@ -1501,7 +1506,7 @@ def test_work_needs_readable_settings():
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
-            ("/api/chunks/0/generate", {}),
+            (line_url(0, "/generate"), {}),
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
             ("/api/check_clips", {"json": {"indices": []}})]
@@ -1527,7 +1532,7 @@ def test_update_chunk_pause_after():
     original_status = r.json()[0].get("status")
 
     # Set pause_after
-    r = post("/api/chunks/0", json={"pause_after": 3000})
+    r = post(line_url(0), json={"pause_after": 3000})
     assert_status(r, 200)
     data = r.json()
     if data.get("pause_after") != 3000:
@@ -1548,7 +1553,7 @@ def test_update_chunk_pause_after():
         raise TestFailure(f"pause_after not persisted on read-back: {chunk0.get('pause_after')}")
 
     # Clear pause_after by sending null
-    r = post("/api/chunks/0", json={"pause_after": None})
+    r = post(line_url(0), json={"pause_after": None})
     assert_status(r, 200)
     data = r.json()
     if data.get("pause_after") is not None:
@@ -1567,14 +1572,14 @@ def test_update_chunk_pause_after_zero():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
 
-    r = post("/api/chunks/0", json={"pause_after": 0})
+    r = post(line_url(0), json={"pause_after": 0})
     assert_status(r, 200)
     data = r.json()
     if data.get("pause_after") != 0:
         raise TestFailure(f"pause_after=0 not set correctly: {data.get('pause_after')}")
 
     # Clean up
-    post("/api/chunks/0", json={"pause_after": None})
+    post(line_url(0), json={"pause_after": None})
 
 
 def test_update_chunk_pause_after_negative():
@@ -1582,24 +1587,34 @@ def test_update_chunk_pause_after_negative():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
 
-    r = post("/api/chunks/0", json={"pause_after": -500})
+    r = post(line_url(0), json={"pause_after": -500})
     assert_status(r, 200)
     data = r.json()
     if data.get("pause_after") != 0:
         raise TestFailure(f"Negative pause_after should clamp to 0, got: {data.get('pause_after')}")
 
     # Clean up
-    post("/api/chunks/0", json={"pause_after": None})
+    post(line_url(0), json={"pause_after": None})
 
 
-def test_update_chunk_404():
-    r = post("/api/chunks/99999", json={"text": "nope"})
-    assert_status(r, 404)
-
-
-def test_accept_chunk_clip_invalid():
-    r = post("/api/chunks/99999/accept", json={})
-    assert_status(r, 400, "accepting the clip of a missing line must fail")
+def test_requests_about_a_line_that_is_gone():
+    """All of them answer 409 with the same reason and change nothing."""
+    require_chunks()
+    assert_status(post(line_url(0, "/insert")), 200)
+    gone = line_url(1)
+    uid = delete(gone).json()["deleted"]["uid"]
+    before = get("/api/chunks").json()
+    replies = {"edit": post(gone, json={"text": "nope"}), "delete": delete(gone), "insert": post(f"{gone}/insert"),
+               "render": post(f"{gone}/generate"), "review": get(f"{gone}/check_review"),
+               "accept": post(f"{gone}/accept"), "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
+               "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid})}
+    for name, r in replies.items():
+        assert_status(r, 409, name)
+        if r.json() != replies["edit"].json() or r.json()["line_gone"] is not True \
+                or "no longer in the script" not in r.json()["detail"]:
+            raise TestFailure(f"{name}: unexpected refusal: {r.text}")
+    if get("/api/chunks").json() != before:
+        raise TestFailure("A refused request changed the lines")
 
 
 def test_speaker_checks():
@@ -1627,7 +1642,7 @@ def test_speaker_checks_read_the_guide_of_the_book():
         assert_status(r, 200)
         return [flag["speaker"] for flag in r.json()["flags"] if flag["id"] == 0 and flag["kind"] == "unknown_label"]
     try:
-        assert_status(post("/api/chunks/0", json={"speaker": "XYLOPHAN"}), 200)
+        assert_status(post(line_url(0), json={"speaker": "XYLOPHAN"}), 200)
         for source_id, found in ((current_source_id(), ["XYLOPHA"]), ("0" * 16, [None])):
             if (hinted := hints(source_id)) != found:
                 raise TestFailure(f"With the guide of book {source_id}: {hinted}, expected {found}")
@@ -1646,28 +1661,23 @@ def test_speaker_checks_read_the_guide_of_the_book():
     finally:
         if os.path.exists(path):
             os.remove(path)
-        post("/api/chunks/0", json={"speaker": speaker})
+        post(line_url(0), json={"speaker": speaker})
 
 
 def test_speaker_ok_round_trip():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
     try:
-        r = post("/api/chunks/0/speaker_ok", json={"ok": True})
+        r = post(line_url(0, "/speaker_ok"), json={"ok": True})
         assert_status(r, 200)
         if r.json().get("speaker_ok") is not True:
             raise TestFailure(f"speaker_ok not set: {r.json()}")
-        r = post("/api/chunks/0/speaker_ok", json={"ok": False})
+        r = post(line_url(0, "/speaker_ok"), json={"ok": False})
         assert_status(r, 200)
         if "speaker_ok" in r.json():
             raise TestFailure(f"speaker_ok not cleared: {r.json()}")
     finally:
-        post("/api/chunks/0/speaker_ok", json={"ok": bool(shared.get("chunk0_speaker_ok"))})
-
-
-def test_speaker_ok_invalid():
-    r = post("/api/chunks/99999/speaker_ok", json={"ok": True})
-    assert_status(r, 400, "marking the speaker of a missing line must fail")
+        post(line_url(0, "/speaker_ok"), json={"ok": bool(shared.get("chunk0_speaker_ok"))})
 
 
 def test_relabel_speaker():
@@ -1684,7 +1694,7 @@ def test_labels_have_no_outer_spaces():
     require_chunks()
     speaker, label = get("/api/chunks").json()[0]["speaker"], f"{TEST_PREFIX}label"
     try:
-        r = post("/api/chunks/0", json={"speaker": f" {label} "})
+        r = post(line_url(0), json={"speaker": f" {label} "})
         assert_status(r, 200)
         if r.json()["speaker"] != label or label not in get("/api/routes").json():
             raise TestFailure(f"The label was stored as {r.json()['speaker']!r}")
@@ -1693,12 +1703,13 @@ def test_labels_have_no_outer_spaces():
         if r.json()["changed"] != 1 or get("/api/chunks").json()[0]["speaker"] != speaker:
             raise TestFailure(f"The relabel did not find the line: {r.json()}")
     finally:
-        assert_status(post("/api/chunks/0", json={"speaker": speaker}), 200)
+        assert_status(post(line_url(0), json={"speaker": speaker}), 200)
 
 
-def test_check_review_invalid():
-    r = get("/api/chunks/99999/check_review")
-    assert_status(r, 400, "reviewing the clip of a missing line must fail")
+def test_line_without_a_checked_clip():
+    require_chunks()
+    assert_status(get(line_url(0, "/check_review")), 400, "reviewing a clip that was never checked must fail")
+    assert_status(post(line_url(0, "/accept"), json={}), 400, "accepting a clip that did not fail its check must fail")
 
 
 def test_check_clips_with_no_lines():
@@ -1728,7 +1739,7 @@ def test_insert_chunk():
     initial_count = len(initial_chunks)
 
     # Insert after index 0
-    r = post("/api/chunks/0/insert")
+    r = post(line_url(0, "/insert"))
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "ok":
@@ -1752,44 +1763,36 @@ def test_insert_chunk():
     if {c.get("uid") for c in initial_chunks} != set(uids) - {chunks[1].get("uid")}:
         raise TestFailure("Insert changed the uid of existing chunks")
 
-    # Store index for cleanup in delete test
-    shared["inserted_chunk_index"] = 1
-
-
-def test_insert_chunk_404():
-    r = post("/api/chunks/99999/insert")
-    assert_status(r, 404)
+    # For the delete test
+    shared["inserted_chunk"] = chunks[1]["uid"]
 
 
 def test_delete_chunk():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
 
-    idx = shared.get("inserted_chunk_index")
-    if idx is None:
+    uid = shared.get("inserted_chunk")
+    if uid is None:
         raise TestFailure("SKIP: no inserted chunk to delete")
 
     # Get count before delete
     r = get("/api/chunks")
     assert_status(r, 200)
     before_count = len(r.json())
+    first = r.json()[0]["uid"]
 
-    r = delete(f"/api/chunks/{idx}")
+    r = delete(f"/api/chunks/{uid}")
     assert_status(r, 200)
     data = r.json()
     assert_key(data, "deleted")
     assert_key(data, "total")
     if data["total"] != before_count - 1:
         raise TestFailure(f"Expected total={before_count - 1}, got {data['total']}")
+    if (data["deleted"]["uid"], data["after_uid"]) != (uid, first):
+        raise TestFailure(f"The reply does not say which line was deleted from where: {data}")
 
     # Save deleted chunk for restore test
-    shared["deleted_chunk"] = data["deleted"]
-    shared["deleted_chunk_index"] = idx
-
-
-def test_delete_chunk_invalid():
-    r = delete("/api/chunks/99999")
-    assert_status(r, 400)
+    shared["deleted_chunk"] = {"chunk": data["deleted"], "after_uid": data["after_uid"]}
 
 
 def test_restore_chunk():
@@ -1799,11 +1802,10 @@ def test_restore_chunk():
     r = get("/api/chunks")
     assert_status(r, 200)
     before_count = len(r.json())
+    deleted = shared["deleted_chunk"]
+    assert_status(post("/api/chunks/restore", json={"chunk": deleted["chunk"]}), 422, "a restore without a place")
 
-    r = post("/api/chunks/restore", json={
-        "chunk": shared["deleted_chunk"],
-        "at_index": shared["deleted_chunk_index"]
-    })
+    r = post("/api/chunks/restore", json=deleted)
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "ok":
@@ -1811,8 +1813,17 @@ def test_restore_chunk():
     if data.get("total") != before_count + 1:
         raise TestFailure(f"Expected total={before_count + 1}, got {data.get('total')}")
 
-    # Clean up: delete the restored chunk so we leave chunks as we found them
-    delete(f"/api/chunks/{shared['deleted_chunk_index']}")
+    uids = [c["uid"] for c in get("/api/chunks").json()]
+    if uids[:2] != [deleted["after_uid"], deleted["chunk"]["uid"]]:
+        raise TestFailure(f"The line is not back at its place: {uids[:3]}")
+
+    # Before the first line, too; then delete it, so we leave chunks as we found them
+    restored = f"/api/chunks/{deleted['chunk']['uid']}"
+    assert_status(delete(restored), 200)
+    assert_status(post("/api/chunks/restore", json={**deleted, "after_uid": None}), 200)
+    if get("/api/chunks").json()[0]["uid"] != deleted["chunk"]["uid"]:
+        raise TestFailure("The line is not back before the first one")
+    assert_status(delete(restored), 200)
 
 
 # ── Section: Text check ─────────────────────────────────────
@@ -1830,7 +1841,7 @@ def test_damaged_text_check():
     text_check()    # stores text_check.json
     name = f"{TEST_PREFIX}damaged_check"
     calls = [("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
-             ("/api/chunks/0/generate", {}),
+             (line_url(0, "/generate"), {}),
              ("/api/generate_batch", {"json": {"indices": []}}),
              ("/api/generate_batch_fast", {"json": {"indices": []}}),
              *((endpoint, {"json": {"allow_partial": True}})
@@ -1864,7 +1875,7 @@ def test_text_check_of_the_seeded_book():
         raise TestFailure("Unchanged lines were compared again")
     first = get("/api/chunks").json()[0]
     try:
-        assert_status(post("/api/chunks/0", json={"text": first["text"].rsplit(None, 1)[0]}), 200)
+        assert_status(post(line_url(0), json={"text": first["text"].rsplit(None, 1)[0]}), 200)
         cut = text_check()
         if cut["unresolved"] != 1 or [d["kind"] for d in cut["discrepancies"]] != ["missing"]:
             raise TestFailure(f"Expected one missing word, got {cut}")
@@ -1874,7 +1885,7 @@ def test_text_check_of_the_seeded_book():
         start, end = found["context_range"]
         if found["context"][start:end] != found["book_text"]:
             raise TestFailure(f"The missing word is not marked in the book: {found}")
-        assert_status(post("/api/chunks/0", json={"text": f"{first['text']} Surplus."}), 200)
+        assert_status(post(line_url(0), json={"text": f"{first['text']} Surplus."}), 200)
         extra = text_check()["discrepancies"]
         if [(d["kind"], d["line_text"]) for d in extra] != [("extra", "Surplus.")]:
             raise TestFailure(f"Expected one extra word, got {extra}")
@@ -1882,7 +1893,7 @@ def test_text_check_of_the_seeded_book():
         if start != end or not extra[0]["context"][:start].rstrip().endswith(first["text"]):
             raise TestFailure(f"The place of the extra word is not known: {extra}")
     finally:
-        post("/api/chunks/0", json={"text": first["text"]})
+        post(line_url(0), json={"text": first["text"]})
     restored = text_check(force="true")
     if restored["unresolved"] != 0 or restored["checked_at"] == cut["checked_at"]:
         raise TestFailure(f"The restored line still differs: {restored}")
@@ -1894,15 +1905,15 @@ def cut_first_line():
     require_chunks()
     text = get("/api/chunks").json()[0]["text"]
     try:
-        assert_status(post("/api/chunks/0", json={"text": text.rsplit(None, 1)[0]}), 200)
+        assert_status(post(line_url(0), json={"text": text.rsplit(None, 1)[0]}), 200)
         yield text_check()["discrepancies"][0]
     finally:
-        post("/api/chunks/0", json={"text": text})
+        post(line_url(0), json={"text": text})
 
 
 def test_render_and_export_are_blocked_by_open_discrepancies():
     audio = get("/api/status/audio").json()
-    work = [("/api/chunks/0/generate", {}),
+    work = [(line_url(0, "/generate"), {}),
             ("/api/generate_batch", {"json": {"indices": [0]}}),
             ("/api/generate_batch_fast", {"json": {"indices": [0]}}),
             ("/api/merge", {}),
@@ -1977,7 +1988,7 @@ def test_lines_without_a_route_are_refused():
         speaker = before[0]["speaker"]
         if list(routes[speaker]) != ["error"] or "lora is not available in this release" not in routes[speaker]["error"]:
             raise TestFailure(f"Unexpected route of a LoRA voice: {routes}")
-        for endpoint, body in (("/api/chunks/0/generate", {}), ("/api/generate_batch", {"json": {"indices": [0]}}),
+        for endpoint, body in ((line_url(0, "/generate"), {}), ("/api/generate_batch", {"json": {"indices": [0]}}),
                                ("/api/generate_batch_fast", {"json": {"indices": [0]}})):
             r = post(endpoint, **body)
             assert_status(r, 409, endpoint)
@@ -2014,7 +2025,7 @@ def test_one_narrator_renders_without_llm_and_designer():
             return r.json()
 
         def rendered_line():
-            ok(post("/api/chunks/0/generate"))
+            ok(post(line_url(0, "/generate")))
             deadline = time.time() + 120
             while (line := ok(get("/api/chunks"))[0])["status"] not in ("error", "done") and time.time() < deadline:
                 time.sleep(0.2)
@@ -2085,7 +2096,7 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             lost = [c for c in before if c.get("fallback")]
             if started["retry_lines"] != 0 or "return code 1" not in logs[-1] or [c["text"] for c in lost] != ["The old mill stood still."]:
                 raise TestFailure(f"Unexpected first script: {started}, {logs[-3:]}, {before}")
-            ok(post("/api/chunks/0", json={"instruct": "Edited."}))
+            ok(post(line_url(0), json={"instruct": "Edited."}))
             before = ok(get("/api/chunks"))
             status = ok(get("/api/project/status"))
             if (status["retry_lines"], status["retry_skips"], status["waiting_answers"]) != (1, 0, None):
@@ -2138,7 +2149,7 @@ def test_unreachable_drama3_fails_the_line():
             route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
             if (route["engine"], route["provider"], route["check"]) != ("drama3", f"audiocpp:{url}", "whole_line"):
                 raise TestFailure(f"Unexpected route of a clone voice: {route}")
-            assert_status(post("/api/chunks/0/generate"), 200)
+            assert_status(post(line_url(0, "/generate")), 200)
             deadline = time.time() + 60
             while (line := get("/api/chunks").json()[0])["status"] not in ("error", "done") and time.time() < deadline:
                 time.sleep(0.2)
@@ -2204,7 +2215,7 @@ def test_reference_in_another_language_has_no_route():
             for reason in refused:
                 if language not in reason or other not in reason:
                     raise TestFailure(f"The refusal does not name both languages: {reason!r}")
-            r = post("/api/chunks/0/generate") if recorded == other else None
+            r = post(line_url(0, "/generate")) if recorded == other else None
             if r is not None and (r.status_code != 409 or speaker not in r.json()["route_errors"]):
                 raise TestFailure(f"A line without a route was not refused: {r.text}")
     finally:
@@ -2255,7 +2266,7 @@ def test_project_save_and_open_round_trip():
     first = get("/api/chunks").json()[0]
     pause = get("/api/config").json()["tts"].get("pause_between_speakers_ms", 500)
     try:
-        assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}saved", "pause_after": 0}), 200)
+        assert_status(post(line_url(0), json={"text": f"{TEST_PREFIX}saved", "pause_after": 0}), 200)
         set_pause_setting(111)
         r = save_project(PROJECT)
         assert_status(r, 200)
@@ -2263,7 +2274,7 @@ def test_project_save_and_open_round_trip():
         if r.json() != {"status": "saved", "name": PROJECT, "lines": lines, "clips": r.json().get("clips")}:
             raise TestFailure(f"Unexpected answer to a save: {r.json()}")
 
-        assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}later", "pause_after": 500}), 200)
+        assert_status(post(line_url(0), json={"text": f"{TEST_PREFIX}later", "pause_after": 500}), 200)
         set_pause_setting(222)
         r = post(f"/api/projects/{PROJECT}/open")
         assert_status(r, 200)
@@ -2281,7 +2292,7 @@ def test_project_save_and_open_round_trip():
         if restored != 111:
             raise TestFailure(f"The saved settings did not come back: {restored}")
     finally:
-        post("/api/chunks/0", json={"text": first["text"], "pause_after": first.get("pause_after")})
+        post(line_url(0), json={"text": first["text"], "pause_after": first.get("pause_after")})
         set_pause_setting(pause)
 
 
@@ -2328,7 +2339,7 @@ def test_project_open_resets_editor_versions():
     r = get("/api/chunks")
     version, first = r.headers["X-Chunks-Version"], r.json()[0]
     assert_status(save_project(f"{TEST_PREFIX}v"), 200)
-    assert_status(post("/api/chunks/0", json={"text": f"{TEST_PREFIX}edited"}), 200)
+    assert_status(post(line_url(0), json={"text": f"{TEST_PREFIX}edited"}), 200)
     assert_status(post(f"/api/projects/{TEST_PREFIX}v/open"), 200)
     chunks = get("/api/chunks", params={"since": version}).json()
     if not isinstance(chunks, list):
@@ -2408,14 +2419,14 @@ def test_interrupted_open_blocks_work():
             ("/api/generate_personas", {"json": {}}),
             ("/api/save_voice_config", {"json": {f"{TEST_PREFIX}voice": {"type": "custom"}}}),
             (f"/api/voices/{TEST_PREFIX}voice/ref_check", {"json": {"use": "script"}}),
-            ("/api/chunks/0", {"json": {"text": f"{TEST_PREFIX}edited"}}),
-            ("/api/chunks/0/insert", {}),
-            ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "at_index": 0}}),
-            ("/api/chunks/0/accept", {}),
-            ("/api/chunks/0/speaker_ok", {"json": {"ok": True}}),
+            (line_url(0), {"json": {"text": f"{TEST_PREFIX}edited"}}),
+            (line_url(0, "/insert"), {}),
+            ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
+            (line_url(0, "/accept"), {}),
+            (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
-            ("/api/chunks/0/generate", {}),
+            (line_url(0, "/generate"), {}),
             ("/api/generate_batch", {"json": {"indices": []}}),
             ("/api/generate_batch_fast", {"json": {"indices": []}}),
             ("/api/merge", {}),
@@ -2441,7 +2452,7 @@ def test_interrupted_open_blocks_work():
                 raise TestFailure(f"{endpoint}: {r.json()['detail']!r}")
         for name in ("r", "b"):
             assert_status(delete(f"/api/projects/{name}"), 409, "a project the open needs")
-        assert_status(delete("/api/chunks/0"), 409, "deleting a line")
+        assert_status(delete(line_url(0)), 409, "deleting a line")
         if get("/api/chunks").json() != chunks:
             raise TestFailure("A refused request changed the lines")
     finally:
@@ -2557,8 +2568,8 @@ def test_project_survives_another_project_and_a_restart():
         os.remove(os.path.join(root, "voice.wav"))
         ok(post("/api/save_voice_config", json={"Alice": {
             "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
-        ok(post("/api/chunks/0", json={"text": "An edited line.", "instruct": "Whispers."}))
-        ok(post("/api/chunks/1", json={"pause_after": 0}))
+        ok(post(line_url(0), json={"text": "An edited line.", "instruct": "Whispers."}))
+        ok(post(line_url(1), json={"pause_after": 0}))
         render_without_tts(root, [0])
         with open(os.path.join(root, "cloned_audiobook.mp3"), "wb") as f:
             f.write(b"the merged audiobook of A")
@@ -2573,7 +2584,7 @@ def test_project_survives_another_project_and_a_restart():
         if left or shown_b["/api/config"]["tts"]["pause_between_speakers_ms"] != 111 \
                 or {line["speaker"] for line in shown_b["/api/chunks"]} != {"Bob"}:
             raise TestFailure(f"Project B is not the working project; left from A: {left}")
-        ok(post("/api/chunks/0", json={"text": "A line of B."}))
+        ok(post(line_url(0), json={"text": "A line of B."}))
 
         ok(post(f"/api/projects/{backup}/open"))
         require_a("after it was opened again")
@@ -2834,7 +2845,7 @@ def require_new_clips(before, indices):
 
 def test_generate_chunk():
     lines = lines_with_a_voice()
-    assert_status(post("/api/chunks/0/generate"), 200)
+    assert_status(post(line_url(0, "/generate")), 200)
     # The render of one line has no task to wait for.
     deadline = time.time() + FULL_JOB_SECONDS
     while time.time() < deadline:
@@ -2976,21 +2987,17 @@ def run_all_tests():
     run_test("update_chunk_pause_after", test_update_chunk_pause_after)
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)
-    run_test("update_chunk_404", test_update_chunk_404)
-    run_test("accept_chunk_clip_invalid", test_accept_chunk_clip_invalid)
-    run_test("check_review_invalid", test_check_review_invalid)
+    run_test("requests_about_a_line_that_is_gone", test_requests_about_a_line_that_is_gone)
+    run_test("line_without_a_checked_clip", test_line_without_a_checked_clip)
     run_test("speaker_checks", test_speaker_checks)
     run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
     run_test("voices_list_similar_speakers", test_voices_list_similar_speakers)
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
-    run_test("speaker_ok_invalid", test_speaker_ok_invalid)
     run_test("relabel_speaker", test_relabel_speaker)
     run_test("labels_have_no_outer_spaces", test_labels_have_no_outer_spaces)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
-    run_test("insert_chunk_404", test_insert_chunk_404)
     run_test("delete_chunk", test_delete_chunk)
-    run_test("delete_chunk_invalid", test_delete_chunk_invalid)
     run_test("restore_chunk", test_restore_chunk)
 
     section("Text check")

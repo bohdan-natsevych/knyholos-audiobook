@@ -41,7 +41,7 @@ from character_guide import load_for
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import ProjectManager, throughput_text
+from project import LineGone, ProjectManager, throughput_text
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
 # Setup logging
@@ -131,6 +131,10 @@ async def route_error(request: Request, e: routing.RouteError):
 @app.exception_handler(LinesNotReady)
 async def lines_not_ready(request: Request, e: LinesNotReady):
     return JSONResponse({"detail": e.detail, **e.named}, status_code=e.status_code)
+
+@app.exception_handler(LineGone)
+async def line_gone(request: Request, e: LineGone):
+    return JSONResponse({"detail": str(e), "line_gone": True}, status_code=409)
 
 for _restored in project_store.recover_interrupted_saves(DATA_DIR):
     print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
@@ -1605,56 +1609,53 @@ async def get_chunks(request: Request, since: Optional[str] = None):
         return JSONResponse(chunks, headers=headers)
     return JSONResponse({"since": since, **changes}, headers=headers)
 
+# CLAUDE CODE: A request about one line names it by its uid: its position changes when lines above it
+# are inserted or deleted, or when the script is replaced, which the sender may not have seen. No line
+# with that uid is a 409 (LineGone).
+
 class ChunkRestoreRequest(BaseModel):
     chunk: dict
-    at_index: int
+    after_uid: Optional[str]    # None: before the first line
 
 @app.post("/api/chunks/restore")
 async def restore_chunk(request: ChunkRestoreRequest):
-    """Re-insert a previously deleted chunk at a specific index."""
+    """Put a deleted line back; `deleted` and `after_uid` of the delete reply say what and where."""
     _require_lines_kept()
-    chunks = project_manager.restore_chunk(request.at_index, request.chunk)
+    chunks = project_manager.restore_chunk(request.after_uid, request.chunk)
     if chunks is None:
         raise HTTPException(status_code=400, detail="Failed to restore chunk")
     return {"status": "ok", "total": len(chunks)}
 
-@app.post("/api/chunks/{index}")
-async def update_chunk(index: int, update: ChunkUpdate):
+@app.post("/api/chunks/{uid}")
+async def update_chunk(uid: str, update: ChunkUpdate):
     _require_lines_kept()
     data = update.model_dump(exclude_unset=True)
-    logger.info(f"Updating chunk {index} with data: {data}")
-    chunk = project_manager.update_chunk(index, data)
-    if not chunk:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-    logger.info(f"Chunk {index} updated, instruct is now: '{chunk.get('instruct', '')}'")
+    logger.info(f"Updating line {uid} with data: {data}")
+    chunk = project_manager.update_chunk(uid, data)
+    logger.info(f"Line {uid} updated, instruct is now: '{chunk.get('instruct', '')}'")
     return chunk
 
-@app.post("/api/chunks/{index}/insert")
-async def insert_chunk(index: int):
-    """Insert an empty chunk after the given index."""
+@app.post("/api/chunks/{uid}/insert")
+async def insert_chunk(uid: str):
+    """Insert an empty line after this one."""
     _require_lines_kept()
-    chunks = project_manager.insert_chunk(index)
-    if chunks is None:
-        raise HTTPException(status_code=404, detail="Invalid chunk index")
-    return {"status": "ok", "total": len(chunks)}
+    return {"status": "ok", "total": len(project_manager.insert_chunk(uid))}
 
-@app.delete("/api/chunks/{index}")
-async def delete_chunk(index: int):
-    """Delete a chunk at the given index."""
+@app.delete("/api/chunks/{uid}")
+async def delete_chunk(uid: str):
+    """Delete a line. The reply has what /api/chunks/restore needs to put it back."""
     _require_lines_kept()
-    result = project_manager.delete_chunk(index)
+    result = project_manager.delete_chunk(uid)
     if result is None:
-        raise HTTPException(status_code=400, detail="Cannot delete chunk (invalid index or last remaining chunk)")
-    deleted, chunks = result
-    return {"status": "ok", "deleted": deleted, "total": len(chunks)}
+        raise HTTPException(status_code=400, detail="Cannot delete chunk (last remaining chunk)")
+    deleted, after_uid, chunks = result
+    return {"status": "ok", "deleted": deleted, "after_uid": after_uid, "total": len(chunks)}
 
-@app.post("/api/chunks/{index}/generate")
-async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks):
+@app.post("/api/chunks/{uid}/generate")
+async def generate_chunk_endpoint(uid: str, background_tasks: BackgroundTasks):
     _require_lines_kept()
-    chunks = project_manager.load_chunks()
-    if not (0 <= index < len(chunks)):
-        raise HTTPException(status_code=404, detail="Invalid chunk index")
-    if not chunks[index].get("text", "").strip():
+    index, line = project_manager.line(uid)
+    if not line.get("text", "").strip():
         raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
     _require_settings()
     _require_text_integrity()
@@ -1668,7 +1669,7 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks)
 
     def task():
         try:
-            project_manager.generate_chunk_audio(index)
+            project_manager.generate_chunk_audio(uid)
         finally:
             _line_renders.discard(render)
 
@@ -1980,19 +1981,19 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
     _start_task(background_tasks, "audio", task)
     return {"status": "started"}
 
-@app.get("/api/chunks/{index}/check_review")
-async def chunk_check_review(index: int):
+@app.get("/api/chunks/{uid}/check_review")
+async def chunk_check_review(uid: str):
     """CLAUDE CODE: A line's clip check result, word by word against what Whisper heard."""
-    review, error = project_manager.clip_review(index)
+    review, error = project_manager.clip_review(uid)
     if review is None:
         raise HTTPException(status_code=400, detail=error)
     return review
 
-@app.post("/api/chunks/{index}/accept")
-async def accept_chunk_clip(index: int):
+@app.post("/api/chunks/{uid}/accept")
+async def accept_chunk_clip(uid: str):
     """CLAUDE CODE: Keep a clip that failed the clip check (e.g. Whisper misheard a name)."""
     _require_lines_kept()
-    chunk, error = project_manager.accept_clip(index)
+    chunk, error = project_manager.accept_clip(uid)
     if chunk is None:
         raise HTTPException(status_code=400, detail=error)
     return chunk
@@ -2036,14 +2037,11 @@ async def approve_text_discrepancies(request: TextApprovalRequest):
 class SpeakerOkRequest(BaseModel):
     ok: bool = True
 
-@app.post("/api/chunks/{index}/speaker_ok")
-async def set_chunk_speaker_ok(index: int, request: SpeakerOkRequest):
+@app.post("/api/chunks/{uid}/speaker_ok")
+async def set_chunk_speaker_ok(uid: str, request: SpeakerOkRequest):
     """CLAUDE CODE: Mark a line's speaker as checked and fine (ok=false clears the mark)."""
     _require_lines_kept()
-    chunk, error = project_manager.set_speaker_ok(index, request.ok)
-    if chunk is None:
-        raise HTTPException(status_code=400, detail=error)
-    return chunk
+    return project_manager.set_speaker_ok(uid, request.ok)
 
 class RelabelRequest(BaseModel):
     old: str

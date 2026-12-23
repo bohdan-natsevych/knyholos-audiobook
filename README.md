@@ -599,6 +599,8 @@ The parts of a script chunk that the LLM could not script keep their text as NAR
 
 Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
 
+A request about one line names it by its `uid` in the list of chunks, not by its position, which changes. When no line has it any more (it was deleted, or its script was replaced), the answer is 409 with `line_gone` and nothing changes: get the chunks again.
+
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
 curl http://127.0.0.1:4200/api/text_check
@@ -612,12 +614,21 @@ curl -X POST http://127.0.0.1:4200/api/text_check/approve \
 curl http://127.0.0.1:4200/api/chunks
 
 # Update a chunk
-curl -X POST http://127.0.0.1:4200/api/chunks/5 \
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid> \
   -H "Content-Type: application/json" \
   -d '{"text": "Updated dialogue", "instruct": "Excited, bright energy."}'
 
+# Insert an empty chunk after this one
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/insert
+
+# Delete a chunk, and put it back with "deleted" and "after_uid" of the reply (null: before the first chunk)
+curl -X DELETE http://127.0.0.1:4200/api/chunks/<uid>
+curl -X POST http://127.0.0.1:4200/api/chunks/restore \
+  -H "Content-Type: application/json" \
+  -d '{"chunk": <deleted>, "after_uid": "<after_uid>"}'
+
 # Generate audio for single chunk
-curl -X POST http://127.0.0.1:4200/api/chunks/5/generate
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate
 
 # Standard batch render (parallel individual calls)
 curl -X POST http://127.0.0.1:4200/api/generate_batch \
