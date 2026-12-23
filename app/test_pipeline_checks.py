@@ -7886,6 +7886,19 @@ class ProjectTests(unittest.TestCase):
             tags.append(self.pm.chunks_tag())
         self.assertEqual(len(set(tags)), len(tags))
 
+    def test_chunks_tag_names_the_script_that_has_no_rows_yet(self):
+        # The browser asks with the tag of the last answer: with an equal tag it would go on showing that script's rows.
+        def write_script(text):
+            with open(self.pm.script_path, "w", encoding="utf-8") as f:
+                json.dump([{"speaker": "NARRATOR", "text": text}], f)
+            if os.path.exists(self.pm.chunks_path):
+                os.remove(self.pm.chunks_path)
+            tag = self.pm.chunks_tag()
+            self.assertEqual([c["text"] for c in self.pm.refresh_stale()], [text])
+            return tag
+
+        self.assertNotEqual(write_script("The first script."), write_script("Another script."))
+
     def test_chunk_list_changes_hold_only_the_rows_that_changed(self):
         def apply(old, changes):
             rows = {c["uid"]: c for c in old}

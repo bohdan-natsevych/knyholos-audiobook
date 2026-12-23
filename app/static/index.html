@@ -3609,10 +3609,10 @@
 
         const BACKUP_FIRST = 'The current project is saved as a backup first. Only the 10 newest automatic backups are kept; Save Project keeps the current book for good. Continue?';
 
-        // CLAUDE CODE: What an action that replaces the Editor's lines says before it; `status` is the
-        // project's, whose lines are null when they cannot be read.
+        // CLAUDE CODE: What an action that replaces the Editor's lines says before it, with the project
+        // file that cannot be used; `status` is the project's, whose lines are null when they cannot be read.
         function replacingLinesWarning(action, { lines, error }) {
-            return lines === null ? `${error} ${action} replaces the Editor's lines.` : `${action} replaces the Editor's ${lines} lines.`;
+            return `${error ? `${error} ` : ''}${action} replaces the Editor's ${lines === null ? '' : `${lines} `}lines.`;
         }
 
         // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
@@ -3623,11 +3623,15 @@
 
         // CLAUDE CODE: The only_failed of a Generate Script request, null when the user cancels: whether
         // it asks again only for the lines that lost their speakers (or whose answers wait) or writes a
-        // new script. The choice is offered only while there are such lines.
+        // new script. The choice is offered only while there are such lines; with a project file that
+        // cannot be used they may not be known.
         async function askOnlyFailed(singleSpeaker) {
             const status = await API.get('/api/project/status');
             const { retry_lines: failed, retry_skips: kept, waiting_answers: waiting } = status;
             if (singleSpeaker || (!failed && !waiting)) {
+                if (status.error && !singleSpeaker) {
+                    status.error += ' Because of this, lines that lost their speakers in failed script chunks cannot be asked for again alone.';
+                }
                 return await confirmReplacingLines('Generate Script', status) ? false : null;
             }
             const choice = await showChoice([

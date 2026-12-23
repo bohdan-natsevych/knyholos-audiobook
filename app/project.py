@@ -1195,8 +1195,9 @@ class ProjectManager:
 
     def chunks_tag(self):
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
-        code, chunks.json and the check results not written to it yet, the voice settings and
-        every voice's reference files, and config.json, from their file stats. Taken before
+        code, chunks.json and the check results not written to it yet, the script that gives the
+        rows while there is no chunks.json, the voice settings and every voice's reference
+        files, and config.json, from their file stats. Taken before
         refresh_stale, an equal tag later means an equal result; a file changed in
         between gives the next call another tag."""
         def stat(path):
@@ -1216,7 +1217,7 @@ class ProjectManager:
                 path = voice.get(key) if isinstance(voice, dict) else None
                 if path:
                     stats.append(stat(paths.data_path(path)))
-        stats += [stat(p) for p in (self.chunks_path, self.config_path)]
+        stats += [stat(p) for p in (self.chunks_path, self.script_path, self.config_path)]
         payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
