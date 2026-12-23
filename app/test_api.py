@@ -254,9 +254,10 @@ def test_save_config_roundtrip():
     original = r.json()
     shared["original_config"] = original
 
-    # Build test config with modified language
+    # Build test config with the other language
+    language = "English" if original["language"] == "Russian" else "Russian"
     test_config = {
-        "language": "_test_roundtrip_lang",
+        "language": language,
         "llm": original["llm"],
         "tts": {**original.get("tts", {}), "clone_engine": "qwen"},
         "prompts": original.get("prompts"),
@@ -264,7 +265,7 @@ def test_save_config_roundtrip():
                        "narrator_voice_description": "_test_narrator_description",
                        "persona_voice_takes": 5},
     }
-    test_config["tts"].setdefault("mode", "external")
+    test_config["tts"].setdefault("mode", "local")
     test_config["tts"].setdefault("url", "http://127.0.0.1:7860")
     test_config["tts"].setdefault("device", "auto")
 
@@ -276,7 +277,7 @@ def test_save_config_roundtrip():
     r = get("/api/config")
     assert_status(r, 200)
     readback = r.json()
-    if readback.get("language") != "_test_roundtrip_lang":
+    if readback.get("language") != language:
         raise TestFailure("Config round-trip failed: language not persisted")
     if readback.get("tts", {}).get("clone_engine") != "qwen":
         raise TestFailure("Config round-trip failed: clone_engine not persisted")
@@ -304,7 +305,7 @@ def test_save_config_roundtrip():
     restore = {
         "language": original["language"],
         "llm": original["llm"],
-        "tts": original.get("tts", {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"}),
+        "tts": original.get("tts", {"mode": "local", "url": "http://127.0.0.1:7860", "device": "auto"}),
         "prompts": original.get("prompts"),
         "generation": original.get("generation"),
     }
@@ -329,7 +330,7 @@ def test_save_pause_config_roundtrip():
         "prompts": original.get("prompts"),
         "generation": original.get("generation"),
     }
-    test_config["tts"].setdefault("mode", "external")
+    test_config["tts"].setdefault("mode", "local")
     test_config["tts"].setdefault("url", "http://127.0.0.1:7860")
     test_config["tts"].setdefault("device", "auto")
 
@@ -351,7 +352,7 @@ def test_save_pause_config_roundtrip():
     # Restore original
     restore = {
         "llm": original["llm"],
-        "tts": original.get("tts", {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"}),
+        "tts": original.get("tts", {"mode": "local", "url": "http://127.0.0.1:7860", "device": "auto"}),
         "prompts": original.get("prompts"),
         "generation": original.get("generation"),
     }
@@ -433,7 +434,7 @@ def test_save_config_keeps_unsent_settings():
     original = r.json()
     base = {"llm": original["llm"], "prompts": original.get("prompts"), "generation": original.get("generation")}
     tts = {k: v for k, v in original.get("tts", {}).items() if k != "drama3_model"}
-    tts.setdefault("mode", "external")
+    tts.setdefault("mode", "local")
     tts.setdefault("url", "http://127.0.0.1:7860")
     tts.setdefault("device", "auto")
     try:
@@ -452,7 +453,7 @@ def test_save_review_batch_size_roundtrip():
     original = r.json()
     base = {
         "llm": original["llm"],
-        "tts": original.get("tts") or {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"},
+        "tts": original.get("tts") or {"mode": "local", "url": "http://127.0.0.1:7860", "device": "auto"},
         "prompts": original.get("prompts"),
     }
     try:
@@ -473,7 +474,7 @@ def test_save_tts_render_settings_roundtrip():
     r = get("/api/config")
     assert_status(r, 200)
     original = r.json()
-    tts = original.get("tts") or {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"}
+    tts = original.get("tts") or {"mode": "local", "url": "http://127.0.0.1:7860", "device": "auto"}
     base = {"llm": original["llm"], "prompts": original.get("prompts"), "generation": original.get("generation")}
     try:
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
@@ -651,6 +652,88 @@ def test_get_default_prompts():
     if data.get("generation", {}).get("chunk_size") != 3000 or set(data["generation"]) != set(
             get("/api/config").json()["generation"]):
         raise TestFailure(f"Expected the default generation settings: {data.get('generation')}")
+
+
+# ── Section: Capabilities ───────────────────────────────────
+
+def test_capabilities_are_exactly_the_core_set():
+    r = get("/api/capabilities")
+    assert_status(r, 200)
+    if r.json() != {"languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
+                    "voice_types": ["custom", "clone", "design"], "tts_modes": ["local"]}:
+        raise TestFailure(f"Unexpected capabilities: {r.text}")
+
+
+def refused_settings(name, bodies):
+    """Each of {value: body} must be refused for the setting `name`, and change nothing."""
+    before = get("/api/config").json()
+    for value, body in bodies.items():
+        for path in ("/api/config", "/api/config/impact"):
+            r = post(path, json=body)
+            assert_status(r, 422, f"{path} {body}")
+            if r.json()["problems"] != [f"{name}: {value} is not available in this release"]:
+                raise TestFailure(f"{path}: unexpected reason: {r.text}")
+    if get("/api/config").json() != before:
+        raise TestFailure("A refused save changed the settings")
+
+
+def test_auto_ukrainian_and_unknown_languages_are_rejected():
+    refused_settings("language", {language: {"language": language, "tts": {"check_threads": 3}}
+                                  for language in ("Auto", "Ukrainian", "Chinese", "_test_language")})
+    r = post("/api/voice_design/preview", json={"description": "x", "sample_text": "x", "language": "Ukrainian"})
+    assert_status(r, 422)
+    if "Ukrainian is not available in this release" not in r.text:
+        raise TestFailure(f"Unexpected reason: {r.text}")
+
+
+def test_external_mode_is_rejected():
+    refused_settings("tts.mode", {"external": {"tts": {"mode": "external"}}})
+    refused_settings("tts.clone_engine", {"espeech": {"tts": {"clone_engine": "espeech"}}})
+
+
+def test_deferred_voice_types_are_rejected():
+    """No voice can get such a type; a stored one stays when the other voices are saved."""
+    require_local()
+    path = os.path.join(shared["data_dir"], "voice_config.json")
+    before = read(path) if os.path.exists(path) else None
+    stored = {"MARCUS": {"type": "lora", "adapter_id": "x"}, "ELENA": {"type": "custom", "voice": "Serena"}}
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(stored, f)
+        for voice_type in ("lora", "builtin_lora", "external"):
+            r = post("/api/save_voice_config", json={"ELENA": RYAN, "MARCUS": {"type": voice_type}})
+            assert_status(r, 422)
+            if "MARCUS" not in r.text or f"{voice_type} is not available in this release" not in r.text:
+                raise TestFailure(f"The refusal does not name the speaker and the type: {r.text}")
+        if json.loads(read(path)) != stored:
+            raise TestFailure(f"A refused save changed the voices: {read(path)}")
+        assert_status(post("/api/save_voice_config", json={"ELENA": RYAN, "MARCUS": {"alias_of": None}}), 200)
+        if json.loads(read(path)) != {**stored, "ELENA": RYAN}:
+            raise TestFailure(f"The stored voice was changed: {read(path)}")
+    finally:
+        if before is None:
+            os.remove(path)
+        else:
+            with open(path, "wb") as f:
+                f.write(before)
+
+
+def test_deferred_endpoints_are_closed():
+    archive = {"file": (f"{TEST_PREFIX}set.zip", io.BytesIO(b"not read"), "application/zip")}
+    for call, feature in ((lambda: get("/api/lora/datasets"), "LoRA training"),
+                          (lambda: post("/api/lora/upload_dataset", files=archive), "LoRA training"),
+                          (lambda: post("/api/lora/train", json={"name": "x", "dataset_id": "x"}), "LoRA training"),
+                          (lambda: post("/api/lora/train", data=b"{not json"), "LoRA training"),
+                          (lambda: get("/api/lora/models"), "The LoRA voice library"),
+                          (lambda: post("/api/lora/test", json={"adapter_id": "x", "text": "x"}), "The LoRA voice library"),
+                          (lambda: post("/api/lora/preview/x"), "The LoRA voice library"),
+                          (lambda: post("/api/dataset_builder/create", json={"name": f"{TEST_PREFIX}x"}), "The dataset builder"),
+                          (lambda: post("/api/preparer/batch/start", json={"tasks": []}), "The dataset preparer")):
+        r = call()
+        assert_status(r, 404)
+        if r.json() != {"detail": f"{feature} is not available in this release."}:
+            raise TestFailure(f"Unexpected refusal: {r.text}")
+    assert_status(get("/api/features"), 404)
 
 
 # ── Section 2b: System Stats ───────────────────────────────
@@ -1600,11 +1683,14 @@ def test_routes_endpoint():
 def test_lines_without_a_route_are_refused():
     require_chunks()
     before = get("/api/chunks").json()
-    save_voices({"type": "lora", "adapter_path": "x"})
+    require_local()
+    speakers = [v["name"] for v in get("/api/voices").json()]
+    with open(os.path.join(shared["data_dir"], "voice_config.json"), "w", encoding="utf-8") as f:
+        json.dump({speaker: {"type": "lora", "adapter_path": "x"} for speaker in speakers}, f)
     try:
         routes = get("/api/routes").json()
         speaker = before[0]["speaker"]
-        if list(routes[speaker]) != ["error"] or "lora" not in routes[speaker]["error"]:
+        if list(routes[speaker]) != ["error"] or "lora is not available in this release" not in routes[speaker]["error"]:
             raise TestFailure(f"Unexpected route of a LoRA voice: {routes}")
         for endpoint, body in (("/api/chunks/0/generate", {}), ("/api/generate_batch", {"json": {"indices": [0]}}),
                                ("/api/generate_batch_fast", {"json": {"indices": [0]}})):
@@ -2071,69 +2157,6 @@ def test_status_unknown_task():
     assert_status(r, 404)
 
 
-# ── Section: Preparer ─────────────────────────────────────────
-
-def test_features_endpoint():
-    r = get("/api/features")
-    assert_status(r, 200)
-    data = r.json()
-    # Preparer flag must exist and be a boolean so the frontend can
-    # decide whether to show the tab.
-    if not isinstance(data.get("preparer"), bool):
-        raise TestFailure(f"features.preparer must be bool, got {data}")
-
-
-def test_preparer_status():
-    r = get("/api/status/preparer")
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "running")
-    assert_key(data, "logs")
-    assert_key(data, "status")
-
-
-def test_batch_preparer_status():
-    r = get("/api/status/batch_preparer")
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "running")
-    assert_key(data, "logs")
-    assert_key(data, "tasks")
-
-
-def test_preparer_cancel_when_idle():
-    r = post("/api/preparer/cancel", json={})
-    assert_status(r, 400)
-
-
-def test_preparer_list_outputs():
-    r = get("/api/preparer/list")
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "files")
-
-
-def test_preparer_download_404():
-    r = get("/api/preparer/download/nonexistent_xyz.zip")
-    assert_status(r, 404)
-
-
-def test_batch_preparer_start_schema():
-    r = post("/api/preparer/batch/start", json={"tasks": [
-        {"audio_filename": "test.wav", "output_filename": "test.zip"}
-    ]})
-    # 200 = started (script present), 400 = already running, 503 = script absent
-    if r.status_code not in (200, 400, 503):
-        raise TestFailure(f"Unexpected status {r.status_code}: {r.text[:200]}")
-
-
-def test_batch_preparer_cancel():
-    r = post("/api/preparer/batch/cancel", json={})
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "status")
-
-
 # ── Section 9: Voice Design ─────────────────────────────────
 
 def test_voice_design_list():
@@ -2244,168 +2267,6 @@ def test_clone_voices_upload_and_delete():
     found = any(v["id"] == voice_id for v in r.json())
     if found:
         raise TestFailure(f"Deleted voice {voice_id} still in list")
-
-
-# ── Section 10: LoRA Datasets ───────────────────────────────
-
-def test_lora_list_datasets():
-    r = get("/api/lora/datasets")
-    assert_status(r, 200)
-    data = r.json()
-    if not isinstance(data, list):
-        raise TestFailure(f"Expected list, got {type(data).__name__}")
-
-
-def test_lora_delete_dataset_404():
-    r = delete(f"/api/lora/datasets/{TEST_PREFIX}fake_ds")
-    assert_status(r, 404)
-
-
-def test_lora_upload_bad_file():
-    files = {"file": (f"{TEST_PREFIX}bad.txt", io.BytesIO(b"not a zip"), "text/plain")}
-    r = post("/api/lora/upload_dataset", files=files)
-    # Should fail — not a valid zip
-    if r.status_code < 400:
-        raise TestFailure(f"Expected error for non-zip upload, got {r.status_code}")
-
-
-# ── Section 11: LoRA Models ─────────────────────────────────
-
-def test_lora_list_models():
-    r = get("/api/lora/models")
-    assert_status(r, 200)
-    data = r.json()
-    if not isinstance(data, list):
-        raise TestFailure(f"Expected list, got {type(data).__name__}")
-    # Verify built-in adapters have 'downloaded' field
-    for m in data:
-        if m.get("builtin"):
-            if "downloaded" not in m:
-                raise TestFailure(f"Built-in adapter {m['id']} missing 'downloaded' field")
-    shared["lora_models"] = data
-
-
-def test_lora_download_invalid():
-    r = post(f"/api/lora/download/{TEST_PREFIX}fake_adapter", json={})
-    if r.status_code < 400:
-        raise TestFailure(f"Expected error for invalid adapter, got {r.status_code}")
-
-
-def test_lora_delete_model_404():
-    r = delete(f"/api/lora/models/{TEST_PREFIX}fake_model")
-    assert_status(r, 404)
-
-
-def test_lora_train_bad_dataset():
-    r = post("/api/lora/train", json={
-        "name": f"{TEST_PREFIX}model",
-        "dataset_id": f"{TEST_PREFIX}nonexistent_ds"
-    })
-    # Should fail — dataset does not exist
-    if r.status_code < 400:
-        raise TestFailure(f"Expected error for bad dataset, got {r.status_code}")
-
-
-def test_lora_preview_404():
-    r = post(f"/api/lora/preview/{TEST_PREFIX}fake_adapter")
-    assert_status(r, 404)
-
-
-def test_lora_auditions_are_refused():
-    models = shared.get("lora_models", [])
-    if not models:
-        raise TestFailure("SKIP: no LoRA models available")
-    adapter = models[0]["id"]
-    for r in (post(f"/api/lora/preview/{adapter}"),
-              post("/api/lora/test", json={"adapter_id": adapter, "text": "This is a test of the LoRA voice."})):
-        assert_status(r, 409)
-        if list(r.json()["route_errors"]) != [adapter]:
-            raise TestFailure(f"Unexpected refusal: {r.text}")
-
-
-# ── Section 12: Dataset Builder CRUD ────────────────────────
-
-def test_dataset_builder_list():
-    r = get("/api/dataset_builder/list")
-    assert_status(r, 200)
-    data = r.json()
-    if not isinstance(data, list):
-        raise TestFailure(f"Expected list, got {type(data).__name__}")
-
-
-def test_dataset_builder_create():
-    r = post("/api/dataset_builder/create", json={
-        "name": f"{TEST_PREFIX}builder_proj"
-    })
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "name")
-
-
-def test_dataset_builder_update_meta():
-    r = post("/api/dataset_builder/update_meta", json={
-        "name": f"{TEST_PREFIX}builder_proj",
-        "description": "A test voice description",
-        "global_seed": "42"
-    })
-    assert_status(r, 200)
-
-
-def test_dataset_builder_update_rows():
-    r = post("/api/dataset_builder/update_rows", json={
-        "name": f"{TEST_PREFIX}builder_proj",
-        "rows": [
-            {"emotion": "neutral", "text": "Hello world.", "seed": ""},
-            {"emotion": "happy", "text": "Great to see you!", "seed": ""}
-        ]
-    })
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("sample_count") != 2:
-        raise TestFailure(f"Expected sample_count=2, got {data.get('sample_count')}")
-
-
-def test_dataset_builder_status():
-    r = get(f"/api/dataset_builder/status/{TEST_PREFIX}builder_proj")
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "description")
-    assert_key(data, "samples")
-    assert_key(data, "running")
-    assert_key(data, "logs")
-    if len(data["samples"]) != 2:
-        raise TestFailure(f"Expected 2 samples, got {len(data['samples'])}")
-
-
-def test_dataset_builder_cancel():
-    r = post("/api/dataset_builder/cancel")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") not in ("not_running", "cancelling"):
-        raise TestFailure(f"Unexpected cancel status: {data}")
-
-
-def test_dataset_builder_save_no_samples():
-    r = post("/api/dataset_builder/save", json={
-        "name": f"{TEST_PREFIX}builder_proj",
-        "ref_index": 0
-    })
-    # Should fail — no completed samples
-    if r.status_code < 400:
-        raise TestFailure(f"Expected error for save with no samples, got {r.status_code}")
-
-
-def test_dataset_builder_delete():
-    r = delete(f"/api/dataset_builder/{TEST_PREFIX}builder_proj")
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "deleted":
-        raise TestFailure(f"Expected status=deleted, got {data}")
-
-
-def test_dataset_builder_delete_404():
-    r = delete(f"/api/dataset_builder/{TEST_PREFIX}nonexistent")
-    assert_status(r, 404)
 
 
 # ── Section 13: Persona Generation ──────────────────────────
@@ -2542,45 +2403,6 @@ def test_export_audacity():
     require_job_done("audacity_export", "Export complete")
 
 
-def test_lora_generate_dataset():
-    r = post("/api/lora/generate_dataset", json={
-        "name": f"{TEST_PREFIX}dataset",
-        "description": "A clear young male voice",
-        "samples": [
-            {"emotion": "neutral", "text": "Hello, this is a test sample."},
-            {"emotion": "happy", "text": "Great to see you today!"}
-        ]
-    })
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") != "started":
-        raise TestFailure(f"Expected status=started, got {data}")
-    require_job_done("dataset_gen", "2/2 samples generated")
-
-
-def test_dataset_builder_generate_sample():
-    # Create a temp project for this test
-    post("/api/dataset_builder/create", json={"name": f"{TEST_PREFIX}gen_proj"})
-    post("/api/dataset_builder/update_rows", json={
-        "name": f"{TEST_PREFIX}gen_proj",
-        "rows": [{"emotion": "neutral", "text": "Hello world.", "seed": ""}]
-    })
-
-    r = post("/api/dataset_builder/generate_sample", json={
-        "description": "A clear male voice",
-        "text": "Hello world.",
-        "dataset_name": f"{TEST_PREFIX}gen_proj",
-        "sample_index": 0,
-        "seed": -1
-    })
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "status")
-
-    # Cleanup
-    delete(f"/api/dataset_builder/{TEST_PREFIX}gen_proj")
-
-
 # ── Run all tests ────────────────────────────────────────────
 
 def run_all_tests():
@@ -2603,6 +2425,13 @@ def run_all_tests():
     run_test("save_persona_prompts_roundtrip", test_save_persona_prompts_roundtrip)
     run_test("config_impact_counts_without_saving", test_config_impact_counts_without_saving)
     run_test("get_default_prompts", test_get_default_prompts)
+
+    section("Capabilities")
+    run_test("capabilities_are_exactly_the_core_set", test_capabilities_are_exactly_the_core_set)
+    run_test("auto_ukrainian_and_unknown_languages_are_rejected", test_auto_ukrainian_and_unknown_languages_are_rejected)
+    run_test("external_mode_is_rejected", test_external_mode_is_rejected)
+    run_test("deferred_voice_types_are_rejected", test_deferred_voice_types_are_rejected)
+    run_test("deferred_endpoints_are_closed", test_deferred_endpoints_are_closed)
 
     section("System Stats")
     run_test("system_stats", test_system_stats)
@@ -2703,16 +2532,6 @@ def run_all_tests():
     run_test("status_known_tasks", test_status_known_tasks)
     run_test("status_unknown_task", test_status_unknown_task)
 
-    section("Preparer")
-    run_test("features_endpoint", test_features_endpoint)
-    run_test("preparer_status", test_preparer_status)
-    run_test("batch_preparer_status", test_batch_preparer_status)
-    run_test("preparer_cancel_when_idle", test_preparer_cancel_when_idle)
-    run_test("preparer_list_outputs", test_preparer_list_outputs)
-    run_test("preparer_download_404", test_preparer_download_404)
-    run_test("batch_preparer_start_schema", test_batch_preparer_start_schema)
-    run_test("batch_preparer_cancel", test_batch_preparer_cancel)
-
     section("Voice Design")
     run_test("voice_design_list", test_voice_design_list)
     run_test("voice_design_delete_404", test_voice_design_delete_404)
@@ -2724,30 +2543,6 @@ def run_all_tests():
     run_test("clone_voices_upload_bad_format", test_clone_voices_upload_bad_format)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
-
-    section("LoRA Datasets")
-    run_test("lora_list_datasets", test_lora_list_datasets)
-    run_test("lora_delete_dataset_404", test_lora_delete_dataset_404)
-    run_test("lora_upload_bad_file", test_lora_upload_bad_file)
-
-    section("LoRA Models")
-    run_test("lora_list_models", test_lora_list_models)
-    run_test("lora_download_invalid", test_lora_download_invalid)
-    run_test("lora_delete_model_404", test_lora_delete_model_404)
-    run_test("lora_train_bad_dataset", test_lora_train_bad_dataset)
-    run_test("lora_preview_404", test_lora_preview_404)
-    run_test("lora_auditions_are_refused", test_lora_auditions_are_refused)
-
-    section("Dataset Builder")
-    run_test("dataset_builder_list", test_dataset_builder_list)
-    run_test("dataset_builder_create", test_dataset_builder_create)
-    run_test("dataset_builder_update_meta", test_dataset_builder_update_meta)
-    run_test("dataset_builder_update_rows", test_dataset_builder_update_rows)
-    run_test("dataset_builder_status", test_dataset_builder_status)
-    run_test("dataset_builder_cancel", test_dataset_builder_cancel)
-    run_test("dataset_builder_save_no_samples", test_dataset_builder_save_no_samples)
-    run_test("dataset_builder_delete", test_dataset_builder_delete)
-    run_test("dataset_builder_delete_404", test_dataset_builder_delete_404)
 
     section("Persona Generation")
     run_test("cancel_persona_not_running", test_cancel_persona_not_running)
@@ -2766,12 +2561,6 @@ def run_all_tests():
     run_test("cancel_audio", test_cancel_audio)
     run_test("export_audacity", test_export_audacity, requires_full=True)
 
-    section("LoRA (TTS)")
-    run_test("lora_generate_dataset", test_lora_generate_dataset, requires_full=True)
-
-    section("Dataset Builder Generate (TTS)")
-    run_test("dataset_builder_generate_sample", test_dataset_builder_generate_sample, requires_full=True)
-
 
 # ── Cleanup ──────────────────────────────────────────────────
 
@@ -2784,24 +2573,6 @@ def cleanup():
             if project["name"].startswith(TEST_PREFIX):
                 delete(f"/api/projects/{project['name']}")
                 items.append(f"project {project['name']}")
-    except Exception:
-        pass
-
-    try:
-        delete(f"/api/dataset_builder/{TEST_PREFIX}builder_proj")
-        items.append("builder project")
-    except Exception:
-        pass
-
-    try:
-        delete(f"/api/dataset_builder/{TEST_PREFIX}gen_proj")
-        items.append("gen project")
-    except Exception:
-        pass
-
-    try:
-        delete(f"/api/lora/datasets/{TEST_PREFIX}dataset")
-        items.append("test dataset")
     except Exception:
         pass
 

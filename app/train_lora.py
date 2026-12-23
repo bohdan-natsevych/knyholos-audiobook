@@ -18,6 +18,11 @@ Usage:
         --epochs 50 --lr 5e-6 --lora_r 64 --lora_alpha 128
 """
 
+# CLAUDE CODE: Refused before the arguments are read and the heavy modules load.
+if __name__ == "__main__":
+    import config_store
+    raise SystemExit(config_store.not_available("LoRA training") + ".")
+
 import argparse
 import gc
 import json

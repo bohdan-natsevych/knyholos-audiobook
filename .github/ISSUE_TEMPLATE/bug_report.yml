@@ -67,12 +67,12 @@ body:
       required: false
 
   - type: dropdown
-    id: tts_mode
+    id: clone_engine
     attributes:
-      label: TTS Mode
+      label: Clone Voice Engine
       options:
-        - Local (built-in)
-        - External (Gradio server)
+        - Fish Audio Drama 3
+        - Qwen3-TTS
     validations:
       required: true
 
@@ -82,8 +82,7 @@ body:
       label: Voice type (if relevant)
       options:
         - Custom Voice
-        - Clone Voice
-        - LoRA Voice
+        - Voice Clone
         - Voice Design
         - Not applicable
     validations:

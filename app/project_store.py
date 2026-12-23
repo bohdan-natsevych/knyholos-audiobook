@@ -481,9 +481,12 @@ def _read_manifest(folder):
             problem = f"{MANIFEST}: not a project of format {FORMAT}"
         else:
             # CLAUDE CODE: A JSON file in the root that is none of the project's (another version
-            # saved it) is ignored: Open neither checks it nor writes it to the data root.
-            manifest["files"] = {rel: entry for rel, entry in manifest["files"].items()
-                                 if rel in (*COPIED_FILES, STATE_FILE) or not _ROOT_JSON.fullmatch(rel)}
+            # saved it) is ignored: Open neither checks it nor writes it to the data root. The
+            # project's count in any case of their names, as Windows finds them.
+            known = (*COPIED_FILES, STATE_FILE)
+            manifest["files"] = {rel.lower() if rel.lower() in known else rel: entry
+                                 for rel, entry in manifest["files"].items()
+                                 if rel.lower() in known or not _ROOT_JSON.fullmatch(rel)}
             return manifest
     except FileNotFoundError:
         problem = f"{MANIFEST}: missing"

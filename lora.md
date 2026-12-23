@@ -1,5 +1,7 @@
 # Qwen3-TTS LoRA Training Guide for Alexandria
 
+> LoRA training and LoRA voices are not available in this release.
+
 ## Quick Reference
 
 | Dataset Size | Epochs | Learning Rate | LoRA r | LoRA Alpha | Grad Accum | Target Loss |

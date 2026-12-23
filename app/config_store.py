@@ -1,4 +1,5 @@
 """config.json: every setting with its default, and the only code that reads or writes them.
+CAPABILITIES says which languages, engines and voice types this release offers.
 
 The app, the TTS engine and the stage scripts take their settings from effective(), which has
 every field, so a reader never needs a default of its own.
@@ -6,11 +7,35 @@ every field, so a reader never needs a default of its own.
 import copy
 import json
 import os
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic_core import PydanticCustomError
 
 from utils import ProjectFileError, atomic_json_write, read_config
+
+# CLAUDE CODE: The only list of what this release offers. The settings, the voices and the routes are checked
+# against it, and the page builds its choices from it (GET /api/capabilities).
+CAPABILITIES = {
+    "languages": ["English", "Russian"],
+    "clone_engines": ["drama3", "qwen"],
+    "voice_types": ["custom", "clone", "design"],
+    "tts_modes": ["local"],
+}
+
+
+def not_available(feature: str) -> str:
+    return f"{feature} is not available in this release"
+
+
+def offered(capability: str) -> AfterValidator:
+    """For a model's field: its value must be one that CAPABILITIES[capability] names."""
+    def check(value: str) -> str:
+        if value not in CAPABILITIES[capability]:
+            shown = value if len(value) <= 60 else value[:60] + "..."
+            raise PydanticCustomError("not_available", "{problem}", {"problem": not_available(shown or '""')})
+        return value
+    return AfterValidator(check)
 
 
 class _Settings(BaseModel):
@@ -26,14 +51,14 @@ class LLMConfig(_Settings):
 
 
 class TTSConfig(_Settings):
-    mode: Literal["local", "external"] = "local"
-    url: str = "http://127.0.0.1:7860"  # external mode only
-    device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
+    mode: Annotated[str, offered("tts_modes")] = "local"
+    url: str = "http://127.0.0.1:7860"  # "external" mode only
+    device: str = "auto"  # "auto", "cuda:0", "cpu", etc.
     # CLAUDE CODE: Engine for clone voices, in every language. "drama3": Fish Audio Drama 3
     # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
     # line's instruct as a "[direction]"; the server renders one line at a time. "qwen": Qwen3-TTS
     # Base, which follows each line's instruct.
-    clone_engine: Literal["drama3", "qwen"] = "drama3"
+    clone_engine: Annotated[str, offered("clone_engines")] = "drama3"
     drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
     drama3_model: str = Field(default="drama-3", min_length=1)
     # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):
@@ -108,7 +133,8 @@ class PromptConfig(_Settings):
 
 
 class AppConfig(_Settings):
-    language: str = "Russian"  # the book's: for speech, speech recognition and the comparison with the book
+    # The book's language: for speech, speech recognition and the comparison with the book
+    language: Annotated[str, offered("languages")] = "Russian"
     llm: LLMConfig = Field(default_factory=LLMConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
@@ -191,7 +217,7 @@ def _problems(error: ValidationError) -> list[str]:
         name, value = ".".join(map(str, e["loc"])), e["input"]
         if e["type"] == "extra_forbidden":
             problems.append(f"{name}: unknown setting")
-        elif e["loc"][0] == "llm" or e["type"] == "model_type" or isinstance(value, (dict, list)):
+        elif e["type"] == "not_available" or e["loc"][0] == "llm" or e["type"] == "model_type" or isinstance(value, (dict, list)):
             problems.append(f"{name}: {e['msg']}")
         else:
             text = json.dumps(value, ensure_ascii=False, default=str)

@@ -320,7 +320,7 @@ async def get_system_stats():
 
 # Data Models
 class VoiceConfigItem(BaseModel):
-    type: str = "custom"
+    type: Annotated[str, config_store.offered("voice_types")] = "custom"
     voice: Optional[str] = None
     character_style: Optional[str] = ""
     default_style: Optional[str] = ""  # backward compat, prefer character_style
@@ -348,7 +348,7 @@ class CheckClipsRequest(BaseModel):
 class VoiceDesignPreviewRequest(BaseModel):
     description: str
     sample_text: str
-    language: Optional[str] = None
+    language: Optional[Annotated[str, config_store.offered("languages")]] = None
 
 class VoiceDesignSaveRequest(BaseModel):
     name: str
@@ -813,6 +813,12 @@ async def get_config():
             raise
         return JSONResponse({"detail": "config.json is invalid: save Settings again.", "problems": e.problems,
                              "config": _with_prompt_texts(e.usable.model_dump()), **book}, status_code=409)
+
+@app.get("/api/capabilities")
+async def get_capabilities():
+    """What this release offers: the languages, clone engines, voice types and TTS modes that the
+    settings and the voices accept. Everything else is refused."""
+    return config_store.CAPABILITIES
 
 @app.get("/api/default_prompts")
 async def get_default_prompts():
@@ -2036,6 +2042,18 @@ async def clone_voices_delete(voice_id: str):
     logger.info(f"Clone voice deleted: {voice_id}")
     return {"status": "deleted", "voice_id": voice_id}
 
+## ── Deferred Features ─────────────────────────────────────────
+
+def deferred(feature: str):
+    """Decorator that closes the endpoint of a feature this release does not offer: it answers 404.
+    CLAUDE CODE: The endpoint that FastAPI gets has no parameters, so it reads nothing of the request."""
+    def close(endpoint):
+        async def refuse():
+            raise HTTPException(status_code=404, detail=config_store.not_available(feature) + ".")
+        refuse.__name__ = endpoint.__name__
+        return refuse
+    return close
+
 ## ── LoRA Training ──────────────────────────────────────────────
 
 LORA_MODELS_MANIFEST = os.path.join(LORA_MODELS_DIR, "manifest.json")
@@ -2056,6 +2074,7 @@ def _load_builtin_lora_manifest():
     return result
 
 @app.post("/api/lora/upload_dataset")
+@deferred("LoRA training")
 async def lora_upload_dataset(file: UploadFile = File(...)):
     """Upload a ZIP containing WAV files and metadata.jsonl."""
     if not file.filename.endswith(".zip"):
@@ -2117,6 +2136,7 @@ async def lora_upload_dataset(file: UploadFile = File(...)):
             os.remove(tmp_path)
 
 @app.post("/api/lora/generate_dataset")
+@deferred("LoRA training")
 async def lora_generate_dataset(request: LoraGenerateDatasetRequest, background_tasks: BackgroundTasks):
     """Generate a LoRA training dataset using Voice Designer.
 
@@ -2227,6 +2247,7 @@ async def lora_generate_dataset(request: LoraGenerateDatasetRequest, background_
     return {"status": "started", "dataset_id": safe_name, "total": total}
 
 @app.get("/api/lora/datasets")
+@deferred("LoRA training")
 async def lora_list_datasets():
     """List uploaded LoRA training datasets."""
     datasets = []
@@ -2248,6 +2269,7 @@ async def lora_list_datasets():
     return datasets
 
 @app.delete("/api/lora/datasets/{dataset_id}")
+@deferred("LoRA training")
 async def lora_delete_dataset(dataset_id: str):
     """Delete an uploaded dataset."""
     dataset_dir = os.path.join(LORA_DATASETS_DIR, dataset_id)
@@ -2259,6 +2281,7 @@ async def lora_delete_dataset(dataset_id: str):
     return {"status": "deleted", "dataset_id": dataset_id}
 
 @app.post("/api/lora/train")
+@deferred("LoRA training")
 async def lora_start_training(request: LoraTrainingRequest, background_tasks: BackgroundTasks):
     """Start LoRA training as a subprocess."""
     if process_state["lora_training"]["running"]:
@@ -2327,6 +2350,7 @@ async def lora_start_training(request: LoraTrainingRequest, background_tasks: Ba
     return {"status": "started", "adapter_id": adapter_id}
 
 @app.get("/api/lora/models")
+@deferred("The LoRA voice library")
 async def lora_list_models():
     """List all LoRA adapters (built-in + user-trained)."""
     models = _load_builtin_lora_manifest() + _load_manifest(LORA_MODELS_MANIFEST)
@@ -2349,6 +2373,7 @@ async def lora_list_models():
     return models
 
 @app.delete("/api/lora/models/{adapter_id}")
+@deferred("The LoRA voice library")
 async def lora_delete_model(adapter_id: str):
     """Delete a trained LoRA adapter. Built-in adapters cannot be deleted."""
     builtin = _load_builtin_lora_manifest()
@@ -2372,6 +2397,7 @@ async def lora_delete_model(adapter_id: str):
     return {"status": "deleted", "adapter_id": adapter_id}
 
 @app.post("/api/lora/download/{adapter_id}")
+@deferred("The LoRA voice library")
 async def lora_download_builtin(adapter_id: str):
     """Download a built-in LoRA adapter from HuggingFace."""
     manifest = fetch_builtin_manifest(BUILTIN_LORA_DIR)
@@ -2392,6 +2418,7 @@ async def lora_download_builtin(adapter_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/lora/test")
+@deferred("The LoRA voice library")
 async def lora_test_model(request: LoraTestRequest):
     """Generate test audio using a LoRA adapter (built-in or user-trained)."""
     # Check both manifests
@@ -2401,8 +2428,6 @@ async def lora_test_model(request: LoraTestRequest):
     entry = next((m for m in all_adapters if m["id"] == request.adapter_id), None)
     if not entry:
         raise HTTPException(status_code=404, detail="Adapter not found")
-    # CLAUDE CODE: Refused before an adapter is downloaded or a model is loaded.
-    routing.resolve(request.adapter_id, {request.adapter_id: {"type": "lora"}}, config_store.effective(CONFIG_PATH))
 
     is_builtin = entry.get("builtin", False)
     if is_builtin:
@@ -2454,6 +2479,7 @@ async def lora_test_model(request: LoraTestRequest):
 LORA_PREVIEW_TEXT = "The ancient library stood at the crossroads of two forgotten paths, its weathered stone walls covered in ivy that had been growing for centuries."
 
 @app.post("/api/lora/preview/{adapter_id}")
+@deferred("The LoRA voice library")
 async def lora_preview(adapter_id: str):
     """Generate or return cached preview audio for a LoRA adapter."""
     builtin = _load_builtin_lora_manifest()
@@ -2462,8 +2488,6 @@ async def lora_preview(adapter_id: str):
     entry = next((m for m in all_adapters if m["id"] == adapter_id), None)
     if not entry:
         raise HTTPException(status_code=404, detail="Adapter not found")
-    # CLAUDE CODE: Refused before an adapter is downloaded or a model is loaded.
-    routing.resolve(adapter_id, {adapter_id: {"type": "lora"}}, config_store.effective(CONFIG_PATH))
 
     is_builtin = entry.get("builtin", False)
     if is_builtin:
@@ -2538,6 +2562,7 @@ def _save_builder_state(name, state):
         json.dump(state, f, indent=2, ensure_ascii=False)
 
 @app.get("/api/dataset_builder/list")
+@deferred("The dataset builder")
 async def dataset_builder_list():
     """List existing dataset builder projects."""
     projects = []
@@ -2556,6 +2581,7 @@ async def dataset_builder_list():
     return projects
 
 @app.post("/api/dataset_builder/create")
+@deferred("The dataset builder")
 async def dataset_builder_create(request: DatasetBuilderCreateRequest):
     """Create a new dataset builder project."""
     safe_name = project_store.sanitize_name(request.name)
@@ -2568,6 +2594,7 @@ async def dataset_builder_create(request: DatasetBuilderCreateRequest):
     return {"name": safe_name}
 
 @app.post("/api/dataset_builder/update_meta")
+@deferred("The dataset builder")
 async def dataset_builder_update_meta(request: DatasetBuilderUpdateMetaRequest):
     """Update project description and global seed without touching samples."""
     safe_name = project_store.sanitize_name(request.name)
@@ -2581,6 +2608,7 @@ async def dataset_builder_update_meta(request: DatasetBuilderUpdateMetaRequest):
     return {"status": "ok"}
 
 @app.post("/api/dataset_builder/update_rows")
+@deferred("The dataset builder")
 async def dataset_builder_update_rows(request: DatasetBuilderUpdateRowsRequest):
     """Update row definitions, preserving existing generation status/audio."""
     safe_name = project_store.sanitize_name(request.name)
@@ -2611,6 +2639,7 @@ async def dataset_builder_update_rows(request: DatasetBuilderUpdateRowsRequest):
     return {"status": "ok", "sample_count": len(new_samples)}
 
 @app.post("/api/dataset_builder/generate_sample")
+@deferred("The dataset builder")
 async def dataset_builder_generate_sample(request: DatasetSampleGenRequest):
     """Generate a single dataset sample using VoiceDesign."""
     engine = project_manager.get_engine()
@@ -2668,6 +2697,7 @@ async def dataset_builder_generate_sample(request: DatasetSampleGenRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/dataset_builder/generate_batch")
+@deferred("The dataset builder")
 async def dataset_builder_generate_batch(request: DatasetBatchGenRequest):
     """Batch generate dataset samples as a background task."""
     if process_state["dataset_builder"]["running"]:
@@ -2774,6 +2804,7 @@ async def dataset_builder_generate_batch(request: DatasetBatchGenRequest):
     return {"status": "started", "dataset_name": safe_name, "total": total}
 
 @app.post("/api/dataset_builder/cancel")
+@deferred("The dataset builder")
 async def dataset_builder_cancel():
     """Cancel ongoing batch dataset generation."""
     if process_state["dataset_builder"]["running"]:
@@ -2782,6 +2813,7 @@ async def dataset_builder_cancel():
     return {"status": "not_running"}
 
 @app.get("/api/dataset_builder/status/{name}")
+@deferred("The dataset builder")
 async def dataset_builder_status(name: str):
     """Get per-sample generation status for a dataset builder project."""
     state = _load_builder_state(name)
@@ -2794,6 +2826,7 @@ async def dataset_builder_status(name: str):
     }
 
 @app.post("/api/dataset_builder/save")
+@deferred("The dataset builder")
 async def dataset_builder_save(request: DatasetSaveRequest):
     """Finalize dataset builder project as a training dataset."""
     safe_name = project_store.sanitize_name(request.name)
@@ -2871,6 +2904,7 @@ async def dataset_builder_save(request: DatasetSaveRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/dataset_builder/{name}")
+@deferred("The dataset builder")
 async def dataset_builder_delete(name: str):
     """Discard a dataset builder working project."""
     work_dir = os.path.join(DATASET_BUILDER_DIR, name)
@@ -2882,18 +2916,8 @@ async def dataset_builder_delete(name: str):
 
 # ── Preparer ─────────────────────────────────────────────────────────────────
 
-@app.get("/api/features")
-async def feature_availability():
-    """Report which optional features are usable in this install.
-
-    The Preparer UI depends on app/alexandria_preparer.py being present;
-    when it isn't, the frontend hides the tab so users don't upload audio
-    only to hit a 503.
-    """
-    return {"preparer": os.path.exists(PREPARER_SCRIPT_PATH)}
-
-
 @app.post("/api/preparer/start")
+@deferred("The dataset preparer")
 async def preparer_start(
     background_tasks: BackgroundTasks,
     config_json: str = Form(...),
@@ -2959,6 +2983,7 @@ async def preparer_start(
 
 
 @app.post("/api/preparer/cancel")
+@deferred("The dataset preparer")
 async def preparer_cancel():
     state = process_state["preparer"]
     if not state["running"]:
@@ -2974,6 +2999,7 @@ async def preparer_cancel():
 
 
 @app.get("/api/preparer/list")
+@deferred("The dataset preparer")
 async def preparer_list_outputs():
     """List completed dataset ZIP files available for download."""
     files = []
@@ -2992,6 +3018,7 @@ async def preparer_list_outputs():
 
 
 @app.get("/api/preparer/download/{filename:path}")
+@deferred("The dataset preparer")
 async def preparer_download(filename: str):
     """Download a generated dataset ZIP."""
     root = os.path.realpath(PREPARER_OUTPUT_DIR)
@@ -3004,6 +3031,7 @@ async def preparer_download(filename: str):
 
 
 @app.post("/api/preparer/batch/start")
+@deferred("The dataset preparer")
 async def preparer_batch_start(request: BatchPreparerRequest, background_tasks: BackgroundTasks):
     """Process multiple audio files sequentially through the preparer script."""
     if not os.path.exists(PREPARER_SCRIPT_PATH):
@@ -3069,6 +3097,7 @@ async def preparer_batch_start(request: BatchPreparerRequest, background_tasks: 
 
 
 @app.post("/api/preparer/batch/cancel")
+@deferred("The dataset preparer")
 async def preparer_batch_cancel():
     process_state["batch_preparer"]["cancel"] = True
     return {"status": "cancel_requested"}

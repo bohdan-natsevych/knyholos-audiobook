@@ -1,5 +1,10 @@
 """Build a LoRA-ready voice dataset from user-provided speech audio."""
 
+# CLAUDE CODE: Refused before the arguments are read and the heavy modules load.
+if __name__ == "__main__":
+    import config_store
+    raise SystemExit(config_store.not_available("The dataset preparer") + ".")
+
 import argparse
 import json
 import math

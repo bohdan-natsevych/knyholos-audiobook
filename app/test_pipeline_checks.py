@@ -29,7 +29,6 @@ import threading
 import time
 import traceback
 import types
-import typing
 import unicodedata
 import unittest
 import zipfile
@@ -197,10 +196,13 @@ class DataRootTests(unittest.TestCase):
         script, single = ["generate_script.py", book], ["generate_script.py", book, "--single-speaker"]
         review, personas = ["review_script.py"], ["generate_personas.py"]
         invalid = '{"generation": {"chunk_size": "big"}}'
+        deferred = '{"language": "French", "tts": {"mode": "external"}}'
         for command, name, content, error in (
                 *((command, "config.json", *case) for command in (script, single, review, personas) for case in (
                     ("{broken", "config.json is unreadable"),
-                    (invalid, "config.json is invalid: generation.chunk_size: .*Save Settings again"))),
+                    (invalid, "config.json is invalid: generation.chunk_size: .*Save Settings again"),
+                    (deferred, "config.json is invalid: language: French is not available in this release; "
+                               "tts.mode: external is not available in this release. Save Settings again"))),
                 *((command, "voice_config.json", "{broken", "voice_config.json is unreadable")
                   for command in (review, personas))):
             with self.subTest(command=command, name=name, content=content):
@@ -3083,6 +3085,34 @@ class ConfigStoreTests(unittest.TestCase):
                 self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation")},
                                  {key: config[key] for key in ("language", "llm", "tts", "generation")})
 
+    def test_capabilities_are_exactly_the_core_set(self):
+        self.assertEqual(config_store.CAPABILITIES, {
+            "languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
+            "voice_types": ["custom", "clone", "design"], "tts_modes": ["local"]})
+
+    def test_a_value_outside_the_release_is_refused(self):
+        self._write({"language": "English"})
+        for partial, name in (*(({"language": language}, "language") for language in (
+                                  "Auto", "Ukrainian", "French", "Chinese", "russian", "Klingon")),
+                              *(({"tts": {"clone_engine": engine}}, "tts.clone_engine") for engine in (
+                                  "espeech", "qwen_stress", "Drama3")),
+                              ({"tts": {"mode": "external"}}, "tts.mode")):
+            value = partial.get("language") or next(iter(partial["tts"].values()))
+            with self.subTest(value):
+                problems = [f"{name}: {value} is not available in this release"]
+                error = self._refused(config_store.save, self.path, partial)
+                self.assertIsInstance(error, config_store.InvalidSettings)
+                self.assertEqual(error.problems, problems)
+                invalid = os.path.join(self.dir, "invalid.json")
+                utils.atomic_json_write(partial, invalid)
+                with self.assertRaises(config_store.ConfigError) as caught:
+                    config_store.load(invalid)
+                os.remove(invalid)
+                self.assertEqual(caught.exception.problems, problems)
+                self.assertEqual(caught.exception.usable, config_store.AppConfig())
+        long = self._refused(config_store.save, self.path, {"language": "x" * 5000}).problems[0]
+        self.assertLess(len(long), 200)
+
     def test_partial_save_keeps_the_other_fields(self):
         first = config_store.save(self.path, {"language": "English", "tts": {"drama3_model": "mine", "batch_seed": 5},
                                               "generation": {"banned_tokens": ["a", "b"]}})
@@ -3163,12 +3193,20 @@ class ConfigStoreTests(unittest.TestCase):
                                      {k: limits[limit] for k, limit in (("min", "ge"), ("max", "le")) if limit in limits})
         self.assertEqual(compared, page.split('id="config-form"')[1].split("</form>")[0].count('type="number"'))
 
-    def test_the_page_offers_the_clone_engines_the_app_has(self):
+    def test_the_page_renders_only_what_the_release_offers(self):
         with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
-            select = re.search(r'id="tts-clone-engine">(.*?)</select>', f.read(), re.S)[1]
-        offered = re.findall(r'<option value="([^"]*)"', select)
-        accepted = typing.get_args(config_store.TTSConfig.model_fields["clone_engine"].annotation)
-        self.assertEqual((offered, list(accepted)), (["drama3", "qwen"],) * 2)
+            page = f.read()
+        rendered = re.sub(r"<template\b.*?</template>", "", page, flags=re.S)
+        tabs = re.findall(r'class="nav-link[^"]*" data-tab="([^"]+)"', rendered)
+        self.assertEqual(tabs, ["setup", "script", "voices", "editor", "audio", "designer"])
+        self.assertEqual(sorted(re.findall(r'<div id="([\w-]+)-tab" class="tab-content"', rendered)), sorted(tabs))
+        # The options come from GET /api/capabilities; the page has the name of each.
+        names = re.search(r"const OFFERED_NAMES = \{\n(.*?)\n {8}\};", page, re.S)[1]
+        for field in ("tts-language", "tts-clone-engine", "tts-mode"):
+            self.assertEqual(re.search(rf'id="{field}"[^>]*>(.*?)</select>', rendered, re.S)[1].strip(), "", field)
+        for capability in ("clone_engines", "voice_types", "tts_modes"):
+            for value in config_store.CAPABILITIES[capability]:
+                self.assertRegex(names, rf"\b{value}: '")
 
     def test_the_stages_have_no_llm_settings_of_their_own(self):
         for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
@@ -4600,16 +4638,16 @@ class RoutingTests(unittest.TestCase):
             "qwen_design", "local", "Russian", None, "ending", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"))
 
     def test_deferred_voice_type_is_refused(self):
-        for voice_type in ("lora", "builtin_lora", "external", "unknown"):
+        for voice_type in ("lora", "builtin_lora", "external", "unknown", ["custom"]):
             with self.subTest(voice_type):
                 reason = self.refused("A", {"A": {"type": voice_type, "voice": "Ryan", "adapter_path": "x"}})
-                self.assertIn(voice_type, reason)
+                self.assertIn(f"{voice_type} is not available in this release", reason)
         for voices in ({}, {"A": {}}, {"A": {"type": "custom"}}, {"A": {"type": "custom", "voice": None}},
                        {"A": {"type": "design", "description": " "}}, {"A": {"voice": "Ryan"}}):
             with self.subTest(voices=voices):
                 self.assertIn("no voice", self.refused("A", voices))
-        for speaker in self.voices:
-            self.assertIn("external", self.refused(speaker, self.voices, mode="external"))
+        with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
+            self.assertIn("design is not available in this release", self.refused("DESIGN", self.voices))
 
     def test_missing_reference_is_refused(self):
         whole = self.voices["CLONE"]
@@ -6119,31 +6157,24 @@ class ProjectApiTests(unittest.TestCase):
                     self.assertNotIn("sk-SECRET", text)
 
     def test_a_reset_drops_an_engine_that_is_being_made(self):
-        app = self.app
-        os.makedirs(os.path.join(self.root, "datasets", "d"))
-        with mock.patch.multiple(app, LORA_DATASETS_DIR=os.path.join(self.root, "datasets"),
-                                 LORA_MODELS_DIR=os.path.join(self.root, "lora")):
-            for name, call in {
-                    "save": lambda: asyncio.run(app.save_config({"language": "English"})),
-                    "personas": self.personas,
-                    "LoRA training": lambda: asyncio.run(app.lora_start_training(
-                        app.LoraTrainingRequest(name="x", dataset_id="d"), self.tasks))}.items():
-                making, go_on = threading.Event(), threading.Event()
+        for name, call in {"save": lambda: asyncio.run(self.app.save_config({"language": "English"})),
+                           "personas": self.personas}.items():
+            making, go_on = threading.Event(), threading.Event()
 
-                def engine(config):
-                    making.set()
-                    go_on.wait(5)
-                    return _Engine()
-                self.pm.engine = None
-                with self.subTest(name), mock.patch.object(project, "TTSEngine", engine), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    render = threading.Thread(target=self.pm.get_engine)
-                    render.start()
-                    self.assertTrue(making.wait(5))
-                    threading.Timer(0.2, go_on.set).start()
-                    call()
-                    render.join(5)
-                    self.assertIsNone(self.pm.engine)
+            def engine(config):
+                making.set()
+                go_on.wait(5)
+                return _Engine()
+            self.pm.engine = None
+            with self.subTest(name), mock.patch.object(project, "TTSEngine", engine), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                render = threading.Thread(target=self.pm.get_engine)
+                render.start()
+                self.assertTrue(making.wait(5))
+                threading.Timer(0.2, go_on.set).start()
+                call()
+                render.join(5)
+                self.assertIsNone(self.pm.engine)
 
     def test_a_render_during_a_save_has_the_new_settings_and_their_engine(self):
         """A render that starts while a save writes config.json."""
@@ -6422,25 +6453,92 @@ class ProjectApiTests(unittest.TestCase):
             self.pm.generate_chunks_batch([0, 1], -1, 2)
         none = {"rendered_lines": 2, "stale_lines": 0, "route_errors": {}}
         self.assertEqual(asyncio.run(self.app.config_impact({"tts": {"check_clips": True}})), none)
-        impact = asyncio.run(self.app.config_impact({"tts": {"mode": "external"}}))
-        self.assertEqual((impact["rendered_lines"], impact["stale_lines"], list(impact["route_errors"])), (2, 2, ["A", "B"]))
-        self.assertIn("external", impact["route_errors"]["A"])
+        utils.atomic_json_write({**_custom_voices("A"), "B": {"type": "lora"}}, self.app.VOICE_CONFIG_PATH)
+        impact = asyncio.run(self.app.config_impact({"language": "English"}))
+        self.assertEqual(list(impact["route_errors"]), ["B"])
+        self.assertIn("lora is not available in this release", impact["route_errors"]["B"])
+        with self.assertRaises(config_store.InvalidSettings):
+            asyncio.run(self.app.config_impact({"tts": {"mode": "external"}}))
 
-    def test_lora_auditions_are_refused(self):
+    def test_every_deferred_endpoint_is_closed(self):
+        """Each answers 404 without reading the request, so nothing of it can run."""
+        closed = [route for route in self.app.app.routes
+                  if route.path.startswith(("/api/lora/", "/api/dataset_builder/", "/api/preparer/"))]
+        self.assertEqual(len(closed), 26)
+        for route in closed:
+            with self.subTest(route=route.path, methods=route.methods):
+                self.assertEqual(route.dependant.path_params + route.dependant.body_params, [])
+                self.assertRegex(self.refused(404, lambda: asyncio.run(route.endpoint())),
+                                 r"^(The )?[\w ]+ is not available in this release\.$")
+        self.assertNotIn("/api/features", [route.path for route in self.app.app.routes])
+
+    def test_the_scripts_of_deferred_features_do_not_run(self):
+        for script, feature in (("train_lora.py", "LoRA training"), ("alexandria_preparer.py", "The dataset preparer")):
+            with self.subTest(script):
+                run = subprocess.run([sys.executable, "-B", script, "--help"], cwd=paths.APP_DIR, capture_output=True,
+                                     text=True, timeout=120)
+                self.assertEqual((run.returncode, run.stdout, run.stderr.strip()),
+                                 (1, "", f"{feature} is not available in this release."))
+
+    def test_what_is_taken_off_the_list_is_gone_everywhere(self):
         app = self.app
-        with mock.patch.object(app, "_load_manifest", return_value=[{"id": "a", "builtin": True}]), \
-                mock.patch.object(app, "_load_builtin_lora_manifest", return_value=[]), \
-                mock.patch.object(app, "download_builtin_adapter", side_effect=AssertionError("a download")), \
-                mock.patch.object(self.pm, "engine_and_settings", side_effect=AssertionError("the engine was used")):
-            for name, call in {"test": lambda: app.lora_test_model(app.LoraTestRequest(adapter_id="a", text="x")),
-                               "preview": lambda: app.lora_preview("a")}.items():
-                with self.subTest(name), self.assertRaises(routing.RouteError) as caught:
-                    asyncio.run(call())
-                reply = asyncio.run(app.route_error(None, caught.exception))
-                self.assertEqual(reply.status_code, 409)
-                shown = json.loads(reply.body)
-                self.assertIn("lora", shown["detail"])
-                self.assertEqual(list(shown["route_errors"]), ["a"])
+        for capability, value, stored, setting in (
+                ("languages", "English", {"language": "English"}, "language"),
+                ("languages", "Russian", {"language": "Russian"}, "language"),
+                ("clone_engines", "qwen", {"tts": {"clone_engine": "qwen"}}, "tts.clone_engine")):
+            left = [v for v in config_store.CAPABILITIES[capability] if v != value]
+            with self.subTest(value), mock.patch.dict(config_store.CAPABILITIES, {capability: left}):
+                utils.atomic_json_write(stored, self.config)
+                self.assertEqual(asyncio.run(app.get_capabilities())[capability], left)
+                problem = f"{setting}: {value} is not available in this release"
+                reply = asyncio.run(app.get_config())
+                self.assertEqual((reply.status_code, json.loads(reply.body)["problems"]), (409, [problem]))
+                self.assertIn(problem, asyncio.run(app.get_project_status())["error"])
+                with self.assertRaises(config_store.InvalidSettings) as caught:
+                    asyncio.run(app.save_config(stored))
+                self.assertEqual(asyncio.run(app.invalid_settings(None, caught.exception)).status_code, 422)
+                self.assertEqual(json.loads(self.read("config.json")), stored)
+        with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
+            with self.assertRaisesRegex(ValueError, "design is not available in this release"):
+                app.VoiceConfigItem(type="design")
+        app.VoiceConfigItem(type="design")
+        with self.assertRaisesRegex(ValueError, "Auto is not available in this release"):
+            app.VoiceDesignPreviewRequest(description="x", sample_text="x", language="Auto")
+
+    def test_a_deferred_voice_stays_as_it_is(self):
+        app = self.app
+        lora = {"type": "lora", "adapter_id": "b1", "adapter_path": "lora_models/b1", "character_style": "low"}
+        utils.atomic_json_write({**_custom_voices("A"), "B": lora}, app.VOICE_CONFIG_PATH)
+        # What the Voices tab sends for all its cards: no type for a voice whose type it cannot offer.
+        both = {"A": app.VoiceConfigItem(type="custom", voice="Serena", alias_of=None), "B": app.VoiceConfigItem(alias_of=None)}
+        asyncio.run(app.save_voice_config(both))
+        self.assertEqual(json.loads(self.read("voice_config.json")), {"A": {"type": "custom", "voice": "Serena"}, "B": lora})
+        asyncio.run(app.save_voice_config({"B": app.VoiceConfigItem(alias_of="A")}))
+        self.assertEqual(json.loads(self.read("voice_config.json"))["B"], {**lora, "alias_of": "A"})
+        self.assertEqual(asyncio.run(app.get_routes())["B"]["engine"], "qwen_custom")
+
+    def test_a_project_with_deferred_voices_and_settings_opens(self):
+        app = self.app
+        voices = {"A": {"type": "builtin_lora", "adapter_id": "x"}, "B": {"type": "external", "voice": "Ryan"}}
+        config = {"language": "Auto", "tts": {"mode": "external", "check_clips": False}}
+        lines = [c["text"] for c in self.pm.load_chunks()]
+        utils.atomic_json_write(voices, app.VOICE_CONFIG_PATH)
+        utils.atomic_json_write(config, self.config)
+        self.save()
+        utils.atomic_json_write(_custom_voices("A", "B"), app.VOICE_CONFIG_PATH)
+        utils.atomic_json_write({}, self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.open()
+        self.assertEqual({v["name"]: v["config"] for v in asyncio.run(app.get_voices())}, voices)
+        self.assertEqual(json.loads(self.read("config.json")), config)
+        self.assertEqual(json.loads(asyncio.run(app.get_config()).body)["problems"],
+                         ["language: Auto is not available in this release", "tts.mode: external is not available in this release"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(app.save_config({"language": "English"}))
+        self.assertEqual([c["text"] for c in self.pm.refresh_stale()], lines)
+        self.assertEqual(json.loads(self.read("voice_config.json")), voices)
+        self.assertEqual({speaker: list(route) for speaker, route in asyncio.run(app.get_routes()).items()},
+                         {"A": ["error"], "B": ["error"]})
 
     def test_speaker_ok_or_relabel_clears_a_fallback(self):
         for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(1, self.app.SpeakerOkRequest())),
@@ -6494,15 +6592,6 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual((self.revisions(), self.tasks.tasks, app._project_busy()), ([], [], None))
         self.assertEqual(self.read("chunks.json"), before)
         self.assertIsNotNone(self.pm.engine)
-
-    def test_dataset_generation_does_not_start_with_a_damaged_config(self):
-        self.pm.engine = None
-        self.damage("config.json")
-        with mock.patch.object(self.app, "DATASET_BUILDER_DIR", os.path.join(self.root, "dataset_builder")), \
-                self.assertRaises(utils.ProjectFileError):
-            asyncio.run(self.app.dataset_builder_generate_batch(self.app.DatasetBatchGenRequest(
-                name="x", description="x", samples=[self.app.LoraDatasetSample(text="x")])))
-        self.assertFalse(self.app.process_state["dataset_builder"]["running"])
 
     def test_open_is_the_way_out_of_damaged_settings(self):
         utils.atomic_json_write({"A": {"type": "custom", "voice": "Ryan"}}, self.app.VOICE_CONFIG_PATH)
@@ -6991,6 +7080,24 @@ class ProjectRevisionTests(unittest.TestCase):
                 self._change_everything()
                 self._open(backup=project_store.save_auto_revision(self.root, self.config, "x", protect="a"))
                 self.assertEqual(self._project(), before)
+
+    def test_a_saved_file_counts_in_any_case_of_its_name(self):
+        """Windows opens chunks.json by the name Chunks.json."""
+        self._save()
+        manifest = json.loads(self._read("projects/a/manifest.json"))
+        good = json.loads(json.dumps(manifest))
+        for name in ("chunks.json", "voice_config.json", "text_check.json"):
+            manifest["files"][name.title()] = manifest["files"].pop(name)
+        self._write_json("projects/a/manifest.json", manifest)
+        self.assertEqual(project_store.validate_revision(self.root, "a")["files"], good["files"])
+        before = self._snapshot()
+        self._change_everything()
+        self._open()
+        self.assertEqual(self._project(), before)
+        # Such a file is checked like the others.
+        self._write("projects/a/files/chunks.json", b"damaged")
+        with self.assertRaises(project_store.RevisionError):
+            self._open()
 
     def test_open_without_a_saved_file_removes_the_working_one(self):
         for rel in ("state.json", "chunks.json", "cloned_audiobook.mp3"):

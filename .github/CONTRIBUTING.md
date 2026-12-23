@@ -38,7 +38,7 @@ Keep app code in `app/`. New modules should go there, not at the repo root.
 
 ```
 app/           # Application code (FastAPI, TTS, frontend)
-builtin_lora/  # Pre-trained LoRA presets
+builtin_lora/  # Pre-trained LoRA presets (not available in this release)
 ```
 
 Launcher scripts (`install.js`, `start.js`, etc.) stay at the root.
@@ -54,7 +54,7 @@ python test_api.py              # Quick tests (~37) — no TTS/LLM needed
 python test_api.py --full --config config.json
 ```
 
-Quick mode tests config, upload, scripts CRUD, voice config, chunks, status polling, voice design listing, LoRA models/datasets listing, dataset builder CRUD, and error handling — all without loading TTS models. If quick tests pass, your changes are unlikely to break existing functionality.
+Quick mode tests config, upload, scripts CRUD, voice config, chunks, status polling, voice design listing, what the release offers and refuses, and error handling — all without loading TTS models. If quick tests pass, your changes are unlikely to break existing functionality.
 
 If your PR modifies or adds API endpoints, add corresponding tests to `test_api.py`.
 

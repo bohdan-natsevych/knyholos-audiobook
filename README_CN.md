@@ -27,13 +27,10 @@
 
 ### 语音生成
 - **内置 TTS 引擎** — Qwen3-TTS 本地运行，无需外部服务器
-- **多语言支持** — 中文、英语、法语、德语、意大利语、日语、韩语、葡萄牙语、俄语、西班牙语，或自动检测
+- **支持的语言** — 英语和俄语
 - **预置声音** — 9 种预训练声音，支持基于指令的情感/语调控制
 - **声音克隆** — 仅需 5-15 秒参考音频即可克隆任何声音
 - **声音设计器** — 通过文字描述创建新声音（例如："温暖、低沉的男性声音，语调沉稳"）
-- **LoRA 声音训练** — 在自定义语音数据集上微调 Base 模型，创建持久的声音身份
-- **内置 LoRA 预设** — 开箱即用的预训练声音适配器
-- **数据集构建器** — 交互式工具，逐条创建训练数据集，支持预览
 - **批量处理** — 同时生成数十个语音块，吞吐量达实时速度的 3-6 倍
 - **编解码器编译** — 可选的 `torch.compile` 优化，批量解码速度提升 3-4 倍
 
@@ -148,7 +145,7 @@ TTS 模型**不包含在安装中**，首次生成音频时会自动从 Hugging 
 
 - 如果显存不足，请在设置标签页中降低 **Parallel Workers** 或 **Max Chars/Batch**
 - 生成前关闭其他 GPU 应用程序（游戏、其他 AI 工具）
-- 切换声音类型（Custom → Clone → LoRA）时会卸载并重新加载模型，暂时释放显存
+- 切换声音类型（Custom → Clone → Design）时会卸载并重新加载模型，暂时释放显存
 
 ### 5. 出问题时去哪里查看
 
@@ -171,7 +168,8 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 - **LLM Base URL**：`http://localhost:1234/v1`（LM Studio）或 `http://localhost:11434/v1`（Ollama）
 - **LLM API Key**：你的 API 密钥（本地服务器使用 `local`）
 - **LLM Model Name**：要使用的模型（例如 `qwen2.5-14b`）
-- **TTS Mode**：`local`（内置引擎，推荐）— 直接加载模型，无需外部服务器
+- **Language**：书籍的语言，俄语（默认）或英语
+- **Clone Voice Engine**：Fish Audio Drama 3（默认，需要单独的 audio.cpp 服务器）或 Qwen3-TTS（内置）
 - 完成后点击 **Save Configuration**
 
 **第 2 步 — 脚本**
@@ -182,7 +180,7 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 
 **第 3 步 — 声音**
 脚本中检测到的每个角色都会有一张声音卡片。为每个说话人：
-- 选择声音类型：Custom Voice（最简单）、Clone Voice、LoRA Voice 或 Voice Design
+- 选择声音类型：Custom Voice（最简单）、Voice Clone 或 Voice Design
 - 使用 Custom Voice 时，从 9 个预设中选择（Ryan、Serena、Aiden 等），可选设置角色风格（例如"沉稳的旁白语调"）
 - **生成角色** — 点击后 LLM 分析脚本，为每个角色创建声音描述、生成参考音频并自动分配克隆声音。切换"Advanced"可控制批量大小。这是为所有角色分配独特声音的最快方式
 - **说话人别名** — 使用声音卡片上的"Alias of"下拉菜单将一个说话人映射到另一个角色的声音（例如将"年轻的艾琳娜"设为"艾琳娜"的别名）
@@ -201,11 +199,7 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 
 ### 高级工具（可选）
 
-这些标签页面向需要更多声音控制的高级用户：
-
 - **设计器** — 通过文字描述创建新声音（例如"温和的年长女性，声音略带沙哑"）。保存后可在声音标签页中用作克隆参考
-- **数据集** — 交互式构建 LoRA 训练数据集，逐条创建并支持音频预览
-- **训练** — 在语音数据集上训练 LoRA 适配器，创建持久的声音身份，支持指令跟随
 
 ---
 
@@ -236,7 +230,7 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 - 首批生成较慢是正常现象（参见上方"首次启动"部分）
 
 ### 显存不足 / OOM 错误
-- 在设置中降低 **Max Chars/Batch**（特别是使用克隆/LoRA 声音且参考音频较长时）
+- 在设置中降低 **Max Chars/Batch**（特别是使用克隆声音且参考音频较长时）
 - 降低 **Parallel Workers**（批量大小）
 - 关闭其他 GPU 密集型应用程序
 - 如果仍然不行，尝试 `device: cpu`（速度会慢很多）
@@ -246,10 +240,9 @@ Conda 自带的 ffmpeg 在 Windows 上通常缺少 MP3 编码器（libmp3lame）
 - 安装带 MP3 支持的 ffmpeg：`conda install -c conda-forge ffmpeg`
 - 或移除 conda 的 ffmpeg 以使用系统自带的：`conda remove ffmpeg`
 
-### 中文书籍处理提示
-- 在设置标签页的 **Language** 下拉菜单中选择"Chinese"或"Auto"
-- 默认 LLM 提示是为英文编写的 — 处理中文书籍时，建议在设置标签页的"Prompt Customization"部分修改提示，使其适配中文对话约定（如使用「」引号等）
-- 提示文件 `default_prompts.txt` 和 `review_prompts.txt` 可永久修改，更改即时生效无需重启
+### 本版本不提供的功能
+- 其他语言（包括中文和自动检测）、外部 Gradio TTS 服务器、LoRA 声音及其训练、数据集工具。页面不显示这些选项，API 会拒绝它们
+- 磁盘上已有的数据集和适配器会保留
 
 ---
 
@@ -269,7 +262,7 @@ Conda 自带的 ffmpeg 在 Windows 上通常缺少 MP3 编码器（libmp3lame）
 
 完整文档请参阅：
 - [English README](README.md) — 完整英文文档，包含 API 参考和项目结构
-- [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) — 详细指南：声音类型、LoRA 训练、批量生成等
+- [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) — 详细指南：声音类型、批量生成等
 
 ## 致谢
 

@@ -73,9 +73,12 @@
                     <li class="nav-item"><a class="nav-link nav-pipeline" data-tab="editor">4. Editor</a></li>
                     <li class="nav-item"><a class="nav-link nav-pipeline" data-tab="audio">5. Result</a></li>
                     <li class="nav-item ms-3 border-start border-secondary ps-3"><a class="nav-link nav-advanced" data-tab="designer">Designer</a></li>
-                    <li class="nav-item" id="nav-preparer" style="display:none;"><a class="nav-link nav-advanced" data-tab="preparer">Preparer</a></li>
+                    <!-- CLAUDE CODE: The tabs that this release does not offer are in templates, which the browser does not render. -->
+                    <template>
+                    <li class="nav-item"><a class="nav-link nav-advanced" data-tab="preparer">Preparer</a></li>
                     <li class="nav-item"><a class="nav-link nav-advanced" data-tab="dataset-builder">Dataset</a></li>
                     <li class="nav-item"><a class="nav-link nav-advanced" data-tab="training">Training</a></li>
+                    </template>
                 </ul>
                 <ul class="navbar-nav ms-auto align-items-center">
                     <li class="nav-item small d-flex align-items-center" title="System Status">
@@ -116,20 +119,17 @@
 
                         <h5 class="mb-3 mt-4">TTS Settings (Voice Generation)</h5>
                         <div class="row mb-3">
-                            <div class="col-md-3">
+                            <div class="col-md-3 d-none" id="tts-mode-group">
                                 <label class="form-label">TTS Mode</label>
-                                <select class="form-select" id="tts-mode" onchange="toggleTTSMode()">
-                                    <option value="external">External Server</option>
-                                    <option value="local">Local Model</option>
-                                </select>
+                                <select class="form-select" id="tts-mode" onchange="toggleTTSMode()"></select>
                                 <div class="form-text">Local loads model in-process; External connects to a Gradio TTS server</div>
                             </div>
-                            <div class="col-md-5" id="tts-url-group">
+                            <div class="col-md-5" id="tts-url-group" style="display:none;">
                                 <label class="form-label">TTS Server URL</label>
                                 <input type="text" class="form-control" id="tts-url">
                                 <div class="form-text">URL for the Qwen3-TTS Gradio server</div>
                             </div>
-                            <div class="col-md-4" id="tts-device-group" style="display:none;">
+                            <div class="col-md-4" id="tts-device-group">
                                 <label class="form-label">Device</label>
                                 <select class="form-select" id="tts-device">
                                     <option value="auto">Auto (best available)</option>
@@ -141,27 +141,12 @@
                             </div>
                             <div class="col-md-3" id="tts-language-group">
                                 <label class="form-label">Language</label>
-                                <select class="form-select" id="tts-language">
-                                    <option value="Auto">Auto (detect)</option>
-                                    <option value="English">English</option>
-                                    <option value="Chinese">Chinese</option>
-                                    <option value="French">French</option>
-                                    <option value="German">German</option>
-                                    <option value="Italian">Italian</option>
-                                    <option value="Japanese">Japanese</option>
-                                    <option value="Korean">Korean</option>
-                                    <option value="Portuguese">Portuguese</option>
-                                    <option value="Russian">Russian</option>
-                                    <option value="Spanish">Spanish</option>
-                                </select>
-                                <div class="form-text">The book's language: for speech, the clip checks and the comparison with the book. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
+                                <select class="form-select" id="tts-language"></select>
+                                <div class="form-text">The book's language: for speech, the clip checks and the comparison with the book.</div>
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Clone Voice Engine</label>
-                                <select class="form-select" id="tts-clone-engine">
-                                    <option value="drama3">Fish Audio Drama 3 (audio.cpp server, performs line directions)</option>
-                                    <option value="qwen">Qwen3-TTS (follows instructions)</option>
-                                </select>
+                                <select class="form-select" id="tts-clone-engine"></select>
                                 <div class="form-text">Renders Clone voices, in every language. Drama 3 renders one line at a time on its own server; without that server its lines fail.</div>
                                 <label class="form-label mt-2">Drama 3 Server URL</label>
                                 <input type="text" class="form-control" id="tts-drama3-url">
@@ -616,6 +601,7 @@
             </div>
         </div>
 
+        <template><!-- Tabs that this release does not offer -->
         <!-- Preparer Tab -->
         <div id="preparer-tab" class="tab-content" style="display:none;">
             <div class="card mb-3">
@@ -985,6 +971,8 @@
                 </div>
             </div>
         </div>
+
+        </template>
 
         <!-- Editor Tab -->
         <div id="editor-tab" class="tab-content" style="display:none;">
@@ -1414,6 +1402,28 @@
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
         }
 
+        // CLAUDE CODE: What this release offers (config_store.CAPABILITIES): the choices of the settings
+        // below and of a voice's type. The page has only their names.
+        let capabilities = null;
+        const OFFERED_FIELDS = { 'tts-language': 'languages', 'tts-clone-engine': 'clone_engines', 'tts-mode': 'tts_modes' };
+        const OFFERED_NAMES = {
+            drama3: 'Fish Audio Drama 3 (audio.cpp server, performs line directions)',
+            qwen: 'Qwen3-TTS (follows instructions)',
+            local: 'Local Model',
+            custom: 'Custom Voice', clone: 'Voice Clone', design: 'Voice Design'
+        };
+
+        async function loadCapabilities() {
+            capabilities ??= await API.get('/api/capabilities');
+        }
+
+        function showOfferedSettings() {
+            for (const [id, capability] of Object.entries(OFFERED_FIELDS)) {
+                document.getElementById(id).replaceChildren(...capabilities[capability].map(v => new Option(OFFERED_NAMES[v] || v, v)));
+            }
+            document.getElementById('tts-mode-group').classList.toggle('d-none', capabilities.tts_modes.length < 2);
+        }
+
         // CLAUDE CODE: source_id of the book Generate Script will use; null while none is confirmed.
         let currentSourceId = null;
         let uploadCount = 0;
@@ -1464,8 +1474,9 @@
                     field.checked = value;
                     continue;
                 }
-                // CLAUDE CODE: Else a value the list does not have would be saved as an empty one.
-                if (field.tagName === 'SELECT' && ![...field.options].some(o => o.value === value)) {
+                // CLAUDE CODE: Else a value the list does not have would be saved as an empty one. One that
+                // this release does not offer leaves the field empty, and the server refuses to save that.
+                if (field.tagName === 'SELECT' && !OFFERED_FIELDS[id] && ![...field.options].some(o => o.value === value)) {
                     field.add(new Option(value, value));
                 }
                 field.value = Array.isArray(value) ? value.join(', ') : value ?? '';
@@ -1498,6 +1509,7 @@
 
             let reply, problems = [], error = '';
             try {
+                await loadCapabilities();
                 reply = await API.get('/api/config');
             } catch (e) {
                 console.error("Failed to load config", e);
@@ -1510,6 +1522,7 @@
             }
             if (reply) {
                 const { app, ...sections } = CONFIG_FIELDS;
+                showOfferedSettings();
                 showSettings(app, reply);
                 Object.entries(sections).forEach(([section, fields]) => showSettings(fields, reply[section]));
                 toggleTTSMode();
@@ -1789,6 +1802,7 @@
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
+            const offered = type => capabilities.voice_types.includes(type);
 
             return `
                 <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
@@ -1807,27 +1821,12 @@
                                 </select>
                             </div>
                             <div class="col-md-9">
+                                ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused">Voice type ${escapeHtml(config.type)} is not available in this release. Choose another one, or a speaker under "Alias of".</div>` : ''}
                                 <div class="mb-2">
-                                    <div class="form-check form-check-inline">
-                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="custom" ${voiceType === 'custom' ? 'checked' : ''} onchange="toggleVoiceType(this)">
-                                        <label class="form-check-label">Custom Voice</label>
-                                    </div>
-                                    <div class="form-check form-check-inline">
-                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="builtin_lora" ${voiceType === 'builtin_lora' ? 'checked' : ''} onchange="toggleVoiceType(this)">
-                                        <label class="form-check-label">Built-in Voice</label>
-                                    </div>
-                                    <div class="form-check form-check-inline">
-                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="clone" ${voiceType === 'clone' ? 'checked' : ''} onchange="toggleVoiceType(this)">
-                                        <label class="form-check-label">Voice Clone</label>
-                                    </div>
-                                    <div class="form-check form-check-inline">
-                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="lora" ${voiceType === 'lora' ? 'checked' : ''} onchange="toggleVoiceType(this)">
-                                        <label class="form-check-label">LoRA Voice</label>
-                                    </div>
-                                    <div class="form-check form-check-inline">
-                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="design" ${voiceType === 'design' ? 'checked' : ''} onchange="toggleVoiceType(this)">
-                                        <label class="form-check-label">Voice Design</label>
-                                    </div>
+                                    ${capabilities.voice_types.map(type => `<div class="form-check form-check-inline">
+                                        <input class="form-check-input voice-type" type="radio" name="type_${index}" value="${type}" ${voiceType === type ? 'checked' : ''} onchange="toggleVoiceType(this)">
+                                        <label class="form-check-label">${escapeHtml(OFFERED_NAMES[type] || type)}</label>
+                                    </div>`).join('')}
                                 </div>
 
                                 <!-- Custom Options -->
@@ -1845,7 +1844,7 @@
                                     </div>
                                 </div>
 
-                                <!-- Built-in LoRA Options -->
+                                ${offered('builtin_lora') ? `<!-- Built-in LoRA Options -->
                                 <div class="builtin-lora-opts" style="display: ${voiceType === 'builtin_lora' ? 'block' : 'none'}">
                                     <div class="row g-2">
                                         <div class="col-md-6">
@@ -1875,7 +1874,7 @@
                                         </div>
                                     </div>
                                     <small class="text-muted mt-1 d-block">Grayed-out voices need to be downloaded first. Go to the <strong>Training</strong> tab to download them.</small>
-                                </div>
+                                </div>` : ''}
 
                                 <!-- Clone Options -->
                                 <div class="clone-opts" style="display: ${voiceType === 'clone' ? 'block' : 'none'}">
@@ -1905,7 +1904,7 @@
                                     </div>
                                 </div>
 
-                                <!-- LoRA Options -->
+                                ${offered('lora') ? `<!-- LoRA Options -->
                                 <div class="lora-opts" style="display: ${voiceType === 'lora' ? 'block' : 'none'}">
                                     <div class="row g-2">
                                         <div class="col-md-6">
@@ -1918,7 +1917,7 @@
                                             <input type="text" class="form-control lora-character-style" placeholder="Character style (e.g. refined aristocratic tone, heavy Scottish accent)" value="${escapeHtml(voiceType === 'lora' ? (config.character_style || '') : '')}">
                                         </div>
                                     </div>
-                                </div>
+                                </div>` : ''}
 
                                 <!-- Voice Design Options -->
                                 <div class="design-opts" style="display: ${voiceType === 'design' ? 'block' : 'none'}">
@@ -1939,11 +1938,11 @@
 
         window.toggleVoiceType = (radio) => {
             const card = radio.closest('.card-body');
-            card.querySelector('.custom-opts').style.display = radio.value === 'custom' ? 'block' : 'none';
-            card.querySelector('.builtin-lora-opts').style.display = radio.value === 'builtin_lora' ? 'block' : 'none';
-            card.querySelector('.clone-opts').style.display = radio.value === 'clone' ? 'block' : 'none';
-            card.querySelector('.lora-opts').style.display = radio.value === 'lora' ? 'block' : 'none';
-            card.querySelector('.design-opts').style.display = radio.value === 'design' ? 'block' : 'none';
+            card.querySelector('.voice-type-refused')?.remove();
+            for (const type of ['custom', 'builtin_lora', 'clone', 'lora', 'design']) {
+                const options = card.querySelector(`.${type.replace('_', '-')}-opts`);
+                if (options) options.style.display = radio.value === type ? 'block' : 'none';
+            }
             debouncedSaveVoices();
         };
 
@@ -1955,14 +1954,12 @@
             try {
                 window._cloneVoicesCache = await API.get('/api/clone_voices/list');
             } catch (e) { /* ignore if no uploads */ }
-            try {
-                window._loraModelsCache = await API.get('/api/lora/models');
-            } catch (e) { /* ignore if no adapters */ }
 
             const container = document.getElementById('voices-list');
             let voices = [];
             let error = null;
             try {
+                await loadCapabilities();
                 voices = await API.get('/api/voices');
             } catch (e) {
                 error = e.message;
@@ -1996,9 +1993,12 @@
             cards.forEach(card => {
                 const name = card.dataset.voice;
                 const alias = card.querySelector('.alias-select') ? card.querySelector('.alias-select').value : '';
-                const type = card.querySelector('.voice-type:checked').value;
+                const type = card.querySelector('.voice-type:checked')?.value;
 
-                if (type === 'custom') {
+                if (!type) {
+                    // CLAUDE CODE: A voice of a type that this release does not offer keeps its settings.
+                    config[name] = {};
+                } else if (type === 'custom') {
                     config[name] = {
                         type: 'custom',
                         voice: card.querySelector('.voice-select').value || null,
@@ -5058,25 +5058,12 @@
             } catch (e) { console.error('Failed to update system stats', e); }
         }
 
-        // Reveal optional feature tabs that depend on files not always present
-        // (e.g. the Preparer tab needs app/alexandria_preparer.py on disk).
-        async function initOptionalFeatures() {
-            try {
-                const features = await API.get('/api/features');
-                if (features.preparer) {
-                    document.getElementById('nav-preparer').style.display = '';
-                }
-            } catch (e) { console.error('Failed to load feature availability', e); }
-        }
-
         // Init
         loadConfig();
         loadVoices();
         loadProjects();
         showProjectStatus();
         loadDesignedVoices();
-        dsbLoadProjects();
-        initOptionalFeatures();
         updateSystemStats();
         setPoll(updateSystemStats, 10000); // Update every 10s
 

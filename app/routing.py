@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
+import config_store
 from paths import data_path
 
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
@@ -52,12 +53,11 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     (config_store.effective). Raises RouteError when nothing can render them: no other engine or
     voice stands in."""
     canonical = canonical_speaker(speaker, voice_config)
-    if config["tts"]["mode"] != "local":
-        raise RouteError(speaker, "an external TTS server is not available in this release: "
-                                  "set TTS Mode to Local Model in Setup")
     voice = voice_config.get(canonical) or {}
     voice_type = voice.get("type")
 
+    if voice_type is not None and voice_type not in config_store.CAPABILITIES["voice_types"]:
+        raise RouteError(speaker, config_store.not_available(f"voice type {voice_type}") + ": choose another voice")
     if voice_type == "clone":
         reference = voice.get("ref_audio")
         if not reference or not voice.get("ref_text"):
@@ -69,10 +69,8 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
         return Route("qwen_custom", "local", config["language"], None, "ending", QWEN_CUSTOM_MODEL)
     if voice_type == "design" and (voice.get("description") or "").strip():
         return design_route(config)
-    if voice_type in (None, "custom", "design"):
-        raise RouteError(speaker, "no voice: choose one in the Voices tab" if canonical == speaker
-                         else f"no voice: it is an alias of {canonical}, which has none")
-    raise RouteError(speaker, f"voice type {voice_type} is not available in this release: choose another voice")
+    raise RouteError(speaker, "no voice: choose one in the Voices tab" if canonical == speaker
+                     else f"no voice: it is an alias of {canonical}, which has none")
 
 
 def clone_route(config: dict) -> Route:
