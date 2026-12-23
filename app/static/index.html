@@ -1802,6 +1802,19 @@
         // --- Voices Tab ---
         const AVAILABLE_VOICES = ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu", "Vivian"];
 
+        // What the card of a voice says whose type this release does not offer.
+        function refusedTypeText(type, alias) {
+            return `Voice type ${type} is not available in this release. ` + (alias
+                ? `The lines use the voice of ${alias} ("Alias of").`
+                : 'Choose another one, or a speaker under "Alias of".');
+        }
+
+        // CLAUDE CODE: Call it after the alias of a card changes.
+        function updateRefusedType(card) {
+            const text = card.querySelector('.voice-type-refused');
+            if (text) text.textContent = refusedTypeText(text.dataset.type, card.querySelector('.alias-select').value);
+        }
+
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
@@ -1824,7 +1837,7 @@
                                 </select>
                             </div>
                             <div class="col-md-9">
-                                ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused">Voice type ${escapeHtml(config.type)} is not available in this release. Choose another one, or a speaker under "Alias of".</div>` : ''}
+                                ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused" data-type="${escapeHtml(config.type)}">${escapeHtml(refusedTypeText(config.type, config.alias_of))}</div>` : ''}
                                 <div class="mb-2">
                                     ${capabilities.voice_types.map(type => `<div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="${type}" ${voiceType === type ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -2099,6 +2112,7 @@
                 updatePersonaPickCount();
                 return;
             }
+            updateRefusedType(e.target.closest('.voice-card'));
             debouncedSaveVoices();
         });
         document.getElementById('voices-list').addEventListener('input', () => {
@@ -3863,6 +3877,7 @@
                         const aliasSel = card.querySelector('.alias-select');
                         if (aliasSel) {
                             aliasSel.value = selectedAlias || '';
+                            updateRefusedType(card);
                             // Trigger save via existing auto-save debounce
                             debouncedSaveVoices();
                         }

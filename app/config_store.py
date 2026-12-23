@@ -9,7 +9,7 @@ import json
 import os
 from typing import Annotated, List, Literal, Optional
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo
 from pydantic_core import PydanticCustomError
 
 from utils import ProjectFileError, atomic_json_write, read_config
@@ -28,10 +28,13 @@ def not_available(feature: str) -> str:
     return f"{feature} is not available in this release"
 
 
+_KEEP_DEFAULTS = "keep defaults that are not offered"   # validation context of _usable_part
+
+
 def offered(capability: str) -> AfterValidator:
     """For a model's field: its value must be one that CAPABILITIES[capability] names."""
-    def check(value: str) -> str:
-        if value not in CAPABILITIES[capability]:
+    def check(value: str, info: ValidationInfo) -> str:
+        if value not in CAPABILITIES[capability] and info.context != _KEEP_DEFAULTS:
             shown = value if len(value) <= 60 else value[:60] + "..."
             raise PydanticCustomError("not_available", "{problem}", {"problem": not_available(shown or '""')})
         return value
@@ -40,8 +43,9 @@ def offered(capability: str) -> AfterValidator:
 
 class _Settings(BaseModel):
     # CLAUDE CODE: JSON replies cannot hold NaN or infinity, which Python reads from a file. The input
-    # of a ValidationError can hold an API key (see _problems).
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    # of a ValidationError can hold an API key (see _problems). A default is checked too, since
+    # CAPABILITIES may not offer it.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True, validate_default=True)
 
 
 class LLMConfig(_Settings):
@@ -135,10 +139,11 @@ class PromptConfig(_Settings):
 class AppConfig(_Settings):
     # The book's language: for speech, speech recognition and the comparison with the book
     language: Annotated[str, offered("languages")] = "Russian"
-    llm: LLMConfig = Field(default_factory=LLMConfig)
-    tts: TTSConfig = Field(default_factory=TTSConfig)
-    generation: GenerationConfig = Field(default_factory=GenerationConfig)
-    prompts: PromptConfig = Field(default_factory=PromptConfig)
+    # CLAUDE CODE: A missing section is validated as an empty one, so that a problem names its section.
+    llm: LLMConfig = Field(default_factory=dict)
+    tts: TTSConfig = Field(default_factory=dict)
+    generation: GenerationConfig = Field(default_factory=dict)
+    prompts: PromptConfig = Field(default_factory=dict)
 
 
 class ConfigError(ProjectFileError):
@@ -226,9 +231,10 @@ def _problems(error: ValidationError) -> list[str]:
 
 
 def _usable_part(stored: dict, error: ValidationError) -> AppConfig:
-    """AppConfig of the settings in `stored` that are known and valid on their own."""
+    """AppConfig of the settings in `stored` that are known and valid on their own, with the defaults for
+    the others. A default that is not offered stays in it, so a save has to choose another value."""
     kept = copy.deepcopy(stored)
     for e in error.errors():
         *section, name = e["loc"][:2]
-        (kept[section[0]] if section else kept).pop(name, None)
-    return AppConfig.model_validate(kept)
+        (kept.get(section[0], {}) if section else kept).pop(name, None)
+    return AppConfig.model_validate(kept, context=_KEEP_DEFAULTS)

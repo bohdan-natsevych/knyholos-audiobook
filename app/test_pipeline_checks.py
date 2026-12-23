@@ -6648,6 +6648,36 @@ class ProjectApiTests(unittest.TestCase):
                     asyncio.run(app.save_config(stored))
                 self.assertEqual(asyncio.run(app.invalid_settings(None, caught.exception)).status_code, 422)
                 self.assertEqual(json.loads(self.read("config.json")), stored)
+        for capability, value, setting, other in (
+                ("languages", "Russian", "language", {"language": "English"}),
+                ("clone_engines", "drama3", "tts.clone_engine", {"tts": {"clone_engine": "qwen"}}),
+                ("tts_modes", "local", "tts.mode", {"tts": {"mode": "remote"}})):
+            left = ["remote"] if value == "local" else [v for v in config_store.CAPABILITIES[capability] if v != value]
+            problem = f"{setting}: {value} is not available in this release"
+            for stored in (None, {}, {"generation": {"top_k": 7}}, {"tts": {"check_threads": 3}}):
+                with self.subTest(default=value, stored=stored), \
+                        mock.patch.dict(config_store.CAPABILITIES, {capability: left}):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.config)
+                    if stored is not None:
+                        utils.atomic_json_write(stored, self.config)
+                    reply = asyncio.run(app.get_config())
+                    shown = json.loads(reply.body)
+                    self.assertEqual((reply.status_code, shown["problems"]), (409, [problem]))
+                    # The form shows the other settings; no save goes through until this one is chosen.
+                    self.assertEqual(shown["config"]["tts"]["check_threads"], (stored or {}).get("tts", {}).get("check_threads", 0))
+                    with self.assertRaises(config_store.InvalidSettings) as caught:
+                        asyncio.run(app.save_config({"tts": {"check_clips": False}}))
+                    self.assertEqual(caught.exception.problems, [problem])
+                    self.assertEqual(os.path.exists(self.config), stored is not None)
+                    asyncio.run(app.save_config(other))
+                    self.assertEqual(config_store.effective(self.config)["tts"]["check_threads"],
+                                     shown["config"]["tts"]["check_threads"])
+        with mock.patch.dict(config_store.CAPABILITIES, languages=["English"]):
+            utils.atomic_json_write({"language": "French", "tts": {"check_threads": 99}}, self.config)
+            self.assertEqual(json.loads(asyncio.run(app.get_config()).body)["problems"],
+                             ["language: French is not available in this release",
+                              "tts.check_threads: Input should be less than or equal to 64 (value: 99)"])
         with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
             with self.assertRaisesRegex(ValueError, "design is not available in this release"):
                 app.VoiceConfigItem(type="design")

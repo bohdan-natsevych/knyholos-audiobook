@@ -728,7 +728,12 @@ def test_deferred_endpoints_are_closed():
                           (lambda: post("/api/lora/test", json={"adapter_id": "x", "text": "x"}), "The LoRA voice library"),
                           (lambda: post("/api/lora/preview/x"), "The LoRA voice library"),
                           (lambda: post("/api/dataset_builder/create", json={"name": f"{TEST_PREFIX}x"}), "The dataset builder"),
-                          (lambda: post("/api/preparer/batch/start", json={"tasks": []}), "The dataset preparer")):
+                          (lambda: post("/api/preparer/batch/start", json={"tasks": []}), "The dataset preparer"),
+                          (lambda: get("/api/status/lora_training"), "LoRA training"),
+                          (lambda: get("/api/status/dataset_gen"), "LoRA training"),
+                          (lambda: get("/api/status/dataset_builder"), "The dataset builder"),
+                          (lambda: get("/api/status/preparer"), "The dataset preparer"),
+                          (lambda: get("/api/status/batch_preparer"), "The dataset preparer")):
         r = call()
         assert_status(r, 404)
         if r.json() != {"detail": f"{feature} is not available in this release."}:
@@ -2153,10 +2158,8 @@ def test_merge_request_schema():
 
 def test_status_known_tasks():
     task_names = [
-        "script", "audio", "audacity_export",
-        "review", "lora_training", "dataset_gen", "dataset_builder",
-        "persona",
-        "preparer", "batch_preparer"
+        "script", "audio", "audacity_export", "m4b_export",
+        "review", "persona"
     ]
     for name in task_names:
         r = get(f"/api/status/{name}")

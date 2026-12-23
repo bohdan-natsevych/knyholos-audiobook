@@ -460,6 +460,10 @@ process_state = {
 _PROJECT_TASKS = {"script": "script generation", "review": "script review", "persona": "persona generation",
                   "audio": "audio rendering, checking or merging", "audacity_export": "Audacity export",
                   "m4b_export": "M4B export"}
+# CLAUDE CODE: The tasks of features that this release does not offer (see deferred).
+_DEFERRED_TASKS = {"lora_training": "LoRA training", "dataset_gen": "LoRA training",
+                   "dataset_builder": "The dataset builder", "preparer": "The dataset preparer",
+                   "batch_preparer": "The dataset preparer"}
 # CLAUDE CODE: One object per single-line render, from its request until its clip is stored. The
 # line's status does not tell: it is "generating" only once the render runs, and an edit resets it.
 _line_renders = set()
@@ -1119,6 +1123,8 @@ async def get_annotated_script():
 
 @app.get("/api/status/{task_name}")
 async def get_status(task_name: str):
+    if task_name in _DEFERRED_TASKS:
+        raise _not_available(_DEFERRED_TASKS[task_name])
     if task_name not in process_state:
         raise HTTPException(status_code=404, detail="Task not found")
     state = dict(process_state[task_name])
@@ -2046,12 +2052,16 @@ async def clone_voices_delete(voice_id: str):
 
 ## ── Deferred Features ─────────────────────────────────────────
 
+def _not_available(feature: str) -> HTTPException:
+    return HTTPException(status_code=404, detail=config_store.not_available(feature) + ".")
+
+
 def deferred(feature: str):
     """Decorator that closes the endpoint of a feature this release does not offer: it answers 404.
     CLAUDE CODE: The endpoint that FastAPI gets has no parameters, so it reads nothing of the request."""
     def close(endpoint):
         async def refuse():
-            raise HTTPException(status_code=404, detail=config_store.not_available(feature) + ".")
+            raise _not_available(feature)
         refuse.__name__ = endpoint.__name__
         return refuse
     return close

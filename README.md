@@ -679,7 +679,7 @@ curl -X DELETE http://127.0.0.1:4200/api/voice_design/delete/voice_id_here
 ```
 
 ### Deferred Features
-The endpoints of features that are not available in this release (`/api/lora/*`, `/api/dataset_builder/*` and `/api/preparer/*`) answer 404 with the reason.
+The endpoints of features that are not available in this release (`/api/lora/*`, `/api/dataset_builder/*` and `/api/preparer/*`, and `/api/status/` of their tasks) answer 404 with the reason.
 
 ### Audio Download
 ```bash
