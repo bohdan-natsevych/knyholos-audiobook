@@ -101,7 +101,7 @@ FIXES TO APPLY:
    - in dialogue without attribution, turns usually alternate between the people talking; follow the alternation from the SOURCE TEXT BEFORE THE BATCH;
    - a line that addresses someone by name or title is not spoken by that person;
    - in one paragraph, every speech part belongs to the person its action beat names: in '“Not today, I think.” Marcus folded the map again. “With this much snow on the road…”' both speech parts are MARCUS's, whoever spoke the entry before;
-   - a "speaker" is a CHARACTER GUIDE label or a name or description the SOURCE PASSAGE uses for that person; replace a label that appears in neither;
+   - a "speaker" is a CHARACTER GUIDE label or a name or description the SOURCE PASSAGE uses for that person; replace a label that appears in neither, but keep I, the one who tells the book and whom nobody names;
    - use the labels from the CHARACTER GUIDE: if an entry's speaker is the right person but written as another of their names (e.g. a surname instead of the guide label), change it to the guide label. A role or rank ("the lieutenant", "the captain") means the guide character listed with that name only if the scene supports it.
    Change only "speaker" (and the instruct if it no longer fits the new speaker). If the source does not make the speaker clear, keep the existing label.
 ---SEPARATOR---

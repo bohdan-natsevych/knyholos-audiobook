@@ -103,6 +103,11 @@ def _custom_voices(*speakers):
     return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
 
 
+def _guide_reply(*characters, told_by=None):
+    """The reply of an LLM that reads the book for the character guide."""
+    return json.dumps({"told_by": told_by, "characters": characters}, ensure_ascii=False)
+
+
 def _source(messages):
     return messages[1]["content"].split("SOURCE TEXT:", 1)[1].strip()
 
@@ -2953,7 +2958,7 @@ class CharacterGuideTests(unittest.TestCase):
             with self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: ("not json", "stop")), "m", *args)
             self.assertFalse(os.path.exists(path))
-            good = FakeClient(lambda m: ('[{"label": "ANNA", "gender": "female"}]', "stop"))
+            good = FakeClient(lambda m: (_guide_reply({"label": "ANNA", "gender": "female"}), "stop"))
             guide = character_guide.build_character_guide(good, "m", *args)
         self.assertEqual((good.calls, [g["label"] for g in guide]), (1, ["ANNA"]))
 
@@ -2961,7 +2966,7 @@ class CharacterGuideTests(unittest.TestCase):
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
         args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
                 8192, "Russian")
-        for reply, advised in ((('[{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
+        for reply, advised in ((('{"told_by": null, "characters": [{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
             with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     self.assertRaises(character_guide.GuideSectionFailed) as caught:
@@ -2972,8 +2977,8 @@ class CharacterGuideTests(unittest.TestCase):
     def test_cut_off_guide_reply_is_rejected(self):
         """Wherever a reply ends, and also when the server does not say that it was cut off."""
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
-        whole = json.dumps([{"label": "ANNA", "also_called": ["Anna"], "gender": "female", "replaces": []},
-                            {"label": "BORIS", "also_called": ["Boris"], "gender": "male", "replaces": []}])
+        whole = _guide_reply({"label": "ANNA", "also_called": ["Anna"], "gender": "female", "replaces": []},
+                             {"label": "BORIS", "also_called": ["Boris"], "gender": "male", "replaces": []})
         args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
                 8192, "English")
         for reply in ((whole, "length"), *((whole[:end], "stop") for end in range(1, len(whole)))):
@@ -2990,7 +2995,7 @@ class CharacterGuideTests(unittest.TestCase):
         utils.atomic_json_write({"generation": {"max_tokens": 4000}}, config)
 
         def reply(messages):
-            return '[{"label": "ANNA"}]' if "SOURCE TEXT:" not in messages[1]["content"] \
+            return _guide_reply({"label": "ANNA"}) if "SOURCE TEXT:" not in messages[1]["content"] \
                 else json.dumps(_entries(_source(messages))), "stop"
         client = FakeClient(reply)
         with mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config}), \
@@ -3036,7 +3041,7 @@ class CharacterGuideTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
         book = "Архан Лэнд пришёл. Лэнд сел. Лэнд встал. "
-        reply = '[{"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "gender": "male"}]'
+        reply = _guide_reply({"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "gender": "male"})
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "id", book,
@@ -3083,19 +3088,99 @@ class CharacterGuideTests(unittest.TestCase):
                 self.assertIsNone(character_guide.guide_label_for(teller, both))
                 self.assertEqual(character_guide.guide_role_candidates(teller, both), [named, other])
 
-    def _guide_of(self, *replies):
-        """The labels of the guide that build_character_guide makes of these replies, one for each section."""
+    def _guide_of(self, *replies, language="English", book=""):
+        """The guide that build_character_guide makes of these replies, one for each section: (who tells the book,
+        characters), or the text of a reply. The book has the text `book` in every section. `log` has the output."""
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
-        replies = [json.dumps(reply) for reply in replies]
-        book = "\n\n".join(f"Section {n} is a story of its own. " * 100 for n in range(len(replies)))
-        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+        replies = [reply if isinstance(reply, str) else _guide_reply(*reply[1], told_by=reply[0]) for reply in replies]
+        text, self.log = "\n\n".join(f"Section {n}. {book} " * 100 for n in range(len(replies))), io.StringIO()
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(self.log):
             guide = character_guide.build_character_guide(
-                FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", book,
+                FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", text,
                 lambda text, max_size: text.split("\n\n"), generate_script.clean_json_string,
-                len(book) // len(replies), 8192, "English")
+                len(text) // len(replies), 8192, language, max_retries=0)
         self.assertEqual(replies, [])
         self.assertEqual(utils.read_json(path)["guide"], guide)
         return guide
+
+    def test_the_one_who_tells_the_book_has_an_entry(self):
+        anna = {"label": "ANNA", "also_called": ["Anna Reed", "the nurse"], "gender": "female", "about": "A nurse."}
+        teller = {"label": "I", "also_called": ["doctor"], "gender": "male", "about": "Tells how he lost his ship."}
+        added = {"label": "I", "also_called": [], "gender": "unknown", "about": "Tells the book in the first person."}
+        for name, sections, guide in (
+                ("a book told by a narrator", [(None, [anna])], [anna]),
+                ("null as text", [("null", [anna])], [anna]),
+                ("a narrator who is no character", [(None, [dict(teller, label="NARRATOR"), anna])], [anna]),
+                ("a character", [("ANNA", [anna])], [anna]),
+                ("a character, and a narrator", [("ANNA", [dict(teller, label="NARRATOR"), anna])], [anna]),
+                ("another of the character's names", [("Anna Reed", [anna])], [anna]),
+                ("nobody names them", [("I", [teller, anna])], [teller, anna]),
+                ("without an entry", [("I", [anna])], [anna, added]),
+                ("NARRATOR", [("NARRATOR", [dict(teller, label="NARRATOR"), anna])], [teller, anna]),
+                ("NARRATOR without an entry", [("NARRATOR", [anna])], [anna, added]),
+                ("I, and an entry NARRATOR", [("I", [dict(teller, label="NARRATOR"), anna])], [teller, anna]),
+                ("no label", [("the author", [anna])], [anna, added]),
+                ("no characters", [("I", [])], [added]),
+                ("a character of an earlier section", [(None, [anna]), ("ANNA", [])], [anna]),
+                ("the teller of an earlier section", [("I", [teller]), ("I", [anna])], [teller, anna]),
+                ("a second teller", [("ANNA", [anna]), ("I", [])], [anna, added])):
+            with self.subTest(name):
+                self.assertEqual(self._guide_of(*sections), guide)
+        self.assertEqual([e["label"] for e in self._guide_of(("NARRATOR", []), language="Russian")], ["Я"])
+        self.assertEqual([e["label"] for e in self._guide_of(("I", [teller]), language="Russian")], ["Я"])
+
+    def test_a_reply_that_does_not_say_who_tells_the_book_is_asked_again(self):
+        anna = {"label": "ANNA"}
+        good = _guide_reply(anna, told_by="ANNA")
+        bad = (json.dumps([anna]), json.dumps({"characters": [anna]}), json.dumps({"told_by": "ANNA"}),
+               _guide_reply(anna, told_by=""), _guide_reply(anna, told_by="..."), _guide_reply(anna, told_by=["ANNA"]),
+               json.dumps({"told_by": None, "characters": "ANNA"}), good + ", " + good)
+        for first in bad:
+            with self.subTest(first), self.assertRaises(character_guide.GuideSectionFailed):
+                self._guide_of(first)
+        replies = [*bad[:2], good]
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            guide = character_guide.build_character_guide(
+                FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", "Text.",
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "English")
+        self.assertEqual(([e["label"] for e in guide], replies), (["ANNA"], []))
+        # Around and inside the object, the reply may have what LLMs write there.
+        for reply in (f"```json\n{good}\n```", f"<think>[ANNA?]</think>\n{good}", good.replace("}]", "},]")):
+            with self.subTest(reply):
+                self.assertEqual([e["label"] for e in self._guide_of(reply)], ["ANNA"])
+
+    def test_a_misspelled_label_gets_the_spelling_of_the_book(self):
+        def labels(label, also_called, book, language="Russian", told_by=None):
+            return [e["label"] for e in self._guide_of(
+                (told_by, [{"label": label, "also_called": also_called}]), language=language, book=book)]
+        book = "Вошёл Аристарх Гаврилыч. Старый лоцман сел. Аристарха Гаврилыча знали все."
+        for name, args, label in (
+                ("a word of the name", ("АРИСТАРХ ГАРИЛЫЧ", ["старый лоцман"], book), "АРИСТАРХ ГАВРИЛЫЧ"),
+                ("the only word of it", ("ГАРИЛЫЧ", ["лоцман", "добрый Гаврилыч"], book), "ГАВРИЛЫЧ"),
+                ("both words", ("АРИСТРАХ ГАРИЛЫЧ", ["Аристарх Гаврилыч"], book), "АРИСТАРХ ГАВРИЛЫЧ"),
+                ("ё is kept", ("СЕМЁН ПУХАЧЁВ", [], "Семён Пугачёв молчал."), "СЕМЁН ПУГАЧЁВ"),
+                ("an English name", ("MRS. HARTLY", ["the widow"], "Mrs. Hartley rose.", "English"), "MRS. HARTLEY"),
+                # Right labels, and what is no other spelling of the name.
+                ("as in the book", ("АРИСТАРХ ГАВРИЛЫЧ", ["старый лоцман"], book), "АРИСТАРХ ГАВРИЛЫЧ"),
+                ("another case", ("ВЕРА", ["Веры"], "Веру не ждали. Вере не писали."), "ВЕРА"),
+                ("a word of another name", ("АРИСТАРХ ЛЬВОВИЧ", [], book), "АРИСТАРХ ЛЬВОВИЧ"),
+                ("nobody lists the name", ("ГАРИЛЫЧ", ["лоцман"], book), "ГАРИЛЫЧ"),
+                ("not in the book either", ("ГАРИЛЫЧ", ["Гаврилич"], book), "ГАРИЛЫЧ"),
+                ("a description", ("ПАССАЖИР", ["старый лоцман"], book), "ПАССАЖИР")):
+            with self.subTest(name):
+                self.assertEqual(labels(*args), [label])
+                if label != args[0]:
+                    self.assertIn(f"{args[0]} -> {label}", self.log.getvalue())
+        self.assertIn("ПАССАЖИР", self.log.getvalue())
+        # It is the same character for the teller, for the other entries and in the sections that follow.
+        wrong = {"label": "АРИСТАРХ ГАРИЛЫЧ", "also_called": ["лоцман"], "about": "Pilot."}
+        self.assertEqual(labels(wrong["label"], [], book, told_by=wrong["label"]), ["АРИСТАРХ ГАВРИЛЫЧ"])
+        guide = self._guide_of((None, [wrong, {"label": "ВЕРА", "about": "Sister of АРИСТАРХ ГАРИЛЫЧ."}]),
+                               (None, [dict(wrong, also_called=["старик"])]), language="Russian", book=book + " Вера.")
+        self.assertEqual([(e["label"], e["about"]) for e in guide],
+                         [("АРИСТАРХ ГАВРИЛЫЧ", "Pilot."), ("ВЕРА", "Sister of АРИСТАРХ ГАВРИЛЫЧ.")])
+        self.assertEqual(guide[0]["also_called"], ["лоцман", "старик"])
 
     def test_two_tellers_of_a_frame_story_stay_two_people(self):
         marlow = {"label": "MARLOW", "also_called": ["I", "Charlie Marlow"], "gender": "male", "about": "Tells his voyage."}
@@ -3103,10 +3188,12 @@ class CharacterGuideTests(unittest.TestCase):
         named = {"label": "HARTLEY", "also_called": [], "gender": "male", "about": "Tells part one.", "replaces": ["I"]}
         second = dict(passenger, gender="female", about="Tells part two.")
         for name, replies, first, about in (
-                ("in one reply", [[marlow, passenger]], "MARLOW", passenger["about"]),
-                ("in one reply, the other order", [[passenger, marlow]], "MARLOW", passenger["about"]),
-                ("in two sections", [[marlow], [passenger]], "MARLOW", passenger["about"]),
-                ("after a name was revealed", [[passenger], [named], [second]], "HARTLEY", second["about"])):
+                ("in one reply", [("I", [marlow, passenger])], "MARLOW", passenger["about"]),
+                ("in one reply, the other order", [("MARLOW", [passenger, marlow])], "MARLOW", passenger["about"]),
+                ("in two sections", [("MARLOW", [marlow]), ("I", [passenger])], "MARLOW", passenger["about"]),
+                ("without an entry", [("MARLOW", [marlow]), ("I", [])], "MARLOW", "Tells the book in the first person."),
+                ("after a name was revealed", [("I", [passenger]), ("HARTLEY", [named]), ("I", [second])], "HARTLEY",
+                 second["about"])):
             with self.subTest(name):
                 guide = {e["label"]: e for e in self._guide_of(*replies)}
                 self.assertEqual(set(guide), {first, "I"})
@@ -3115,13 +3202,14 @@ class CharacterGuideTests(unittest.TestCase):
                 lines = [{"speaker": "I"}, {"speaker": first}]
                 self.assertEqual(character_guide.guide_label_fixes(lines, list(guide.values())), {})
         # Without an entry of its own, the I of the script is the character who is called so.
-        self.assertEqual(character_guide.guide_label_for("I", self._guide_of([passenger], [named])), "HARTLEY")
+        self.assertEqual(character_guide.guide_label_for("I", self._guide_of(("I", [passenger]), ("HARTLEY", [named]))),
+                         "HARTLEY")
 
     def test_a_label_spelled_with_ye_is_the_one_with_yo(self):
         artyom = {"label": "АРТЁМ", "also_called": ["сын"], "gender": "male", "about": "Рыбак."}
         self.assertEqual(character_guide.guide_label_for("АРТЕМ", [artyom]), "АРТЁМ")
         self.assertEqual(character_guide.guide_role_candidates("АРТЕМ", [artyom]), [])
-        guide = self._guide_of([artyom], [dict(artyom, label="АРТЕМ", also_called=["Тёма"])])
+        guide = self._guide_of((None, [artyom]), (None, [dict(artyom, label="АРТЕМ", also_called=["Тёма"])]))
         self.assertEqual([(e["label"], e["about"]) for e in guide], [("АРТЁМ", "Рыбак.")])
         self.assertTrue({"сын", "Тёма"} <= set(guide[0]["also_called"]))
 
@@ -3135,7 +3223,7 @@ class CharacterGuideTests(unittest.TestCase):
                 out = io.StringIO()
                 with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(out):
                     guide = character_guide.build_character_guide(
-                        FakeClient(lambda messages: ('[{"label": "ANNA"}]', "stop")), "m", "id", "Text.",
+                        FakeClient(lambda messages: (_guide_reply({"label": "ANNA"}), "stop")), "m", "id", "Text.",
                         generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "English")
                 self.assertEqual([e["label"] for e in guide], ["ANNA"])
                 self.assertIn("building it again", out.getvalue())
@@ -3168,8 +3256,9 @@ class CharacterGuideTests(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
-        reply = ('[{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "gender": "male", "about": "Knight."},'
-                 ' {"label": "СЕВИК", "also_called": ["придворный"], "gender": "male", "about": "Courtier."}]')
+        reply = _guide_reply(
+            {"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "gender": "male", "about": "Knight."},
+            {"label": "СЕВИК", "also_called": ["придворный"], "gender": "male", "about": "Courtier."})
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "id", "Деврам Севик пришёл.",
@@ -3248,7 +3337,7 @@ class GuideOfTheBookTests(unittest.TestCase):
             prompt = messages[1]["content"]
             prompts.append(prompt)
             if "BOOK SECTION (" in prompt:
-                return json.dumps(guide), "stop"
+                return _guide_reply(*guide), "stop"
             if module is generate_script:
                 return json.dumps([{"speaker": s, "text": t, "instruct": "n"} for s, t in self.LINES_B]), "stop"
             if module is review_script:
@@ -7342,10 +7431,14 @@ class LanguageProfileTests(unittest.TestCase):
         """In a book told in the first person: with a label of their own when nobody names them."""
         for language, label in (("English", "I"), ("Russian", "Я")):
             with self.subTest(language):
-                self.assertIn(f"({label} if nobody names them)", character_guide.guide_prompt(language))
+                prompt = character_guide.guide_prompt(language)
+                self.assertIn('Return ONLY a JSON object: {"told_by": "...", "characters": [...]}', prompt)
+                self.assertIn(f"or {label} when nobody in the book names them", prompt)
                 system, user = default_prompts.load(language)
                 self.assertIn(f"{label} if neither names them)", system)
                 self.assertIn("it is CHARACTER dialogue, also when", user)
+                self.assertIn(f"replace a label that appears in neither, but keep {label}, ",
+                              review_prompts.load(language)[0])
 
     def test_the_examples_of_the_prompts_pass_the_checks(self):
         """A reply like the examples is what the script and the review accept, word for word, with nothing

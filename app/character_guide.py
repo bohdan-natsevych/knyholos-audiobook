@@ -13,6 +13,8 @@ section and reused when the run is resumed.
 The file belongs to one book (its "source_id"). Every reader takes the guide from
 load_for(), which has none for another book or when the guide is switched off.
 """
+import collections
+import difflib
 import hashlib
 import json
 import math
@@ -20,7 +22,7 @@ import os
 import re
 
 from paths import data_path
-from script_check import words
+from script_check import located_words, words
 from speaker_names import label_text, same_spelling, spelling_key
 from utils import ProjectFileError, atomic_json_write, read_json_object
 
@@ -29,20 +31,23 @@ GUIDE_PATH = data_path("character_guide.json")
 _GUIDE_PROMPT = """You are preparing a character guide that will help turn a book into an audiobook script.
 Read the BOOK SECTION and return ONLY the CHANGES to the CURRENT GUIDE.
 
-Return ONLY a JSON array, most important characters first. One object per character who speaks or might speak:
+Return ONLY a JSON object: {"told_by": "...", "characters": [...]}
+
+"told_by": who tells this book. Look at the narration, outside the dialogue: when it says {example_pronoun} ({example_telling}), it is the label of the character who says it, or {example_teller} when nobody in the book names them. When the narration never says {example_pronoun}, it is null.
+"characters": most important characters first, the one of "told_by" included. One object per character who speaks or might speak:
 {"label": "...", "also_called": ["..."], "gender": "male|female|unknown", "about": "...", "replaces": ["..."]}
 
 Include only:
 - NEW characters who are not in the CURRENT GUIDE yet;
 - characters from the CURRENT GUIDE whose entry this section changes (more ways the text refers to them, a revealed name, a correction). Return the complete updated entry under the same label.
-Do NOT repeat characters that stay the same. If nothing changes, return [].
+Do NOT repeat characters that stay the same. If nothing changes, return [] as "characters".
 
 - "label": the name the book uses most often for this person (e.g. {example_label}), in UPPERCASE, {example_spelling}. If the name is never given, a short generic label {example_generic}.
 - "also_called": other ways the text refers to this person, copied exactly as written in the book: full names, surnames, titles, ranks, roles, nicknames, descriptions {example_names}. Only words that really refer to this person.
 - "about": at most 15 English words: role, relationships, traits that help recognise who is speaking. Refer to other characters by their labels.
 - "replaces": labels from the CURRENT GUIDE that turn out to be this same person, e.g. when the text shows {example_replaced}. Leave it out otherwise.
 - One person never gets two entries. When a short and a full form of a name {example_forms} refer to the same person, give one entry with the other forms in "also_called", and if the CURRENT GUIDE already has another form as a label, list that label in "replaces".
-- {example_narrator}
+- Do not include a narrator who takes no part in the story. Describe the one who tells the book in the first person like everybody else, under the name the others use for them.
 
 CURRENT GUIDE:
 {guide}
@@ -59,7 +64,9 @@ _GUIDE_EXAMPLES = {
         "names": '(e.g. "the lieutenant", "the girl", "Roz")',
         "replaced": 'that GIRL is JOANNA, return JOANNA with "replaces": ["GIRL"]',
         "forms": '(HARTLEY / THOMAS HARTLEY)',
-        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "I" is one of the characters: include them under the name the others use for them (I if nobody names them), and describe them like everybody else.',
+        "pronoun": '"I"',
+        "telling": '"I opened the door"',
+        "teller": "I",
     },
     "Russian": {
         "label": 'ТАМАРА, not a full formal name',
@@ -68,7 +75,9 @@ _GUIDE_EXAMPLES = {
         "names": '(e.g. "доктор", "мальчик", "Глебушка")',
         "replaced": 'that МАЛЬЧИК is РОДИОН, return РОДИОН with "replaces": ["МАЛЬЧИК"]',
         "forms": '(ЛАПИН / ГЛЕБ ЛАПИН)',
-        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "я" is one of the characters: include them under the name the others use for them (Я if nobody names them), and describe them like everybody else.',
+        "pronoun": '"я"',
+        "telling": '"Я открыл дверь"',
+        "teller": "Я",
     },
 }
 
@@ -106,15 +115,16 @@ def _characters(path, saved):
 
 def _fingerprint(source_id, book_content, section_chars, model_name, max_tokens, language):
     """Identify what a saved guide depends on: book, sectioning, model, prompt and reply limit."""
-    payload = json.dumps({"format": "guide-v4", "section_chars": section_chars, "model": model_name,
+    payload = json.dumps({"format": "guide-v5", "section_chars": section_chars, "model": model_name,
                           "max_tokens": max_tokens, "prompt": guide_prompt(language), "source_id": source_id,
                           "book": book_content},
                          ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _parse_changes(json_text):
-    """The reply's list of changes, or None unless it is a complete JSON array.
+def _parse_reply(json_text):
+    """(label of the one who tells the book or None, list of changes) of a guide reply, or None unless
+    it is one complete JSON object that has both.
 
     Only missing or trailing commas are repaired; a reply that has to be cut
     short or pieced together is not accepted.
@@ -127,7 +137,15 @@ def _parse_changes(json_text):
                 raw = json.loads(text)
             except ValueError:
                 continue
-            return _normalize(raw)
+            reply = raw[0] if len(raw) == 1 and isinstance(raw[0], dict) else {}
+            changes, told_by = _normalize(reply.get("characters")), reply.get("told_by", "")
+            if isinstance(told_by, str):
+                told_by = label_text(told_by).upper()
+            elif told_by is not None:
+                return None
+            if changes is None or told_by is not None and not words(told_by):
+                return None
+            return None if told_by in ("NULL", "NONE") else told_by, changes
     return None
 
 
@@ -166,7 +184,7 @@ def _normalize(raw):
         label = label_text(item.get("label")).upper()
         if label:
             labelled += 1
-        if not label or label == "NARRATOR":
+        if not label:
             continue
         entry = merged.setdefault(label, {"label": label, "also_called": [], "gender": "unknown",
                                           "about": "", "replaces": []})
@@ -182,6 +200,25 @@ def _normalize(raw):
             if old and old != label and old not in entry["replaces"]:
                 entry["replaces"].append(old)
     return list(merged.values()) if labelled else None
+
+
+def _is_teller(label):
+    """Whether a label names nobody but the one who tells the book."""
+    return label == "NARRATOR" or words(label) in _TELLERS
+
+
+def _with_teller(told_by, changes, guide, language):
+    """`changes` with an entry for the character who tells the book (`told_by` of the reply), unless they or the
+    `guide` have it. A NARRATOR is this character when no other is named, else nobody."""
+    if told_by is None or not _is_teller(told_by) and any(words(name) == words(told_by) for e in changes + guide
+                                                          for name in [e["label"], *e.get("also_called", [])]):
+        return [e for e in changes if e["label"] != "NARRATOR"]
+    teller = _GUIDE_EXAMPLES[language]["teller"]
+    changes = [dict(e, label=teller) if _is_teller(e["label"]) else e for e in changes]
+    if not any(e["label"] == teller for e in changes + guide):
+        changes.append({"label": teller, "also_called": [], "gender": "unknown",
+                        "about": "Tells the book in the first person.", "replaces": []})
+    return changes
 
 
 def _add_aliases(entry, aliases):
@@ -270,6 +307,7 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
         print(f"Resuming character guide: {done}/{len(sections)} sections already read.")
     print(f"Building character guide from the whole book: {len(sections)} section(s) of up to "
           f"{max(len(s) for s in sections)} chars.")
+    spelling = _BookSpelling(book_content, language)
 
     for i, section in enumerate(sections, 1):
         if i <= done:
@@ -279,7 +317,7 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                   .replace("{guide}", json.dumps(guide, ensure_ascii=False) if guide else "[] (none yet)")
                   .replace("{part}", f"part {i} of {len(sections)}")
                   .replace("{section}", section))
-        changes, cut_off = None, False
+        reply, cut_off = None, False
         for attempt in range(max_retries + 1):
             try:
                 response = client.chat.completions.create(
@@ -312,16 +350,12 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                 print(f"  Guide reply was cut off at max_tokens={max_tokens} (attempt {attempt + 1}).")
                 continue
             content = choice.message.content or ""
-            # CLAUDE CODE: An array without its end is incomplete and must not count as this
-            # section's changes (clean_json_string also adds the brackets to bare entries).
-            if content.rfind("]") < content.rfind("}"):
-                changes = None
-            else:
-                changes = _parse_changes(clean_json_string(content, salvage=False))
-            if changes is not None:
+            reply = _parse_reply(clean_json_string(content, salvage=False))
+            if reply is not None:
                 break
-            print(f"  Could not read the guide reply as a complete JSON list of characters (attempt {attempt + 1}).")
-        if changes is None:
+            print(f"  The guide reply is no complete JSON object with \"told_by\" and \"characters\" "
+                  f"(attempt {attempt + 1}).")
+        if reply is None:
             # CLAUDE CODE: The section is not marked as read, so the next run
             # retries it; the guide built from earlier sections stays saved.
             raise GuideSectionFailed(
@@ -332,7 +366,10 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                    else "If it keeps failing, ")
                 + "lower Character Guide Section in Setup -> Prompt Settings, or set it to 0 to write the script "
                   "without a guide.")
-        guide, counts = _merge_changes(guide, changes)
+        told_by, changes = spelling.correct(*reply)
+        if told_by:
+            print(f"  Told in the first person by {told_by}.")
+        guide, counts = _merge_changes(guide, _with_teller(told_by, changes, guide, language))
         # CLAUDE CODE: Merged before the next section, so its prompt shows one entry per person.
         for old, new in merge_name_forms(guide).items():
             print(f"  {old} merged into {new} (another form of the same name)")
@@ -358,9 +395,9 @@ def format_guide_for_chunk(guide):
     return "\n".join(lines)
 
 
-# CLAUDE CODE: The label of the character who tells a book in the first person and whom nobody names
-# (_GUIDE_EXAMPLES, "narrator"), as words() has it.
-_TELLERS = (["i"], ["я"])
+# CLAUDE CODE: The label of the character who tells a book in the first person and whom nobody names, as words()
+# has it.
+_TELLERS = [words(examples["teller"]) for examples in _GUIDE_EXAMPLES.values()]
 
 
 def _is_name_form(name_words, label):
@@ -478,6 +515,71 @@ def _count_name(book_words, name_words, language, not_after=frozenset()):
     return sum(1 for i in range(len(book_words) - n + 1)
                if all(_name_word_matches(book_words[i + k], name_words[k], language) for k in range(n))
                and not (i and book_words[i - 1] in not_after))
+
+
+# CLAUDE CODE: How alike (difflib) the word of a label and the word of the book are that it misspells.
+_MISSPELLED = 0.75
+
+
+class _BookSpelling:
+    """Gives a label that the LLM misspelled ("ГЛЕБ ТИМОФЕЧ") the spelling of the book ("Глеб Тимофеич")."""
+
+    def __init__(self, book_content, language):
+        self.book, self.language, self.words = book_content, language, set(words(book_content))
+
+    def correct(self, told_by, changes):
+        """(told_by, changes) of a guide reply, with its labels spelled as in the book."""
+        renamed = {}
+        for e in changes:
+            label = e["label"]
+            if label in renamed or _is_teller(label) or not self._missing(label):
+                continue
+            renamed[label] = self._respelled(label, e["also_called"])
+            if renamed[label] != label:
+                print(f"  Label {label} -> {renamed[label]} (spelled as in the book)")
+            else:
+                print(f"  Check: the book does not have the label {label} (a description, or misspelled); it stays.")
+        changes = [dict(e, label=renamed.get(e["label"], e["label"])) for e in changes]
+        for e in changes:
+            for old, new in renamed.items():
+                e["about"] = e["about"].replace(old, new)
+        return renamed.get(told_by) or told_by and self._respelled(told_by), changes
+
+    def _missing(self, label):
+        """The indexes of the words of `label` that the book does not have."""
+        return [k for k, word in enumerate(words(label)) if not self._has(word)]
+
+    def _has(self, word):
+        """Whether the book has `word`, in a Russian book also in another case."""
+        if word in self.words or self.language == "English":
+            return word in self.words
+        stem = re.sub("(?:[ыио]й|[аеийоуыьюя])$", "", word)
+        return any(w.startswith(stem) and len(w) <= len(word) + 3 for w in self.words)
+
+    def _respelled(self, label, names=()):
+        """`label` with the similar words that stand in the place of its _missing words in the book, beside its
+        other words, or in one of the character's `names` when it has no other; without such words as it is."""
+        places, missing = located_words(label), self._missing(label)
+        if not missing:
+            return label
+
+        def fits(k, word):
+            own = places[k][2]
+            if k not in missing:
+                return own == word
+            # A name in another case ends in another letter.
+            return (own[-1] == word[-1] and word in self.words
+                    and difflib.SequenceMatcher(None, own, word).ratio() >= _MISSPELLED)
+        found, order = collections.Counter(), sorted(range(len(places)), key=missing.__contains__)
+        for text in names if len(missing) == len(places) else [self.book]:
+            tokens = located_words(text)
+            for i in range(len(tokens) - len(places) + 1):
+                if all(fits(k, tokens[i + k][2]) for k in order):
+                    found[tuple(text[slice(*tokens[i + k][:2])].upper() for k in missing)] += 1
+        for respelled, _ in found.most_common(1):
+            for k, word in reversed(list(zip(missing, respelled))):
+                label = label[:places[k][0]] + word + label[places[k][1]:]
+        return label
 
 
 def prefer_common_names(guide, book_content, language):
