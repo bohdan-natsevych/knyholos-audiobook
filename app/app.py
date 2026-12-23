@@ -27,8 +27,8 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_json,
-                   read_json_list, read_json_object, read_narration, save_narration, source_id)
+from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, project_book,
+                   read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -782,16 +782,7 @@ def _read_state() -> dict:
 
 
 def _current_source() -> tuple[str, str] | None:
-    """(absolute path, source_id) of the current book; None without one (no readable
-    state.json, or the book it names is gone)."""
-    path = _read_state().get("input_file_path")
-    if not path:
-        return None
-    path = os.path.abspath(path)
-    try:
-        return path, source_id(path)
-    except OSError:
-        return None
+    return project_book(DATA_DIR)
 
 
 def _with_prompt_texts(config: dict) -> dict:
@@ -2017,6 +2008,7 @@ async def get_project_status():
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
     for read, path in ((config_store.load, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
+                       (read_json_object, os.path.join(DATA_DIR, "character_guide.json")),
                        (read_json_object, project_manager.text_check_path)):
         try:
             read(path)

@@ -11,14 +11,13 @@ thoughts) and quoted titles look like mistakes but are not.
 """
 import bisect
 import difflib
-import json
 import os
 import re
 
 from book_structure import heading_text, is_scene_break
-from character_guide import ABBREVIATED_TITLES, guide_label_for, merge_name_forms
+from character_guide import ABBREVIATED_TITLES, guide_label_for, load_for
 from script_check import _DASHES, _paragraphs, _plain_chars, word_spans, words
-from utils import read_book, read_json_object
+from utils import project_book, read_book, read_json_object
 
 NARRATOR = "NARRATOR"
 NARRATION, SPEECH, QUOTE = 0, 1, 2
@@ -587,29 +586,17 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
     return flags
 
 
-def _read_json(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, TypeError, ValueError):
-        return None
-
-
-def load_inputs(root_dir):
+def load_inputs(root_dir, guide_enabled):
     """(book text, guide entries, aliases) for check_lines, from the project files in
-    root_dir: the uploaded book named in state.json ("" when it is gone), the character
-    guide with name forms merged, and {label: alias_of} from voice_config.json. Raises
-    ProjectFileError for a damaged voice_config.json."""
-    state = _read_json(os.path.join(root_dir, "state.json"))
-    book_path = state.get("input_file_path") if isinstance(state, dict) else None
+    root_dir: the uploaded book named in state.json ("" when it is gone), its character
+    guide (character_guide.load_for), and {label: alias_of} from voice_config.json. Raises
+    ProjectFileError for a damaged guide or voice_config.json."""
+    book_path, book_id = project_book(root_dir) or (None, None)
     try:
         book_text = read_book(book_path)
     except (OSError, TypeError, ValueError):
         book_text = ""
-    guide_file = _read_json(os.path.join(root_dir, "character_guide.json"))
-    guide = [e for e in (guide_file.get("guide", []) if isinstance(guide_file, dict) else [])
-             if isinstance(e, dict) and e.get("label")]
-    merge_name_forms(guide)
+    guide = load_for(root_dir, book_id, guide_enabled)
     voices = read_json_object(os.path.join(root_dir, "voice_config.json"))
     aliases = {name: cfg["alias_of"] for name, cfg in voices.items()
                if isinstance(cfg, dict) and cfg.get("alias_of")}

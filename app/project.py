@@ -584,14 +584,16 @@ class ProjectManager:
         rest of it without them."""
         import speaker_checks
 
-        book_text, guide, aliases = speaker_checks.load_inputs(self.root_dir)
+        config = self._load_config()
+        book_text, guide, aliases = speaker_checks.load_inputs(
+            self.root_dir, config["generation"]["character_guide_section_chars"] > 0)
         if not book_text:
             return lambda: None
         narration = read_narration(self.root_dir)
         if narration["mode"] == "single":
             return lambda: []
         chunks = self.load_chunks()
-        language = self._load_config()["language"]
+        language = config["language"]
 
         def check():
             lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]

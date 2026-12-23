@@ -14,7 +14,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 
 - **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
-- **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
+- **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review, personas and the Editor's speaker checks all read it, but only the guide of the current book.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
 - **Russian voices** - Clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
@@ -270,7 +270,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
 
 **Prompt Settings (Advanced):**
-- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off) and **Voice Takes per Persona** (reference takes designed per speaker, default 3)
+- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off everywhere, also one that is already built) and **Voice Takes per Persona** (reference takes designed per speaker, default 3)
 - **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty
 - **Banned Tokens** - Comma-separated list of tokens to ban from LLM output (useful for disabling thinking mode on models like GLM4, DeepSeek-R1, etc.)
 - **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
@@ -465,7 +465,7 @@ voicelines/
 Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Use the Audacity export below for clips in timeline order on per-speaker tracks.
 
 **Runtime files in the Alexandria folder (gitignored):**
-- `character_guide.json` - whole-book character guide
+- `character_guide.json` - whole-book character guide and the id of its book
 - `script_sources.json` - the book passage behind each script entry (used by the review)
 - `review_failed.json` - ranges a partial review could not fix
 - `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)

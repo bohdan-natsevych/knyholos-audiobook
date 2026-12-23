@@ -1567,6 +1567,36 @@ def test_speaker_checks():
             assert_key(flag, key)
 
 
+def test_speaker_checks_read_the_guide_of_the_book():
+    require_chunks()
+    require_local()
+    path = os.path.join(shared["data_dir"], "character_guide.json")
+    speaker = get("/api/chunks").json()[0]["speaker"]
+
+    def hints(source_id):
+        """The labels suggested for the first line, while the guide of the book `source_id` has a close one."""
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"source_id": source_id, "guide": [{"label": "XYLOPHA"}]}, f)
+        r = get("/api/speaker_checks")
+        assert_status(r, 200)
+        return [flag["speaker"] for flag in r.json()["flags"] if flag["id"] == 0 and flag["kind"] == "unknown_label"]
+    try:
+        assert_status(post("/api/chunks/0", json={"speaker": "XYLOPHAN"}), 200)
+        for source_id, found in ((current_source_id(), ["XYLOPHA"]), ("0" * 16, [None])):
+            if (hinted := hints(source_id)) != found:
+                raise TestFailure(f"With the guide of book {source_id}: {hinted}, expected {found}")
+        with damaged_file(path):
+            r = get("/api/speaker_checks")
+            assert_status(r, 409)
+            error = get("/api/project/status").json()["error"] or ""
+            if r.json().get("file") != "character_guide.json" or "character_guide.json" not in error:
+                raise TestFailure(f"The damaged guide is not named: {r.text}, {error}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+        post("/api/chunks/0", json={"speaker": speaker})
+
+
 def test_speaker_ok_round_trip():
     if not shared.get("has_chunks"):
         raise TestFailure("SKIP: no chunks available")
@@ -2823,6 +2853,7 @@ def run_all_tests():
     run_test("accept_chunk_clip_invalid", test_accept_chunk_clip_invalid)
     run_test("check_review_invalid", test_check_review_invalid)
     run_test("speaker_checks", test_speaker_checks)
+    run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
     run_test("speaker_ok_invalid", test_speaker_ok_invalid)
     run_test("relabel_speaker", test_relabel_speaker)

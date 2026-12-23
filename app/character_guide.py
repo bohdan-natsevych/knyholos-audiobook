@@ -9,6 +9,9 @@ chunk, so speaker labels are right and spelled the same way from the start.
 Sections are read in order; each pass gets the guide so far and returns an
 updated one, so long books work in several passes. Progress is saved after each
 section and reused when the run is resumed.
+
+The file belongs to one book (its "source_id"). Every reader takes the guide from
+load_for(), which has none for another book or when the guide is switched off.
 """
 import hashlib
 import json
@@ -20,6 +23,7 @@ import openai
 
 from paths import data_path
 from script_check import words
+from utils import ProjectFileError, atomic_json_write, read_json_object
 
 GUIDE_PATH = data_path("character_guide.json")
 
@@ -82,10 +86,27 @@ class GuideSectionFailed(Exception):
     """A book section got no usable guide reply; progress up to it is saved."""
 
 
-def _fingerprint(book_content, section_chars, model_name, max_tokens, language):
+def load_for(data_dir: str, source_id: str | None, enabled: bool) -> list[dict]:
+    """The guide entries of the book `source_id` (utils.source_id); [] when the guide is not `enabled`
+    (generation.character_guide_section_chars is 0), and without a guide of this book. Raises
+    ProjectFileError for a file that cannot be used."""
+    if not (enabled and source_id):
+        return []
+    path = os.path.join(data_dir, "character_guide.json")
+    saved = read_json_object(path)
+    if saved.get("source_id") != source_id:
+        return []
+    guide = saved.get("guide")
+    if not (isinstance(guide, list) and all(isinstance(e, dict) and e.get("label") for e in guide)):
+        raise ProjectFileError(path, "no list of characters with labels")
+    return guide
+
+
+def _fingerprint(source_id, book_content, section_chars, model_name, max_tokens, language):
     """Identify what a saved guide depends on: book, sectioning, model, prompt and reply limit."""
-    payload = json.dumps({"format": "guide-v3", "section_chars": section_chars, "model": model_name,
-                          "max_tokens": max_tokens, "prompt": guide_prompt(language), "book": book_content},
+    payload = json.dumps({"format": "guide-v4", "section_chars": section_chars, "model": model_name,
+                          "max_tokens": max_tokens, "prompt": guide_prompt(language), "source_id": source_id,
+                          "book": book_content},
                          ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -123,12 +144,9 @@ def _load_progress(fingerprint):
     return int(data.get("sections_done", 0)), list(data.get("guide", []))
 
 
-def _save_progress(fingerprint, sections_done, total_sections, guide):
-    tmp = GUIDE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"fingerprint": fingerprint, "sections_done": sections_done,
-                   "total_sections": total_sections, "guide": guide}, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, GUIDE_PATH)
+def _save_progress(source_id, fingerprint, sections_done, total_sections, guide):
+    atomic_json_write({"source_id": source_id, "fingerprint": fingerprint, "sections_done": sections_done,
+                       "total_sections": total_sections, "guide": guide}, GUIDE_PATH)
 
 
 def _normalize(raw):
@@ -214,10 +232,11 @@ def _merge_changes(guide, changes):
     return guide, counts
 
 
-def build_character_guide(client, model_name, book_content, split_into_chunks, clean_json_string,
+def build_character_guide(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
                           section_chars, max_tokens, language, max_retries=2):
-    """Return the character guide (list of dicts) of a book in `language`, building or resuming it as needed."""
-    guide = _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
+    """Return the character guide (list of dicts) of the book `source_id` in `language`, building or
+    resuming it as needed."""
+    guide = _read_sections(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
                            section_chars, max_tokens, language, max_retries)
     merged = merge_name_forms(guide)
     for old, new in merged.items():
@@ -228,17 +247,17 @@ def build_character_guide(client, model_name, book_content, split_into_chunks, c
     if merged or renamed:
         with open(GUIDE_PATH, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        _save_progress(saved["fingerprint"], saved["sections_done"], saved["total_sections"], guide)
+        _save_progress(source_id, saved["fingerprint"], saved["sections_done"], saved["total_sections"], guide)
     return guide
 
 
-def _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
+def _read_sections(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
                    section_chars, max_tokens, language, max_retries):
     """The guide from the LLM's reading of the book section by section, resumed from saved progress."""
     # Balanced sections: e.g. a 150k-char book with 110k sections gives 2 x ~75k, not 110k + 40k.
     n_sections = max(1, math.ceil(len(book_content) / section_chars))
     sections = split_into_chunks(book_content, max_size=math.ceil(len(book_content) / n_sections) + 2000)
-    fingerprint = _fingerprint(book_content, section_chars, model_name, max_tokens, language)
+    fingerprint = _fingerprint(source_id, book_content, section_chars, model_name, max_tokens, language)
     done, guide = _load_progress(fingerprint)
     if done >= len(sections):
         print(f"Using saved character guide ({len(guide)} characters).")
@@ -315,7 +334,7 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
             print(f"  {old} merged into {new} (another form of the same name)")
         print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
               f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
-        _save_progress(fingerprint, i, len(sections), guide)
+        _save_progress(source_id, fingerprint, i, len(sections), guide)
 
     print(f"Character guide: {len(guide)} characters: {', '.join(e['label'] for e in guide)}")
     return guide

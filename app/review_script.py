@@ -19,7 +19,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           word_spans, words, words_beyond)
 from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, multi_voice_or_exit,
                    read_json_object, read_or_exit, save_narration)
-from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
+from character_guide import guide_label_fixes, guide_role_candidates
 from speaker_checks import check_lines, load_inputs, unnamed_labels
 from paths import config_path, data_dir, data_path
 
@@ -28,7 +28,6 @@ REVIEW_PROGRESS_PATH = data_path("review_progress.json")
 REVIEW_FAILED_PATH = data_path("review_failed.json")
 REVIEW_FORMAT_VERSION = "review-v5"
 SCRIPT_SOURCES_PATH = data_path("script_sources.json")
-GUIDE_PATH = data_path("character_guide.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
@@ -396,16 +395,6 @@ def batch_hints(entries, start, end, flags, guide):
     return "\n\n".join(parts)
 
 
-def _load_review_sources():
-    """(source chunks saved by generate_script, character guide) - either may be empty."""
-    sources = _load_json(SCRIPT_SOURCES_PATH) or {}
-    guide = list((_load_json(GUIDE_PATH) or {}).get("guide", []))
-    # CLAUDE CODE: A guide saved before merge_name_forms existed can still list one person twice.
-    for old, new in merge_name_forms(guide).items():
-        print(f"Character guide: {old} is {new} (another form of the same name)")
-    return list(sources.get("chunks", [])), guide
-
-
 def left_out_problems(batch_entries, restored):
     """[message] when a reply left out more of the batch than may go back unreviewed, else [].
 
@@ -667,21 +656,22 @@ def main():
         print(f"Reviewing up to {parallel} batches at a time")
     print(f"Split into {total_batches} batches of up to {batch_size} entries")
 
-    source_chunks, guide = _load_review_sources()
+    source_chunks = list((_load_json(SCRIPT_SOURCES_PATH) or {}).get("chunks", []))
     if not source_chunks or any(not isinstance(e.get("src"), int) for e in entries if not is_structure(e)):
         print('Error: the script has no saved book passages (script_sources.json, or "src" on its entries): '
               'generate the script again.')
         sys.exit(1)
+    book_text, guide, aliases = read_or_exit(load_inputs, data_dir(),
+                                             generation_config["character_guide_section_chars"] > 0)
     print(f"Using the book passages of {len(source_chunks)} script chunks and a character guide of "
           f"{len(guide)} characters as review evidence")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
-    book_text, _, aliases = load_inputs(data_dir())
     flags = speaker_flags(entries, book_text, guide, aliases, language, unnamed_labels(narration))
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
     else:
-        print("Book file not found (state.json); reviewing without speaker checks")
+        print("Book file not found (state.json); reviewing without speaker checks and character guide")
 
     fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
                         "sources": source_chunks, "guide": guide, "speaker_flags": flags})

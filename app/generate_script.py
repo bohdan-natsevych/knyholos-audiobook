@@ -13,7 +13,7 @@ from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, struc
 from character_guide import guide_label_fixes
 from paths import config_path, data_dir, data_path
 from utils import (MULTI_VOICE, atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, read_book,
-                   read_json_object, read_or_exit, save_narration)
+                   read_json_object, read_or_exit, save_narration, source_id)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -834,7 +834,7 @@ def main():
         from character_guide import GuideSectionFailed, build_character_guide
         try:
             character_guide = build_character_guide(
-                client, model_name, book_content, split_into_chunks, clean_json_string,
+                client, model_name, source_id(input_file_path), book_content, split_into_chunks, clean_json_string,
                 section_chars=guide_section_chars, max_tokens=sampling["max_tokens"],
                 language=language,
             )

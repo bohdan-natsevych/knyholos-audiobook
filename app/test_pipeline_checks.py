@@ -1333,20 +1333,18 @@ class SpeakerCheckTests(unittest.TestCase):
     def test_inputs_come_from_the_project_files(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, True)
-        self.assertEqual(speaker_checks.load_inputs(root), ("", [], {}))
+        self.assertEqual(speaker_checks.load_inputs(root, True), ("", [], {}))
         book = os.path.join(root, "book.txt")
         files = {"book.txt": self.SAGITTAR, "state.json": {"input_file_path": book},
-                 "character_guide.json": {"guide": [{"label": "ВАЛЬДОР", "also_called": []},
-                                                    {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор"]}]},
                  "voice_config.json": {"СТРАЖ": {"type": "clone", "alias_of": "ВАЛЬДОР"},
                                        "ВАЛЬДОР": {"type": "clone"}}}
         for name, data in files.items():
             with open(os.path.join(root, name), "w", encoding="utf-8") as f:
                 f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
-        book_text, guide, aliases = speaker_checks.load_inputs(root)
-        self.assertEqual(book_text, self.SAGITTAR)
-        self.assertEqual([e["label"] for e in guide], ["КОНСТАНТИН ВАЛЬДОР"])  # name forms merged
-        self.assertEqual(aliases, {"СТРАЖ": "ВАЛЬДОР"})
+        utils.atomic_json_write({"source_id": utils.source_id(book), "guide": self.GUIDE},
+                                os.path.join(root, "character_guide.json"))
+        self.assertEqual(speaker_checks.load_inputs(root, True), (self.SAGITTAR, self.GUIDE, {"СТРАЖ": "ВАЛЬДОР"}))
+        self.assertEqual(speaker_checks.load_inputs(root, False), (self.SAGITTAR, [], {"СТРАЖ": "ВАЛЬДОР"}))
 
 
 class BookStructureTests(unittest.TestCase):
@@ -2190,7 +2188,7 @@ class CharacterGuideTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
         book = "Some text. " * 20
-        args = (book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
+        args = ("id", book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with mock.patch.object(character_guide, "GUIDE_PATH", path):
             with self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: ("not json", "stop")), "m", *args)
@@ -2201,8 +2199,8 @@ class CharacterGuideTests(unittest.TestCase):
 
     def test_a_guide_that_was_cut_off_says_to_raise_max_tokens(self):
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
-        args = ("Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192,
-                "Russian")
+        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
+                8192, "Russian")
         for reply, advised in ((('[{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
             with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
                     contextlib.redirect_stdout(io.StringIO()), \
@@ -2268,7 +2266,7 @@ class CharacterGuideTests(unittest.TestCase):
         reply = '[{"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "gender": "male"}]'
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
-                FakeClient(lambda m: (reply, "stop")), "m", book,
+                FakeClient(lambda m: (reply, "stop")), "m", "id", book,
                 generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
@@ -2319,7 +2317,7 @@ class CharacterGuideTests(unittest.TestCase):
                  ' {"label": "СЕВИК", "also_called": ["придворный"], "gender": "male", "about": "Courtier."}]')
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
-                FakeClient(lambda m: (reply, "stop")), "m", "Деврам Севик пришёл.",
+                FakeClient(lambda m: (reply, "stop")), "m", "id", "Деврам Севик пришёл.",
                 generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
@@ -2335,15 +2333,183 @@ class CharacterGuideTests(unittest.TestCase):
                  {"label": "СЕВИК", "also_called": [], "gender": "male", "about": "Courtier."}]
         sections = generate_script.split_into_chunks(book, max_size=len(book) + 2000)
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
-            character_guide._save_progress(character_guide._fingerprint(book, 110000, "m", 8192, "Russian"),
+            character_guide._save_progress("id", character_guide._fingerprint("id", book, 110000, "m", 8192, "Russian"),
                                            len(sections), len(sections), guide)
             built = character_guide.build_character_guide(
-                FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", book,
+                FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", "id", book,
                 generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
         self.assertEqual(saved["guide"], built)
+
+
+class GuideOfTheBookTests(unittest.TestCase):
+    """The working project has one character_guide.json. Books A and B both have a Вера and a landlady: in A
+    they are one person, in B a girl and somebody else."""
+    BOOK_A = "Вера Ильина держала постоялый двор. – Входите, – сказала хозяйка."
+    BOOK_B = "– Пора, – сказала Вера.\n\n– Рано, – ответила хозяйка.\n\n– Поздно, – сказал он."
+    LINES_B = [("ВЕРА", "Пора,"), ("NARRATOR", "сказала Вера."), ("ХОЗЯЙКА", "Рано,"),
+               ("NARRATOR", "ответила хозяйка."), ("ВЕРА", "Поздно,"), ("NARRATOR", "сказал он.")]
+    GUIDE = [{"label": "ВЕРА ИЛЬИНА", "also_called": ["Вера", "хозяйка"], "gender": "female", "about": "Keeps an inn."}]
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.path("config.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.a, self.b = self.upload("a.txt", self.BOOK_A), self.upload("b.txt", self.BOOK_B)
+        utils.atomic_json_write({"input_file_path": self.b}, self.path("state.json"))
+        self.settings(True)
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def upload(self, name, text):
+        path = self.path(name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def settings(self, guide_on):
+        utils.atomic_json_write({"language": "Russian", "generation": {
+            "character_guide_section_chars": 110000 if guide_on else 0}}, self.path("config.json"))
+
+    def save_script(self):
+        utils.atomic_json_write([{"speaker": speaker, "text": text, "instruct": "n", "src": 0}
+                                 for speaker, text in self.LINES_B], self.path("annotated_script.json"))
+        utils.atomic_json_write({"chunks": [self.BOOK_B]}, self.path("script_sources.json"))
+        utils.atomic_json_write({}, self.path("voice_config.json"))
+
+    def save_guide(self, book):
+        guide = {"source_id": utils.source_id(book)} if book else {}
+        utils.atomic_json_write({**guide, "guide": self.GUIDE}, self.path("character_guide.json"))
+
+    def run_stage(self, module, *arguments, guide=()):
+        """The prompts of a stage of book B whose LLM finds the characters `guide` and changes no line."""
+        prompts = []
+
+        def reply(messages):
+            prompt = messages[1]["content"]
+            prompts.append(prompt)
+            if "BOOK SECTION (" in prompt:
+                return json.dumps(guide), "stop"
+            if module is generate_script:
+                return json.dumps([{"speaker": s, "text": t, "instruct": "n"} for s, t in self.LINES_B]), "stop"
+            if module is review_script:
+                return prompt[prompt.rindex("ENTRIES TO REVIEW:") + len("ENTRIES TO REVIEW:"):].strip(), "stop"
+            return '{"ВЕРА": {"features": ["calm"]}, "description": "A calm voice."}', "stop"
+        out = io.StringIO()
+        files = {name: self.path(os.path.basename(getattr(module, name))) for name in
+                 ("SCRIPT_PROGRESS_PATH", "SCRIPT_SOURCES_PATH", "REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH")
+                 if hasattr(module, name)}
+        with mock.patch.multiple(module, OpenAI=lambda **kw: FakeClient(reply), **files), \
+                mock.patch.object(character_guide, "GUIDE_PATH", self.path("character_guide.json")), \
+                mock.patch.object(sys, "argv", [module.__name__, *arguments]), \
+                mock.patch("time.sleep"), contextlib.redirect_stdout(out):
+            try:
+                module.main()
+            except SystemExit as e:
+                self.fail(f"exit {e.code}: {out.getvalue()}")
+        return prompts
+
+    def outcome(self):
+        """What the guide changes: (it is in the review's prompts, the labels after the review, it is in the
+        prompts of the personas, the aliases they made, the speaker checks of the Editor)."""
+        self.save_script()
+        flags = [(f["index"], f["kind"], f["speaker"]) for f in project.ProjectManager(self.root).speaker_checks()]
+        os.remove(self.path("chunks.json"))
+        personas = self.run_stage(generate_personas, "--advanced", "--compile-only")
+        with open(self.path("voice_config.json"), encoding="utf-8") as f:
+            aliases = {speaker: voice["alias_of"] for speaker, voice in json.load(f).items() if voice.get("alias_of")}
+        os.remove(self.path("persona_progress.json"))
+        review = self.run_stage(review_script)
+        with open(self.path("annotated_script.json"), encoding="utf-8") as f:
+            labels = list(dict.fromkeys(e["speaker"] for e in json.load(f)))
+        return (any("ИЛЬИНА" in p for p in review), labels, any("ИЛЬИНА" in p for p in personas), aliases, flags)
+
+    WITHOUT_GUIDE = (False, ["ВЕРА", "NARRATOR", "ХОЗЯЙКА"], False, {}, [])
+
+    def test_the_guide_of_another_book_is_not_read(self):
+        for book in (self.a, None):     # a guide without a source_id belongs to no book
+            with self.subTest(book=book):
+                self.save_guide(book)
+                self.assertEqual(self.outcome(), self.WITHOUT_GUIDE)
+
+    def test_the_guide_of_the_book_is_read_only_when_it_is_switched_on(self):
+        self.save_guide(self.b)
+        in_review, labels, _, _, flags = self.outcome()
+        self.assertEqual((in_review, labels), (True, ["ВЕРА ИЛЬИНА", "NARRATOR", "ХОЗЯЙКА"]))
+        self.assertEqual(flags, [(4, "gender", None)])
+        self.settings(False)
+        self.assertEqual(self.outcome(), self.WITHOUT_GUIDE)
+
+    def test_personas_use_the_guide_of_the_book(self):
+        self.LINES_B = [*self.LINES_B[:4], ("ВЕРА ИЛЬИНА", "Поздно,"), self.LINES_B[5]]
+        for book, facts, aliases in ((self.b, True, {"ВЕРА": "ВЕРА ИЛЬИНА"}), (self.a, False, {})):
+            with self.subTest(book=book):
+                self.save_guide(book)
+                self.save_script()
+                prompts = self.run_stage(generate_personas, "--advanced", "--compile-only")
+                self.assertEqual(any("Keeps an inn." in p for p in prompts), facts)
+                with open(self.path("voice_config.json"), encoding="utf-8") as f:
+                    self.assertEqual({s: v["alias_of"] for s, v in json.load(f).items() if "alias_of" in v}, aliases)
+
+    def test_a_script_run_builds_the_guide_of_its_own_book(self):
+        girl = {"label": "ВЕРА", "gender": "female", "about": "A girl."}
+        self.save_guide(self.a)
+        prompts = self.run_stage(generate_script, self.b, guide=[girl])
+        self.assertEqual(len(prompts), 2)
+        self.assertFalse(any("ИЛЬИНА" in p for p in prompts))
+        self.assertIn("A girl.", prompts[1])
+        saved = utils.read_json(self.path("character_guide.json"))
+        self.assertEqual((saved["source_id"], [e["about"] for e in saved["guide"]]),
+                         (utils.source_id(self.b), ["A girl."]))
+        # The next run of the book needs no new guide; the same text in another file is another book.
+        self.assertEqual(len(self.run_stage(generate_script, self.b)), 1)
+        copy = self.path("copy.txt")
+        with open(self.b, "rb") as f, open(copy, "wb") as g:
+            data = f.read()
+            g.write(data.replace(b"\r\n", b"\n") if b"\r\n" in data else data.replace(b"\n", b"\r\n"))
+        self.assertEqual(utils.read_book(copy), utils.read_book(self.b))
+        self.assertEqual(len(self.run_stage(generate_script, copy, guide=[girl])), 2)
+        self.assertEqual(utils.read_json(self.path("character_guide.json"))["source_id"], utils.source_id(copy))
+        # Switched off, the script has no guide, although the file of the book is there.
+        self.settings(False)
+        [prompt] = self.run_stage(generate_script, copy)
+        self.assertNotIn("A girl.", prompt)
+
+    def test_a_converted_book_gets_no_guide_of_the_book_before(self):
+        """A run with one narrator builds no guide, so the file is still that of book A."""
+        import app as app_module
+        self.save_guide(self.a)
+        self.run_stage(generate_script, self.b, "--single-speaker", "--speaker-name", "Вера")
+        with mock.patch.multiple(app_module, DATA_DIR=self.root, CONFIG_PATH=self.path("config.json"),
+                                 VOICE_CONFIG_PATH=self.path("voice_config.json")):
+            asyncio.run(app_module.set_narration(app_module.NarrationRequest(mode="multi")))
+        self.assertFalse(any("ИЛЬИНА" in p for p in self.run_stage(review_script)))
+        with open(self.path("annotated_script.json"), encoding="utf-8") as f:
+            self.assertEqual({e["speaker"] for e in json.load(f)}, {"Вера"})
+
+    def test_a_project_without_its_book_has_no_guide(self):
+        self.save_guide(self.b)
+        self.save_script()
+        os.remove(self.b)
+        self.assertEqual(generate_personas.load_character_guide(self.root, True), {})
+        self.assertEqual(speaker_checks.load_inputs(self.root, True), ("", [], {}))
+
+    def test_a_damaged_guide_is_an_error_where_it_is_read(self):
+        book = utils.source_id(self.b)
+        self.assertEqual(character_guide.load_for(self.root, book, True), [])   # no file
+        for content, reason in (("{broken", "Expecting"), ("[]", "not an object"),
+                                (json.dumps({"source_id": book}), "no list of characters"),
+                                (json.dumps({"source_id": book, "guide": [{"also_called": []}]}), "no list of characters")):
+            with self.subTest(content):
+                with open(self.path("character_guide.json"), "w", encoding="utf-8") as f:
+                    f.write(content)
+                with self.assertRaisesRegex(utils.ProjectFileError, f"{reason}.* or delete the file"):
+                    character_guide.load_for(self.root, book, True)
+                self.assertEqual(character_guide.load_for(self.root, book, False), [])
 
 
 class ReviewTests(unittest.TestCase):
@@ -2405,7 +2571,7 @@ class ReviewTests(unittest.TestCase):
 
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         state_paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
-                 for name in ("REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH", "SCRIPT_SOURCES_PATH", "GUIDE_PATH")}
+                 for name in ("REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH", "SCRIPT_SOURCES_PATH")}
         elsewhere = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, elsewhere)
         with contextlib.ExitStack() as stack:
@@ -2482,19 +2648,6 @@ class ReviewTests(unittest.TestCase):
             '- entry 3 (Narrator) "Она долго ждала ответа.": the book has no speech marker here: narration?; '
             'suggested speaker: NARRATOR',
             '- entry 4 (Narrator) "– Под ковром.": the book marks this as speech: whose?'])
-
-    def test_saved_guide_entries_for_one_person_are_merged_for_the_review(self):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
-        path = os.path.join(tmp, "character_guide.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"guide": [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"]},
-                                 {"label": "СЕВИК", "also_called": []}]}, f, ensure_ascii=False)
-        with mock.patch.object(review_script, "GUIDE_PATH", path), \
-                mock.patch.object(review_script, "SCRIPT_SOURCES_PATH", os.path.join(tmp, "none.json")), \
-                contextlib.redirect_stdout(io.StringIO()):
-            _, guide = review_script._load_review_sources()
-        self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
 
     def test_reply_with_other_words_is_rejected(self):
         original = _entries("Kenneth looked at the valley and smiled.")
@@ -3172,7 +3325,7 @@ class ReviewRunTests(unittest.TestCase):
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         out, code = io.StringIO(), 0
         with contextlib.ExitStack() as stack:
-            for name, file in (("REVIEW_PROGRESS_PATH", "review_progress.json"), ("GUIDE_PATH", "character_guide.json"),
+            for name, file in (("REVIEW_PROGRESS_PATH", "review_progress.json"),
                                ("REVIEW_FAILED_PATH", "review_failed.json"),
                                ("SCRIPT_SOURCES_PATH", "script_sources.json")):
                 stack.enter_context(mock.patch.object(review_script, name, os.path.join(self.root, file)))
@@ -3267,7 +3420,7 @@ class ReviewRunTests(unittest.TestCase):
         for typed, guide, label in (("Ольга", [], "Ольга"), ("ОЛЬГА ВЕТРОВА", [guide_entry], "ОЛЬГА")):
             with self.subTest(typed):
                 self.write("annotated_script.json", [dict(e, src=0, speaker=typed) for e in _entries(*spoken)])
-                self.write("character_guide.json", {"guide": guide})
+                self.write("character_guide.json", {"source_id": utils.source_id(book), "guide": guide})
                 self.write("state.json", {"input_file_path": book, "other": 1})
                 utils.save_narration(self.root, "multi", typed, unreviewed=True, relabelled="Лена")
                 first, retry = [], []
@@ -4002,19 +4155,6 @@ class PersonaTests(unittest.TestCase):
                 ["ДЖАЯ Д’АРК", "ЛЭНД"], list(voice_config) + ["ЛЭНД"], voice_config)
         self.assertEqual((remaining, aliased), (["ДЖАЯ Д’АРК"], {"ЛЭНД": "ЛЭНД."}))
         self.assertEqual(voice_config["ЛЭНД"], {"alias_of": "ЛЭНД.", "alias_source": "spelling"})
-
-    def test_saved_guide_entries_for_one_person_are_merged_and_the_short_label_aliased(self):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
-        with open(os.path.join(tmp, "character_guide.json"), "w", encoding="utf-8") as f:
-            json.dump({"guide": [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"]},
-                                 {"label": "СЕВИК", "also_called": ["придворный"]}]}, f, ensure_ascii=False)
-        with contextlib.redirect_stdout(io.StringIO()):
-            guide = generate_personas.load_character_guide(tmp)
-        self.assertEqual(list(guide), ["ДЕВРАМ СЕВИК"])
-        speakers = {"ДЕВРАМ СЕВИК": [], "СЕВИК": []}
-        self.assertEqual(generate_personas.guide_aliases(list(speakers), speakers, guide),
-                         {"СЕВИК": "ДЕВРАМ СЕВИК"})
 
     def test_guide_alias_cleared_in_the_voices_tab_stays_cleared(self):
         guide = {"АРХАН ЛЭНД": {"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"]},
@@ -6890,7 +7030,7 @@ class TextIntegrityTests(unittest.TestCase):
         pm = self.project([{"speaker": "NARRATOR", "text": meant, "instruct": ""}], garbled)
         self.assertEqual(utils.read_book(self.book_path), meant)
         self.assertEqual(pm.text_check()["discrepancies"], [])
-        self.assertEqual(speaker_checks.load_inputs(self.root)[0], utils.read_book(self.book_path))
+        self.assertEqual(speaker_checks.load_inputs(self.root, True)[0], utils.read_book(self.book_path))
 
     def test_book_in_decomposed_letters_is_read_in_composed_ones(self):
         text = "Новый корабль вошёл в гавань, и каждый моряк смотрел на него."

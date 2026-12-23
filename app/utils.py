@@ -30,6 +30,16 @@ def source_id(path: str) -> str:
     return file_sha256(path)[:16]
 
 
+def project_book(root_dir: str) -> tuple[str, str] | None:
+    """(absolute path, source_id) of the project's book; None without one (no readable
+    state.json, or the book it names is gone)."""
+    try:
+        path = os.path.abspath(read_json(os.path.join(root_dir, "state.json"))["input_file_path"])
+        return path, source_id(path)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 # CLAUDE CODE: UTF-8 punctuation that was read as CP1252 and saved again.
 _MOJIBAKE = {
     "\u00e2\u20ac\u2122": "\u2019",   # right single quote
@@ -70,7 +80,8 @@ def read_prompt_file(name: str, language: str, count: int) -> tuple[str, ...]:
 
 
 # CLAUDE CODE: What is lost with a damaged project file that the user deletes and the app makes again.
-_LOST_WITH_FILE = {"text_check.json": "the approvals of text differences"}
+_LOST_WITH_FILE = {"text_check.json": "the approvals of text differences",
+                   "character_guide.json": "the character guide, which the next script run builds again"}
 
 
 class ProjectFileError(Exception):

@@ -18,7 +18,7 @@ import config_store
 import persona_prompts
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
-                   multi_voice_or_exit, read_json_object, read_or_exit)
+                   multi_voice_or_exit, project_book, read_json_object, read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
 
@@ -618,23 +618,11 @@ class VoiceConfigSaver:
         _atomic_json_write(current, self.path)
 
 
-def load_character_guide(root):
-    """{label: guide entry} from character_guide.json (built by Generate Script), or {}."""
-    path = os.path.join(root, "character_guide.json")
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            entries = json.load(f).get("guide", [])
-    except (OSError, ValueError) as e:
-        print(f"Warning: ignoring unreadable character guide ({e})")
-        return {}
-    from character_guide import merge_name_forms
-    entries = [e for e in entries if isinstance(e, dict) and e.get("label")]
-    # CLAUDE CODE: A guide saved before merge_name_forms existed can still list one person twice.
-    for old, new in merge_name_forms(entries).items():
-        print(f"Character guide: {old} is {new} (another form of the same name)")
-    return {e["label"]: e for e in entries}
+def load_character_guide(root, enabled):
+    """{label: guide entry} of the project's book (character_guide.load_for)."""
+    from character_guide import load_for
+    _, book_id = project_book(root) or (None, None)
+    return {e["label"]: e for e in load_for(root, book_id, enabled)}
 
 
 def _guide_facts(guide, speaker):
@@ -1618,7 +1606,8 @@ def main():
         allow = {s.strip() for s in args.speakers.split(",") if s.strip()}
         selected_speakers = [s for s in selected_speakers if s in allow]
 
-    guide = load_character_guide(root) if selected_speakers else {}
+    guide = read_or_exit(load_character_guide, root, config["generation"]["character_guide_section_chars"] > 0) \
+        if selected_speakers else {}
     if guide:
         print(f"Using the character guide ({len(guide)} characters) for persona facts.")
         selected_speakers, auto_aliases = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
