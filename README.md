@@ -215,6 +215,7 @@ Configure your LLM connection and TTS engine. At minimum you need:
 **Step 2 — Script**
 - Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
 - Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
+  - *(Optional)* Turn on **Single speaker mode** first to have one narrator read the whole book: no LLM is needed, and the book can have no review and no personas until you click **Convert to multi-voice**
 - *(Optional)* Click **Review Script** if the generated script has issues — this runs a second LLM pass to fix speaker misattributions or formatting problems
 - **Save Project** under **Projects** keeps the whole book (script, voices, clips and settings) to open later; **Download Script** saves the lines as JSON
 
@@ -281,6 +282,8 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Style directions for TTS delivery
 
 Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`: generate the script again with the same settings to retry only the chunks with such parts. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+
+**Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
 **Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
 1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
@@ -543,6 +546,16 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>"}'
 
+# The same with one narrator and no LLM; the reviews and personas then answer 409
+curl -X POST http://127.0.0.1:4200/api/generate_script \
+  -H "Content-Type: application/json" \
+  -d '{"source_id": "<from upload>", "single_speaker": true, "speaker_name": "Narrator"}'
+
+# Convert a book with one narrator to a multi-voice book, keeping its lines and clips
+curl -X POST http://127.0.0.1:4200/api/project/narration \
+  -H "Content-Type: application/json" \
+  -d '{"mode": "multi"}'
+
 # Check status
 curl http://127.0.0.1:4200/api/status/script
 
@@ -621,7 +634,7 @@ curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export; a project is saved without it.
+A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export; a project is saved without it.
 
 ```bash
 # List saved projects

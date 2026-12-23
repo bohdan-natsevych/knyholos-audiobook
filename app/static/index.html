@@ -56,6 +56,8 @@
         .nav-link.nav-advanced { color: rgba(130, 177, 255, 0.7); }
         .nav-link.nav-advanced:hover { color: #82b1ff; }
         .nav-link.nav-advanced.active { color: #fff; background-color: #0d6efd; border-radius: 4px; }
+        /* CLAUDE CODE: The narration mode of the project (showProjectStatus). */
+        body.single-narrator .multi-voice-only, body:not(.single-narrator) .single-narrator-only { display: none !important; }
     </style>
 </head>
 <body>
@@ -452,19 +454,23 @@
                             <i class="fas fa-magic me-2"></i>Generate Annotated Script
                         </button>
                         <small class="text-muted" id="btn-gen-script-hint">Sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions.</small>
-                        <button class="btn btn-outline-secondary btn-lg" id="btn-review-script">
+                        <div class="alert alert-info mb-0 single-narrator-only" role="alert">
+                            This book has one narrator, so there are no speakers to review.
+                            <button class="btn btn-sm btn-outline-dark ms-2" onclick="convertToMultiVoice()">Convert to multi-voice</button>
+                        </div>
+                        <button class="btn btn-outline-secondary btn-lg multi-voice-only" id="btn-review-script">
                             <i class="fas fa-check-double me-2"></i>Review Script (Optional)
                         </button>
-                        <small class="text-muted">Runs a second LLM pass to fix speaker misattributions or formatting issues. Only needed if the generated script has problems.</small>
-                        <div class="input-group mt-1">
+                        <small class="text-muted multi-voice-only">Runs a second LLM pass to fix speaker misattributions or formatting issues. Only needed if the generated script has problems.</small>
+                        <div class="input-group mt-1 multi-voice-only">
                             <span class="input-group-text">Context Window</span>
                             <input type="number" class="form-control" id="review-context-window" value="4" min="1" max="12">
                             <button class="btn btn-outline-primary" id="btn-review-script-contextual" type="button">
                                 <i class="fas fa-crosshairs me-2"></i>Contextual Review (+/- N)
                             </button>
                         </div>
-                        <small class="text-muted" id="review-context-estimate">Contextual review runs in batched LLM calls and will show an estimate after you start it.</small>
-                        <small class="text-muted">Reviews each dialog with N entries before and after to fix missed segmentation and wrong speaker labels in difficult author styles.</small>
+                        <small class="text-muted multi-voice-only" id="review-context-estimate">Contextual review runs in batched LLM calls and will show an estimate after you start it.</small>
+                        <small class="text-muted multi-voice-only">Reviews each dialog with N entries before and after to fix missed segmentation and wrong speaker labels in difficult author styles.</small>
                     </div>
                 </div>
             </div>
@@ -505,14 +511,18 @@
                 </div>
                 <div class="card-body">
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
+                    <div class="alert alert-info single-narrator-only" role="alert">
+                        This book has one narrator: choose the voice below. Personas are for books with several voices.
+                        <button class="btn btn-sm btn-outline-dark ms-2" onclick="convertToMultiVoice()">Convert to multi-voice</button>
+                    </div>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
-                        <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
-                        <button class="btn btn-outline-primary" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Generate personas only for the voices ticked below" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
-                        <div class="form-check form-switch m-0">
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Generate personas only for the voices ticked below" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
+                        <div class="form-check form-switch m-0 multi-voice-only">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()" checked>
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
                         </div>
-                        <div class="input-group input-group-sm" id="advanced-persona-options" style="width: 135px; display:flex;">
+                        <div class="input-group input-group-sm multi-voice-only" id="advanced-persona-options" style="width: 135px; display:flex;">
                             <span class="input-group-text">Batch</span>
                             <input class="form-control" id="persona-batch-size" type="number" min="1" max="200" value="40">
                         </div>
@@ -1335,6 +1345,7 @@
                     loadTextCheck();
                 } else if (e.target.dataset.tab === 'voices') {
                     loadVoices();
+                    showProjectStatus();
                 } else if (e.target.dataset.tab === 'designer') {
                     loadDesignedVoices();
                 } else if (e.target.dataset.tab === 'training') {
@@ -1669,6 +1680,7 @@
             try {
                 const res = await request;
                 showBackup(res);
+                showProjectStatus();
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -1726,6 +1738,7 @@
                 pollLogs('review', 'script-logs');
             } catch (e) {
                 showToast("Failed to start review: " + e.message, 'error');
+                showProjectStatus();
             }
         });
 
@@ -1745,6 +1758,7 @@
                 pollLogs('review', 'script-logs');
             } catch (e) {
                 showToast("Failed to start contextual review: " + e.message, 'error');
+                showProjectStatus();
             }
         });
 
@@ -1774,6 +1788,7 @@
                 pollPersonaStatus();
             } catch (e) {
                 showToast('Failed to start persona generation: ' + e.message, 'error');
+                showProjectStatus();
                 statusSpan.innerText = '';
                 if (cancelButton) {
                     cancelButton.style.display = 'none';
@@ -1859,7 +1874,7 @@
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-3">
-                                <h5 class="card-title"><input class="form-check-input persona-pick me-2" type="checkbox" title="Select for Generate Selected"${(window._personaPicks || new Set()).has(voice.name) ? ' checked' : ''}>${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
+                                <h5 class="card-title"><input class="form-check-input persona-pick multi-voice-only me-2" type="checkbox" title="Select for Generate Selected"${(window._personaPicks || new Set()).has(voice.name) ? ' checked' : ''}>${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
                                 ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What Whisper heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
@@ -3654,8 +3669,20 @@
             }
         }
 
+        async function convertToMultiVoice() {
+            if (!await showConfirm(`The book becomes a multi-voice book, which can be reviewed and get personas. Its lines and clips stay as they are. ${BACKUP_FIRST}`)) return;
+            try {
+                showBackup(await API.post('/api/project/narration', { mode: 'multi' }));
+                showToast('This is now a multi-voice book.', 'success');
+            } catch (e) {
+                showToast('The book was not converted: ' + e.message, 'error');
+            }
+            showProjectStatus();
+        }
+
         // CLAUDE CODE: Shows on the Script tab whether the last open was interrupted, and which
-        // project file cannot be read. Returns the status.
+        // project file cannot be read, and on the Script and Voices tabs what is for the book's
+        // narration mode. Returns the status.
         async function showProjectStatus() {
             let status;
             try {
@@ -3663,7 +3690,8 @@
             } catch (e) {
                 status = { interrupted_open: null, error: `The state of the project is not known: ${e.message}` };
             }
-            const { interrupted_open: open, error } = status;
+            const { interrupted_open: open, error, narration } = status;
+            document.body.classList.toggle('single-narrator', narration?.mode === 'single');
             document.getElementById('project-open-interrupted').classList.toggle('d-none', !open);
             if (open) {
                 document.getElementById('project-open-interrupted-text').textContent = open.revision

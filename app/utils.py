@@ -159,6 +159,27 @@ def read_config(path):
     return config
 
 
+# What a project without "narration" in state.json is.
+MULTI_VOICE = {"mode": "multi", "narrator": "NARRATOR"}
+ONE_NARRATOR = "This book has one narrator: convert it to a multi-voice book first."
+
+
+def read_narration(root_dir):
+    """How the project's script was made: {"mode": "single" (one narrator reads the whole book)
+    or "multi", "narrator": the label of the narration}. Raises as read_json_object does."""
+    path = os.path.join(root_dir, "state.json")
+    narration = read_json_object(path).get("narration", MULTI_VOICE)
+    if not (isinstance(narration, dict) and narration.get("mode") in ("single", "multi")
+            and isinstance(narration.get("narrator"), str)):
+        raise ProjectFileError(path, '"narration" is not a narration mode with its narrator', can_delete=False)
+    return dict(narration)
+
+
+def save_narration(root_dir, mode, narrator):
+    path = os.path.join(root_dir, "state.json")
+    atomic_json_write({**read_json_object(path), "narration": {"mode": mode, "narrator": narrator}}, path)
+
+
 def read_or_exit(read, *args):
     """read(*args) for a stage script: a file that cannot be used ends the script with exit code 1."""
     try:

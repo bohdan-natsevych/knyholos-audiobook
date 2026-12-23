@@ -11,8 +11,9 @@ import text_integrity
 from openai import OpenAI
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
 from character_guide import guide_label_fixes
-from paths import config_path, data_path
-from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_book, read_or_exit
+from paths import config_path, data_dir, data_path
+from utils import (MULTI_VOICE, atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, read_book,
+                   read_json_object, read_or_exit, save_narration)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -584,15 +585,15 @@ def _load_script_progress(fingerprint):
             {**new_stats(), **progress.get("stats", {})})
 
 
-def _write_script_output(all_entries, book_content, language, source_chunks=None):
-    """Write annotated_script.json (and the source chunks its entries' "src"
-    refers to, for the review), clear stale chunks.json and print the comparison of the
-    script with the whole book."""
+def _write_script_output(all_entries, book_content, language, source_chunks, narration):
+    """Write annotated_script.json (with the source chunks its entries' "src" refers to, for
+    the review, and the project's narration mode, see utils.read_narration), clear stale
+    chunks.json and print the comparison of the script with the whole book."""
     output_path = data_path("annotated_script.json")
-    if source_chunks:
-        atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
-    elif os.path.exists(SCRIPT_SOURCES_PATH):
-        os.remove(SCRIPT_SOURCES_PATH)
+    atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
+    # CLAUDE CODE: The mode changes together with the script, so a run that is refused or
+    # fails leaves the old script its mode.
+    save_narration(data_dir(), **narration)
     atomic_json_write(all_entries, output_path)
 
     chunks_path = data_path("chunks.json")
@@ -733,16 +734,17 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
     return all_entries
 
 
-def run_single_speaker(book_content, speaker_name, instruct, language):
+def run_single_speaker(book_content, speaker_name, instruct, language, chunk_size):
     """Bypass the LLM and emit one entry per text segment, all attributed
     to a single speaker. Used for first-person memoirs, non-fiction, etc.,
     where character detection is unnecessary."""
-    speaker_name = speaker_name.strip() or "Narrator"
-    entries = []
-    for kind, value in split_book(book_content, language):
+    speaker_name = get_speaker({"speaker": speaker_name}) or "Narrator"
+    entries, source_chunks = [], []
+    for kind, value in book_items(book_content, chunk_size, language):
         if kind == "text":
-            entries.extend({"speaker": speaker_name, "text": segment, "instruct": instruct}
+            entries.extend({"speaker": speaker_name, "text": segment, "instruct": instruct, "src": len(source_chunks)}
                            for segment in split_into_chunks(value, max_size=SINGLE_SPEAKER_MAX_CHARS))
+            source_chunks.append(value)
         else:
             entries.append(structure_entry(kind, value, speaker=speaker_name))
     print(f"Split into {sum(1 for e in entries if not is_structure(e))} narration segments "
@@ -752,7 +754,8 @@ def run_single_speaker(book_content, speaker_name, instruct, language):
         print("Error: No script entries generated (input text is empty?)")
         sys.exit(1)
 
-    _write_script_output(entries, book_content, language)
+    _write_script_output(entries, book_content, language, source_chunks,
+                         {"mode": "single", "narrator": speaker_name})
     if os.path.exists(SCRIPT_PROGRESS_PATH):
         os.remove(SCRIPT_PROGRESS_PATH)
 
@@ -770,6 +773,7 @@ def main():
 
     app_config_path = config_path()
     config = read_or_exit(config_store.effective, app_config_path)
+    read_or_exit(read_json_object, data_path("state.json"))     # the script's narration mode is saved in it
 
     input_file_path = args.input_file_path
     print(f"Processing book from: {input_file_path}")
@@ -785,7 +789,8 @@ def main():
     language = config["language"]
     if args.single_speaker:
         print(f"Single-speaker mode: attributing all narration to '{args.speaker_name}'")
-        run_single_speaker(book_content, args.speaker_name, args.instruct, language)
+        run_single_speaker(book_content, args.speaker_name, args.instruct, language,
+                           config["generation"]["chunk_size"])
         return
 
     if not os.path.exists(app_config_path):
@@ -851,7 +856,8 @@ def main():
     failed = sorted({e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)})
     script = [{**{k: v for k, v in e.items() if k != _FAILED_MARK}, "fallback": True} if e.get(_FAILED_MARK) else e
               for e in all_entries]
-    _write_script_output(script, book_content, language, [value for kind, value in items if kind == "text"])
+    _write_script_output(script, book_content, language, [value for kind, value in items if kind == "text"],
+                         MULTI_VOICE)
     if failed:
         # The checkpoint stays, with the failed chunks marked, so the next run retries only them.
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {total_chunks} chunks have parts that could not be turned into a "

@@ -16,6 +16,7 @@ change and delete what they find.
 
 import argparse
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -25,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from unittest import mock
@@ -200,6 +202,33 @@ def remove_data_root(data_dir):
             return
         time.sleep(1)
     print(f"  Could not remove the test data root: {data_dir}")
+
+
+@contextlib.contextmanager
+def answering_server(status, content_type, body):
+    """An HTTP server that gives every POST this answer: (its URL, the paths it was asked for)."""
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            asked.append(self.path)
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", asked
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def require_test_instance(base_url):
@@ -970,6 +999,79 @@ def test_generate_script_rejects_stale_source():
 
 def test_generate_script_requires_source_id():
     assert_status(post("/api/generate_script", json={}), 422)
+
+
+ONE_NARRATOR = "This book has one narrator: convert it to a multi-voice book first."
+MULTI_VOICE_WORK = (("/api/review_script", {}), ("/api/review_script_contextual", {}), ("/api/generate_personas", {}),
+                    ("/api/generate_personas", {"advanced": True, "discovery_only": True}))
+
+
+def generate_with_one_narrator(name):
+    r = post("/api/generate_script", json={"source_id": current_source_id(), "single_speaker": True, "speaker_name": name})
+    assert_status(r, 200)
+    if not wait_for_task("script", 120, poll_interval=0.2):
+        raise TestFailure("generate_script did not complete within 120s")
+
+
+def require_one_narrator(name):
+    """The project has the narrator `name`, and nothing for many voices starts or changes its files."""
+    narration = get("/api/project/status").json()["narration"]
+    if narration != {"mode": "single", "narrator": name}:
+        raise TestFailure(f"Expected the narrator {name!r}, got {narration}")
+    lines, projects = get("/api/chunks").json(), get("/api/projects").json()
+    files = project_files(shared["data_dir"]) if shared["local"] else None
+    for endpoint, body in MULTI_VOICE_WORK:
+        r = post(endpoint, json=body)
+        assert_status(r, 409, endpoint)
+        if r.json()["detail"] != ONE_NARRATOR:
+            raise TestFailure(f"{endpoint}: unexpected reason: {r.json()}")
+    if get("/api/chunks").json() != lines or get("/api/projects").json() != projects \
+            or (files is not None and project_files(shared["data_dir"]) != files):
+        raise TestFailure("Refused work changed the project")
+    if {line["speaker"] for line in lines if line.get("text")} != {name}:
+        raise TestFailure(f"Not every line is {name}'s: {lines}")
+
+
+def test_single_narrator_book_refuses_review_and_personas():
+    require_one_narrator("Narrator")
+
+
+def test_narrator_name_case():
+    generate_with_one_narrator(" narrator ")
+    require_one_narrator("narrator")
+
+
+def test_conversion_needs_a_known_mode():
+    for body in ({}, {"mode": "single"}, {"mode": "many"}):
+        assert_status(post("/api/project/narration", json=body), 422)
+
+
+def test_conversion_allows_review():
+    lines = get("/api/chunks").json()
+    r = post("/api/project/narration", json={"mode": "multi"})
+    assert_status(r, 200)
+    narration = {"mode": "multi", "narrator": "narrator"}
+    listed = listed_project(r.json()["backup"])
+    if r.json()["narration"] != narration or not listed or listed["reason"] != "before converting to a multi-voice book":
+        raise TestFailure(f"Unexpected answer: {r.json()}, its backup: {listed}")
+    if get("/api/project/status").json()["narration"] != narration or get("/api/chunks").json() != lines:
+        raise TestFailure("The conversion must change the mode and no line")
+
+    llm = get("/api/config").json()["llm"]
+    with answering_server(400, "application/json", b'{"error": {"message": "no model here"}}') as (url, asked):
+        assert_status(post("/api/config", json={"llm": {"base_url": f"{url}/v1"}}), 200)
+        try:
+            r = post("/api/review_script")
+            assert_status(r, 200)
+            if not wait_for_task("review", 120, poll_interval=0.2):
+                raise TestFailure("The review did not end within 120s")
+        finally:
+            assert_status(post("/api/config", json={"llm": llm}), 200)
+    logs = get("/api/status/review").json()["logs"]
+    if "/v1/chat/completions" not in asked or not any("Using the book passages of" in line for line in logs):
+        raise TestFailure(f"The review did not come to its first batch: {logs[-10:]}")
+    if [line["text"] for line in get("/api/chunks").json()] != [line["text"] for line in lines]:
+        raise TestFailure("A review without an LLM changed the text")
 
 
 # ── Section 4: Annotated Script ─────────────────────────────
@@ -1748,6 +1850,60 @@ def test_lines_without_a_route_are_refused():
         save_voices(RYAN)
 
 
+def test_one_narrator_renders_without_llm_and_designer():
+    """CLAUDE CODE: On a server of its own, where nothing answers at the addresses of the LLM and of the
+    voice design server and no TTS model can be loaded: a preset voice comes as far as the model, a clone
+    voice gets its clip from the Drama 3 server."""
+    global BASE_URL
+    shared_url = BASE_URL
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as llm, socket.socket() as designer:
+        for closed in (llm, designer):
+            closed.bind(("127.0.0.1", 0))     # bound, not listening: a connection is refused
+        wav = os.path.join(tmp, "voice.wav")
+        write_wav(wav)
+        with mock.patch.dict(os.environ, {"HF_HOME": tmp, "HF_HUB_OFFLINE": "1"}):
+            process, BASE_URL, root = start_test_server(None)
+
+        def ok(r):
+            assert_status(r, 200, r.request.url)
+            return r.json()
+
+        def rendered_line():
+            ok(post("/api/chunks/0/generate"))
+            deadline = time.time() + 120
+            while (line := ok(get("/api/chunks"))[0])["status"] not in ("error", "done") and time.time() < deadline:
+                time.sleep(0.2)
+            return line
+
+        try:
+            with answering_server(200, "audio/wav", read(wav)) as (drama3_url, asked):
+                ok(post("/api/config", json={
+                    "llm": {"base_url": f"http://127.0.0.1:{llm.getsockname()[1]}/v1"},
+                    "tts": {"device": "cpu", "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False,
+                            "voice_design_url": f"http://127.0.0.1:{designer.getsockname()[1]}"}}))
+                ok(upload_text(f"{TEST_PREFIX}offline.txt", "Chapter 1\n\nThe rain fell.".encode()))
+                generate_with_one_narrator("Olga")
+
+                ok(post("/api/save_voice_config", json={"Olga": RYAN}))
+                if (route := ok(get("/api/routes")))["Olga"]["engine"] != "qwen_custom":
+                    raise TestFailure(f"Unexpected route of a preset voice: {route}")
+                line = rendered_line()
+                if line["status"] != "error" or b"Loading Qwen3-TTS CustomVoice" not in read(os.path.join(root, "server.log")):
+                    raise TestFailure(f"The preset voice did not come to its model: {line}")
+
+                with open(wav, "rb") as f:
+                    reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
+                ok(post("/api/save_voice_config", json={"Olga": {
+                    "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
+                line = rendered_line()
+                if line["status"] != "done" or asked != ["/v1/audio/speech"]:
+                    raise TestFailure(f"The clone voice has no clip: {line}, asked for {asked}")
+        finally:
+            BASE_URL = shared_url
+            stop_server(process)
+            remove_data_root(root)
+
+
 def test_unreachable_drama3_fails_the_line():
     """The line fails with what to do; no other engine renders it."""
     require_chunks()
@@ -2001,6 +2157,7 @@ def test_generate_script_saves_a_backup():
 
 def test_generate_personas_saves_a_backup():
     require_chunks()
+    assert_status(post("/api/project/narration", json={"mode": "multi"}), 200)
     config = get("/api/config").json()
     body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
     # CLAUDE CODE: Without a voice design server the run ends before any LLM request.
@@ -2049,6 +2206,7 @@ def test_interrupted_open_blocks_work():
             ("/api/merge_m4b", {"json": {}}),
             ("/api/export_audacity", {}),
             ("/api/check_clips", {"json": {"indices": []}}),
+            ("/api/project/narration", {"json": {"mode": "multi"}}),
             ("/api/projects/save", {"json": {"name": f"{TEST_PREFIX}mixed"}}),
             ("/api/upload", {"files": {"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}})]
     chunks = get("/api/chunks").json()
@@ -2094,7 +2252,8 @@ def test_open_recovers_from_unreadable_chunks():
         raise TestFailure(f"The backup of the damaged project is not listed: {r.json()}")
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
-    if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "error": None}:
+    if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()),
+                  "narration": {"mode": "multi", "narrator": "narrator"}, "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
 
@@ -2564,6 +2723,10 @@ def run_all_tests():
     run_test("generate_script_single_speaker", test_generate_script_single_speaker)
     run_test("generate_script_rejects_stale_source", test_generate_script_rejects_stale_source)
     run_test("generate_script_requires_source_id", test_generate_script_requires_source_id)
+    run_test("single_narrator_book_refuses_review_and_personas", test_single_narrator_book_refuses_review_and_personas)
+    run_test("narrator_name_case", test_narrator_name_case)
+    run_test("conversion_needs_a_known_mode", test_conversion_needs_a_known_mode)
+    run_test("conversion_allows_review", test_conversion_allows_review)
 
     section("Annotated Script")
     run_test("get_annotated_script", test_get_annotated_script)
@@ -2617,6 +2780,7 @@ def run_all_tests():
     section("Voice routes")
     run_test("routes_endpoint", test_routes_endpoint)
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
+    run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
     run_test("unreachable_drama3_fails_the_line", test_unreachable_drama3_fails_the_line)
     run_test("reference_in_another_language_has_no_route", test_reference_in_another_language_has_no_route)
 

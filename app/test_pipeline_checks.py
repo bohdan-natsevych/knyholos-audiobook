@@ -174,7 +174,8 @@ class DataRootTests(unittest.TestCase):
         with open(os.path.join(data, "annotated_script.json"), encoding="utf-8") as f:
             self.assertIn("Он шёл.", [entry["text"] for entry in json.load(f)])
         self.assertEqual(os.listdir(cwd), [])
-        self.assertEqual(sorted(os.listdir(data)), ["annotated_script.json", "uploads"])
+        self.assertEqual(sorted(os.listdir(data)),
+                         ["annotated_script.json", "script_sources.json", "state.json", "uploads"])
 
     def test_personas_read_lines_from_the_data_dir(self):
         os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
@@ -220,7 +221,11 @@ class DataRootTests(unittest.TestCase):
                     (deferred, "config.json is invalid: language: French is not available in this release; "
                                "tts.mode: external is not available in this release. Save Settings again"))),
                 *((command, "voice_config.json", "{broken", "voice_config.json is unreadable")
-                  for command in (review, personas))):
+                  for command in (review, personas)),
+                *((command, "state.json", "{broken", "state.json is unreadable") for command in (script, single, review)),
+                (review, "state.json", '{"narration": "single"}', "state.json is unreadable"),
+                (review, "state.json", '{"narration": {"mode": "single", "narrator": "A"}}',
+                 "This book has one narrator: convert it to a multi-voice book first\\.")):
             with self.subTest(command=command, name=name, content=content):
                 before = {**files, "config.json": "{}", "voice_config.json": "{}", name: content}
                 for name in os.listdir(self.tmp):
@@ -296,7 +301,7 @@ class UploadTests(unittest.TestCase):
         path = self.upload("book.epub", _epub_bytes(body))["path"]
         with mock.patch.object(generate_script, "_write_script_output") as written, \
                 contextlib.redirect_stdout(io.StringIO()):
-            generate_script.run_single_speaker(utils.read_book(path), "Narrator", "n", "Russian")
+            generate_script.run_single_speaker(utils.read_book(path), "Narrator", "n", "Russian", 3000)
         entries = written.call_args.args[0]
         self.assertEqual([(e["text"], e.get("structure")) for e in entries],
                          [("Вступление.", None), ("Глава 1", HEADING),
@@ -1726,6 +1731,53 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
 
 
+    def read(self, name):
+        with open(os.path.join(os.path.dirname(self.progress_path), name), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_single_mode_headings_use_the_narrator(self):
+        sentences = {"English": ("Chapter 2", "The mill turned slowly while the rain went on.", "Nobody came."),
+                     "Russian": ("Глава 2", "Мельница медленно вертелась, а дождь всё шёл.", "Никто не пришёл.")}
+        for language, (heading, sentence, end) in sentences.items():
+            book = "\n\n".join([heading, " ".join([sentence] * 90), sentence, "***", heading, end])
+            for arguments, narrator in (((), "Narrator"), (("--speaker-name", " Ольга\u00a0"), "Ольга"),
+                                        (("--speaker-name", "narrator"), "narrator"), (("--speaker-name", " "), "Narrator")):
+                with self.subTest(language, narrator=narrator, arguments=arguments):
+                    code, output, script = self.main_run(None, book, "--single-speaker", *arguments, language=language)
+                    self.assertEqual(code, 0)
+                    self.assertIn("Text check: the lines have every word of the book.", output)
+                    self.assertEqual({e["speaker"] for e in script if e.get("structure") != SCENE_BREAK}, {narrator})
+                    self.assertEqual([(e["structure"], e["text"]) for e in script if "structure" in e],
+                                     [(HEADING, heading), (SCENE_BREAK, ""), (HEADING, heading)])
+                    self.assertEqual(self.read("state.json")["narration"], {"mode": "single", "narrator": narrator})
+                    # Each line has the book passage it is from, as in a multi-voice script.
+                    chunks = self.read("script_sources.json")["chunks"]
+                    lines = [e for e in script if "structure" not in e]
+                    self.assertEqual({e["src"] for e in lines}, {0, 1, 2})
+                    self.assertEqual([line["text"] for line in lines if line["text"] not in chunks[line["src"]]], [])
+                    self.assertTrue(all(len(line["text"]) <= 500 for line in lines))
+
+    def test_the_narration_mode_changes_only_with_the_script(self):
+        def reply(messages):
+            return json.dumps(_entries(_source(messages))), "stop"
+
+        def down(messages):
+            raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
+        root, book = os.path.dirname(self.progress_path), "Alpha one goes here."
+        single, multi = {"mode": "single", "narrator": "Olga"}, {"mode": "multi", "narrator": "NARRATOR"}
+        utils.atomic_json_write({"input_file_path": "x", "other": 1}, os.path.join(root, "state.json"))
+        for name, llm, text, arguments, code, narration in (
+                ("one narrator", None, book, ("--single-speaker", "--speaker-name", "Olga"), 0, single),
+                ("the LLM is down", down, book, (), 1, single),
+                ("no text", None, "", ("--single-speaker",), 1, single),
+                ("many voices", reply, book, (), 0, multi),
+                ("no text again", None, "", ("--single-speaker",), 1, multi),
+                ("one narrator again", None, book, ("--single-speaker", "--speaker-name", "Olga"), 0, single),
+                ("a partial script", lambda messages: (json.dumps(_entries("Wrong.")), "stop"), book, (), 1, multi)):
+            with self.subTest(name):
+                self.assertEqual(self.main_run(llm, text, *arguments)[0], code)
+                self.assertEqual(self.read("state.json"), {"input_file_path": "x", "other": 1, "narration": narration})
+
     def test_labels_are_written_without_outer_spaces(self):
         book = "Alpha one goes here."
         for name, (reply, *arguments) in {
@@ -3019,6 +3071,28 @@ class ReviewRunTests(unittest.TestCase):
         found = [line for line in output.splitlines() if line.startswith("Validation stats: ")]
         self.assertEqual(len(found), 1, output)
         return json.loads(found[0].split(": ", 1)[1])
+
+    def test_a_script_with_one_narrator_is_reviewed_after_its_conversion(self):
+        chunks = [" ".join([f"Строка {name}." for name in names]) for names in (("один", "два"), ("три", "четыре"))]
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
+                generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
+                SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
+            generate_script.run_single_speaker("\n\n***\n\n".join(chunks), "Ольга", "n", "Russian", 3000)
+        before = self.script()
+
+        def reply(batch):
+            return [{"speaker": "ВЕРА", "text": chunks[batch - 1], "instruct": "n"}]
+        code, output = self.review(reply)
+        self.assertEqual((code, self.script()), (1, before))
+        self.assertIn("Error: This book has one narrator: convert it to a multi-voice book first.\n", output)
+        utils.save_narration(self.root, "multi", "Ольга")
+        with open(os.path.join(self.root, "script_sources.json"), encoding="utf-8") as f:
+            sources = json.load(f)["chunks"]
+        self.assertEqual(review_script.batch_book_passage(before[2:], sources, before[:2], language="Russian").text,
+                         chunks[1].rstrip("."))
+        self.assertEqual(self.review(reply)[0], 0)
+        self.assertEqual([(e["speaker"], e["text"]) for e in self.script()],
+                         [("ВЕРА", chunks[0]), ("", ""), ("ВЕРА", chunks[1])])
 
     def test_fallback_mark_stays_on_the_narration_of_a_reviewed_entry(self):
         script = [dict(e, src=0, **({"fallback": True} if k in (0, 1, 3, 4) else {}))
@@ -6500,6 +6574,19 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(self.approvals(pm.text_check()), (1, {cut: (False, "")}))
 
 
+def project_files_of(root):
+    """{path: bytes} of the files in the data root `root`, except the saved projects."""
+    files = {}
+    for folder, folders, names in os.walk(root):
+        if folder == root:
+            folders[:] = [f for f in folders if f != "projects"]
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as f:
+                files[os.path.relpath(path, root).replace("\\", "/")] = f.read()
+    return files
+
+
 class ProjectApiTests(unittest.TestCase):
     """The endpoints that save, open or replace the project, called as the event loop calls them:
     a started task stays in `tasks` and has not run yet."""
@@ -6849,11 +6936,13 @@ class ProjectApiTests(unittest.TestCase):
         self.assertIn("tts.language: unknown setting", asyncio.run(self.app.get_project_status())["error"])
 
     def test_status_names_every_damaged_file(self):
-        for name in ("chunks.json", "voice_config.json", "config.json", "text_check.json"):
+        names = ("chunks.json", "voice_config.json", "config.json", "text_check.json", "state.json")
+        for name in names:
             self.damage(name)
-        error = asyncio.run(self.app.get_project_status())["error"]
-        for name in ("chunks.json", "voice_config.json", "config.json", "text_check.json"):
-            self.assertIn(f"{name} is unreadable", error)
+        status = asyncio.run(self.app.get_project_status())
+        for name in names:
+            self.assertIn(f"{name} is unreadable", status["error"])
+        self.assertIsNone(status["narration"])
 
     def test_text_check_needs_lines_and_a_complete_project(self):
         def check():
@@ -7516,6 +7605,96 @@ class ProjectApiTests(unittest.TestCase):
             self.personas()
         self.assertIsNotNone(self.pm.engine)
         self.assertEqual((self.revisions(), self.tasks.tasks, self.app._project_busy()), ([], [], None))
+
+    def narration(self):
+        return asyncio.run(self.app.get_project_status())["narration"]
+
+    def convert(self):
+        return asyncio.run(self.app.set_narration(self.app.NarrationRequest(mode="multi")))
+
+    def multi_voice_work(self):
+        return {"review": lambda: asyncio.run(self.app.review_script(self.tasks)),
+                "contextual review": lambda: asyncio.run(self.app.review_script_contextual(
+                    self.app.ContextualReviewRequest(), self.tasks)),
+                "personas": self.personas, "discovery": lambda: self.personas(advanced=True, discovery_only=True),
+                "conversion": self.convert}
+
+    def test_one_narrator_refuses_the_work_of_a_multi_voice_book(self):
+        self.assertEqual(self.narration(), {"mode": "multi", "narrator": "NARRATOR"})
+        utils.save_narration(self.root, "single", "narrator")
+        before = {name: self.read(name) for name in ("state.json", "chunks.json", "annotated_script.json")}
+        work = self.multi_voice_work()
+        del work["conversion"]
+        for name, start in work.items():
+            with self.subTest(name):
+                self.assertEqual(self.refused(409, start),
+                                 "This book has one narrator: convert it to a multi-voice book first.")
+        self.assertEqual((self.revisions(), self.tasks.tasks, self.app._project_busy()), ([], [], None))
+        self.assertIsNotNone(self.pm.engine)
+        self.assertEqual({name: self.read(name) for name in before}, before)
+
+    def test_conversion_changes_only_the_mode(self):
+        utils.atomic_json_write({**self.app._read_state(), "other": 1}, os.path.join(self.root, "state.json"))
+        utils.save_narration(self.root, "single", "Ольга")
+        before = project_files_of(self.root)
+        state = json.loads(before.pop("state.json"))
+        with mock.patch.object(project_store, "save_auto_revision", side_effect=OSError(errno.ENOSPC, "No space")), \
+                self.assertRaisesRegex(project_store.RevisionError, "could not be backed up"):
+            self.convert()
+        self.app.process_state["audio"]["running"] = True
+        self.assertIn("wait until it has finished", self.refused(409, self.convert))
+        self.app.process_state["audio"]["running"] = False
+        self.assertEqual((self.narration()["mode"], self.revisions()), ("single", []))
+
+        result = self.convert()
+        self.assertEqual(result, {"narration": {"mode": "multi", "narrator": "Ольга"}, "backup": self.revisions()[0]})
+        after = project_files_of(self.root)
+        self.assertEqual(json.loads(after.pop("state.json")), {**state, "narration": result["narration"]})
+        self.assertEqual(after, before)
+        self.assertEqual(self.convert(), {**result, "backup": None})    # nothing left to convert
+        for name, start in self.multi_voice_work().items():
+            with self.subTest(name):
+                start()
+                for state in self.app.process_state.values():
+                    state["running"] = False
+
+        self.open(result["backup"])
+        self.assertEqual(self.narration(), {"mode": "single", "narrator": "Ольга"})
+
+    def test_the_narration_mode_belongs_to_the_project(self):
+        self.save("cast")
+        same = self.upload(b"One narrator.")["source_id"]
+        self.save("other_cast")
+        utils.save_narration(self.root, "single", "Ольга")
+        self.save("solo")
+        single, multi = {"mode": "single", "narrator": "Ольга"}, {"mode": "multi", "narrator": "NARRATOR"}
+        for name, narration in (("cast", multi), ("solo", single), ("other_cast", multi), ("solo", single)):
+            with self.subTest(name):
+                self.open(name)
+                self.assertEqual(self.narration(), narration)
+        self.refused(400, self.upload, b"not a zip", "broken.epub")
+        for gone in (False, True):
+            with self.subTest("the same book", gone=gone):
+                if gone:
+                    os.remove(self.app._current_source()[0])
+                self.assertEqual(self.upload(b"One narrator.", "again.txt")["source_id"], same)
+                self.assertEqual(self.narration(), single)
+        self.upload(b"Another book.")
+        self.assertEqual(self.narration(), multi)
+
+    def test_a_damaged_state_starts_no_work_for_many_voices(self):
+        for content in ("{broken", '{"narration": "single"}', '{"narration": {"mode": "solo"}}'):
+            repair = self.damage("state.json", content)
+            for name, start in self.multi_voice_work().items():
+                with self.subTest(name, content=content), \
+                        self.assertRaisesRegex(utils.ProjectFileError, "^state.json is unreadable .*fix the file\\.$"):
+                    start()
+            self.assertEqual(self.read("state.json"), content.encode())
+            repair()
+        self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
+        self.damage("state.json")
+        self.upload()       # the other way out
+        self.assertEqual(self.narration()["mode"], "multi")
 
     def test_work_started_during_an_upload_refuses_it(self):
         upload = self.app.UploadFile(io.BytesIO(b"Another book."), filename="new.txt")

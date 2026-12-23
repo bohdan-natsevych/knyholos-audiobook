@@ -23,8 +23,8 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_json_list, read_json_object,
-                   source_id)
+from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_json,
+                   read_json_list, read_json_object, read_narration, save_narration, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -532,6 +532,17 @@ def _require_settings():
     read_json_object(VOICE_CONFIG_PATH)
 
 
+def _narration() -> dict:
+    """The narration mode of the working project (utils.read_narration)."""
+    return read_narration(DATA_DIR)
+
+
+def _require_multi_voice():
+    """409 while the script has one narrator: its lines are not for the review and persona generation."""
+    if _narration()["mode"] == "single":
+        raise HTTPException(status_code=409, detail=ONE_NARRATOR)
+
+
 def _require_lines_kept():
     """409 while a change of the lines or their clips would be lost: a script or review run
     replaces chunks.json when it ends, and the backup it took does not have the change."""
@@ -760,8 +771,7 @@ async def get_instance():
 def _read_state() -> dict:
     """state.json of the data root; {} when it is missing or unreadable."""
     try:
-        with open(os.path.join(DATA_DIR, "state.json"), "r", encoding="utf-8") as f:
-            state = json.load(f)
+        state = read_json(os.path.join(DATA_DIR, "state.json"))
     except (OSError, ValueError):
         return {}
     return state if isinstance(state, dict) else {}
@@ -1015,6 +1025,10 @@ async def upload_file(file: UploadFile = File(...)):
 
     # The book becomes current only once its text is in place.
     state = _read_state()
+    # CLAUDE CODE: The narration mode belongs to the book's script; the same book can be uploaded
+    # again, also when its file is gone.
+    if os.path.basename(os.path.dirname(state.get("input_file_path") or "")) != book_id:
+        state.pop("narration", None)
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
@@ -1054,6 +1068,7 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
 async def review_script(background_tasks: BackgroundTasks):
     _require_project_ready()
     _require_project_idle()
+    _require_multi_voice()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
     _require_settings()
@@ -1066,6 +1081,7 @@ async def review_script(background_tasks: BackgroundTasks):
 async def review_script_contextual(request: ContextualReviewRequest, background_tasks: BackgroundTasks):
     _require_project_ready()
     _require_project_idle()
+    _require_multi_voice()
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
     _require_settings()
@@ -1161,6 +1177,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     """
     _require_project_ready()
     _require_project_idle()
+    _require_multi_voice()
     if request.discovery_only and not request.advanced:
         raise HTTPException(status_code=400, detail="discovery_only needs advanced")
     if request.compile_only and not request.advanced:
@@ -1844,8 +1861,8 @@ async def delete_project(name: str):
 
 @app.get("/api/project/status")
 async def get_project_status():
-    """Whether the working project is complete and readable, and how many lines it has."""
-    interrupted, lines, errors = None, None, []
+    """Whether the working project is complete and readable, how many lines it has, and its narration mode."""
+    interrupted, lines, narration, errors = None, None, None, []
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:
@@ -1855,13 +1872,33 @@ async def get_project_status():
         lines = len(load_speaker_lines(DATA_DIR))
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
+    try:
+        narration = _narration()
+    except (ProjectFileError, OSError) as e:
+        errors.append(str(e))
     for read, path in ((config_store.load, CONFIG_PATH), (read_json_object, VOICE_CONFIG_PATH),
                        (read_json_object, project_manager.text_check_path)):
         try:
             read(path)
         except (ProjectFileError, OSError) as e:
             errors.append(str(e))
-    return {"interrupted_open": interrupted, "lines": lines, "error": " ".join(errors) or None}
+    return {"interrupted_open": interrupted, "lines": lines, "narration": narration, "error": " ".join(errors) or None}
+
+class NarrationRequest(BaseModel):
+    mode: Literal["multi"]
+
+@app.post("/api/project/narration")
+async def set_narration(request: NarrationRequest):
+    """Convert a book with one narrator to a multi-voice book, which can be reviewed and get personas.
+    Its lines and clips stay as they are."""
+    _require_project_ready()
+    _require_project_idle()
+    narration, backup = _narration(), None
+    if narration["mode"] != request.mode:
+        _require_settings()
+        backup = _backup_before("before converting to a multi-voice book")
+        save_narration(DATA_DIR, request.mode, narration["narrator"])
+    return {"narration": _narration(), "backup": backup}
 
 @app.get("/api/script/export")
 async def export_script():
