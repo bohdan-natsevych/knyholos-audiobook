@@ -17,14 +17,15 @@ from typing import NamedTuple
 from ref_check import DIGIT_GROUPS, spell_numbers
 
 # CLAUDE CODE: Version of the word comparison (word_differences).
-CHECK_VERSION = 4
+CHECK_VERSION = 5
 
 # CLAUDE CODE: A word is a run of digits, of Cyrillic letters or of other letters, so a
 # word glued to the next one where the alphabet changes (plain-text exports drop the
 # spaces around italics: "посылWarhammer 40,000всегда") splits as the LLM writes it.
-# A Cyrillic word can have stress marks ("за́мок"), which are no letters of it.
+# A Cyrillic word can have stress marks ("за́мок"), which are no letters of it. Composed
+# (utils.read_book) with a grave accent, "е" and "и" are the letters "ѐ" and "ѝ".
 _STRESS = "\u0300\u0301"
-_WITHOUT_STRESS = dict.fromkeys(map(ord, _STRESS))
+_WITHOUT_STRESS = str.maketrans("\u0450\u045d", "еи", _STRESS)
 _WORD = re.compile(rf"\d+|[Ѐ-ӿ]+(?:[{_STRESS}]+[Ѐ-ӿ]*)*|[^\W\d_Ѐ-ӿ]+")
 # CLAUDE CODE: Markup that plain-text book exports (e.g. RuLit .txt) leave in the
 # text and that is never spoken: HTML entities ("&lt;Дом,&gt;" for "<Дом,>"; a

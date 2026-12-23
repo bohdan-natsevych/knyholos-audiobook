@@ -1,6 +1,7 @@
 import hashlib
 import os
 import json
+import re
 import shutil
 import sys
 import time
@@ -52,6 +53,13 @@ _MOJIBAKE = {
     '\u00e2\u20ac"': "\u2013",         # a dash whose last byte became a plain quote
     "\u00e2\u20ac\u00a6": "\u2026",   # ellipsis
 }
+
+
+def without_thinking(text):
+    """The reply `text` of an LLM without the thinking that some models write before the answer."""
+    # GLM, DeepSeek, Qwen, etc. use different tags; one that is not closed goes up to the end.
+    text = re.sub(r'<(think|thinking|reflection|reasoning)>[\s\S]*?</\1>', '', text)
+    return re.sub(r'<think(?:ing)?>[\s\S]*$', '', text)
 
 
 def read_book(path: str) -> str:

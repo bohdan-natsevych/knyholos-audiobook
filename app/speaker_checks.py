@@ -107,8 +107,8 @@ def _attribution(text):
     """How `text`, the words behind a dash, starts: with an attribution ("said"), with that of a thought ("thought",
     or "own thought" of an "я"), or None when it is not sure that they are one. The verb of an attribution stands
     before the speaker ("– громче повторил он", "– обернулся Лэнд", "– раздался ответ")."""
-    clause = re.split(r"[.!?…:;]", text, maxsplit=1)[0]
-    if not clause.lstrip()[:1].islower():
+    clause, marks = re.match(r"([^.!?…:;]*)([.!?…:;]*)", text).groups()
+    if "?" in marks or not clause.lstrip()[:1].islower():
         return None
     tokens = _WORD.findall(clause)[:9] + ["", ""]
     for i, token in enumerate(tokens[:7]):
@@ -181,16 +181,17 @@ def _parts_without_dash(text, start, end, kind):
             verb, following, ends = m.groups()
             if not _verb_of_saying(verb):
                 continue
-            surely = following in _THIRD_PERSON or following[0].isupper()
-            if text[m.start() - 1] != ",":
-                surely = surely or following == "я" or ends is not None
-            if surely:
-                told = _attribution(text[m.start(1):end])
+            told = _attribution(text[m.start(1):end])
+            named = following in _THIRD_PERSON or following[0].isupper()
+            if text[m.start() - 1] == ",":
+                # The speaker can go on telling what somebody did ("– Он проснулся, окликнул Веру и ушёл").
+                if named or ends is not None:
+                    unsure = "own thought" if told in ("thought", "own thought") else "open"
+                    return [[start, m.start(1), kind], [m.start(1), end, unsure]]
+            elif named or following == "я" or ends is not None:
                 last = m.start(1) + re.search(r"[.!?…:]+|$", text[m.start(1):end]).end()
                 rest = [[last, end, "open"]] if text[last:end].strip() else []
-                return [[start, m.start(1), "speech"], [m.start(1), last if rest else end, told], *rest]
-            if ends is not None:
-                return [[start, m.start(1), kind], [m.start(1), end, "open"]]
+                return [[start, m.start(1), "speech"], [m.start(1), last if rest else end, told or "open"], *rest]
     elif kind == "said":
         for m in list(_SENTENCE.finditer(text, start, end))[1:]:
             if _reads_as(m.group()) == "speech":

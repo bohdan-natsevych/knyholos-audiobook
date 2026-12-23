@@ -24,7 +24,7 @@ import re
 from paths import data_path
 from script_check import located_words, words
 from speaker_names import label_text, same_spelling, spelling_key
-from utils import ProjectFileError, atomic_json_write, read_json_object
+from utils import ProjectFileError, atomic_json_write, read_json_object, without_thinking
 
 GUIDE_PATH = data_path("character_guide.json")
 
@@ -122,31 +122,41 @@ def _fingerprint(source_id, book_content, section_chars, model_name, max_tokens,
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _parse_reply(json_text):
+def _parse_reply(content):
     """(label of the one who tells the book or None, list of changes) of a guide reply, or None unless
-    it is one complete JSON object that has both.
+    it has a complete JSON object with both. Other text of the reply is ignored, also an object before this one.
 
     Only missing or trailing commas are repaired; a reply that has to be cut
     short or pieced together is not accepted.
     """
-    if not json_text:
+    text, reply, behind = without_thinking(content), None, ""
+    while "{" in text:
+        found, text = _read_object(text[text.index("{"):])
+        if found and found.keys() >= {"told_by", "characters"}:
+            reply, behind = found, text
+    # A brace that stays open begins another object, which was cut off.
+    if reply is None or behind.count("{") > behind.count("}"):
         return None
-    for candidate in (json_text, re.sub(r'\}\s*\{', '},{', json_text)):
-        for text in (candidate, re.sub(r',\s*\]', ']', candidate)):
-            try:
-                raw = json.loads(text)
-            except ValueError:
-                continue
-            reply = raw[0] if len(raw) == 1 and isinstance(raw[0], dict) else {}
-            changes, told_by = _normalize(reply.get("characters")), reply.get("told_by", "")
-            if isinstance(told_by, str):
-                told_by = label_text(told_by).upper()
-            elif told_by is not None:
-                return None
-            if changes is None or told_by is not None and not words(told_by):
-                return None
-            return None if told_by in ("NULL", "NONE") else told_by, changes
-    return None
+    changes, told_by = _normalize(reply["characters"]), reply["told_by"]
+    if isinstance(told_by, str):
+        told_by = label_text(told_by).upper()
+    elif told_by is not None:
+        return None
+    if changes is None or told_by is not None and not words(told_by):
+        return None
+    return None if told_by in ("NULL", "NONE") else told_by, changes
+
+
+def _read_object(text):
+    """(the JSON object that `text` starts with, the text behind it); (None, the text behind the brace) without one."""
+    repaired = re.sub(r",(\s*[\]}])", r"\1", re.sub(r"\}\s*\{", "},{", text))
+    for candidate in (text, repaired):
+        try:
+            found, end = json.JSONDecoder(strict=False).raw_decode(candidate)
+            return found, candidate[end:]
+        except ValueError:
+            pass
+    return None, text[1:]
 
 
 def _load_progress(fingerprint):
@@ -207,11 +217,17 @@ def _is_teller(label):
     return label == "NARRATOR" or words(label) in _TELLERS
 
 
+def _label_of(name, entries):
+    """The label of the one of `entries` that has `name` as its label, else as another name, or None."""
+    own = [e["label"] for e in entries if words(e["label"]) == words(name)]
+    listed = [e["label"] for e in entries if words(name) in map(words, e.get("also_called", []))]
+    return next(iter(own + listed), None)
+
+
 def _with_teller(told_by, changes, guide, language):
     """`changes` with an entry for the character who tells the book (`told_by` of the reply), unless they or the
     `guide` have it. A NARRATOR is this character when no other is named, else nobody."""
-    if told_by is None or not _is_teller(told_by) and any(words(name) == words(told_by) for e in changes + guide
-                                                          for name in [e["label"], *e.get("also_called", [])]):
+    if told_by is None or not _is_teller(told_by) and _label_of(told_by, changes + guide):
         return [e for e in changes if e["label"] != "NARRATOR"]
     teller = _GUIDE_EXAMPLES[language]["teller"]
     changes = [dict(e, label=teller) if _is_teller(e["label"]) else e for e in changes]
@@ -270,12 +286,12 @@ def _merge_changes(guide, changes):
     return guide, counts
 
 
-def build_character_guide(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
-                          section_chars, max_tokens, language, max_retries=2):
+def build_character_guide(client, model_name, source_id, book_content, split_into_chunks, section_chars,
+                          max_tokens, language, max_retries=2):
     """Return the character guide (list of dicts) of the book `source_id` in `language`, building or
     resuming it as needed."""
-    guide = _read_sections(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
-                           section_chars, max_tokens, language, max_retries)
+    guide = _read_sections(client, model_name, source_id, book_content, split_into_chunks, section_chars,
+                           max_tokens, language, max_retries)
     merged = merge_name_forms(guide)
     for old, new in merged.items():
         print(f"Character guide: {old} merged into {new} (another form of the same name)")
@@ -289,8 +305,8 @@ def build_character_guide(client, model_name, source_id, book_content, split_int
     return guide
 
 
-def _read_sections(client, model_name, source_id, book_content, split_into_chunks, clean_json_string,
-                   section_chars, max_tokens, language, max_retries):
+def _read_sections(client, model_name, source_id, book_content, split_into_chunks, section_chars,
+                   max_tokens, language, max_retries):
     """The guide from the LLM's reading of the book section by section, resumed from saved progress."""
     # CLAUDE CODE: Not at the top: the app imports this module for the guide's readers, without an LLM.
     import openai
@@ -350,7 +366,7 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                 print(f"  Guide reply was cut off at max_tokens={max_tokens} (attempt {attempt + 1}).")
                 continue
             content = choice.message.content or ""
-            reply = _parse_reply(clean_json_string(content, salvage=False))
+            reply = _parse_reply(content)
             if reply is not None:
                 break
             print(f"  The guide reply is no complete JSON object with \"told_by\" and \"characters\" "
@@ -366,13 +382,15 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
                    else "If it keeps failing, ")
                 + "lower Character Guide Section in Setup -> Prompt Settings, or set it to 0 to write the script "
                   "without a guide.")
-        told_by, changes = spelling.correct(*reply)
-        if told_by:
-            print(f"  Told in the first person by {told_by}.")
+        told_by, changes = spelling.correct(*reply, guide)
         guide, counts = _merge_changes(guide, _with_teller(told_by, changes, guide, language))
         # CLAUDE CODE: Merged before the next section, so its prompt shows one entry per person.
         for old, new in merge_name_forms(guide).items():
             print(f"  {old} merged into {new} (another form of the same name)")
+        if told_by:
+            teller = _GUIDE_EXAMPLES[language]["teller"]
+            teller = teller if _is_teller(told_by) else _label_of(told_by, guide) or teller
+            print(f"  Told in the first person by {teller}.")
         print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
               f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
         _save_progress(source_id, fingerprint, i, len(sections), guide)
@@ -525,25 +543,45 @@ class _BookSpelling:
     """Gives a label that the LLM misspelled ("ГЛЕБ ТИМОФЕЧ") the spelling of the book ("Глеб Тимофеич")."""
 
     def __init__(self, book_content, language):
-        self.book, self.language, self.words = book_content, language, set(words(book_content))
+        self.book, self.language, self.tokens = book_content, language, located_words(book_content)
+        self.places = collections.defaultdict(list)
+        for i, (_, _, word) in enumerate(self.tokens):
+            self.places[word].append(i)
 
-    def correct(self, told_by, changes):
-        """(told_by, changes) of a guide reply, with its labels spelled as in the book."""
-        renamed = {}
+    def correct(self, told_by, changes, guide):
+        """(told_by, changes) of a guide reply, with its labels spelled as in the book, except one that would get
+        the name of another character of the reply or of the `guide`. A corrected entry keeps the misspelled label
+        in "also_called", which tells it from another character when the LLM writes this label again."""
+        known, names, renamed = {e["label"] for e in guide}, {}, {}
+        for e in guide + changes:
+            names.setdefault(e["label"], []).extend([e["label"], *e.get("also_called", [])])
+        changes = [dict(e, also_called=list(e["also_called"])) for e in changes]
         for e in changes:
             label = e["label"]
-            if label in renamed or _is_teller(label) or not self._missing(label):
+            if label in known or _is_teller(label) or not self._missing(label):
                 continue
-            renamed[label] = self._respelled(label, e["also_called"])
-            if renamed[label] != label:
-                print(f"  Label {label} -> {renamed[label]} (spelled as in the book)")
-            else:
+            similar = self._similar(label, e["also_called"])
+            if similar is None:
                 print(f"  Check: the book does not have the label {label} (a description, or misspelled); it stays.")
-        changes = [dict(e, label=renamed.get(e["label"], e["label"])) for e in changes]
+            elif any(words(similar) in own and words(label) not in own
+                     for own in (list(map(words, others)) for others in names.values())):
+                print(f"  Check: the book does not have the label {label}; it stays, since the similar {similar} is "
+                      "another character's name.")
+            else:
+                print(f"  Label {label} -> {similar} (spelled as in the book)")
+                renamed[label] = e["label"] = similar
+                _add_aliases(e, [" ".join(t.capitalize() for t in label.split())])
+                names.setdefault(similar, []).extend([similar, *names.pop(label)])
+
+        def meant(name):
+            """The label for a `name` that stands for an entry of the reply or of the guide."""
+            if name in names or _is_teller(name) or not self._missing(name):
+                return name
+            return renamed.get(name) or self._similar(name, names) or name
         for e in changes:
-            for old, new in renamed.items():
-                e["about"] = e["about"].replace(old, new)
-        return renamed.get(told_by) or told_by and self._respelled(told_by), changes
+            e["replaces"] = [meant(name) for name in e["replaces"]]
+        _rename_in_about(changes, renamed)
+        return told_by and meant(told_by), _normalize(changes)
 
     def _missing(self, label):
         """The indexes of the words of `label` that the book does not have."""
@@ -551,35 +589,54 @@ class _BookSpelling:
 
     def _has(self, word):
         """Whether the book has `word`, in a Russian book also in another case."""
-        if word in self.words or self.language == "English":
-            return word in self.words
+        if word in self.places or self.language == "English":
+            return word in self.places
         stem = re.sub("(?:[ыио]й|[аеийоуыьюя])$", "", word)
-        return any(w.startswith(stem) and len(w) <= len(word) + 3 for w in self.words)
+        return any(w.startswith(stem) and len(w) <= len(word) + 3 for w in self.places)
 
-    def _respelled(self, label, names=()):
-        """`label` with the similar words that stand in the place of its _missing words in the book, beside its
-        other words, or in one of the character's `names` when it has no other; without such words as it is."""
-        places, missing = located_words(label), self._missing(label)
-        if not missing:
-            return label
+    def _similar(self, label, names):
+        """`label` with the most similar words that stand in the place of its _missing words in the book, beside
+        its other words, or in one of `names` when it has no other. Of equally similar ones the more frequent.
+        None without such words."""
+        own, missing = located_words(label), self._missing(label)
 
-        def fits(k, word):
-            own = places[k][2]
+        def likeness(k, word):
             if k not in missing:
-                return own == word
+                return float(own[k][2] == word)
             # A name in another case ends in another letter.
-            return (own[-1] == word[-1] and word in self.words
-                    and difflib.SequenceMatcher(None, own, word).ratio() >= _MISSPELLED)
-        found, order = collections.Counter(), sorted(range(len(places)), key=missing.__contains__)
-        for text in names if len(missing) == len(places) else [self.book]:
-            tokens = located_words(text)
-            for i in range(len(tokens) - len(places) + 1):
-                if all(fits(k, tokens[i + k][2]) for k in order):
-                    found[tuple(text[slice(*tokens[i + k][:2])].upper() for k in missing)] += 1
-        for respelled, _ in found.most_common(1):
-            for k, word in reversed(list(zip(missing, respelled))):
-                label = label[:places[k][0]] + word + label[places[k][1]:]
+            if own[k][2][-1] != word[-1] or word not in self.places:
+                return 0.0
+            return difflib.SequenceMatcher(None, own[k][2], word).ratio()
+        if len(missing) == len(own):
+            texts = [(name, tokens, range(len(tokens))) for name in names for tokens in [located_words(name)]]
+        else:
+            k = min(set(range(len(own))) - set(missing), key=lambda k: len(self.places.get(own[k][2], [])))
+            texts = [(self.book, self.tokens, [i - k for i in self.places.get(own[k][2], [])])]
+        found, alike = collections.Counter(), {}
+        for text, tokens, starts in texts:
+            for i in starts:
+                if not 0 <= i <= len(tokens) - len(own):
+                    continue
+                each = [likeness(k, tokens[i + k][2]) for k in range(len(own))]
+                if min(each) >= _MISSPELLED:
+                    spelled = tuple(text[slice(*tokens[i + k][:2])].upper() for k in missing)
+                    found[spelled] += 1
+                    alike[spelled] = sum(each)
+        if not found:
+            return None
+        for k, word in reversed(list(zip(missing, max(found, key=lambda s: (alike[s], found[s]))))):
+            label = label[:own[k][0]] + word + label[own[k][1]:]
         return label
+
+
+def _rename_in_about(entries, renamed):
+    """Write the new labels in the "about" of `entries`; `renamed`: {old label: new label}."""
+    if not renamed:
+        return
+    labels = "|".join(map(re.escape, sorted(renamed, key=len, reverse=True)))
+    for entry in entries:
+        if entry.get("about"):
+            entry["about"] = re.sub(rf"(?<![\w-])(?:{labels})(?![\w-])", lambda m: renamed[m.group()], entry["about"])
 
 
 def prefer_common_names(guide, book_content, language):
@@ -625,8 +682,5 @@ def prefer_common_names(guide, book_content, language):
             entry["label"] = renamed[old]
             entry["also_called"] = [n for n in entry.get("also_called", []) if n.upper() != entry["label"]]
             _add_aliases(entry, [" ".join(t.capitalize() for t in old.split())])
-    for entry in guide:
-        for old, new in renamed.items():
-            if old in entry.get("about", ""):
-                entry["about"] = entry["about"].replace(old, new)
+    _rename_in_about(guide, renamed)
     return renamed

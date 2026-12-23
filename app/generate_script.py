@@ -16,24 +16,17 @@ from paths import config_path, data_dir, data_path
 from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
-                   is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id)
+                   is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id,
+                   without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
 SINGLE_SPEAKER_MAX_CHARS = 500
 
-def clean_json_string(text, salvage=True):
+def clean_json_string(text):
     """The JSON array of an LLM's reply, or None. Of an array that is not closed only the complete entries are
-    returned, or with `salvage` False nothing."""
-    # Remove thinking tags (various formats used by different models)
-    # GLM, DeepSeek, Qwen, etc. use different thinking tag formats
-    text = re.sub(r'<think>[\s\S]*?</think>', '', text)
-    text = re.sub(r'<thinking>[\s\S]*?</thinking>', '', text)
-    text = re.sub(r'<reflection>[\s\S]*?</reflection>', '', text)
-    text = re.sub(r'<reasoning>[\s\S]*?</reasoning>', '', text)
-    # Handle unclosed thinking tags (model started thinking but didn't close)
-    text = re.sub(r'<think>[\s\S]*$', '', text)
-    text = re.sub(r'<thinking>[\s\S]*$', '', text)
+    returned."""
+    text = without_thinking(text)
 
     # Remove markdown code blocks
     if "```" in text:
@@ -80,8 +73,6 @@ def clean_json_string(text, salvage=True):
                 break
 
     if end == -1:
-        if not salvage:
-            return None
         # No closing bracket found, try to salvage
         last_complete = text.rfind('},')
         if last_complete > start:
@@ -1018,7 +1009,7 @@ def main():
         from character_guide import GuideSectionFailed, build_character_guide
         try:
             character_guide = build_character_guide(
-                client, model_name, source_id(input_file_path), book_content, split_into_chunks, clean_json_string,
+                client, model_name, source_id(input_file_path), book_content, split_into_chunks,
                 section_chars=guide_section_chars, max_tokens=sampling["max_tokens"],
                 language=language,
             )

@@ -1040,6 +1040,9 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertEqual(text_problems(source, _entries(source, "Он показал клю\u0301чи."), "Russian"), [
             "words read twice, in the source once: 'Он показал клю\u0301чи' (NARRATOR: '…за́мок, а замо́к! – Он показал "
             "клю\u0301чи.'; NARRATOR: 'Он показал клю\u0301чи.')"])
+        # Composed with a grave accent, "е" and "и" are letters of their own.
+        for text in ("Она все\u0300 помнит о пи\u0300ре.", "Она всѐ помнит о пѝре.", "ОНА ВСЀ ПОМНИТ О ПЍРЕ."):
+            self.assertEqual(script_check.words(text), ["она", "все", "помнит", "о", "пире"])
         entries, restored = script_check.restore_missing_text("– Стой! – Он пока́зал мне замо́к. Он ждал.", _entries("Он ждал."),
                                                               "Russian", source_entries=_entries(
                                                                   "– Стой!", "– Он пока́зал мне замо́к.", "Он ждал."))
@@ -1312,6 +1315,12 @@ class SpeakerCheckTests(unittest.TestCase):
         ("Дождь перестал. ", "– Олег стоял у ворот и ждал.", ""),
         ("– Отчаливай! кричали гребцы. ", "– Олег молчал и смотрел на воду.", ""),
         ("– Всё собрано. ", "– Хлеб в мешке, вода в бочке.", ""),
+        # The narrator's words behind a comma, or what the speaker tells of somebody.
+        ("– Пора, ", "сказал Олег.", ""), ("– Сторож проснулся, ", "окликнул Веру и зажёг фонарь.", ""),
+        ("– Сосед заходил утром, ", "спрашивал он про лодку.", " Так и ушёл."),
+        ("– Она долго искала, ", "спрашивала Олега,", " а потом бросила."),
+        # A question is no attribution.
+        ("– Вот так история, ", "– поверил он ей или нет?", ""), ("– Пропал! ", "крикнул он или нет?", ""),
         # Questions that narration reports.
         ("Олег спрашивал: ", "далеко ли ещё?", " – есть ли там вода? Она молчала."),
         ("Олег спрашивал: далеко ли ещё? – ", "есть ли там вода?", " Она молчала."),
@@ -1328,6 +1337,16 @@ class SpeakerCheckTests(unittest.TestCase):
         for book, *pairs in self.DASHES:
             with self.subTest(book=book):
                 self.assertEqual([f for f in _flags(_lines(*pairs), book, self.DASH_GUIDE) if f[1] != "unknown_label"], [])
+
+    def test_a_character_who_tells_what_somebody_did_is_not_flagged(self):
+        for book in ("– Сторож проснулся, окликнул Веру и зажёг фонарь.", "– Повар обиделся, крикнул он что-то и ушёл.",
+                     "– Дядя продал дом, написал Олегу письмо, а весной уехал. Больше мы его не видели.",
+                     "– Вот так история, – поверил он ей или нет?"):
+            with self.subTest(book=book):
+                self.assertEqual(_flags(_lines(("ВЕРА", book)), book, self.DASH_GUIDE), [])
+        # A thought stays one, which the narrator can read.
+        thought = ["Он не спал.", "– Лодка ещё цела, думал он, шагая к реке.", "– Надо спешить!", "Почему бы и нет?"]
+        self.assertEqual(_flags(_lines(*(("NARRATOR", line) for line in thought)), " ".join(thought), self.DASH_GUIDE), [])
 
     def test_dash_dialogue_still_flags(self):
         for book, *pairs in self.DASHES:
@@ -2840,6 +2859,10 @@ class BookMarkTests(unittest.TestCase):
                 ("– Пора, – сказал Олег. Ты готова?", "Ты готова?", False),
                 ("– Отчаливай! кричали гребцы.", "кричали гребцы.", True),
                 ("– Отчаливай! кричали гребцы. Живее!", "Живее!", False),
+                # What a character tells of somebody.
+                ("– Сторож проснулся, окликнул Веру и зажёг фонарь.", "окликнул Веру и зажёг фонарь.", False),
+                ("– Сосед заходил утром, спрашивал он про лодку.", "спрашивал он про лодку.", False),
+                ("– Вот так история, – поверил он ей или нет?", "– поверил он ей или нет?", False),
                 ("Дождь перестал. – Олег стоял у ворот.", "– Олег стоял у ворот.", False),
                 ("Он спрашивал: далеко ли ещё? – есть ли там вода?", "есть ли там вода?", False)):
             with self.subTest(book=book, dropped=dropped):
@@ -2964,7 +2987,7 @@ class CharacterGuideTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
         book = "Some text. " * 20
-        args = ("id", book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
+        args = ("id", book, generate_script.split_into_chunks, 110000, 8192, "Russian")
         with mock.patch.object(character_guide, "GUIDE_PATH", path):
             with self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: ("not json", "stop")), "m", *args)
@@ -2975,7 +2998,7 @@ class CharacterGuideTests(unittest.TestCase):
 
     def test_a_guide_that_was_cut_off_says_to_raise_max_tokens(self):
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
-        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
+        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, 110000,
                 8192, "Russian")
         for reply, advised in ((('{"told_by": null, "characters": [{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
             with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
@@ -2990,9 +3013,11 @@ class CharacterGuideTests(unittest.TestCase):
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
         whole = _guide_reply({"label": "ANNA", "also_called": ["Anna"], "gender": "female", "replaces": []},
                              {"label": "BORIS", "also_called": ["Boris"], "gender": "male", "replaces": []})
-        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000,
+        args = ("id", "Some text. " * 20, generate_script.split_into_chunks, 110000,
                 8192, "English")
-        for reply in ((whole, "length"), *((whole[:end], "stop") for end in range(1, len(whole)))):
+        before = 'It has the form {"told_by": "...", "characters": [...]}.\n'
+        for reply in ((whole, "length"), *((text + whole[:end], "stop") for end in range(1, len(whole))
+                                           for text in ("", before, f"{whole}\nCorrected:\n"))):
             with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
                     contextlib.redirect_stdout(io.StringIO()), self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args, max_retries=0)
@@ -3056,7 +3081,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "id", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
+                generate_script.split_into_chunks, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ЛЭНД"])
@@ -3108,8 +3133,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(self.log):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", text,
-                lambda text, max_size: text.split("\n\n"), generate_script.clean_json_string,
-                len(text) // len(replies), 8192, language, max_retries=0)
+                lambda text, max_size: text.split("\n\n"), len(text) // len(replies), 8192, language, max_retries=0)
         self.assertEqual(replies, [])
         self.assertEqual(utils.read_json(path)["guide"], guide)
         return guide
@@ -3145,7 +3169,7 @@ class CharacterGuideTests(unittest.TestCase):
         good = _guide_reply(anna, told_by="ANNA")
         bad = (json.dumps([anna]), json.dumps({"characters": [anna]}), json.dumps({"told_by": "ANNA"}),
                _guide_reply(anna, told_by=""), _guide_reply(anna, told_by="..."), _guide_reply(anna, told_by=["ANNA"]),
-               json.dumps({"told_by": None, "characters": "ANNA"}), good + ", " + good)
+               json.dumps({"told_by": None, "characters": "ANNA"}), f"<think>{good}")
         for first in bad:
             with self.subTest(first), self.assertRaises(character_guide.GuideSectionFailed):
                 self._guide_of(first)
@@ -3154,10 +3178,15 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda messages: (replies.pop(0), "stop")), "m", "id", "Text.",
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "English")
+                generate_script.split_into_chunks, 110000, 8192, "English")
         self.assertEqual(([e["label"] for e in guide], replies), (["ANNA"], []))
         # Around and inside the object, the reply may have what LLMs write there.
-        for reply in (f"```json\n{good}\n```", f"<think>[ANNA?]</think>\n{good}", good.replace("}]", "},]")):
+        draft = _guide_reply({"label": "BORIS"})
+        for reply in (f"```json\n{good}\n```", f"<think>[ANNA?]</think>\n{good}", good.replace("}]", "},]"),
+                      f"Here is the JSON object:\n{good}", f'{good}\n\nNote: "told_by" is {{ANNA}} [the nurse].',
+                      f"The guide {{as asked}} [1]:\n```json\n{good}\n```\nDone.", f"<think>{draft}</think>{good}",
+                      f"{draft}\nCorrected:\n{good}", good.replace('"ANNA"}', '"ANNA", "about": "A\nnurse."}'),
+                      good.replace("}]", ',} {"label": "ANNA", "gender": "female"}]')):
             with self.subTest(reply):
                 self.assertEqual([e["label"] for e in self._guide_of(reply)], ["ANNA"])
 
@@ -3172,6 +3201,9 @@ class CharacterGuideTests(unittest.TestCase):
                 ("both words", ("АРИСТРАХ ГАРИЛЫЧ", ["Аристарх Гаврилыч"], book), "АРИСТАРХ ГАВРИЛЫЧ"),
                 ("ё is kept", ("СЕМЁН ПУХАЧЁВ", [], "Семён Пугачёв молчал."), "СЕМЁН ПУГАЧЁВ"),
                 ("an English name", ("MRS. HARTLY", ["the widow"], "Mrs. Hartley rose.", "English"), "MRS. HARTLEY"),
+                # The most similar word, then the more frequent one.
+                ("the most similar", ("МИСС ФЕРФАКС", [], "Мисс Фейрфакс. " + "Мисс Фарфакс. " * 3), "МИСС ФЕЙРФАКС"),
+                ("the more frequent", ("МИСС ФЕРАКС", [], "Мисс Форакс. " + "Мисс Фуракс. " * 2), "МИСС ФУРАКС"),
                 # Right labels, and what is no other spelling of the name.
                 ("as in the book", ("АРИСТАРХ ГАВРИЛЫЧ", ["старый лоцман"], book), "АРИСТАРХ ГАВРИЛЫЧ"),
                 ("another case", ("ВЕРА", ["Веры"], "Веру не ждали. Вере не писали."), "ВЕРА"),
@@ -3191,7 +3223,60 @@ class CharacterGuideTests(unittest.TestCase):
                                (None, [dict(wrong, also_called=["старик"])]), language="Russian", book=book + " Вера.")
         self.assertEqual([(e["label"], e["about"]) for e in guide],
                          [("АРИСТАРХ ГАВРИЛЫЧ", "Pilot."), ("ВЕРА", "Sister of АРИСТАРХ ГАВРИЛЫЧ.")])
-        self.assertEqual(guide[0]["also_called"], ["лоцман", "старик"])
+        self.assertEqual(guide[0]["also_called"], ["лоцман", "Аристарх Гарилыч", "старик"])
+        # Also beside the right one, and for an entry that has it as "told_by" only.
+        right = dict(wrong, label="АРИСТАРХ ГАВРИЛЫЧ")
+        for sections in ([(None, [wrong]), (None, [right, wrong])], [("АРИСТАРХ ГАРИЛЫЧ", [right])],
+                         [("ГАРИЛЫЧ", [dict(right, label="ГАВРИЛЫЧ")])]):
+            self.assertEqual(len(self._guide_of(*sections, language="Russian", book=book)), 1)
+        # Also where a later entry replaces it, and only as a whole word in the "about" of others.
+        captain = {"label": "КАПИТАН", "about": "Not АРИСТАРХ ГАРИЛЫЧЕВ, but АРИСТАРХ ГАРИЛЫЧ.", "replaces": [wrong["label"]]}
+        for first in (wrong, right):
+            guide = self._guide_of((None, [first]), (None, [captain]), language="Russian", book=book + " Капитан.")
+            self.assertEqual([e["label"] for e in guide], ["КАПИТАН"])
+            self.assertIn("аристарх гаврилыч", guide[0]["also_called"])
+        [_, vera] = self._guide_of((None, [wrong, dict(captain, label="ВЕРА", replaces=[])]), language="Russian",
+                                   book=book + " Вера.")
+        self.assertEqual(vera["about"], "Not АРИСТАРХ ГАРИЛЫЧЕВ, but АРИСТАРХ ГАВРИЛЫЧ.")
+
+    def test_a_label_never_becomes_the_name_of_another_character(self):
+        book = "Marion Hale rose. Marian's sister Marion Hale left. The old miller sat. Mr. Hale nodded."
+        miriam = {"label": "MARYON HALE", "also_called": [], "about": "The elder sister."}
+        marion = {"label": "MARION HALE", "also_called": ["the younger sister"], "about": "The younger sister."}
+        listed = {"label": "THE LADY", "also_called": ["Marion Hale"], "about": "The younger sister."}
+        for name, sections, labels in (
+                ("in one reply", [(None, [miriam, marion])], ["MARYON HALE", "MARION HALE"]),
+                ("in one reply, the other order", [(None, [marion, miriam])], ["MARION HALE", "MARYON HALE"]),
+                ("another's other name", [(None, [miriam, listed])], ["MARYON HALE", "THE LADY"]),
+                ("of an earlier section", [(None, [marion]), (None, [miriam])], ["MARION HALE", "MARYON HALE"]),
+                ("another name of an earlier section", [(None, [listed]), (None, [miriam])], ["THE LADY", "MARYON HALE"]),
+                ("changed later", [(None, [marion, miriam]), (None, [dict(miriam, also_called=["Miss Hale"])])],
+                 ["MARION HALE", "MARYON HALE"]),
+                ("two spellings of it", [(None, [miriam, dict(miriam, label="MARIOON HALE")])],
+                 ["MARION HALE", "MARIOON HALE"])):
+            with self.subTest(name):
+                self.assertEqual([e["label"] for e in self._guide_of(*sections, book=book)], labels)
+                if "MARYON HALE" in labels:
+                    self.assertIn("the similar MARION HALE is another character's name", self.log.getvalue())
+                    self.assertNotIn("->", self.log.getvalue())
+
+    def test_the_log_names_the_entry_of_the_teller(self):
+        anna = {"label": "ANNA REED", "also_called": ["Anna", "the nurse"]}
+        for told_by, characters, named in (
+                ("NARRATOR", [], "I"), ("Dr. John Reed", [anna], "I"), ("ANNA REED", [anna], "ANNA REED"),
+                ("THE NURSE", [anna], "ANNA REED"), ("ANNA", [anna, {"label": "ANNA"}], "ANNA REED")):
+            with self.subTest(told_by):
+                guide = self._guide_of((told_by, characters), book="Anna Reed sat.")
+                self.assertIn(f"Told in the first person by {named}.\n", self.log.getvalue())
+                self.assertIn(named, [e["label"] for e in guide])
+        self._guide_of((None, [anna]))
+        self.assertNotIn("Told", self.log.getvalue())
+
+    def test_the_book_is_split_into_words_once(self):
+        book = "Marion Hale rose. "
+        with mock.patch.object(character_guide, "located_words", side_effect=script_check.located_words) as split:
+            self._guide_of((None, [{"label": f"MARYO{letter} HALE"} for letter in "ABCDEFG"]), book=book)
+        self.assertEqual(sum(len(call.args[0]) > 1000 for call in split.call_args_list), 1)
 
     def test_two_tellers_of_a_frame_story_stay_two_people(self):
         marlow = {"label": "MARLOW", "also_called": ["I", "Charlie Marlow"], "gender": "male", "about": "Tells his voyage."}
@@ -3235,7 +3320,7 @@ class CharacterGuideTests(unittest.TestCase):
                 with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(out):
                     guide = character_guide.build_character_guide(
                         FakeClient(lambda messages: (_guide_reply({"label": "ANNA"}), "stop")), "m", "id", "Text.",
-                        generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "English")
+                        generate_script.split_into_chunks, 110000, 8192, "English")
                 self.assertEqual([e["label"] for e in guide], ["ANNA"])
                 self.assertIn("building it again", out.getvalue())
                 self.assertEqual(utils.read_json(path)["guide"], guide)
@@ -3273,7 +3358,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "id", "Деврам Севик пришёл.",
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
+                generate_script.split_into_chunks, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
@@ -3292,7 +3377,7 @@ class CharacterGuideTests(unittest.TestCase):
                                            len(sections), len(sections), guide)
             built = character_guide.build_character_guide(
                 FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", "id", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
+                generate_script.split_into_chunks, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
