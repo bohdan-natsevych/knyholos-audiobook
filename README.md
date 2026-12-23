@@ -544,7 +544,7 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -d '{"source_id": "<from upload>"}'
 
 # Check status
-curl http://127.0.0.1:4200/api/status/script_generation
+curl http://127.0.0.1:4200/api/status/script
 
 # Review script (fix attribution tags, misattributed lines, etc.)
 curl -X POST http://127.0.0.1:4200/api/review_script
@@ -712,22 +712,23 @@ requests.post(f"{BASE}/api/generate_script", json={"source_id": book["source_id"
 # Poll for completion
 import time
 while True:
-    status = requests.get(f"{BASE}/api/status/script_generation").json()
-    if status.get("status") in ["completed", "error"]:
+    status = requests.get(f"{BASE}/api/status/script").json()
+    if not status["running"]:
         break
     time.sleep(2)
 
-# Configure voices
-voice_config = {
-    "NARRATOR": {"type": "custom", "voice": "Ryan", "character_style": "calm narrator"},
-    "HERO": {"type": "custom", "voice": "Aiden", "character_style": "brave, determined"}
-}
+# Configure voices. Every speaker needs one, or rendering answers 409 and renders nothing
+speakers = [v["name"] for v in requests.get(f"{BASE}/api/voices").json()]
+voice_config = {name: {"type": "custom", "voice": "Aiden", "character_style": ""} for name in speakers}
+voice_config["NARRATOR"] = {"type": "custom", "voice": "Ryan", "character_style": "calm narrator"}
 requests.post(f"{BASE}/api/save_voice_config", json=voice_config)
 
 # Fast batch render all chunks
 chunks = requests.get(f"{BASE}/api/chunks").json()
 indices = [c["id"] for c in chunks]
-requests.post(f"{BASE}/api/generate_batch_fast", json={"indices": indices})
+reply = requests.post(f"{BASE}/api/generate_batch_fast", json={"indices": indices})
+if not reply.ok:
+    raise SystemExit(reply.json())  # why nothing is rendered, e.g. route_errors
 # ... poll until all chunks status == "done" ...
 requests.post(f"{BASE}/api/merge")
 
@@ -765,29 +766,31 @@ async function waitForTask(taskName) {
   while (true) {
     const res = await fetch(`${BASE}/api/status/${taskName}`);
     const data = await res.json();
-    if (data.status === "completed" || data.status === "error") return data;
+    if (!data.running) return data;
     await new Promise(r => setTimeout(r, 2000));
   }
 }
-await waitForTask("script_generation");
+await waitForTask("script");
 
-// Configure and generate
+// Configure and generate. Every speaker needs a voice, or rendering answers 409 and renders nothing
+const speakers = await (await fetch(`${BASE}/api/voices`)).json();
+const voiceConfig = Object.fromEntries(speakers.map(v => [v.name, { type: "custom", voice: "Aiden" }]));
+voiceConfig.NARRATOR = { type: "custom", voice: "Ryan", character_style: "calm" };
 await fetch(`${BASE}/api/save_voice_config`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    NARRATOR: { type: "custom", voice: "Ryan", character_style: "calm" }
-  })
+  body: JSON.stringify(voiceConfig)
 });
 
 // Fast batch render all chunks
 const chunks = await (await fetch(`${BASE}/api/chunks`)).json();
 const indices = chunks.map(c => c.id);
-await fetch(`${BASE}/api/generate_batch_fast`, {
+const reply = await fetch(`${BASE}/api/generate_batch_fast`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ indices })
 });
+if (!reply.ok) throw new Error(JSON.stringify(await reply.json()));  // why nothing is rendered
 // ... poll until all chunks done ...
 
 // Merge into final audiobook

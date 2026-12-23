@@ -1022,6 +1022,13 @@ def test_save_voice_config():
 RYAN = {"type": "custom", "voice": "Ryan"}
 
 
+def test_save_voice_config_needs_a_speaker_name():
+    r = post("/api/save_voice_config", json={"  ": {"type": "custom"}})
+    assert_status(r, 422)
+    if "speaker name" not in r.text:
+        raise TestFailure(f"The refusal does not say that a name is missing: {r.text}")
+
+
 def save_voices(voice):
     """Give every speaker of the Editor's lines this voice."""
     assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
@@ -2564,6 +2571,7 @@ def run_all_tests():
     section("Voices")
     run_test("get_voices", test_get_voices)
     run_test("save_voice_config", test_save_voice_config)
+    run_test("save_voice_config_needs_a_speaker_name", test_save_voice_config_needs_a_speaker_name)
     run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
     run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)

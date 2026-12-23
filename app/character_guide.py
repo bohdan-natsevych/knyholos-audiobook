@@ -417,6 +417,13 @@ def guide_label_fixes(entries, guide):
     return fixed
 
 
+# CLAUDE CODE: The titles before an English name, as words() has them. A full stop after one of
+# ABBREVIATED_TITLES does not end a sentence.
+ABBREVIATED_TITLES = {"mr", "mrs", "ms", "dr", "st", "prof", "capt", "lt", "sgt", "col", "gen", "rev"}
+ENGLISH_TITLES = ABBREVIATED_TITLES | set("""miss mister master mistress madam lady lord sir dame aunt uncle doctor
+    professor reverend captain lieutenant sergeant colonel major general""".split())
+
+
 # CLAUDE CODE: Russian names are inflected ("Вальдор" -> "Вальдора", "Вальдором"),
 # so a name word of 4+ letters matches a book word that starts with it minus its
 # last two letters (at least 4) and is at most 3 letters longer. An English name has one form.
@@ -427,10 +434,11 @@ def _name_word_matches(book_word, name_word, language):
     return book_word.startswith(stem) and len(book_word) <= len(name_word) + 3
 
 
-def _count_name(book_words, name_words, language):
+def _count_name(book_words, name_words, language, not_after=frozenset()):
     n = len(name_words)
     return sum(1 for i in range(len(book_words) - n + 1)
-               if all(_name_word_matches(book_words[i + k], name_words[k], language) for k in range(n)))
+               if all(_name_word_matches(book_words[i + k], name_words[k], language) for k in range(n))
+               and not (i and book_words[i - 1] in not_after))
 
 
 def prefer_common_names(guide, book_content, language):
@@ -451,6 +459,8 @@ def prefer_common_names(guide, book_content, language):
         label_words = set(words(label))
         others = [e for e in guide if e is not entry]
         full_count = _count_name(book_words, words(label), language)
+        # In "Mrs. Bennet" the surname is someone else's than that of MR. BENNET.
+        other_titles = ENGLISH_TITLES - label_words if language == "English" else frozenset()
         best, best_count = None, full_count
         for name in entry.get("also_called", []):
             name_words = words(name)
@@ -463,7 +473,7 @@ def prefer_common_names(guide, book_content, language):
             if words(short) != name_words:
                 continue
             # Every full-name occurrence also contains the short name.
-            alone = _count_name(book_words, name_words, language) - full_count
+            alone = _count_name(book_words, name_words, language, other_titles) - full_count
             if alone > best_count:
                 best, best_count = short, alone
         if best:

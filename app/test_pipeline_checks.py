@@ -1207,6 +1207,13 @@ class SpeakerCheckTests(unittest.TestCase):
         self.assertEqual([(p["speaker"], p["text"]) for p in flags[0]["parts"]], [
             ("MARCUS", "'We should leave,'"), ("NARRATOR", narration), ("MARCUS", "'Now.'")])
 
+    def test_the_attribution_of_an_english_line_ends_at_a_semicolon_or_colon(self):
+        for mark in ";:":
+            with self.subTest(mark):
+                book = f"“Not at all,” said I{mark} she smiled."
+                lines = _lines(("MARCUS", "Not at all,"), ("NARRATOR", f"said I{mark} she smiled."))
+                self.assertEqual(_flags(lines, book, self.ENGLISH_GUIDE, language="English"), [])
+
     def test_quotes_that_cannot_be_paired_give_no_flag(self):
         for book in ('"We should leave, he said. " Now', 'He was 5\'10" tall and "strong.',
                      "“We „should” leave,“ he said.", "— We should leave, he said.", "«We should leave», he said.",
@@ -1998,6 +2005,19 @@ class CharacterGuideTests(unittest.TestCase):
         for text, found in (("The marches were long.", []), ("Marcus's coat was wet.", ["MARCUS"])):
             self.assertEqual([e["label"] for e in review_script._relevant_cast(
                 [{"speaker": "NARRATOR"}], text, [{"label": "MARCUS", "also_called": []}], "English")], found)
+
+    def test_an_english_surname_after_another_title_is_not_the_characters(self):
+        def renamed(book, label):
+            guide = [{"label": label, "also_called": ["Hartley"], "about": ""}]
+            return character_guide.prefer_common_names(guide, book, "English")
+        others = "Mrs. Hartley rose. Miss Hartley left. Sir Hartley bowed. Lady Hartley sang. "
+        self.assertEqual(renamed("Mr. Hartley sat down. " + others, "MR. HARTLEY"), {})
+        self.assertEqual(renamed("Owen Hartley sat down. " + others, "OWEN HARTLEY"), {})
+        self.assertEqual(renamed("Mr. Hartley sat down. Hartley rose. Hartley left. " + others, "MR. HARTLEY"),
+                         {"MR. HARTLEY": "HARTLEY"})
+        # A title of the label itself is the character's own.
+        self.assertEqual(renamed("Owen Hartley sat down. Mr. Hartley rose. Mr. Hartley left.", "MR. OWEN HARTLEY"),
+                         {"MR. OWEN HARTLEY": "HARTLEY"})
 
     def test_failed_section_is_not_marked_done(self):
         tmp = tempfile.mkdtemp()
@@ -5054,6 +5074,16 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(pm.resume_interrupted_checks(), 0)
         self.assertEqual(pm.load_chunks()[0]["status"], "done")
         self.assertEqual(pm.refresh_stale()[0]["status"], "pending")
+
+    def test_a_failed_write_keeps_the_waiting_checks(self):
+        pm = self.project(["CLONE"], check_clips=False)
+        uid = pm.load_chunks()[0]["uid"]
+        pm._update_chunks_by_uid({uid: {"status": "checking", "audio_path": "voicelines/x.wav"}})
+        with mock.patch("project.atomic_json_write", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                pm.resume_interrupted_checks()
+        pm._resume_waiting_checks()
+        self.assertEqual(pm.load_chunks()[0]["status"], "done")
 
     def test_a_line_without_a_route_fails_with_the_reason(self):
         """Its voice was changed after the request was accepted. The engine never sees the line."""

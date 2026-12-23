@@ -1236,6 +1236,8 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
     for voice_name, config in config_data.items():
         voice_name = voice_name.strip()
+        if not voice_name:
+            raise HTTPException(status_code=422, detail="A voice needs a speaker name.")
         entry = dict(current_config.get(voice_name) or {})
         sent = config.model_dump(exclude_unset=True)
         if "ref_audio" in sent and sent["ref_audio"] != entry.get("ref_audio"):

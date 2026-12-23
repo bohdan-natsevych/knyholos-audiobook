@@ -16,7 +16,7 @@ import os
 import re
 
 from book_structure import heading_text, is_scene_break
-from character_guide import guide_label_for, merge_name_forms
+from character_guide import ABBREVIATED_TITLES, guide_label_for, merge_name_forms
 from script_check import _DASHES, _paragraphs, _plain_chars, word_spans, words
 from utils import read_book, read_json_object
 
@@ -157,9 +157,8 @@ _SAYING = set("""said says say told asked asks inquired enquired replied replies
 _ENGLISH_NOT_ATTRIBUTION = _NOT_ATTRIBUTION | {"if", "though", "although", "before", "after", "until", "because", "since"}
 # A quotation before one of these is a title or a name ("“The Folly,” as they called it, was empty.").
 _AFTER_A_TITLE = {"as", "which", "who", "whose", "where", "in", "at", "near"}
-_ABBREVIATED_TITLES = {"mr", "mrs", "ms", "dr", "st", "prof", "capt", "lt", "sgt", "col", "gen", "rev"}
 # After one of these a name is not that of the speaker ("she told Marcus", "said Mrs. Reed" for REED).
-_NOT_BEFORE_SPEAKER = _ABBREVIATED_TITLES | set("""he she they it i we you who him her them me us his my our your their
+_NOT_BEFORE_SPEAKER = ABBREVIATED_TITLES | set("""he she they it i we you who him her them me us his my our your their
     its the a an to at for of with from by about as and but miss sir lady lord madam aunt uncle captain""".split())
 
 
@@ -543,8 +542,9 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language):
             for b in range(last_book + 1, min(len(book_words), last_book + 1 + _ATTRIBUTION_WORDS)):
                 gap = plain[book_spans[b - 1][1]:book_spans[b][0]]
                 abbreviated = (language == "English" and gap.startswith(".") and after
-                               and after[-1] in _ABBREVIATED_TITLES)
-                if "\n" in gap or code(b) != NARRATION or (after and not abbreviated and re.search(r"[.!?…]", gap)):
+                               and after[-1] in ABBREVIATED_TITLES)
+                ends = r"[.!?…;:]" if language == "English" else r"[.!?…]"
+                if "\n" in gap or code(b) != NARRATION or (after and not abbreviated and re.search(ends, gap)):
                     break
                 after.append(book_words[b])
                 capitalized.append(plain[book_spans[b][0]].isupper())

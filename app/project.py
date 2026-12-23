@@ -482,7 +482,11 @@ class ProjectManager:
                      and c.get("clip_version") == waiting[c["uid"]]]
             jobs = self._interrupted_check_jobs(stuck, config) if stuck else []
             if any(c["status"] == "done" for c in stuck):
-                atomic_json_write(chunks, self.chunks_path)
+                try:
+                    atomic_json_write(chunks, self.chunks_path)
+                except OSError:
+                    self._waiting_checks = waiting
+                    raise
         self._submit_checks(jobs, config)
         return len(jobs)
 
