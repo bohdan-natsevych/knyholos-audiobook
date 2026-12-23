@@ -21,8 +21,8 @@ import ref_check
 import routing
 import script_check
 import text_integrity
-from utils import (MissingBookError, ProjectFileError, atomic_json_write, load_speaker_lines, read_book, read_json_list,
-                   read_json_object, replace_with_retries, source_id)
+from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_book,
+                   read_json_list, read_json_object, replace_with_retries, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
@@ -40,11 +40,6 @@ HALF_CUT_WORD_LETTERS = 4
 # Voice config fields that change how a clip sounds; part of each clip's render signature.
 _VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
                            "ref_text", "adapter_id", "adapter_path", "description")
-
-
-def get_speaker(entry):
-    """Get speaker from entry, checking both 'speaker' and 'type' fields."""
-    return entry.get("speaker") or entry.get("type") or ""
 
 
 def _is_structural_text(text):
@@ -191,14 +186,14 @@ class _LineRoutes:
     """The routes and render signatures of lines for one set of voice settings and settings. Each
     speaker is resolved once and each reference file read once, so make a new one for every pass."""
 
-    def __init__(self, root_dir, voice_config, config):
-        self._root_dir, self._voice_config, self._config = root_dir, voice_config, config
+    def __init__(self, voice_config, config):
+        self._voice_config, self._config = voice_config, config
         self._voices = {}       # {speaker: (canonical speaker, Route), or why it has none}
         self._file_stats = {}   # {path: [mtime, size], or None for a missing file}
 
     def voice(self, chunk):
         """(the speaker whose voice reads the line, its routing.Route). Raises RouteError."""
-        speaker = chunk.get("speaker") or ""
+        speaker = get_speaker(chunk)
         if speaker not in self._voices:
             try:
                 self._voices[speaker] = (routing.canonical_speaker(speaker, self._voice_config),
@@ -240,7 +235,7 @@ class _LineRoutes:
             return False
 
     def _file_stat(self, path):
-        path = os.path.join(self._root_dir, path)
+        path = paths.data_path(path)
         if path not in self._file_stats:
             try:
                 st = os.stat(path)
@@ -292,6 +287,10 @@ class ProjectManager:
         self._unsaved_checks = {}
         self._unsaved_checks_version = 0   # part of chunks_tag
         self._check_save_timer = None
+        # CLAUDE CODE: {uid: clip_version} of the clips an earlier run left unchecked whose check cannot
+        # be queued while config.json or voice_config.json is damaged; refresh_stale queues them once
+        # both can be read (guarded by _chunks_lock).
+        self._waiting_checks = {}
         # CLAUDE CODE: {version: (uids in order, {uid: row digest})} of the chunk lists
         # chunk_list_changes saw last, oldest first.
         self._sent_chunk_lists = {}
@@ -464,33 +463,53 @@ class ProjectManager:
     def resume_interrupted_checks(self):
         """Queue the check again for lines an earlier run of the app left "checking"
         (the check queue lives only in memory). With checks off, or when the voice of a line has no
-        route now, they become "done".
+        route now, they become "done"; while the settings they need cannot be read, they wait
+        (_waiting_checks). Raises ConfigError for a config.json that cannot be used.
         Call at startup and after an open, before anything is rendered. Returns the number queued."""
         if not os.path.exists(self.chunks_path):
             return 0
+        with self._chunks_lock:
+            self._waiting_checks = {c["uid"]: c.get("clip_version") for c in self._read_chunks()
+                                    if c.get("status") == "checking"}
+        return self._resume_waiting_checks()
+
+    def _resume_waiting_checks(self):
+        """resume_interrupted_checks for the clips in _waiting_checks that still wait."""
         config = self._load_config()
         with self._chunks_lock:
             chunks = self._read_chunks()
-            stuck = [c for c in chunks if c.get("status") == "checking"]
+            waiting, self._waiting_checks = self._waiting_checks, {}
+            stuck = [c for c in chunks if c.get("status") == "checking" and c["uid"] in waiting
+                     and c.get("clip_version") == waiting[c["uid"]]]
             jobs = self._interrupted_check_jobs(stuck, config) if stuck else []
-            if len(jobs) < len(stuck):
+            if any(c["status"] == "done" for c in stuck):
                 atomic_json_write(chunks, self.chunks_path)
         self._submit_checks(jobs, config)
         return len(jobs)
 
     def _interrupted_check_jobs(self, chunks, config):
         """The checks of these "checking" lines, which nothing waits for any more. A line that is not
-        checked becomes "done": refresh_stale judges its clip."""
-        lines = _LineRoutes(self.root_dir, self._load_voice_config(), config)
+        checked becomes "done": refresh_stale judges its clip. Caller holds _chunks_lock.
+        CLAUDE CODE: Only the voice says what a check hears, unless all voices are checked alike:
+        with a voice_config.json that cannot be used the lines wait in _waiting_checks."""
+        if not self._checks_enabled(config):
+            for chunk in chunks:
+                chunk["status"] = "done"
+            return []
+        try:
+            lines = _LineRoutes(self._load_voice_config(), config)
+        except (ProjectFileError, OSError) as e:
+            if routing.common_check(config):
+                return [self._check_job(chunk, routing.clone_route(config)) for chunk in chunks]
+            self._waiting_checks.update((c["uid"], c.get("clip_version")) for c in chunks)
+            print(f"{len(chunks)} clip check(s) wait for the voice settings: {e}")
+            return []
         jobs = []
         for chunk in chunks:
             try:
-                if self._checks_enabled(config):
-                    jobs.append(self._check_job(chunk, lines.voice(chunk)[1]))
-                    continue
+                jobs.append(self._check_job(chunk, lines.voice(chunk)[1]))
             except routing.RouteError:
-                pass
-            chunk["status"] = "done"
+                chunk["status"] = "done"
         return jobs
 
     def reset_interrupted_renders(self):
@@ -517,6 +536,7 @@ class ProjectManager:
             self._unsaved_clips.clear()
             self._unsaved_checks.clear()
             self._unsaved_checks_version += 1
+            self._waiting_checks = {}
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
         # CLAUDE CODE: The opened project has its own config.json.
@@ -692,14 +712,14 @@ class ProjectManager:
         """Give every line labelled `old` the label `new`; returns how many changed.
         Failed lines become pending; done lines stay done until refresh_stale finds their
         clip's voice changed (another label of the same voice keeps the clip)."""
-        new = (new or "").strip()
+        old, new = old.strip(), new.strip()
         if not new or new == old:
             raise ValueError("The new label must differ from the old one and not be empty")
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return 0
             chunks = self._read_chunks()
-            changed = [c for c in chunks if c.get("speaker") == old]
+            changed = [c for c in chunks if c["speaker"] == old]
             for chunk in changed:
                 chunk["speaker"] = new
                 chunk.pop("speaker_ok", None)
@@ -734,7 +754,7 @@ class ProjectManager:
         them. Returns {"checked": count, "failed": [row ids]}.
         """
         config = self._load_config()
-        lines = _LineRoutes(self.root_dir, self._load_voice_config(), config)
+        lines = _LineRoutes(self._load_voice_config(), config)
         if not self.refresh_stale():
             return {"checked": 0, "failed": []}
         wanted = None if indices is None else set(indices)
@@ -776,6 +796,7 @@ class ProjectManager:
         seen = set()
         changed = False
         for chunk in chunks:
+            chunk["speaker"] = get_speaker(chunk)
             if not chunk.get("uid") or chunk["uid"] in seen:
                 chunk["uid"] = _new_uid()
                 changed = True
@@ -821,16 +842,18 @@ class ProjectManager:
             return None
         mode = config["tts"]["clone_instruct_mode"]
         voice_config = self._load_voice_config()
-        lines = _LineRoutes(self.root_dir, voice_config, config)
+        lines = _LineRoutes(voice_config, config)
 
         def text_limit(speaker, instruct):
             try:
-                canonical, route = lines.voice({"speaker": speaker})
-                if route.max_input_chars is None:
+                if lines.voice({"speaker": speaker})[1].max_input_chars is None:
                     return MAX_CHUNK_CHARS * 100
             except routing.RouteError:
-                canonical = speaker
-            voice = voice_config.get(canonical) or {}
+                pass
+            try:
+                voice = voice_config.get(routing.canonical_speaker(speaker, voice_config)) or {}
+            except routing.RouteError:
+                voice = {}
             direction = "" if mode == "reference_only" else instruct
             traits = (voice.get("character_style") or voice.get("default_style") or "") \
                 if mode == "line_and_traits" else ""
@@ -930,7 +953,7 @@ class ProjectManager:
             chunks = self._read_chunks()
 
             at_index = max(0, min(at_index, len(chunks)))
-            chunk_data = dict(chunk_data)
+            chunk_data = {**chunk_data, "speaker": get_speaker(chunk_data)}
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
                 chunk_data["uid"] = _new_uid()
             if chunk_data.get("status") == "generating":
@@ -953,6 +976,8 @@ class ProjectManager:
         chunks = self.load_chunks()
         if 0 <= index < len(chunks):
             chunk = chunks[index]
+            if "speaker" in data:
+                data = {**data, "speaker": get_speaker(data)}
             content_changed = any(key in data and data[key] != chunk.get(key)
                                   for key in ("text", "instruct", "speaker"))
             # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
@@ -982,7 +1007,7 @@ class ProjectManager:
 
     def render_signature(self, chunk, voice_config, config):
         """_LineRoutes.signature of one line. Raises RouteError when nothing renders it."""
-        return _LineRoutes(self.root_dir, voice_config, config).signature(chunk)
+        return _LineRoutes(voice_config, config).signature(chunk)
 
     def route_errors(self, speakers=None, config=None):
         """{speaker: reason} of those of `speakers` (default: of all lines) that nothing renders, for
@@ -991,9 +1016,11 @@ class ProjectManager:
                 if isinstance(route, routing.RouteError)}
 
     def routes(self, speakers=None, config=None):
-        """{speaker: its routing.Route or the RouteError}, for the arguments of route_errors."""
+        """{speaker: its routing.Route or the RouteError}, for the arguments of route_errors. Lines with
+        text but no speaker are those of routing.NO_SPEAKER."""
         if speakers is None:
-            speakers = {line["speaker"] for line in load_speaker_lines(self.root_dir) if line["speaker"]}
+            speakers = {line["speaker"] for line in load_speaker_lines(self.root_dir)
+                        if line["speaker"] or line["text"].strip()}
         voice_config = self._load_voice_config()
         config = config or self._load_config()
         found = {}
@@ -1001,8 +1028,20 @@ class ProjectManager:
             try:
                 found[speaker] = routing.resolve(speaker, voice_config, config)
             except routing.RouteError as e:
-                found[speaker] = e
+                found[e.speaker] = e
         return found
+
+    def routes_lost(self, new_config):
+        """What saving `new_config` (all settings) does to the routes of the speakers:
+        {"route_errors": those without one then, "loses_route": the names of those that have one now}."""
+        try:
+            config = self._load_config()
+        except config_store.ConfigError as e:
+            if e.usable is None:
+                raise
+            config = e.usable.model_dump()
+        now, after = self.route_errors(config=config), self.route_errors(config=new_config)
+        return {"route_errors": after, "loses_route": [speaker for speaker in after if speaker not in now]}
 
     def _status_after_edit(self, chunk):
         """CLAUDE CODE: Status of a line whose text, instruct or speaker was just edited:
@@ -1012,7 +1051,7 @@ class ProjectManager:
         path = chunk.get("audio_path")
         if (not path or not chunk.get("render_sig")
                 or not os.path.exists(os.path.join(self.root_dir, path))
-                or not _LineRoutes(self.root_dir, self._load_voice_config(), self._load_config()).is_current(chunk)):
+                or not _LineRoutes(self._load_voice_config(), self._load_config()).is_current(chunk)):
             return "pending"
         check = chunk.get("check") or {}
         return "error" if check.get("ok") is False and not check.get("accepted") else "done"
@@ -1023,7 +1062,9 @@ class ProjectManager:
         Returns the chunk list."""
         if not os.path.exists(self.chunks_path):
             return self.load_chunks()
-        lines = _LineRoutes(self.root_dir, self._load_voice_config(), self._load_config())
+        lines = _LineRoutes(self._load_voice_config(), self._load_config())
+        if self._waiting_checks:
+            self._resume_waiting_checks()   # both files can be read again
         with self._chunks_lock:
             chunks = self._read_chunks()
             changed = False
@@ -1045,9 +1086,9 @@ class ProjectManager:
         if not os.path.exists(self.chunks_path):
             return counts
         voice_config = self._load_voice_config()
-        after = _LineRoutes(self.root_dir, voice_config, new_config)
+        after = _LineRoutes(voice_config, new_config)
         try:
-            now = _LineRoutes(self.root_dir, voice_config, self._load_config())
+            now = _LineRoutes(voice_config, self._load_config())
         except config_store.ConfigError as e:
             if e.usable is None:
                 raise
@@ -1088,7 +1129,7 @@ class ProjectManager:
             for key in ("ref_audio", "adapter_path"):
                 path = voice.get(key) if isinstance(voice, dict) else None
                 if path:
-                    stats.append(stat(path if os.path.isabs(path) else os.path.join(self.root_dir, path)))
+                    stats.append(stat(paths.data_path(path)))
         stats += [stat(p) for p in (self.chunks_path, self.config_path)]
         payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -1156,7 +1197,7 @@ class ProjectManager:
         try:
             if not engine:
                 raise RuntimeError("TTS engine not initialized")
-            lines = _LineRoutes(self.root_dir, voice_config, config)
+            lines = _LineRoutes(voice_config, config)
             canonical_speaker, route = lines.voice(chunk)
             render_sig = lines.signature(chunk)
 
@@ -1654,7 +1695,7 @@ class ProjectManager:
         # together) instead of fragmenting each batch across voice types.
         if group_by_type:
             indices = self._group_indices_by_route(
-                indices, chunks, _LineRoutes(self.root_dir, voice_config, config))
+                indices, chunks, _LineRoutes(voice_config, config))
 
         # Split indices into batches
         batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
@@ -1673,7 +1714,7 @@ class ProjectManager:
             routed = {}  # idx -> (canonical speaker, route, render signature)
             unrouted = []  # (idx, the RouteError)
             halves = {}  # idx -> the request keys of its two halves
-            lines = _LineRoutes(self.root_dir, voice_config, config)
+            lines = _LineRoutes(voice_config, config)
             for idx in batch_indices:
                 chunk = chunk_by_index[idx]
                 try:
@@ -1886,12 +1927,20 @@ class ProjectManager:
                 break
             failed_chunks = [c for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
             results["check_failed"] = [c["id"] for c in failed_chunks]
+            # CLAUDE CODE: The render of these failed, so they still have the clip of before.
+            unrendered = [c for c in failed_chunks if c.get("error") and c["uid"] not in stopped]
+            if unrendered:
+                stopped.update(c["uid"] for c in unrendered)
+                log(f"Clip check: {len(unrendered)} line(s) could not be rendered again and keep the clip that "
+                    f"failed: rows {', '.join(str(c['id']) for c in unrendered)}: {unrendered[0]['error']}")
             if not failed_chunks or n > passes or (cancel_check and cancel_check()):
                 break
             repeated = []
             for c in failed_chunks:
+                if c["uid"] in stopped:
+                    continue
                 heard = clip_check.heard_words((c.get("check") or {}).get("heard", ""))
-                if c["uid"] not in stopped and last_heard.get(c["uid"]) == heard:
+                if last_heard.get(c["uid"]) == heard:
                     stopped.add(c["uid"])
                     repeated.append(c["id"])
                 last_heard[c["uid"]] = heard

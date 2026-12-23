@@ -264,6 +264,11 @@ def fix_mixed_script_speakers(entries, extra_known_labels=()):
     return renamed
 
 
+def get_speaker(entry):
+    """The speaker label of a script entry or an Editor row: its text without outer spaces, "" for none."""
+    return str(entry.get("speaker") or entry.get("type") or "").strip()
+
+
 def load_speaker_lines(root_dir):
     """[{"speaker", "text"}] of every script line: from chunks.json (the Editor's
     lines, with its relabels and edits) when it has lines, else from
@@ -280,8 +285,7 @@ def load_speaker_lines(root_dir):
         except FileNotFoundError:
             continue
         if entries:
-            return [{"speaker": str(e.get("speaker") or e.get("type") or "").strip(),
-                     "text": str(e.get("text") or "")}
+            return [{"speaker": get_speaker(e), "text": str(e.get("text") or "")}
                     for e in entries if isinstance(e, dict)]
     return []
 

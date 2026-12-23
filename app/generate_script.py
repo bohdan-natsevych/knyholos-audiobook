@@ -314,11 +314,16 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
 
 
 def parse_script_reply(text):
-    """Entries from an LLM reply, or None if no JSON array can be read from it."""
+    """Entries from an LLM reply, their speakers without outer spaces, or None if no JSON array can
+    be read from it."""
     json_text = clean_json_string(text or "")
     if not json_text:
         return None
-    return repair_json_array(json_text) or salvage_json_entries(json_text)
+    entries = repair_json_array(json_text) or salvage_json_entries(json_text)
+    for entry in entries or []:
+        if isinstance(entry.get("speaker"), str):
+            entry["speaker"] = entry["speaker"].strip()
+    return entries
 
 
 def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
@@ -723,6 +728,7 @@ def run_single_speaker(book_content, speaker_name, instruct, language):
     """Bypass the LLM and emit one entry per text segment, all attributed
     to a single speaker. Used for first-person memoirs, non-fiction, etc.,
     where character detection is unnecessary."""
+    speaker_name = speaker_name.strip() or "Narrator"
     entries = []
     for kind, value in split_book(book_content):
         if kind == "text":

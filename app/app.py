@@ -23,7 +23,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ProjectFileError, atomic_json_write, load_speaker_lines, read_json_list, read_json_object,
+from utils import (ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_json_list, read_json_object,
                    source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
@@ -34,7 +34,7 @@ import routing
 import text_integrity
 
 # Import ProjectManager
-from project import ProjectManager, get_speaker, throughput_text
+from project import ProjectManager, throughput_text
 from default_prompts import load_default_prompts
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
@@ -578,7 +578,7 @@ def _require_routes(indices: List[int]):
     speakers are named. Call it for every render, after _require_text_integrity and
     _without_fallback_rows, and without an await before the work starts."""
     chunks = project_manager.load_chunks()
-    speakers = {chunks[i].get("speaker") or "" for i in indices
+    speakers = {get_speaker(chunks[i]) for i in indices
                 if 0 <= i < len(chunks) and chunks[i].get("text", "").strip()}
     errors = project_manager.route_errors(speakers)
     if errors:
@@ -841,10 +841,11 @@ async def save_config(partial: Dict[str, Any]):
 
 @app.post("/api/config/impact")
 async def config_impact(partial: Dict[str, Any]):
-    """How many rendered lines POST /api/config with this body would make stale, and in `route_errors`
-    the speakers that nothing would render then, with the reasons. Saves nothing."""
+    """How many rendered lines POST /api/config with this body would make stale; in `route_errors` the
+    speakers that nothing would render then, with the reasons, and in `loses_route` those of them
+    that something renders now. Saves nothing."""
     config = config_store.after_save(CONFIG_PATH, partial).model_dump()
-    return {**project_manager.lines_made_stale(config), "route_errors": project_manager.route_errors(config=config)}
+    return {**project_manager.lines_made_stale(config), **project_manager.routes_lost(config)}
 
 class _HTMLTextExtractor(HTMLParser):
     """Strip HTML tags from EPUB content, preserving block-level structure."""
@@ -1235,6 +1236,7 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     # generation (e.g. ref_text of a design voice). A field sent as null is
     # removed, which is how the UI clears alias_of.
     for voice_name, config in config_data.items():
+        voice_name = voice_name.strip()
         entry = dict(current_config.get(voice_name) or {})
         entry.update(config.model_dump(exclude_unset=True))
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}

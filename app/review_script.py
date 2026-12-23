@@ -17,7 +17,8 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_passage,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_spans, words, words_beyond)
-from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_json_object, read_or_exit
+from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, read_json_object,
+                   read_or_exit)
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
 from speaker_checks import check_lines, load_inputs, single_voice
 from paths import config_path, data_dir, data_path
@@ -601,6 +602,8 @@ def main():
 
     with open(script_path, "r", encoding="utf-8") as f:
         entries = json.load(f)
+    for entry in entries:
+        entry["speaker"] = get_speaker(entry)
 
     print(f"Loaded {len(entries)} script entries for review")
 

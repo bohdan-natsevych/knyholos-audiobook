@@ -14,6 +14,7 @@ from paths import data_path
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 QWEN_CUSTOM_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 QWEN_DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+NO_SPEAKER = "(no speaker)"
 
 
 @dataclass(frozen=True)
@@ -27,24 +28,25 @@ class Route:
 
 
 class RouteError(Exception):
-    """No engine renders the lines of `speaker`; `reason` says why."""
+    """No engine renders the lines of `speaker` (NO_SPEAKER for lines without one); `reason` says why."""
 
     def __init__(self, speaker: str, reason: str):
-        super().__init__(f"{speaker or '(no speaker)'}: {reason}")
-        self.speaker, self.reason = speaker, reason
+        self.speaker, self.reason = speaker or NO_SPEAKER, reason
+        super().__init__(f"{self.speaker}: {reason}")
 
 
 def canonical_speaker(speaker: str, voice_config: dict) -> str:
-    """The speaker whose voice `speaker` uses: the end of its chain of aliases. Raises RouteError
-    for a chain that has none."""
-    chain = [speaker]
+    """The speaker whose voice `speaker` uses: the end of its chain of aliases. Spaces around a label
+    are not part of it. Raises RouteError for a chain that has no end."""
+    chain = [speaker.strip()]
     while True:
         entry = voice_config.get(chain[-1]) or {}
         alias = entry.get("alias_of") or entry.get("alias")
-        if not isinstance(alias, str) or not alias.strip() or alias == chain[-1]:
+        alias = alias.strip() if isinstance(alias, str) else ""
+        if not alias or alias == chain[-1]:
             return chain[-1]
         if alias in chain:
-            raise RouteError(speaker, f"its aliases lead in a circle: {' -> '.join([*chain, alias])}")
+            raise RouteError(chain[0], f"its aliases lead in a circle: {' -> '.join([*chain, alias])}")
         chain.append(alias)
 
 
@@ -52,6 +54,9 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     """The route of `speaker`'s lines for these voice settings (voice_config.json) and settings
     (config_store.effective). Raises RouteError when nothing can render them: no other engine or
     voice stands in."""
+    speaker = speaker.strip()
+    if not speaker:
+        raise RouteError(speaker, "the line has no speaker: give it one in the Editor")
     canonical = canonical_speaker(speaker, voice_config)
     voice = voice_config.get(canonical) or {}
     voice_type = voice.get("type")
@@ -66,11 +71,18 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
             raise RouteError(speaker, f"the reference clip of its voice is missing: {reference}")
         return clone_route(config)
     if voice_type == "custom" and voice.get("voice"):
-        return Route("qwen_custom", "local", config["language"], None, "ending", QWEN_CUSTOM_MODEL)
-    if voice_type == "design" and (voice.get("description") or "").strip():
+        return custom_route(config)
+    if voice_type == "design":
+        if not (voice.get("description") or "").strip():
+            raise RouteError(speaker, "its designed voice has no description: write one in the Voices tab")
         return design_route(config)
     raise RouteError(speaker, "no voice: choose one in the Voices tab" if canonical == speaker
                      else f"no voice: it is an alias of {canonical}, which has none")
+
+
+def custom_route(config: dict) -> Route:
+    """The route of every voice that uses a preset voice of Qwen."""
+    return Route("qwen_custom", "local", config["language"], None, "ending", QWEN_CUSTOM_MODEL)
 
 
 def clone_route(config: dict) -> Route:
@@ -90,3 +102,9 @@ def design_route(config: dict) -> Route:
         return Route("qwen_design", f"audiocpp:{tts['voice_design_url']}", config["language"], None, "ending",
                      tts["voice_design_model"])
     return Route("qwen_design", "local", config["language"], None, "ending", QWEN_DESIGN_MODEL)
+
+
+def common_check(config: dict) -> str | None:
+    """Route.check of every voice with these settings; None when it depends on the voice."""
+    checks = {route(config).check for route in (custom_route, clone_route, design_route)}
+    return checks.pop() if len(checks) == 1 else None

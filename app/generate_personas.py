@@ -16,8 +16,8 @@ import soundfile as sf
 
 import config_store
 from tts import TTSEngine, sanitize_filename
-from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, load_speaker_lines, read_json_object,
-                   read_or_exit)
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
+                   read_json_object, read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
@@ -177,14 +177,14 @@ def _collect_narrator_context(script, speaker, window=4):
     """
     context_lines = []
     window = max(1, int(window or 4))
-    speaker_indices = [i for i, entry in enumerate(script) if _entry_speaker(entry) == speaker]
+    speaker_indices = [i for i, entry in enumerate(script) if get_speaker(entry) == speaker]
     for distance in range(1, window + 1):
         for idx in speaker_indices:
             for j in (idx + distance, idx - distance):
                 if not 0 <= j < len(script):
                     continue
                 entry_text = _entry_text(script[j])
-                if (_entry_speaker(script[j]).upper() in _NARRATOR_LABELS and entry_text
+                if (get_speaker(script[j]).upper() in _NARRATOR_LABELS and entry_text
                         and entry_text not in context_lines):
                     context_lines.append(entry_text)
                     if len(context_lines) >= window:
@@ -375,11 +375,11 @@ def ref_candidates(lines, script, speaker, limit=REF_CANDIDATES_MAX):
         return easy + _spread([p for p in own if _hard_to_hear(p)], limit - len(easy)), False
 
     def narration(j):
-        return _entry_speaker(script[j]).upper() in _NARRATOR_LABELS
+        return get_speaker(script[j]).upper() in _NARRATOR_LABELS
 
     found = []
     for idx, entry in enumerate(script):
-        if _entry_speaker(entry) != speaker:
+        if get_speaker(entry) != speaker:
             continue
         j = max(0, idx - REF_NARRATION_REACH)
         while j <= min(len(script) - 1, idx + REF_NARRATION_REACH):
@@ -487,10 +487,6 @@ def _unique_extend(existing, values, limit=80):
         if len(existing) >= limit:
             break
     return existing
-
-
-def _entry_speaker(entry):
-    return (entry.get("speaker") or entry.get("type") or "").strip()
 
 
 def _entry_text(entry):
@@ -773,7 +769,7 @@ def report_same_person_candidates(speakers, script_speakers, guide):
 def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=None):
     lines = []
     for offset, entry in enumerate(batch):
-        speaker = _entry_speaker(entry)
+        speaker = get_speaker(entry)
         text = _entry_text(entry)
         if not speaker and not text:
             continue
@@ -817,7 +813,7 @@ def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=No
 def _fallback_batch_characters(batch_start, batch):
     by_speaker = {}
     for offset, entry in enumerate(batch):
-        speaker = _entry_speaker(entry)
+        speaker = get_speaker(entry)
         text = _entry_text(entry)
         if not speaker:
             continue
@@ -869,7 +865,7 @@ def _copy_batch_entries(character, speaker, batch_start, batch, allowed_speakers
     character["evidence"] = [{"entry_index": number, "quote": _entry_text(entry)[:EVIDENCE_QUOTE_MAX_CHARS]}
                              for number, entry in entries(character.get("evidence"))]
     character["sample_lines"] = [_entry_text(entry) for _, entry in entries(character.get("sample_lines"))
-                                 if _resolve_to_canonical(_entry_speaker(entry), allowed_speakers) == speaker]
+                                 if _resolve_to_canonical(get_speaker(entry), allowed_speakers) == speaker]
 
 
 def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None, ref_passages=""):
@@ -1566,7 +1562,7 @@ def main():
     samples = {}
     first_index = {}
     for i, entry in enumerate(script):
-        speaker = _entry_speaker(entry)
+        speaker = get_speaker(entry)
         if not speaker:
             continue
         samples.setdefault(speaker, []).append(entry.get("text", "").strip())

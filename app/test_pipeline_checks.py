@@ -1577,6 +1577,16 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertLess(output.index("Text check: the lines have every word of the book."), len(output) - 1)
 
 
+    def test_labels_are_written_without_outer_spaces(self):
+        book = "Alpha one goes here."
+        for name, (reply, *arguments) in {
+                "reply": (lambda messages: (json.dumps([{"speaker": " ALPHA\u00a0", "text": _source(messages),
+                                                         "instruct": ""}]), "stop"),),
+                "single speaker": (None, "--single-speaker", "--speaker-name", " ALPHA ")}.items():
+            with self.subTest(name):
+                self.assertEqual([e["speaker"] for e in self.main_run(reply, book, *arguments)[2]], ["ALPHA"])
+
+
 class BookMarkTests(unittest.TestCase):
     """Missing text is judged by the book's paragraphs, which a chunk of a book with single
     line breaks has lost."""
@@ -2750,6 +2760,14 @@ class ReviewRunTests(unittest.TestCase):
                         ("Строка номер один.", None), ("Строка номер", True), ("два.", True),
                         ("Строка номер три. Строка номер четыре.", True), ("Строка номер пять.", True),
                         ("Строка номер шесть.", None)])
+
+    def test_labels_are_saved_without_outer_spaces(self):
+        """Those of the replies and those the script had, also of a batch that keeps its lines."""
+        self.write("annotated_script.json", [dict(e, src=0, speaker=" КЕЛ ") for e in _entries(*self.LINES)])
+        code, _ = self.review(lambda batch: ["Другие слова."] if batch == 3 else [
+            {"speaker": "АНДРИС ", "text": text, "instruct": "n"} for text in self.lines(batch)])
+        self.assertEqual(code, 1)
+        self.assertEqual([e["speaker"] for e in self.script()], ["АНДРИС"] * 4 + ["КЕЛ"] * 2)
 
     def test_the_narrator_written_another_way_is_the_narrator(self):
         self.write("annotated_script.json", [dict(e, src=0, fallback=True) for e in _entries(*self.LINES)])
@@ -4260,6 +4278,13 @@ class GroupingTests(unittest.TestCase):
         self.assertGreater(len(chunks), 3)
         self.assertEqual([c.get("fallback") for c in chunks], [True] * (len(chunks) - 1) + [None])
 
+    def test_a_label_with_outer_spaces_is_the_same_speaker(self):
+        entries = _entries("This is the first sentence.", "This is the second sentence.")
+        entries[0]["speaker"], entries[1]["speaker"] = " A ", "A"
+        chunks = project.group_into_chunks(entries)
+        self.assertEqual([(c["speaker"], c["text"]) for c in chunks],
+                         [("A", "This is the first sentence. This is the second sentence.")])
+
     def test_long_entry_is_split_below_the_limit(self):
         chunks = project.group_into_chunks(_entries("This is a sentence of medium length. " * 30))
         self.assertTrue(all(len(c["text"]) <= project.MAX_CHUNK_CHARS for c in chunks))
@@ -4643,11 +4668,16 @@ class RoutingTests(unittest.TestCase):
                 reason = self.refused("A", {"A": {"type": voice_type, "voice": "Ryan", "adapter_path": "x"}})
                 self.assertIn(f"{voice_type} is not available in this release", reason)
         for voices in ({}, {"A": {}}, {"A": {"type": "custom"}}, {"A": {"type": "custom", "voice": None}},
-                       {"A": {"type": "design", "description": " "}}, {"A": {"voice": "Ryan"}}):
+                       {"A": {"voice": "Ryan"}}):
             with self.subTest(voices=voices):
                 self.assertIn("no voice", self.refused("A", voices))
         with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
             self.assertIn("design is not available in this release", self.refused("DESIGN", self.voices))
+
+    def test_a_designed_voice_without_a_description_is_refused(self):
+        for description in (None, "", " "):
+            with self.subTest(description=description):
+                self.assertIn("no description", self.refused("A", {"A": {"type": "design", "description": description}}))
 
     def test_missing_reference_is_refused(self):
         whole = self.voices["CLONE"]
@@ -4664,6 +4694,8 @@ class RoutingTests(unittest.TestCase):
         for speaker, canonical in (("A", "CLONE"), ("CLONE", "CLONE"), ("SELF", "SELF"), ("BLANK", "BLANK"),
                                    ("LOST", "NOBODY"), ("unknown", "unknown"), ("L0", "L20")):
             self.assertEqual(routing.canonical_speaker(speaker, voices), canonical)
+            self.assertEqual(routing.canonical_speaker(f" {speaker}\n", voices), canonical)
+        self.assertEqual(routing.canonical_speaker("X", {"X": {"alias_of": " CLONE "}}), "CLONE")
         self.assertEqual(routing.resolve("A", voices, _settings()).engine, "drama3")
         self.assertIn("NOBODY", self.refused("LOST", voices))
         reason = self.refused("ONE", voices)
@@ -4690,6 +4722,24 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(changed(clone_instruct_mode="reference_only"), ["CLONE"])
         self.assertEqual(changed(voice_design_model="other"), ["DESIGN"])
         self.assertEqual(changed(voice_design_engine="pytorch"), ["DESIGN"])
+
+    def test_a_label_with_outer_spaces_has_the_signature_of_its_speaker(self):
+        pm = self.project()
+        plain, stray = ({"speaker": s, "text": "Да.", "instruct": "Sad."} for s in ("CLONE", " CLONE "))
+        self.assertEqual(pm.render_signature(stray, self.voices, _settings()),
+                         pm.render_signature(plain, self.voices, _settings()))
+
+    def test_the_signature_reads_the_reference_that_is_rendered(self):
+        """The file whose existence the route checks and the engine sends: in the data root."""
+        pm = project.ProjectManager(tempfile.mkdtemp(dir=self.root))
+        chunk = {"speaker": "CLONE", "text": "Да.", "instruct": "Sad."}
+        before = pm.render_signature(chunk, self.voices, _settings())
+        utils.atomic_json_write(self.voices, pm.voice_config_path)
+        tag = pm.chunks_tag()
+        with open(os.path.join(self.root, "ref.wav"), "wb") as f:
+            f.write(b"another clip")
+        self.assertNotEqual(pm.render_signature(chunk, self.voices, _settings()), before)
+        self.assertNotEqual(pm.chunks_tag(), tag)
 
     def test_language_change_makes_clips_stale(self):
         pm = self.project(self.voices, check_clips=False)
@@ -5036,6 +5086,16 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(all(len(c["text"]) <= 200 for c in chunks if c["speaker"] == "NEW"))
         self.assertEqual(" ".join(c["text"] for c in a_chunks), (sentence * 9).strip())
 
+    def test_a_line_length_follows_the_alias_of_a_voice_without_a_route(self):
+        """The voice of an alias counts its traits, also while its reference clip is missing."""
+        voice = {"type": "clone", "ref_audio": "gone.wav", "ref_text": "Ref.", "character_style": "x" * 100}
+        utils.atomic_json_write({"A": voice, "A2": {"alias_of": "A"}, "ONE": {"alias_of": "TWO"}, "TWO": {"alias_of": "ONE"}},
+                                self.pm.voice_config_path)
+        limit = self.pm._chunk_text_limit(_settings(clone_instruct_mode="line_and_traits", drama3_max_input_chars=300))
+        self.assertLess(limit("A", ""), 200)
+        self.assertEqual((limit("A2", ""), limit(" A2 ", "")), (limit("A", ""),) * 2)
+        self.assertGreater(limit("ONE", ""), 200)   # a circle of aliases has no voice
+
     def test_max_chunk_chars_comes_from_config(self):
         with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
             json.dump({"tts": {"mode": "local", "max_chunk_chars": 60}}, f)
@@ -5185,6 +5245,19 @@ class ProjectTests(unittest.TestCase):
         for old, new in (("B", " "), ("B", "B")):
             with self.assertRaises(ValueError):
                 self.pm.relabel_speaker(old, new)
+
+    def test_a_label_is_stored_without_outer_spaces(self):
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        same = self.pm.update_chunk(2, {"speaker": " A "})
+        self.assertEqual((same["speaker"], same["status"]), ("A", "done"))
+        self.assertEqual(self.pm.update_chunk(2, {"speaker": " B"})["speaker"], "B")
+        deleted, _ = self.pm.delete_chunk(2)
+        self.assertEqual(self.pm.restore_chunk(2, {**deleted, "speaker": "B "})[2]["speaker"], "B")
+        self.assertEqual(self.pm.relabel_speaker(" B ", " C "), 1)
+        self.assertEqual(self.pm.load_chunks()[2]["speaker"], "C")
+        with self.assertRaises(ValueError):
+            self.pm.relabel_speaker("C", " C")
 
     def test_chunks_tag_changes_with_each_input_of_the_chunk_list(self):
         ref = os.path.join(self.root, "ref.wav")
@@ -6448,10 +6521,87 @@ class ProjectApiTests(unittest.TestCase):
             os.remove(path)
         self.assertEqual(asyncio.run(app.get_routes()), {})
 
+    def put_labels(self, *labels):
+        """Give the rows on disk these labels, as they are."""
+        lines = json.loads(self.read("chunks.json"))
+        for line, label in zip(lines, labels):
+            line["speaker"] = label
+        utils.atomic_json_write(lines, self.app.CHUNKS_PATH)
+
+    def errors(self, impact=False):
+        """{speaker: reason} of GET /api/routes or of the impact of a save."""
+        if impact:
+            return asyncio.run(self.app.config_impact({}))["route_errors"]
+        return {s: route["error"] for s, route in asyncio.run(self.app.get_routes()).items() if "error" in route}
+
+    def test_a_label_with_outer_spaces_is_its_speaker_everywhere(self):
+        app = self.app
+        for labels in (("A", "B "), (" A", " B")):
+            for n, name in enumerate(self.renders()):
+                with self.subTest(name, labels=labels):
+                    self.put_labels(*labels)
+                    self.assertEqual(list(asyncio.run(app.get_routes())), ["A", "B"])
+                    self.assertEqual((self.errors(), self.errors(impact=True)), ({}, {}))
+                    tasks = app.BackgroundTasks()
+                    self.assertEqual(self.renders(tasks)[name]()["status"], "started")
+                    self.run_tasks(tasks)
+                    self.assertEqual([(c["speaker"], c["status"]) for c in self.pm.refresh_stale()][-1], ("B", "done"))
+        self.put_labels("A", "B ")
+        utils.atomic_json_write(_custom_voices("A"), app.VOICE_CONFIG_PATH)
+        errors = self.errors()
+        self.assertEqual((list(errors), self.errors(impact=True)), (["B"], errors))
+        for name, call in self.renders().items():
+            with self.subTest(name, voice=None):
+                self.assertEqual(self.refused_reply(call)["route_errors"], errors)
+        relabelled = app.relabel_speaker(app.RelabelRequest(old="B", new="A"))
+        self.assertEqual(asyncio.run(relabelled)["changed"], 1)
+        self.assertEqual((list(asyncio.run(app.get_routes())), self.errors()), (["A"], {}))
+
+    def test_voices_are_saved_under_the_label_of_their_speaker(self):
+        voice = self.app.VoiceConfigItem(type="custom", voice="Aiden")
+        asyncio.run(self.app.save_voice_config({" B ": voice}))
+        voices = json.loads(self.read("voice_config.json"))
+        self.assertEqual((sorted(voices), voices["B"]["voice"]), (["A", "B"], "Aiden"))
+
+    def test_a_line_without_a_speaker_is_named_everywhere(self):
+        self.put_labels("A", " ")
+        errors = self.errors()
+        self.assertEqual((list(errors), self.errors(impact=True)), (["(no speaker)"], errors))
+        self.assertIn("give it one in the Editor", errors["(no speaker)"])
+        for name, call in self.renders().items():
+            with self.subTest(name):
+                reply = self.refused_reply(call)
+                self.assertEqual(reply["route_errors"], errors)
+                self.assertIn(f"(no speaker): {errors['(no speaker)']}", reply["detail"])
+        # A scene break of the script has no speaker and needs none.
+        os.remove(self.app.CHUNKS_PATH)
+        utils.atomic_json_write([*json.loads(self.read("annotated_script.json")), structure_entry(SCENE_BREAK)],
+                                self.app.SCRIPT_PATH)
+        self.assertEqual((list(asyncio.run(self.app.get_routes())), self.errors()), (["A", "B"], {}))
+
+    def test_impact_names_the_speakers_that_lose_their_route(self):
+        """The question before a save is about what the save changes."""
+        def resolve(speaker, voice_config, config, resolve=routing.resolve):
+            if speaker == "B" and config["language"] == "English":
+                raise routing.RouteError(speaker, "its reference clip is Russian")
+            return resolve(speaker, voice_config, config)
+        utils.atomic_json_write({**_custom_voices("B"), "A": {"type": "lora"}}, self.app.VOICE_CONFIG_PATH)
+        with mock.patch.object(routing, "resolve", resolve):
+            for saved in ({"language": "Russian"}, {"language": "French"}):   # the second is invalid
+                utils.atomic_json_write(saved, self.config)
+                for language, lost in (("Russian", []), ("English", ["B"])):
+                    with self.subTest(saved=saved, language=language):
+                        impact = asyncio.run(self.app.config_impact({"language": language}))
+                        self.assertEqual((impact["stale_lines"], impact["loses_route"], list(impact["route_errors"])),
+                                         (0, lost, ["A", *lost]))
+            for name in (self.app.CHUNKS_PATH, self.app.VOICE_CONFIG_PATH):
+                os.remove(name)
+            self.assertEqual(asyncio.run(self.app.config_impact({"language": "English"}))["loses_route"], [])
+
     def test_impact_names_the_voices_without_a_route(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunks_batch([0, 1], -1, 2)
-        none = {"rendered_lines": 2, "stale_lines": 0, "route_errors": {}}
+        none = {"rendered_lines": 2, "stale_lines": 0, "route_errors": {}, "loses_route": []}
         self.assertEqual(asyncio.run(self.app.config_impact({"tts": {"check_clips": True}})), none)
         utils.atomic_json_write({**_custom_voices("A"), "B": {"type": "lora"}}, self.app.VOICE_CONFIG_PATH)
         impact = asyncio.run(self.app.config_impact({"language": "English"}))
@@ -8024,6 +8174,25 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(result["check_failed"], [1])
         self.assertTrue(any("failed twice with the same transcript" in line and "rows 1" in line for line in logs))
 
+    def test_line_that_a_retry_could_not_render_is_told_apart(self):
+        """The server stops before the retry: the reason is that, not what was heard."""
+        self.bad_checks_left, self.same_heard = 99, True
+        render, logs = self.pm.engine.generate_batch, []
+
+        def generate_batch(chunks, *args, **kwargs):
+            if not self.pm.engine.calls:
+                return render(chunks, *args, **kwargs)
+            self.pm.engine.calls.append(([c["text"] for c in chunks], 0))
+            return {"completed": [], "failed": [(c["index"], "Drama 3 is not reachable: start it") for c in chunks]}
+        with mock.patch.object(self.pm.engine, "generate_batch", generate_batch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.render_with_checks(
+                [0, 1, 2], lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=logs.append)
+        self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES, [self.LINES[1]]])
+        self.assertEqual(result["check_failed"], [1])   # it still has the clip that failed the check
+        self.assertFalse([line for line in logs if "same transcript" in line])
+        self.assertEqual(len([line for line in logs if "start it" in line and "rows 1" in line]), 1, logs)
+
     def test_retry_follows_the_line_when_a_row_is_deleted_during_the_render(self):
         self.bad_checks_left = 1
 
@@ -8280,6 +8449,48 @@ class ClipCheckRenderTests(unittest.TestCase):
         pm.clip_checker.wait()
         self.assertEqual([c["status"] for c in pm.load_chunks()], ["done", "error", "done"])
         self.assertEqual(len(self.wholes), 2)
+
+    def test_unfinished_checks_wait_for_damaged_voice_settings(self):
+        """With Drama 3 the voice decides what a check hears; the lines wait until it is known."""
+        pm = self._restart_with_unfinished_checks([0, 1, 2])
+        repair = self._damage("voice_config.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(pm.resume_interrupted_checks(), 0)
+        self.assertIn("voice_config.json", log.getvalue())
+        self.assertEqual([c["status"] for c in pm.load_chunks()], ["checking"] * 3)
+        self.assertRaises(utils.ProjectFileError, pm.refresh_stale)
+        pm.update_chunk(2, {"pause_after": 5})   # still waits
+        deleted, _ = pm.delete_chunk(0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pm.restore_chunk(0, deleted)
+        self.assertEqual((pm.load_chunks()[0]["status"], pm.clip_checker.pending(), self.wholes), ("checking", 0, []))
+        repair()
+        # A new clip of the line is not the one that waits.
+        pm._update_chunks_by_uid({pm.load_chunks()[2]["uid"]: {"clip_version": "new"}})
+        for _ in range(2):
+            pm.refresh_stale()
+            pm.clip_checker.wait()
+            self.assertEqual([c["status"] for c in pm.load_chunks()], ["done", "done", "checking"])
+            self.assertEqual(len(self.wholes), 2)
+
+    def test_unfinished_checks_need_no_voices_when_all_are_checked_alike(self):
+        pm = self._restart_with_unfinished_checks([0, 1])
+        self._config(clone_engine="qwen")
+        repair = self._damage("voice_config.json")
+        self.assertEqual(pm.resume_interrupted_checks(), 2)
+        pm.clip_checker.wait()
+        self.assertEqual(self.wholes, [False, False])
+        repair()
+        self.assertEqual([c["check"]["ok"] for c in pm.load_chunks()], [True] * 3)
+
+    def test_unfinished_checks_wait_for_damaged_settings(self):
+        pm = self._restart_with_unfinished_checks([0, 1])
+        repair = self._damage("config.json")
+        self.assertRaises(utils.ProjectFileError, pm.resume_interrupted_checks)
+        repair()
+        pm.refresh_stale()
+        pm.clip_checker.wait()
+        self._assert_all_done(pm)
 
     def test_line_deleted_while_it_is_checked_is_checked_when_it_comes_back(self):
         for enabled, checks in ((True, 1), (False, 0)):

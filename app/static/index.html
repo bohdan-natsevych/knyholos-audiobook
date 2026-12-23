@@ -1568,13 +1568,16 @@
             document.getElementById('prompt-chevron').classList.replace('fa-chevron-down', 'fa-chevron-right');
         });
 
-        // CLAUDE CODE: Asks before a configuration that makes rendered lines pending is saved.
+        // CLAUDE CODE: Asks before a configuration is saved that makes rendered lines pending or that
+        // leaves speakers without an engine.
         async function confirmStaleLines(config) {
-            const { stale_lines, rendered_lines, route_errors } = await API.post('/api/config/impact', config);
-            if (!stale_lines) return true;
-            const lost = Object.entries(route_errors).map(([speaker, reason]) => `${speaker} (${reason})`);
-            const unrendered = lost.length ? ` Then nothing renders the lines of ${lost.slice(0, 5).join(', ')}${lost.length > 5 ? ` and ${lost.length - 5} more` : ''}.` : '';
-            return showConfirm(`This change makes ${stale_lines} of ${rendered_lines} rendered lines pending: they will be rendered again.${unrendered} Save anyway?`);
+            const { stale_lines, rendered_lines, route_errors, loses_route } = await API.post('/api/config/impact', config);
+            const questions = [];
+            if (stale_lines) questions.push(`This change makes ${stale_lines} of ${rendered_lines} rendered lines pending: they will be rendered again.`);
+            const lost = loses_route.map(speaker => `${speaker} (${route_errors[speaker]})`);
+            if (lost.length) questions.push(`After this change nothing renders the lines of ${lost.slice(0, 5).join(', ')}${lost.length > 5 ? ` and ${lost.length - 5} more` : ''}.`);
+            if (!questions.length) return true;
+            return showConfirm(`${questions.join(' ')} Save anyway?`);
         }
 
         document.getElementById('config-form').addEventListener('submit', async (e) => {

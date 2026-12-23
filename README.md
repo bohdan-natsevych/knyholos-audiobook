@@ -524,8 +524,9 @@ curl -X POST http://127.0.0.1:4200/api/config \
     }
   }'
 
-# How many rendered lines a save with this body would make stale, and the speakers that nothing would
-# render then with the reasons (route_errors); saves nothing
+# How many rendered lines a save with this body would make stale, the speakers that nothing would
+# render then with the reasons (route_errors), and which of them something renders now (loses_route);
+# saves nothing
 curl -X POST http://127.0.0.1:4200/api/config/impact \
   -H "Content-Type: application/json" \
   -d '{"tts": {"clone_instruct_mode": "reference_only"}}'

@@ -369,7 +369,7 @@ def test_minimal_config_round_trip():
             raise TestFailure(f"A save of one setting changed others: {saved}")
         impact = post("/api/config/impact", json={"tts": {"check_clips": check_clips}})
         assert_status(impact, 200)
-        if set(impact.json()) != {"rendered_lines", "stale_lines", "route_errors"} or get("/api/config").json() != saved:
+        if set(impact.json()) != {"rendered_lines", "stale_lines", "route_errors", "loses_route"} or get("/api/config").json() != saved:
             raise TestFailure(f"Unexpected answer of the impact check, or it saved the setting: {impact.json()}")
     finally:
         assert_status(post("/api/config", json={"tts": {"check_clips": check_clips}}), 200)
@@ -1406,6 +1406,22 @@ def test_relabel_speaker():
     assert_status(r, 400, "an empty new label must be rejected")
 
 
+def test_labels_have_no_outer_spaces():
+    require_chunks()
+    speaker, label = get("/api/chunks").json()[0]["speaker"], f"{TEST_PREFIX}label"
+    try:
+        r = post("/api/chunks/0", json={"speaker": f" {label} "})
+        assert_status(r, 200)
+        if r.json()["speaker"] != label or label not in get("/api/routes").json():
+            raise TestFailure(f"The label was stored as {r.json()['speaker']!r}")
+        r = post("/api/speakers/relabel", json={"old": f"{label} ", "new": f" {speaker} "})
+        assert_status(r, 200)
+        if r.json()["changed"] != 1 or get("/api/chunks").json()[0]["speaker"] != speaker:
+            raise TestFailure(f"The relabel did not find the line: {r.json()}")
+    finally:
+        assert_status(post("/api/chunks/0", json={"speaker": speaker}), 200)
+
+
 def test_check_review_invalid():
     r = get("/api/chunks/99999/check_review")
     assert_status(r, 400, "reviewing the clip of a missing line must fail")
@@ -1660,11 +1676,6 @@ def test_approve_unknown_id_404():
         raise TestFailure(f"The refusal does not say what was not found: {r.text}")
 
 
-# ── Section: Projects ───────────────────────────────────────
-
-PROJECT = f"{TEST_PREFIX}project"
-
-
 # ── Section: Voice routes ───────────────────────────────────
 
 def test_routes_endpoint():
@@ -1738,6 +1749,11 @@ def test_unreachable_drama3_fails_the_line():
             assert_status(post("/api/config", json={"tts": old}), 200)
             save_voices(RYAN)
             delete(f"/api/clone_voices/{reference.json()['voice_id']}")
+
+
+# ── Section: Projects ───────────────────────────────────────
+
+PROJECT = f"{TEST_PREFIX}project"
 
 
 def require_chunks():
@@ -2489,6 +2505,7 @@ def run_all_tests():
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
     run_test("speaker_ok_invalid", test_speaker_ok_invalid)
     run_test("relabel_speaker", test_relabel_speaker)
+    run_test("labels_have_no_outer_spaces", test_labels_have_no_outer_spaces)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("insert_chunk_404", test_insert_chunk_404)
