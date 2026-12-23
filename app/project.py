@@ -1033,8 +1033,8 @@ class ProjectManager:
             return deleted, after_uid, chunks
 
     def restore_chunk(self, after_uid, chunk_data):
-        """Put a deleted line back after the line `after_uid`, or before the first one (None). Returns the new list,
-        or None without any lines. Raises LineGone when the line `after_uid` is gone.
+        """Put a deleted line back after the line `after_uid`, or before the first one (None). Returns the new list.
+        Raises LineGone when that line is gone, or no line is left.
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
         line was deleted: it comes back pending, or its clip is checked again."""
@@ -1045,7 +1045,7 @@ class ProjectManager:
             elif os.path.exists(self.chunks_path):
                 chunks, before = self._read_chunks(), -1
             else:
-                return None
+                raise LineGone
 
             chunk_data = {**chunk_data, "speaker": get_speaker(chunk_data)}
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):

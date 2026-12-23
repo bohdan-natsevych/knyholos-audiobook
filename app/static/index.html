@@ -2226,16 +2226,17 @@
             return !!error.reply?.line_gone;
         }
 
-        function buildSpeakerSelect(chunk) {
+        // CLAUDE CODE: `saved`: the speaker that the server has for the line (isChanged).
+        function buildSpeakerSelect(chunk, saved = (chunk.speaker || '').trim()) {
             const current = (chunk.speaker || '').trim();
             const names = Array.isArray(window._voicesNames) ? window._voicesNames : [];
             const normalized = [...new Set(names.map(n => (n || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
             const options = normalized.map(name => `<option value="${escapeHtml(name)}" ${name === current ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('');
-            const unknownOption = current && !normalized.includes(current)
-                ? `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)} (custom)</option>`
+            const unknownOption = !normalized.includes(current)
+                ? `<option value="${escapeHtml(current)}" selected>${current && `${escapeHtml(current)} (custom)`}</option>`
                 : '';
 
-            return `<select class="form-select form-select-sm" onchange="updateChunk(rowUid(this), 'speaker', this.value)">${unknownOption}${options}</select>`;
+            return `<select class="form-select form-select-sm" data-saved="${escapeHtml(saved)}" onchange="updateChunk(rowUid(this), 'speaker', this.value)">${unknownOption}${options}</select>`;
         }
 
         // Check if any audio is currently playing
@@ -2331,9 +2332,8 @@
         }
 
         window.useSuggestedSpeaker = async (uid, speaker) => {
-            const chunk = cachedChunks.find(c => c.uid === uid);
             const select = lineRow(uid)?.querySelector(CHUNK_FIELDS.speaker);
-            if (chunk && select) select.outerHTML = buildSpeakerSelect({ ...chunk, speaker });
+            if (select) select.outerHTML = buildSpeakerSelect({ speaker }, savedValue(select));
             await updateChunk(uid, 'speaker', speaker);
         };
 
@@ -2643,10 +2643,44 @@
             return chunks.every(Boolean) ? chunks : null;
         }
 
+        // CLAUDE CODE: Draws the table anew. What the user typed and is not saved yet is put into the new row of
+        // its line, and so is the cursor. The field with the cursor is saved now: once the page has set a field's
+        // text, leaving it need not fire its change event. (The saves of the other fields are under way.)
+        function drawRows(html) {
+            const tbody = document.getElementById('chunks-table-body');
+            const active = document.activeElement;
+            const fields = [...tbody.querySelectorAll('input, textarea, select')]
+                .filter(input => input === active || isChanged(input))
+                .map(input => ({
+                    uid: rowUid(input), value: input.value, active: input === active, changed: isChanged(input),
+                    name: Object.keys(CHUNK_FIELDS).find(name => input.matches(CHUNK_FIELDS[name])),
+                    cursor: [input.selectionStart, input.selectionEnd],
+                    expanded: input.closest('tr').classList.contains('expanded'),
+                }));
+            if (tbody.contains(active)) active.onchange = null;     // some browsers fire it for a removed field
+            tbody.innerHTML = html;
+            for (const { uid, name, value, active, changed, cursor, expanded } of fields) {
+                const tr = lineRow(uid);
+                if (!tr) {
+                    if (active && changed) {
+                        showToast(`Not saved, because the Editor no longer has its line: "${value}"`, 'warning', 15000);
+                    }
+                    continue;
+                }
+                const field = () => tr.querySelector(CHUNK_FIELDS[name]);
+                if (changed && name === 'speaker') field().outerHTML = buildSpeakerSelect({ speaker: value }, savedValue(field()));
+                else if (changed) field().value = value;
+                if (!active) continue;
+                if (expanded) toggleChunkExpand(tr.querySelector('.chunk-toggle-btn'));
+                field().focus({ preventScroll: true });
+                if (cursor[0] != null) field().setSelectionRange(...cursor);
+                if (changed) updateChunk(uid, name, fieldValue(name, field()));
+            }
+        }
+
         // CLAUDE CODE: The Editor without lines: the table's single row says why.
         function showNoChunks(message, isError = false) {
-            document.getElementById('chunks-table-body').innerHTML =
-                `<tr><td colspan="6" class="text-center${isError ? ' text-danger' : ''}">${escapeHtml(message)}</td></tr>`;
+            drawRows(`<tr><td colspan="6" class="text-center${isError ? ' text-danger' : ''}">${escapeHtml(message)}</td></tr>`);
             const progressBar = document.getElementById('full-progress-bar');
             progressBar.style.width = '0%';
             progressBar.innerText = '0%';
@@ -2657,21 +2691,12 @@
             loadTextCheck();
         }
 
-        // CLAUDE CODE: For lines that were or may have been replaced: no row of the old ones stays.
+        // CLAUDE CODE: For lines that were or may have been replaced.
         function reloadLines() {
-            const tbody = document.getElementById('chunks-table-body');
-            const field = document.activeElement;
-            _lastDeleted = null;    // a first line would come back before the new lines
-            if (tbody.contains(field)) {
-                // CLAUDE CODE: Removing the field that is being typed in fires its change event, which
-                // would save a half-typed text, or fail because the line is gone.
-                field.onchange = null;
-                if (field.value !== field.defaultValue && field.matches('input, textarea')) {
-                    showToast('What you were typing in the Editor was not saved: its lines were loaded again.', 'warning');
-                }
-            }
-            tbody.innerHTML = '';
+            // The server refuses to put a line back after one that is gone, but any lines have a first place.
+            if (_lastDeleted?.after_uid === null) _lastDeleted = null;
             if (document.getElementById('editor-tab').style.display !== 'none') loadChunks(true);
+            else drawRows('');
         }
 
         async function loadChunks(forceFullRedraw = false) {
@@ -2688,6 +2713,7 @@
                 // against, which another loadChunks may replace while this one waits.
                 const since = !forceFullRedraw && chunksVersion ? chunksVersion : null;
                 const sinceChunks = cachedChunks;
+                const savesBefore = savesDone;
                 const res = await fetch(since ? `/api/chunks?since=${encodeURIComponent(since)}` : '/api/chunks', {
                     cache: 'no-store',
                     headers: !forceFullRedraw && chunksEtag ? { 'If-None-Match': chunksEtag } : {},
@@ -2702,6 +2728,8 @@
                 }
                 await API._handleError(res);
                 const data = await res.json();
+                // CLAUDE CODE: A list that was asked for before an edit was saved may not have the edit.
+                if (savesDone !== savesBefore) return loadChunks(forceFullRedraw);
                 const etag = res.headers.get('ETag');
                 const version = res.headers.get('X-Chunks-Version');
                 chunksEtag = null;
@@ -2724,46 +2752,30 @@
                     progressBar.innerText = `${percentage}% (${completed}/${total})`;
                 }
 
-                // Skip redraw if playing audio (unless forced)
-                if (!forceFullRedraw && (isPlayingSequence || isAudioPlaying())) {
-                    // Only update status badges and progress indicators
-                    const prevByUid = new Map(cachedChunks.map(c => [c.uid, c]));
-                    chunks.forEach(chunk => updateChunkRow(chunk, prevByUid.get(chunk.uid)));
-                    cachedChunks = chunks;
-                    chunksEtag = etag;
-                    chunksVersion = version;
-                    refreshRegenSpeakerOptions(chunks);
-                    reviewNavRefresh();
-
-                    // Continue polling if generating or checking
-                    if (chunkPollNeeded(chunks)) {
-                        scheduleChunkPoll();
-                    }
-                    return;
-                }
-
                 // CLAUDE CODE: The rows can only be updated in place while the table shows these very lines:
-                // other lines need not be more or fewer.
-                let redrawn = false;
+                // other lines need not be more or fewer. A clip that plays keeps the table as well, unless
+                // the redraw is forced.
                 const rows = tbody.children;
-                const canIncrement = !forceFullRedraw && rows.length === chunks.length
-                                    && chunks.every((chunk, i) => rows[i].dataset.uid === chunk.uid);
+                const sameLines = rows.length === chunks.length
+                                  && chunks.every((chunk, i) => rows[i].dataset.uid === chunk.uid);
+                const playing = isPlayingSequence || isAudioPlaying();
+                const redrawn = forceFullRedraw || !(sameLines || playing);
 
-                if (canIncrement) {
+                if (!redrawn) {
                     // Incremental update - only update changed rows
                     const cachedByUid = new Map(cachedChunks.map(c => [c.uid, c]));
+                    const rowByUid = new Map([...rows].map(tr => [tr.dataset.uid, tr]));
                     chunks.forEach(chunk => {
                         const cached = cachedByUid.get(chunk.uid);
-                        if (!cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
+                        if (cached !== chunk) showSavedLine(rowByUid.get(chunk.uid), chunk);
+                        if (playing || !cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
                                 || cached.clip_version !== chunk.clip_version || cached.error !== chunk.error
                                 || JSON.stringify(cached.check || null) !== JSON.stringify(chunk.check || null)) {
                             updateChunkRow(chunk, cached);
                         }
                     });
                 } else {
-                    // Full redraw needed
-                    redrawn = true;
-                    tbody.innerHTML = chunks.map(chunk => {
+                    drawRows(chunks.map(chunk => {
                         const audioPlayer = chunk.audio_path ? chunkAudioHtml(chunk) :
                             '<span class="chunk-no-audio text-muted small">No audio</span>';
 
@@ -2796,12 +2808,13 @@
                                 </td>
                             </tr>
                         `;
-                    }).join('');
+                    }).join(''));
                 }
 
                 cachedChunks = chunks;
-                chunksEtag = etag;
-                chunksVersion = version;
+                // CLAUDE CODE: While the table shows other lines, the next load must get the list, not a 304.
+                chunksEtag = redrawn || sameLines ? etag : null;
+                chunksVersion = redrawn || sameLines ? version : null;
                 refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
                 if (redrawn) {
@@ -3017,20 +3030,10 @@
 
         window.updateChunk = async (uid, field, value) => {
             try {
-                const data = {};
-                data[field] = value;
-                await API.post(`/api/chunks/${encodeURIComponent(uid)}`, data);
-                // Don't reload entire table to preserve focus, but maybe update status badge if needed
-                // For now, next loadChunks will show updated status (pending)
-                const chunk = cachedChunks.find(c => c.uid === uid);
-                if (chunk) chunk[field] = value;
-                if (field === 'speaker' || field === 'text') {
-                    loadSpeakerChecks();
-                    loadTextCheck();
-                }
+                await saveFields(uid, { [field]: value });
             } catch (e) {
                 console.error("Update failed", e);
-                if (!showLineError('Failed to update chunk', e)) showSavedValue(uid, field, value);
+                showLineError('Failed to update chunk', e);
             }
         };
 
@@ -3040,28 +3043,67 @@
         // The pause of a line: none (null) means the default of the settings.
         const pauseValue = input => input.value === '' ? null : parseInt(input.value);
 
-        // CLAUDE CODE: Puts the saved value of a field back into its row, unless the user has
-        // changed it again since `refused` was sent.
-        function showSavedValue(uid, field, refused) {
-            const chunk = cachedChunks.find(c => c.uid === uid);
-            const input = lineRow(uid)?.querySelector(CHUNK_FIELDS[field]);
-            if (!input) return;
-            if (!chunk) return reloadLines();   // the row is of an older list
-            const shown = field === 'pause_after' ? pauseValue(input) : input.value;
-            if (shown !== refused) return;
-            // CLAUDE CODE: The saved speaker may be missing from the list that is shown.
-            if (field === 'speaker') input.outerHTML = buildSpeakerSelect(chunk);
-            else input.value = chunk[field] ?? '';
+        const fieldValue = (name, input) => name === 'pause_after' ? pauseValue(input) : input.value;
+
+        // CLAUDE CODE: A field of a row knows what the server has for it: the value it was drawn with or that
+        // showSaved gave it. What differs is an edit that is not saved yet.
+        const savedValue = input => input.dataset.saved ?? input.defaultValue;
+        const isChanged = input => input.value !== savedValue(input);
+
+        // CLAUDE CODE: `value` is what the server has for this field of the row `tr`, which shows it unless the user is
+        // editing it. `sent`: the edit whose save has ended; the user may be in the field again since.
+        function showSaved(tr, name, value, sent) {
+            const input = tr.querySelector(CHUNK_FIELDS[name]);
+            const editing = fieldValue(name, input) !== sent
+                            && (isChanged(input) || (sent !== undefined && input === document.activeElement));
+            if (name === 'speaker') {
+                value = (value || '').trim();
+                // The list that is shown may lack the saved speaker.
+                if (editing || input.value === value) input.dataset.saved = value;
+                else input.outerHTML = buildSpeakerSelect({ speaker: value });
+            } else {
+                input.defaultValue = String(value ?? '').replace(/\r\n?/g, '\n');    // as a textarea gives its value
+                if (!editing) input.value = input.defaultValue;
+            }
+        }
+
+        function showSavedLine(tr, chunk) {
+            for (const name in CHUNK_FIELDS) if (tr) showSaved(tr, name, chunk[name]);
+        }
+
+        // CLAUDE CODE: How many edits were saved: loadChunks drops a list that it asked for before one of them.
+        let savesDone = 0;
+
+        // CLAUDE CODE: Saves these fields of a line. When that fails, they show their saved values again and the
+        // error is thrown.
+        async function saveFields(uid, data) {
+            const show = value => {
+                const tr = lineRow(uid);    // the table may have been drawn anew
+                for (const name in data) if (tr) showSaved(tr, name, value(name, tr), data[name]);
+            };
+            try {
+                const line = await API.post(`/api/chunks/${encodeURIComponent(uid)}`, data);
+                savesDone++;
+                const chunk = cachedChunks.find(c => c.uid === uid);
+                for (const name in data) if (chunk) chunk[name] = line[name];
+                show(name => line[name]);
+            } catch (e) {
+                show((name, tr) => savedValue(tr.querySelector(CHUNK_FIELDS[name])));
+                throw e;
+            }
+            if ('speaker' in data || 'text' in data) {
+                loadSpeakerChecks();
+                loadTextCheck();
+            }
         }
 
         // Save all pending edits from a row before generation
         async function saveRowEdits(uid) {
             const tr = lineRow(uid);
             if (!tr) return;
-            const field = name => tr.querySelector(CHUNK_FIELDS[name]);
-            await API.post(`/api/chunks/${encodeURIComponent(uid)}`, {
-                text: field('text').value, instruct: field('instruct').value, pause_after: pauseValue(field('pause_after')),
-            });
+            const edits = Object.entries(CHUNK_FIELDS).map(([name, field]) => [name, tr.querySelector(field)])
+                .filter(([, input]) => isChanged(input)).map(([name, input]) => [name, fieldValue(name, input)]);
+            if (edits.length) await saveFields(uid, Object.fromEntries(edits));
         }
 
         window.generateChunk = async (uid) => {
@@ -3615,14 +3657,14 @@
 
         // CLAUDE CODE: The only_failed of a Generate Script request, null when the user cancels: whether
         // it asks again only for the lines that lost their speakers (or whose answers wait) or writes a
-        // new script. The choice is offered only while there are such lines; with a project file that
-        // cannot be used they may not be known.
+        // new script. The choice is offered only while there are such lines; a project file that cannot
+        // be used can hide them (null).
         async function askOnlyFailed(singleSpeaker) {
             const status = await API.get('/api/project/status');
             const { retry_lines: failed, retry_skips: kept, waiting_answers: waiting } = status;
             if (singleSpeaker || (!failed && !waiting)) {
-                if (status.error && !singleSpeaker) {
-                    status.error += ' Because of this, lines that lost their speakers in failed script chunks cannot be asked for again alone.';
+                if (failed === null && !singleSpeaker) {
+                    status.error += ' Because of this, lines that lost their speakers in failed script chunks, if there are any, cannot be asked for again alone.';
                 }
                 return await confirmReplacingLines('Generate Script', status) ? false : null;
             }

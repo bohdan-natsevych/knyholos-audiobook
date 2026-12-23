@@ -549,7 +549,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -d '{"source_id": "<from upload>", "only_failed": false}'
 
 # only_failed true: ask the LLM again only for the lines that lost their speakers in failed chunks (retry_lines in
-# /api/project/status; retry_skips is how many a retry leaves) and keep every other line; 409 when there are none
+# /api/project/status; retry_skips is how many a retry leaves; both null while a damaged file hides them) and keep
+# every other line; 409 when there are none
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": true}'

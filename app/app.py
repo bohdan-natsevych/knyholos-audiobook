@@ -1621,10 +1621,7 @@ class ChunkRestoreRequest(BaseModel):
 async def restore_chunk(request: ChunkRestoreRequest):
     """Put a deleted line back; `deleted` and `after_uid` of the delete reply say what and where."""
     _require_lines_kept()
-    chunks = project_manager.restore_chunk(request.after_uid, request.chunk)
-    if chunks is None:
-        raise HTTPException(status_code=400, detail="Failed to restore chunk")
-    return {"status": "ok", "total": len(chunks)}
+    return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk))}
 
 @app.post("/api/chunks/{uid}")
 async def update_chunk(uid: str, update: ChunkUpdate):
@@ -2149,9 +2146,9 @@ async def delete_project(name: str):
 @app.get("/api/project/status")
 async def get_project_status():
     """Whether the working project is complete and readable, how many lines it has, how many of those without
-    their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), whether
-    answers of the last one wait, and the narration mode."""
-    interrupted, lines, asked, kept, waiting, narration, errors = None, None, 0, 0, None, None, []
+    their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips; both null
+    while a file that cannot be used hides them), whether answers of the last one wait, and the narration mode."""
+    interrupted, lines, asked, kept, waiting, narration, errors = None, None, None, None, None, None, []
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:

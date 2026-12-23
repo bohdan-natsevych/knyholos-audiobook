@@ -829,12 +829,9 @@ def _failed_parts(checkpoint_path, root_dir, fingerprint):
 def failed_lines(root_dir: str, config: dict, book_path: str) -> tuple[int, int]:
     """(how many lines without their speakers a retry in the project `root_dir` with these settings (effective)
     asks the LLM for, how many it leaves as they are); (0, 0) when the script was written with other ones.
-    Raises ProjectFileError for a file that cannot be used."""
+    Raises ProjectFileError for a file that cannot be used, also for a guide, which a run would build again."""
     generation = config["generation"]
-    try:
-        guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
-    except ProjectFileError:
-        return 0, 0     # the run would build the guide again
+    guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
     try:
         book = read_book(book_path)
     except ValueError as e:

@@ -2101,6 +2101,14 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             status = ok(get("/api/project/status"))
             if (status["retry_lines"], status["retry_skips"], status["waiting_answers"]) != (1, 0, None):
                 raise TestFailure(f"Expected one line to retry: {status}")
+            rows_path = os.path.join(root, "chunks.json")
+            rows = read(rows_path)
+            for content in (b"{broken", rows):
+                with open(rows_path, "wb") as f:
+                    f.write(content)
+                status = ok(get("/api/project/status"))
+                if (status["retry_lines"], status["retry_skips"]) != ((1, 0) if content == rows else (None, None)):
+                    raise TestFailure(f"Unexpected failed lines while chunks.json is {content[:7]}: {status}")
 
             failing.clear()
             started, logs, after = generate(True)
@@ -2125,6 +2133,11 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             started, logs, lines = generate(False)
             if started["retry_lines"] != 0 or len(asked) != 1 or len(lines) != 1 or "successfully" not in logs[-1]:
                 raise TestFailure(f"Unexpected new script: {started}, {logs[-3:]}, asked for {asked}, {lines}")
+            os.remove(rows_path)
+            r = post("/api/chunks/restore", json={"chunk": kept[0], "after_uid": None})
+            assert_status(r, 409, "a restore without lines")
+            if r.json().get("line_gone") is not True or os.path.exists(rows_path):
+                raise TestFailure(f"A restore without lines must change nothing: {r.text}")
     finally:
         BASE_URL = shared_url
         stop_server(process)

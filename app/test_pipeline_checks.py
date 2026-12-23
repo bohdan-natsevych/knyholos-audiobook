@@ -2550,7 +2550,7 @@ class ScriptRetryTests(unittest.TestCase):
         self.assertEqual(self.failed_lines(), (1, 0))   # there is no guide yet, as for the script
         with open(os.path.join(self.root, "character_guide.json"), "w") as f:
             f.write("{broken")
-        self.assertEqual(self.failed_lines(), (0, 0))
+        self.assertRaisesRegex(utils.ProjectFileError, "character_guide.json", self.failed_lines)
 
     def test_what_was_scripted_before_a_stop_is_put_in(self):
         for name, stop, code in (("the process ends", {"stop_at": "Zeta"}, "stopped"),
@@ -9309,7 +9309,7 @@ class ProjectApiTests(unittest.TestCase):
                 elif name == "damaged lines":
                     with open(self.app.CHUNKS_PATH, "w") as f:
                         f.write("{broken")
-                    self.assertEqual((self.status()["lines"], self.retry_lines()), (None, (0, 0)))
+                    self.assertEqual((self.status()["lines"], self.retry_lines()), (None, (None, None)))
                     with self.assertRaisesRegex(utils.ProjectFileError, "chunks.json"):
                         asyncio.run(self.app.generate_script(self.app.BackgroundTasks(), self.script_request(True)))
                     self.assertIsNone(self.app._project_busy())
@@ -9318,6 +9318,27 @@ class ProjectApiTests(unittest.TestCase):
                                  (0, [], ["Task script completed successfully."]))
                 [row] = self.pm.load_chunks()
                 self.assertEqual((row["speaker"], row["text"]), ("BOB", "One. Two."))
+
+    def test_the_failed_lines_are_unknown_only_when_the_damaged_file_hides_them(self):
+        def damage(name):
+            with open(os.path.join(self.root, name), "w") as f:
+                f.write("{broken")
+            self.assertRegex(self.status()["error"], f"^{name} is unreadable")
+        damage("chunks.json")
+        self.assertEqual(self.retry_lines(), (0, 0))    # no script is there whose lines a retry could ask for
+        for name, hidden in (("chunks.json", True), ("annotated_script.json", True), ("config.json", True),
+                             ("character_guide.json", True), ("text_check.json", False), ("voice_config.json", False)):
+            with self.subTest(name):
+                self.partial_script()
+                if name == "character_guide.json":
+                    utils.atomic_json_write({"generation": {"character_guide_section_chars": 1000}}, self.config)
+                damage(name)
+                self.assertEqual(self.retry_lines(), (None, None) if hidden else (1, 0))
+                if hidden:
+                    with self.assertRaisesRegex(utils.ProjectFileError, name):
+                        asyncio.run(self.app.generate_script(self.app.BackgroundTasks(), self.script_request(True)))
+                    self.assertIsNone(self.app._project_busy())
+                os.remove(os.path.join(self.root, name))
 
     def test_the_request_says_whether_it_is_a_retry(self):
         for body in ({}, {"single_speaker": True}, {"single_speaker": True, "only_failed": True}):
@@ -9908,9 +9929,11 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(len(details), 1)
         self.assertRegex(details.pop(), "no longer in the script.*nothing was changed.*[Ll]oad the lines again")
         os.remove(self.app.CHUNKS_PATH)     # a new script has no rows yet
-        for name, request in self.line_requests(gone).items():
+        first = ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": None})
+        for name, request in {**self.line_requests(gone), "restore the first line": first}.items():
             with self.subTest(name, rows=None):
-                self.assertEqual(self.request(*request).status_code, 409)
+                reply = self.request(*request)
+                self.assertEqual((reply.status_code, reply.json().get("line_gone")), (409, True), reply.text)
                 self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))
 
     def test_a_request_changes_its_line_when_a_line_was_inserted_above(self):
