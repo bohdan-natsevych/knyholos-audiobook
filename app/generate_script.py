@@ -5,6 +5,7 @@ import re
 import argparse
 import hashlib
 import itertools
+from typing import NamedTuple
 import config_store
 import default_prompts
 import failed_parts
@@ -816,22 +817,23 @@ def _as_script(entries):
             for e in entries]
 
 
-def _failed_parts(checkpoint_path, root_dir, fingerprint):
-    """(the script, the Editor's rows, the parts that a retry asks for, the rows without their speakers that it
-    leaves: failed_parts.find) when a run with this fingerprint wrote the script, else four empty lists."""
-    checkpoint = failed_parts.finished_checkpoint(checkpoint_path)
-    if not checkpoint or checkpoint["fingerprint"] != fingerprint:
-        return [], [], [], []
-    script, rows = failed_parts.script_and_rows(root_dir)
-    return script, rows, *failed_parts.find(script, rows)
+class _Failed(NamedTuple):
+    """The failed parts of the finished script of a book, for a retry with some settings (_find_failed)."""
+    same_settings: bool     # whether the script was written with these settings and this guide
+    guide: list             # the character guide that the retry has
+    script: list
+    rows: list              # the Editor's
+    parts: list             # those to ask for, and
+    kept: list              # the rows without their speakers that stay: both as failed_parts.find returns them
 
 
-def failed_lines(root_dir: str, config: dict, book_path: str) -> tuple[int, int]:
-    """(how many lines without their speakers a retry in the project `root_dir` with these settings (effective)
-    asks the LLM for, how many it leaves as they are); (0, 0) when the script was written with other ones.
-    Raises ProjectFileError for a file that cannot be used, also for a guide, which a run would build again."""
-    generation = config["generation"]
-    guide = load_for(root_dir, source_id(book_path), generation["character_guide_section_chars"] > 0)
+def _find_failed(root_dir, config, book_path):
+    """The _Failed of the project `root_dir` with these settings (effective), without any lines when its last script
+    has no failed parts or is of another book. The app's count of the lines and the retry both use it, so they agree.
+    The guide is the saved one: a retry never builds one, which would not be the guide of the script. Raises
+    ProjectFileError for a file that cannot be used."""
+    generation, book_id = config["generation"], source_id(book_path)
+    guide = load_for(root_dir, book_id, generation["character_guide_section_chars"] > 0)
     try:
         book = read_book(book_path)
     except ValueError as e:
@@ -839,25 +841,41 @@ def failed_lines(root_dir: str, config: dict, book_path: str) -> tuple[int, int]
     fingerprint = _script_fingerprint(book, generation["chunk_size"], config["llm"]["model_name"],
                                       *config_store.stage_prompts(config, default_prompts, log=False),
                                       _sampling(config), guide, config["language"])
-    script, _, parts, kept = _failed_parts(os.path.join(root_dir, failed_parts.CHECKPOINT), root_dir, fingerprint)
+    checkpoint = failed_parts.finished_checkpoint(os.path.join(root_dir, failed_parts.CHECKPOINT)) or {}
+    same_settings = checkpoint.get("fingerprint") == fingerprint
+    if not (same_settings or checkpoint.get("source_id") == book_id):
+        return _Failed(False, guide, [], [], [], [])
+    script, rows = failed_parts.script_and_rows(root_dir)
+    return _Failed(same_settings, guide, script, rows, *failed_parts.find(script, rows))
+
+
+def failed_lines(root_dir: str, config: dict, book_path: str) -> tuple[int, int, int]:
+    """(how many lines without their speakers a retry in the project `root_dir` with these settings (effective)
+    asks the LLM for, how many it leaves as they are, how many it would ask for with the settings and the guide
+    that the script was written with); the first two are 0 with other ones, else the last. Raises ProjectFileError
+    for a file that cannot be used."""
+    failed = _find_failed(root_dir, config, book_path)
     asked = sum(part.rows[1] - part.rows[0] if part.rows else
-                len(failed_parts.cut(script[slice(*part.entries)], *part.chars)) for part in parts)
-    return asked, sum(end - first for first, end, _ in kept)
+                len(failed_parts.cut(failed.script[slice(*part.entries)], *part.chars)) for part in failed.parts)
+    if not failed.same_settings:
+        return 0, 0, asked
+    return asked, sum(end - first for first, end, _ in failed.kept), 0
 
 
 def _sampling(config):
     return {name: config["generation"][name] for name in config_store.SAMPLING_SETTINGS}
 
 
-def retry_finished_script(client, model_name, found, chunks, marks, character_guide, system_prompt,
-                          user_prompt_template, sampling, language):
-    """Ask the LLM again for the parts of the finished script that have no speakers; `found` is what
-    _failed_parts returned. The answers go into the checkpoint only: the app puts them into the script and the
+def retry_finished_script(client, model_name, failed, chunks, marks, system_prompt, user_prompt_template, sampling,
+                          language):
+    """Ask the LLM again for the parts of the finished script that have no speakers; `failed` is what
+    _find_failed returned. The answers go into the checkpoint only: the app puts them into the script and the
     Editor's rows (failed_parts), which nothing else here changes. Exits with 1 when parts are left."""
-    checkpoint = failed_parts.finished_checkpoint(SCRIPT_PROGRESS_PATH)
+    checkpoint = {k: v for k, v in failed_parts.finished_checkpoint(SCRIPT_PROGRESS_PATH).items()
+                  if k not in ("script", "retried")}
     stats, results = {**new_stats(), **checkpoint["stats"]}, []
-    script, rows, parts, kept = found
-    scripter = _Scripter(client, model_name, chunks, marks, character_guide, language, stats,
+    _, guide, script, rows, parts, kept = failed
+    scripter = _Scripter(client, model_name, chunks, marks, guide, language, stats,
                          system_prompt=system_prompt, user_prompt_template=user_prompt_template, **sampling)
     print(f"\nThe script is finished, but {len(parts) + len(kept)} part(s) of it have lost their speakers. "
           f"Asking the LLM again for {len(parts)} of them; every other line stays as it is.")
@@ -887,7 +905,7 @@ def retry_finished_script(client, model_name, found, chunks, marks, character_gu
             results.append(failed_parts.result(part, rows, _as_script(entries)))
         stats["unscripted_chunks"] = len({e["src"] for e in failed_parts.put_into_script(script, results)
                                           if text_integrity.lost_its_speaker(e)})
-        atomic_json_write({"fingerprint": checkpoint["fingerprint"], "script_written": True, "stats": stats,
+        atomic_json_write({**checkpoint, "stats": stats,
                            **({"script": failed_parts.digest(script), "retried": results} if results else {})},
                           SCRIPT_PROGRESS_PATH)
     print(f"Validation stats: {json.dumps(stats)}")
@@ -999,6 +1017,19 @@ def main():
     chunks = [value for kind, value in items if kind == "text"]
     print(f"Split into {len(chunks)} chunks at paragraph/sentence boundaries "
           f"and {len(items) - len(chunks)} scene breaks/headings")
+    marks = chunk_marks(book_content, items, language)
+
+    if args.only_failed:
+        failed = read_or_exit(_find_failed, data_dir(), config, input_file_path)
+        if not (failed.same_settings and (failed.parts or failed.kept)):
+            print("Error: the script has no failed parts that can be asked for alone: none are left, or the book, the "
+                  "settings or the character guide are no longer those it was written with. It stays as it is.")
+            sys.exit(1)
+        print(f"Using the character guide of the script ({len(failed.guide)} characters)." if failed.guide else
+              "The script was written without a character guide.")
+        retry_finished_script(client, model_name, failed, chunks, marks, system_prompt, user_prompt_template,
+                              sampling, language)
+        return
 
     character_guide = None
     guide_section_chars = generation_config["character_guide_section_chars"]
@@ -1018,16 +1049,6 @@ def main():
 
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide, language)
-    marks = chunk_marks(book_content, items, language)
-    if args.only_failed:
-        found = read_or_exit(_failed_parts, SCRIPT_PROGRESS_PATH, data_dir(), fingerprint)
-        if not any(found[2:]):
-            print("Error: the script has no failed parts that can be asked for alone: none are left, or the book, the "
-                  "settings or the character guide are no longer those it was written with. It stays as it is.")
-            sys.exit(1)
-        retry_finished_script(client, model_name, found, chunks, marks, character_guide, system_prompt,
-                              user_prompt_template, sampling, language)
-        return
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
                                system_prompt, user_prompt_template, sampling, language, marks=marks)
 
@@ -1041,7 +1062,8 @@ def main():
         # CLAUDE CODE: Only now, since the entries are nowhere else before. After a stop in between, the next
         # run asks for the failed parts of these entries and writes the script again.
         stats = _load_script_progress(fingerprint)[2]
-        atomic_json_write({"fingerprint": fingerprint, "script_written": True, "stats": stats}, SCRIPT_PROGRESS_PATH)
+        atomic_json_write({"fingerprint": fingerprint, "source_id": source_id(input_file_path), "script_written": True,
+                           "stats": stats}, SCRIPT_PROGRESS_PATH)
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {len(chunks)} chunks have parts that could not be turned into a "
               f"script that matches their text: chunk(s) {', '.join(map(str, failed))}. The text of these parts is "
               f"in the script as NARRATOR lines.")

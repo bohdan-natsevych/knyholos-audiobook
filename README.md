@@ -281,7 +281,7 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
-Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`. While there are such lines, **Generate Annotated Script** with the same settings offers to retry only them, also after a review or edits in the Editor: every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited. Writing the whole script again replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`. While there are such lines, **Generate Annotated Script** with the same settings offers to retry only them (with other settings it only says how many there are), also after a review or edits in the Editor: every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited. Writing the whole script again replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
 
 **Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
@@ -314,7 +314,7 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 - Age variants (e.g., "YOUNG ELENA" → "ELENA")
 - Reducing the number of voices to configure
 
-Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
+Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused. Uploading another book removes all aliases, since they say who is who in one book; its automatic backup has them, and the voices stay.
 
 **Custom Voice Mode:**
 - Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian
@@ -549,8 +549,9 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -d '{"source_id": "<from upload>", "only_failed": false}'
 
 # only_failed true: ask the LLM again only for the lines that lost their speakers in failed chunks (retry_lines in
-# /api/project/status; retry_skips is how many a retry leaves; both null while a damaged file hides them) and keep
-# every other line; 409 when there are none
+# /api/project/status; retry_skips is how many a retry leaves, retry_excluded how many it could ask for only with the
+# settings and character guide of the script; all null while a damaged file hides them) and keep every other line;
+# 409 when there are none
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": true}'
@@ -568,7 +569,7 @@ curl -X POST http://127.0.0.1:4200/api/project/narration \
 # Check status
 curl http://127.0.0.1:4200/api/status/script
 
-# Review script (fix attribution tags, misattributed lines, etc.)
+# Review script (fix attribution tags, misattributed lines, etc.); 409 while the lines were made from another book
 curl -X POST http://127.0.0.1:4200/api/review_script
 
 # Check review status

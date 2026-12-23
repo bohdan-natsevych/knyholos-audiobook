@@ -2108,6 +2108,9 @@ class ScriptRetryTests(unittest.TestCase):
                         mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": os.path.join(self.root, "config.json")})):
             patcher.start()
             self.addCleanup(patcher.stop)
+        guide_path = mock.patch.object(character_guide, "GUIDE_PATH", os.path.join(self.root, "character_guide.json"))
+        guide_path.start()
+        self.addCleanup(guide_path.stop)
         self.pm = project.ProjectManager(self.root)
 
     def use_book(self, text):
@@ -2127,13 +2130,22 @@ class ScriptRetryTests(unittest.TestCase):
         with open(os.path.join(self.root, name), encoding="utf-8") as f:
             return json.load(f)
 
-    def script_stage(self, *failing, arguments=(), stop_at=None, down_at=None):
+    def script_stage(self, *failing, arguments=(), stop_at=None, down_at=None, guide_refused=False):
         """(exit code, output) of generate_script.main(). The LLM gives each paragraph to its first word, and a
         wrong reply to a source with a word of `failing`; at `stop_at` the process ends, at `down_at` the server
-        is down. `asked` has the source and the context of each request, a retry of the same source once."""
-        self.asked = {}
+        is down. `asked` has the source and the context of each request, a retry of the same source once.
+        `guides` counts the requests for a character guide, each of which is answered with another one or refused as
+        too large."""
+        self.asked, self.guides = {}, 0
 
         def reply(messages):
+            if "BOOK SECTION (" in messages[1]["content"]:
+                self.guides += 1
+                if guide_refused:
+                    raise openai.BadRequestError("too large", response=httpx.Response(
+                        400, request=httpx.Request("POST", "http://llm")), body=None)
+                about = f"Waits {time.perf_counter()}."
+                return _guide_reply({"label": "ANNA", "gender": "female", "about": about}), "stop"
             source = _source(messages)
             self.asked[source] = messages[1]["content"].split("SOURCE TEXT:", 1)[0]
             if stop_at and stop_at in source:
@@ -2443,7 +2455,7 @@ class ScriptRetryTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.failed_lines(), (1, 0))
                 change()
-                self.assertEqual(self.failed_lines(), (0, 0))
+                self.assertEqual((self.failed_lines(), self.excluded()), ((0, 0), int(name == "other settings")))
                 before = [self.read(name) for name in names]
                 code, output = self.script_stage(arguments=["--only-failed"])
                 self.assertEqual((code, self.asked, [self.read(name) for name in names]), (1, {}, before))
@@ -2452,7 +2464,34 @@ class ScriptRetryTests(unittest.TestCase):
 
     def failed_lines(self):
         """(how many lines a retry asks for, how many it leaves as they are)"""
-        return generate_script.failed_lines(self.root, self.pm._load_config(), self.book)
+        return generate_script.failed_lines(self.root, self.pm._load_config(), self.book)[:2]
+
+    def excluded(self):
+        """How many lines a retry with the settings of the script would ask for, with others."""
+        return generate_script.failed_lines(self.root, self.pm._load_config(), self.book)[2]
+
+    def test_the_app_knows_how_many_lines_the_settings_exclude(self):
+        def other_model():
+            self.write("config.json", {**self.read("config.json"), "llm": {"model_name": "other"}})
+        for name, change in (("chunk size", lambda: self.configure(chunk_size=600)), ("model", other_model),
+                             ("language", lambda: self.write("config.json", {**self.read("config.json"),
+                                                                             "language": "English"}))):
+            with self.subTest(name):
+                self.configure()
+                self.generate("Beta", "Delta", "Zeta")
+                self.pm.load_chunks()
+                self.pm.update_chunk(self.uid("Delta"), {"text": "– Delta says nothing."})
+                self.pm.set_speaker_ok(self.uid("Zeta"), True)
+                self.assertEqual((self.failed_lines(), self.excluded()), ((1, 1), 0))
+                change()
+                self.assertEqual((self.failed_lines(), self.excluded()), ((0, 0), 1))
+                self.configure()
+                self.assertEqual((self.failed_lines(), self.excluded()), ((1, 1), 0))
+        self.retry("Beta")      # the checkpoint is written again
+        self.configure(chunk_size=600)
+        self.assertEqual(self.excluded(), 1)
+        self.use_book("Another book.")
+        self.assertEqual((self.failed_lines(), self.excluded()), ((0, 0), 0))
 
     def test_the_app_knows_how_many_lines_a_retry_asks_for(self):
         self.assertEqual(self.failed_lines(), (0, 0))
@@ -2542,6 +2581,28 @@ class ScriptRetryTests(unittest.TestCase):
         left = output.split("PARTIAL SCRIPT")[1]
         self.assertRegex(left, r"line 1 \(.*\): edited since the script was written")
         self.assertRegex(left, r"line 3 \(.*\): .*cannot tell .*same words")
+
+    def test_a_retry_takes_the_guide_of_the_script_and_builds_none(self):
+        guide = os.path.join(self.root, "character_guide.json")
+        for name, before, after, refused in (("another section size", 1000, 400, False),
+                                             ("the server refused the guide", 1000, 400, True),
+                                             ("switched on since", 0, 1000, False)):
+            with self.subTest(name):
+                if os.path.exists(guide):
+                    os.remove(guide)
+                self.configure(character_guide_section_chars=before)
+                self.generate("Beta", guide_refused=refused)
+                self.assertEqual(self.guides, int(before > 0))
+                has_guide = os.path.exists(guide)
+                self.assertEqual(has_guide, before > 0 and not refused)
+                saved = self.read("character_guide.json") if has_guide else None
+                self.configure(character_guide_section_chars=after)
+                self.assertEqual(self.failed_lines(), (1, 0))
+                code, output, report = self.retry()
+                self.assertEqual((code, self.guides, list(self.asked)), (0, 0, [self.PARTS[1][0]]), output)
+                self.assertEqual("Waits " in self.asked[self.PARTS[1][0]], has_guide)
+                self.assertEqual(self.lines(self.script()), self.scripted())
+                self.assertEqual(self.read("character_guide.json") if os.path.exists(guide) else None, saved)
 
     def test_a_damaged_guide_makes_the_next_script_a_new_one(self):
         """The script stage builds the guide again, so its script is not the one the failed lines are from."""
@@ -4450,6 +4511,41 @@ class ReviewRunTests(unittest.TestCase):
         self.assertEqual(self.review(reply)[0], 0)
         self.assertEqual([(e["speaker"], e["text"]) for e in self.script()],
                          [("ВЕРА", chunks[0]), ("", ""), ("ВЕРА", chunks[1])])
+
+    def test_the_review_of_a_converted_book_gives_its_headings_to_the_narration(self):
+        """Ольга is the narrator's name, and in the second book also a character's."""
+        book = "Глава 1\n\n– Где ключ?\n\nСтало темно.\n\n***\n\nГлава 2\n\n– Я ушёл.\n\nДверь закрылась."
+        path = os.path.join(self.root, "book.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(book)
+        character = {"label": "ОЛЬГА", "also_called": [], "gender": "female", "about": "Asks."}
+
+        def reply(prompts):
+            return [{"speaker": "ОЛЬГА" if line.startswith("–") else "NARRATOR", "text": line, "instruct": "n"}
+                    for entry in self.shown(prompts) for line in entry["text"].split("\n") if line]
+        for guide, unreviewed in (([], "Ольга"), ([character], "ОЛЬГА")):
+            with self.subTest(guide=guide):
+                self.write("character_guide.json", {"source_id": utils.source_id(path), "guide": guide})
+                self.write("state.json", {"input_file_path": path})
+                with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
+                        generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
+                        SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
+                    generate_script.run_single_speaker(book, "Ольга", "n", "Russian", 3000)
+                utils.save_narration(self.root, "multi", "Ольга", unreviewed=True)
+                headings = [("Глава 1", "NARRATOR"), ("Глава 2", "NARRATOR")]
+
+                def labels():
+                    return [(e["text"], e["speaker"]) for e in self.script() if e.get("structure") == HEADING]
+                prompts = []
+                code, output = self.review(lambda batch: ["Другие слова."] if batch == 2 else reply(prompts),
+                                           prompts=prompts)
+                self.assertEqual((code, labels()), (1, headings), output)
+                self.assertEqual({e["speaker"] for e in self.script() if "ушёл" in e["text"]}, {unreviewed})
+                code, output = self.review(lambda batch: reply(prompts), prompts=prompts)
+                self.assertEqual((code, labels()), (0, headings), output)
+                self.assertEqual([(e["speaker"], e["text"]) for e in self.script() if not e.get("structure")],
+                                 [("ОЛЬГА", "– Где ключ?"), ("NARRATOR", "Стало темно."),
+                                  ("ОЛЬГА", "– Я ушёл."), ("NARRATOR", "Дверь закрылась.")])
 
     def test_a_reviewed_conversion_reads_the_narration_with_the_narrators_voice(self):
         """ВЕРА tells the book; the review gives her narration to NARRATOR and a line to КЕЛ."""
@@ -9139,6 +9235,28 @@ class ProjectApiTests(unittest.TestCase):
                                                       "or open the project of these lines.")
                     self.assertEqual([d["other_book"] for d in reply["discrepancies"]], [True])
 
+    def test_lines_of_another_book_are_not_reviewed(self):
+        reviews = {name: work for name, work in self.multi_voice_work().items() if "review" in name}
+        self.assertEqual(len(reviews), 2)
+        lines = [{"speaker": "A", "text": "The gate was closed before the long night began.", "instruct": ""}]
+        utils.atomic_json_write(lines, self.app.SCRIPT_PATH)
+        self.upload(b"Completely different words of the next book.")
+        revisions, book = self.revisions(), self.app._current_source()[0]
+        with mock.patch.object(text_integrity, "ALIGNED_WORDS", 1):
+            for name, start in reviews.items():
+                for rows in (True, False):
+                    with self.subTest(name, rows=rows):
+                        utils.atomic_json_write(lines if rows else [], self.app.CHUNKS_PATH)
+                        self.assertEqual(self.refused(409, start), text_integrity.OTHER_BOOK)
+            self.assertEqual((self.revisions(), self.tasks.tasks, self.app._project_busy()), (revisions, [], None))
+            self.assertFalse(os.path.exists(self.pm.text_check_path))
+            self.damage("text_check.json")      # only the text check and what waits for it need the file
+            os.remove(book)     # nobody knows any more
+            for name, start in reviews.items():
+                with self.subTest(name, book="gone"):
+                    self.assertEqual(start()["status"], "started")
+                    self.app.process_state["review"]["running"] = False
+
     def test_only_the_first_discrepancies_are_named(self):
         with mock.patch.object(self.pm, "text_check", return_value={
                 "unresolved": 7, "discrepancies": [{"id": str(n), "approved": n == 1} for n in range(8)]}):
@@ -9271,6 +9389,23 @@ class ProjectApiTests(unittest.TestCase):
         """(how many failed lines a retry asks for, how many it leaves as they are)"""
         status = self.status()
         return status["retry_lines"], status["retry_skips"]
+
+    def test_the_status_counts_the_failed_lines_that_other_settings_exclude(self):
+        self.partial_script()
+        config = json.loads(self.read("config.json"))
+        for change, counts in (({"llm": {"model_name": "other"}}, (0, 0, 1)), ({}, (1, 0, 0))):
+            with self.subTest(change):
+                utils.atomic_json_write({**config, **change}, self.config)
+                self.assertEqual((*self.retry_lines(), self.status()["retry_excluded"]), counts)
+                if not counts[0]:
+                    self.assertIn("No line can be asked for again", self.refused_retry())
+        utils.atomic_json_write({**config, "llm": {"model_name": "other"}}, self.config)
+        self.damage("chunks.json")
+        self.assertIsNone(self.status()["retry_excluded"])
+        os.remove(self.app.CHUNKS_PATH)
+        self.assertEqual(self.status()["retry_excluded"], 1)
+        self.upload()
+        self.assertEqual(self.status()["retry_excluded"], 0)
 
     def refused_retry(self):
         """The detail of the 409 to a retry, which must start nothing and save no backup."""
@@ -10217,6 +10352,64 @@ class ProjectApiTests(unittest.TestCase):
                 self.assertEqual(self.narration(), single)
         self.upload(b"Another book.")
         self.assertEqual(self.narration(), multi)
+
+    def voices(self):
+        return json.loads(self.read("voice_config.json"))
+
+    ALIASED = {"B": {"type": "clone", "ref_audio": "b.wav", "ref_text": "Two."}, "NARRATOR": {"alias_of": "B"},
+               "A": {"type": "custom", "voice": "Ryan", "alias_of": "B", "alias_source": "guide"},
+               "C": {"alias_of": "B", "alias_source": "spelling"}, "D": {"alias_of": "B", "seed": -1},
+               "E": {"type": "custom", "character_style": "", "seed": "-1", "alias_of": "B", "alias_source": "guide"},
+               "F": {"type": "design", "description": "Old.", "alias_source": "guide"},
+               "G": {"type": "custom", "character_style": "Calm.", "alias_of": "B"}}
+
+    def test_another_book_has_no_aliases_of_the_book_before(self):
+        utils.atomic_json_write(self.ALIASED, self.pm.voice_config_path)
+        for gone in (False, True):
+            with self.subTest("the same book", gone=gone):
+                self.upload(b"One. Two.", "again.txt")
+                self.assertEqual(self.voices(), self.ALIASED)
+                os.remove(self.app._current_source()[0])
+        backup = self.upload()["backup"]
+        self.assertEqual(self.voices(), {
+            "B": self.ALIASED["B"], "A": {"type": "custom", "voice": "Ryan"},
+            "F": {"type": "design", "description": "Old."}, "G": {"type": "custom", "character_style": "Calm."}})
+        self.assertEqual(asyncio.run(self.app.get_routes())["A"]["engine"], "qwen_custom")
+        self.open(backup)
+        self.assertEqual(self.voices(), self.ALIASED)
+
+    def test_an_upload_without_voices_makes_no_voice_file(self):
+        os.remove(self.pm.voice_config_path)
+        self.upload()
+        self.assertFalse(os.path.exists(self.pm.voice_config_path))
+
+    def test_a_stop_in_an_upload_never_leaves_the_new_book_with_the_old_aliases(self):
+        real = self.app.atomic_json_write
+        for name in ("voice_config.json", "state.json"):
+            with self.subTest(name):
+                utils.atomic_json_write(self.ALIASED, self.pm.voice_config_path)
+                before = self.app._current_source()
+
+                def write(data, path, *args, **kwargs):
+                    if os.path.basename(path) == name:
+                        raise PermissionError(13, "in use")
+                    return real(data, path, *args, **kwargs)
+                content = f"A book for {name}.".encode()
+                with mock.patch.object(self.app, "atomic_json_write", write), self.assertRaises(PermissionError):
+                    self.upload(content)
+                self.assertEqual(self.app._current_source(), before)
+                self.assertEqual(self.upload(content)["source_id"], self.app._current_source()[1])
+                self.assertFalse([voice for voice in self.voices().values() if "alias_of" in voice])
+
+    def test_damaged_voices_refuse_another_book_and_stay(self):
+        self.damage("voice_config.json")
+        before = project_files_of(self.root)
+        with self.assertRaisesRegex(utils.ProjectFileError, "^voice_config.json is unreadable"):
+            self.upload()
+        self.assertEqual((project_files_of(self.root), self.revisions()), (before, []))
+        self.assertEqual(os.listdir(os.path.join(self.root, "uploads", ".incoming")), [])
+        self.assertIsNone(self.upload(b"One. Two.", "again.txt")["backup"])     # the same book needs no voices
+        self.assertEqual(self.read("voice_config.json"), before["voice_config.json"])
 
     def test_a_refused_upload_changes_nothing(self):
         before = project_files_of(self.root)

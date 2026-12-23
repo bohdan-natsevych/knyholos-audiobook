@@ -612,7 +612,8 @@ def main():
           f"{len(guide)} characters as review evidence")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
-    flags = speaker_flags(entries, book_text, guide, aliases, language, unnamed_labels(narration))
+    unnamed = unnamed_labels(narration)
+    flags = speaker_flags(entries, book_text, guide, aliases, language, unnamed)
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
     else:
@@ -758,6 +759,11 @@ def main():
                 output.extend(corrected)
             cursor = end
     output.extend(entries[cursor:])
+
+    # CLAUDE CODE: The LLM never sees a heading, and only the narration reads it.
+    for entry in output:
+        if is_structure(entry) and entry.get("speaker") in unnamed:
+            entry["speaker"] = "NARRATOR"
 
     # CLAUDE CODE: The review LLM can introduce mixed-alphabet labels too, and
     # this also repairs scripts generated before generate_script fixed them.

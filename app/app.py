@@ -636,6 +636,13 @@ def _require_text_integrity() -> str:
     return check["lines_digest"]
 
 
+def _require_lines_of_this_book():
+    """409 while the lines were made from another book: a review would compare them with this one. The text gate
+    says the same of them (_require_text_integrity). Call it before the backup of a review."""
+    if project_manager.lines_of_another_book():
+        raise HTTPException(status_code=409, detail=text_integrity.OTHER_BOOK)
+
+
 def _require_speakers(allow_partial: bool):
     """409 for a final merge or export while lines have lost their speakers
     (ProjectManager.fallback_rows): renders skip them, so only a preview can do without them."""
@@ -688,12 +695,12 @@ def _finish_script_run(log):
         raise RuntimeError(f"{len(report['left'])} part(s) were edited since the LLM was asked for them.")
 
 
-def _failed_lines() -> tuple[int, int]:
-    """(how many lines without their speakers a script retry asks the LLM for, how many it leaves as they are):
-    generate_script.failed_lines."""
+def _failed_lines() -> tuple[int, int, int]:
+    """(how many lines without their speakers a script retry asks the LLM for, how many it leaves as they are,
+    how many the settings exclude): generate_script.failed_lines."""
     source = _current_source()
     if not source or not failed_parts.finished_checkpoint(os.path.join(DATA_DIR, failed_parts.CHECKPOINT)):
-        return 0, 0
+        return 0, 0, 0
     from generate_script import failed_lines
     return failed_lines(DATA_DIR, config_store.effective(CONFIG_PATH), source[0])
 
@@ -701,7 +708,7 @@ def _failed_lines() -> tuple[int, int]:
 def _require_lines_to_retry() -> int:
     """How many lines a script retry asks the LLM for, after the answers that wait were put in; 409 without any."""
     report = _require_no_waiting_answers()
-    asked, kept = _failed_lines()
+    asked, kept, _ = _failed_lines()
     if asked:
         return asked
     if report and report["new"]:
@@ -1237,6 +1244,17 @@ def _convert_upload(upload_path: str) -> str:
     return upload_path
 
 
+def _without_aliases(voices: dict) -> dict:
+    """The voices (voice_config.json) without their aliases, which say who is who in one book. An entry without
+    any other setting goes too; every entry that the page saves has a type and a seed, which alone set nothing."""
+    kept = {}
+    for name, voice in voices.items():
+        voice = {key: value for key, value in (voice or {}).items() if key not in ("alias_of", "alias_source")}
+        if any(value for key, value in voice.items() if key not in ("type", "seed")):
+            kept[name] = voice
+    return kept
+
+
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
     _require_project_ready()
@@ -1265,7 +1283,11 @@ async def upload_file(file: UploadFile = File(...)):
         _require_project_idle()
         converted_path = _convert_upload(upload_path)
         book_id = source_id(converted_path)
-        current = _current_source()
+        state, current = _read_state(), _current_source()
+        # CLAUDE CODE: The same book can be uploaded again, also when its file is gone: its folder names it.
+        another_book = book_id not in (os.path.basename(os.path.dirname(state.get("input_file_path") or "")),
+                                       current and current[1])
+        voices = read_json_object(VOICE_CONFIG_PATH) if another_book else {}    # 409 before anything changes
         if current is None or current[1] != book_id:
             backup = _backup_before(f"before uploading {name}")
         # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
@@ -1280,12 +1302,13 @@ async def upload_file(file: UploadFile = File(...)):
             if os.path.exists(path):
                 os.remove(path)
 
-    # The book becomes current only once its text is in place.
-    state = _read_state()
-    # CLAUDE CODE: The narration mode belongs to the book's script; the same book can be uploaded
-    # again, also when its file is gone.
-    if os.path.basename(os.path.dirname(state.get("input_file_path") or "")) != book_id:
+    # CLAUDE CODE: The narration mode and the aliases belong to the book's script. The aliases go first: after a
+    # stop in between, the next upload of the new book is still that of another one.
+    if another_book:
         state.pop("narration", None)
+        if (kept := _without_aliases(voices)) != voices:
+            atomic_json_write(kept, VOICE_CONFIG_PATH)
+    # The book becomes current only once its text is in place.
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
@@ -1341,6 +1364,7 @@ async def review_script(background_tasks: BackgroundTasks):
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
     _require_settings()
+    _require_lines_of_this_book()
     _require_no_waiting_answers()
 
     backup = _backup_before("before reviewing the script")
@@ -1355,6 +1379,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     if not os.path.exists(SCRIPT_PATH):
         raise HTTPException(status_code=400, detail="No annotated script found. Generate a script first.")
     _require_settings()
+    _require_lines_of_this_book()
     _require_no_waiting_answers()
 
     window_size = max(1, min(int(request.window_size or 4), 12))
@@ -2146,9 +2171,10 @@ async def delete_project(name: str):
 @app.get("/api/project/status")
 async def get_project_status():
     """Whether the working project is complete and readable, how many lines it has, how many of those without
-    their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips; both null
-    while a file that cannot be used hides them), whether answers of the last one wait, and the narration mode."""
-    interrupted, lines, asked, kept, waiting, narration, errors = None, None, None, None, None, None, []
+    their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), or would ask
+    for if the settings and the character guide were those of the script (retry_excluded; all three null while a file
+    that cannot be used hides them), whether answers of the last one wait, and the narration mode."""
+    interrupted, lines, asked, kept, excluded, waiting, narration, errors = None, None, None, None, None, None, None, []
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:
@@ -2160,7 +2186,7 @@ async def get_project_status():
         errors.append(str(e))
     try:
         waiting = _waiting_answers()
-        asked, kept = _failed_lines()
+        asked, kept, excluded = _failed_lines()
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
     try:
@@ -2179,7 +2205,8 @@ async def get_project_status():
         except (ProjectFileError, OSError) as e:
             errors.append(str(e))
     return {"interrupted_open": interrupted, "lines": lines, "retry_lines": asked, "retry_skips": kept,
-            "waiting_answers": waiting, "narration": narration, "error": " ".join(dict.fromkeys(errors)) or None}
+            "retry_excluded": excluded, "waiting_answers": waiting, "narration": narration,
+            "error": " ".join(dict.fromkeys(errors)) or None}
 
 class NarrationRequest(BaseModel):
     mode: Literal["multi"]

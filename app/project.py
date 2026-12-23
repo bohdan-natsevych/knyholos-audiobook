@@ -21,8 +21,9 @@ import paths
 import routing
 import script_check
 import text_integrity
-from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, read_book,
-                   read_json_list, read_json_object, read_narration, replace_with_retries, save_narration, source_id)
+from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines,
+                   project_book, read_book, read_json_list, read_json_object, read_narration, replace_with_retries,
+                   save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
@@ -625,6 +626,13 @@ class ProjectManager:
         compared = self._compare_with_book(force)
         return self._text_check_result(*compared) if compared else None
 
+    def lines_of_another_book(self):
+        """Whether the lines that text_check compares were made from another book (its "other_book"). It needs no
+        text_check.json; False when nobody can tell: without lines or without the book."""
+        source = project_book(self.root_dir)
+        lines = self._lines_to_read() if source else []
+        return bool(lines) and text_integrity.made_from_another_book(self._book_text(source[0]), lines)
+
     def approve_text_discrepancies(self, ids, note):
         """Approve the discrepancies `ids` of the Editor's lines as they are now, with `note`;
         returns the new text_check. Raises KeyError for an id that the check does not have (any
@@ -660,17 +668,20 @@ class ProjectManager:
                  "source_id": source_id(book_path), "lines_digest": text_integrity.lines_digest(lines)}
         check = read_json_object(self.text_check_path)
         if force or any(check.get(key) != value for key, value in basis.items()):
-            try:
-                book_text = read_book(book_path)
-            except ValueError as e:
-                raise ProjectFileError(book_path, str(e)) from e
-            found = text_integrity.book_discrepancies(book_text, lines, basis["language"])
+            found = text_integrity.book_discrepancies(self._book_text(book_path), lines, basis["language"])
             approvals = check.get("approvals", {}) if check.get("source_id") == basis["source_id"] else {}
             check = {**basis, "checked_at": datetime.now().isoformat(timespec="microseconds"),
                      "seconds": round(time.perf_counter() - started, 3), "discrepancies": found,
                      "approvals": approvals}
             atomic_json_write(check, self.text_check_path)
         return lines, check
+
+    @staticmethod
+    def _book_text(path):
+        try:
+            return read_book(path)
+        except ValueError as e:
+            raise ProjectFileError(path, str(e)) from e
 
     @staticmethod
     def _rows_digest(lines, discrepancy):

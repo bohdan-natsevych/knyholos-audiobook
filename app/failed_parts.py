@@ -15,7 +15,7 @@ from text_integrity import lost_its_speaker
 from utils import get_speaker, read_json, read_json_list
 
 # CLAUDE CODE: The script checkpoint. It has the "entries" of a script that is not finished. That of a finished
-# script with failed parts has "fingerprint", "stats" and "script_written": true, and while answers wait
+# script with failed parts has "fingerprint", "source_id", "stats" and "script_written": true, and while answers wait
 #   "script": the digest of the script they are for,
 #   "retried": [{"entries": [first, end], "chars": [start, end], "rows": [state of each row] or null,
 #                "lines": [the entries that replace this Part]}].

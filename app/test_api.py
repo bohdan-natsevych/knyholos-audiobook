@@ -992,6 +992,39 @@ def test_upload_backs_up_only_for_another_book():
         raise TestFailure(f"Expected a backup with the previous book, got {backup!r}: {listed}")
 
 
+def test_upload_of_another_book_drops_the_aliases():
+    require_local()
+    path = settings_files()["voice_config.json"]
+    owner, alias = f"{TEST_PREFIX}owner", f"{TEST_PREFIX}alias"
+
+    def upload(content):
+        return upload_text(f"{TEST_PREFIX}aliases.txt", content)
+
+    def saved():
+        return {name: voice for name, voice in json.loads(read(path)).items() if name in (owner, alias)}
+    assert_status(upload(b"A book with aliases."), 200)
+    voices = {owner: RYAN, alias: {"alias_of": owner}}
+    assert_status(post("/api/save_voice_config", json=voices), 200)
+    assert_status(upload(b"A book with aliases."), 200)
+    if saved() != voices:
+        raise TestFailure(f"Uploading the same book changed the voices: {saved()}")
+    before, projects = current_source_id(), get("/api/projects").json()
+    with damaged_file(path):
+        r = upload(b"The next book.")
+        assert_status(r, 409, "another book with damaged voices")
+        if r.json().get("file") != "voice_config.json" or read(path) != b"{broken":
+            raise TestFailure(f"Unexpected refusal: {r.text}")
+    if current_source_id() != before or get("/api/projects").json() != projects:
+        raise TestFailure("A refused upload changed the project")
+    r = upload(b"The next book.")
+    assert_status(r, 200)
+    if saved() != {owner: RYAN}:
+        raise TestFailure(f"Expected the voice without the alias of the book before: {saved()}")
+    backup = os.path.join(shared["data_dir"], "projects", r.json()["backup"], "files", "voice_config.json")
+    if json.loads(read(backup))[alias] != voices[alias]:
+        raise TestFailure("The backup lacks the alias")
+
+
 def test_upload_cyrillic_name():
     r = upload_text(f"{TEST_PREFIX}книга.txt", "Глава первая.".encode("utf-8"))
     assert_status(r, 200)
@@ -1961,6 +1994,31 @@ def test_approve_unknown_id_404():
         raise TestFailure(f"The refusal does not say what was not found: {r.text}")
 
 
+def test_lines_of_another_book_are_not_reviewed():
+    require_chunks()
+    name = f"{TEST_PREFIX}before_another_book"
+    assert_status(save_project(name), 200)
+    try:
+        for word in ("harbour", "mountain"):    # long enough to tell that a text is of another book
+            if word == "mountain":
+                generate_with_one_narrator("Narrator")
+            text = "\n\n".join(" ".join(f"{word}{n}." for n in range(start, start + 100))
+                               for start in range(0, 6000, 100))
+            assert_status(upload_text(f"{TEST_PREFIX}{word}.txt", text.encode()), 200)
+        projects, logs = get("/api/projects").json(), get("/api/status/review").json()["logs"]
+        for endpoint in ("/api/review_script", "/api/review_script_contextual"):
+            r = post(endpoint, json={})
+            assert_status(r, 409, endpoint)
+            if not r.json()["detail"].startswith("The lines were made from another book: generate the script again"):
+                raise TestFailure(f"{endpoint}: unexpected reason: {r.text}")
+        if get("/api/projects").json() != projects or get("/api/status/review").json()["logs"] != logs:
+            raise TestFailure("A refused review must save no backup and start no task")
+        if [d.get("other_book") for d in text_check()["discrepancies"]] != [True]:
+            raise TestFailure("The text check does not say that the lines are another book's")
+    finally:
+        assert_status(post(f"/api/projects/{name}/open"), 200)
+
+
 # ── Section: Voice routes ───────────────────────────────────
 
 def test_routes_endpoint():
@@ -2101,6 +2159,11 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             status = ok(get("/api/project/status"))
             if (status["retry_lines"], status["retry_skips"], status["waiting_answers"]) != (1, 0, None):
                 raise TestFailure(f"Expected one line to retry: {status}")
+            for model, counts in (("another", (0, 0, 1)), ("m", (1, 0, 0))):
+                ok(post("/api/config", json={"llm": {"model_name": model}}))
+                status = ok(get("/api/project/status"))
+                if (status["retry_lines"], status["retry_skips"], status["retry_excluded"]) != counts:
+                    raise TestFailure(f"Unexpected failed lines with the model {model}: {status}")
             rows_path = os.path.join(root, "chunks.json")
             rows = read(rows_path)
             for content in (b"{broken", rows):
@@ -2493,7 +2556,7 @@ def test_open_recovers_from_unreadable_chunks():
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "retry_lines": 0,
-                  "retry_skips": 0, "waiting_answers": None,
+                  "retry_skips": 0, "retry_excluded": 0, "waiting_answers": None,
                   "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
@@ -2958,6 +3021,7 @@ def run_all_tests():
     run_test("upload_returns_source_id", test_upload_returns_source_id)
     run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
     run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)
+    run_test("upload_of_another_book_drops_the_aliases", test_upload_of_another_book_drops_the_aliases)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
     run_test("refused_uploads_keep_the_book", test_refused_uploads_keep_the_book)
@@ -3020,6 +3084,7 @@ def run_all_tests():
              test_render_and_export_are_blocked_by_open_discrepancies)
     run_test("approved_discrepancy_unblocks", test_approved_discrepancy_unblocks)
     run_test("approve_unknown_id_404", test_approve_unknown_id_404)
+    run_test("lines_of_another_book_are_not_reviewed", test_lines_of_another_book_are_not_reviewed)
 
     section("Voice routes")
     run_test("routes_endpoint", test_routes_endpoint)

@@ -126,6 +126,11 @@ def _are_different_books(a, b):
     return sum(b[k:k + RUN_LETTERS] in a for k in starts) < SHARED_RUNS * len(starts)
 
 
+def made_from_another_book(book_text: str, lines: list[dict]) -> bool:
+    """Whether book_discrepancies takes the lines for those of another book."""
+    return _are_different_books(*(_Text(texts).words for texts in ([book_text], [line.get("text") for line in lines])))
+
+
 def _kinds(book, read, language):
     """[(kind, (first, end) word of the book, (first, end) word of the lines)] in book order."""
     differences = word_differences(book.words, read.words, language)

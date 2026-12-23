@@ -1692,6 +1692,8 @@
                 const res = await request;
                 showBackup(res);
                 showProjectStatus();
+                // Another book (then there is a backup) has no aliases, and a save would send those of the old cards.
+                if (res.backup) loadVoices();
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -2874,37 +2876,35 @@
         let _lastDeleted = null;
         let _undoTimer = null;
 
+        // Shows the undo of a deletion for 8 seconds; `deleted` is what /api/chunks/restore needs.
+        function offerUndo(deleted) {
+            _lastDeleted = deleted;
+            clearTimeout(_undoTimer);
+            const toastId = 'toast-undo-' + Date.now();
+            const container = document.getElementById('toast-container');
+            container.insertAdjacentHTML('beforeend', `
+                <div id="${toastId}" class="toast align-items-center text-white bg-warning border-0" role="alert">
+                    <div class="d-flex">
+                        <div class="toast-body text-dark">
+                            Line deleted (${escapeHtml(deleted.chunk.speaker)}: "${escapeHtml((deleted.chunk.text || '').substring(0, 40))}...")
+                            <a href="#" class="ms-2 fw-bold text-dark" onclick="this.onclick = () => false; undoDeleteChunk('${toastId}'); return false;">Undo</a>
+                        </div>
+                        <button type="button" class="btn-close me-2 m-auto" data-bs-dismiss="toast"></button>
+                    </div>
+                </div>`);
+            const el = document.getElementById(toastId);
+            const toast = new bootstrap.Toast(el, { delay: 8000 });
+            toast.show();
+            el.addEventListener('hidden.bs.toast', () => { el.remove(); });
+            _undoTimer = setTimeout(() => { _lastDeleted = null; }, 8000);
+        }
+
         window.deleteChunk = async (uid) => {
             try {
                 const res = await fetch(`/api/chunks/${encodeURIComponent(uid)}`, { method: 'DELETE' });
                 await API._handleError(res);
                 const data = await res.json();
-
-                // Store for undo
-                _lastDeleted = { chunk: data.deleted, after_uid: data.after_uid };
-                clearTimeout(_undoTimer);
-
-                // Show toast with undo action
-                const toastId = 'toast-undo-' + Date.now();
-                const container = document.getElementById('toast-container');
-                container.insertAdjacentHTML('beforeend', `
-                    <div id="${toastId}" class="toast align-items-center text-white bg-warning border-0" role="alert">
-                        <div class="d-flex">
-                            <div class="toast-body text-dark">
-                                Line deleted (${escapeHtml(data.deleted.speaker)}: "${escapeHtml((data.deleted.text || '').substring(0, 40))}...")
-                                <a href="#" class="ms-2 fw-bold text-dark" onclick="event.preventDefault(); undoDeleteChunk('${toastId}');">Undo</a>
-                            </div>
-                            <button type="button" class="btn-close me-2 m-auto" data-bs-dismiss="toast"></button>
-                        </div>
-                    </div>`);
-                const el = document.getElementById(toastId);
-                const toast = new bootstrap.Toast(el, { delay: 8000 });
-                toast.show();
-                el.addEventListener('hidden.bs.toast', () => { el.remove(); });
-
-                // Clear undo data after timeout
-                _undoTimer = setTimeout(() => { _lastDeleted = null; }, 8000);
-
+                offerUndo({ chunk: data.deleted, after_uid: data.after_uid });
                 await loadChunks(true);
             } catch (e) {
                 showLineError('Failed to delete line', e);
@@ -2912,28 +2912,24 @@
         };
 
         window.undoDeleteChunk = async (toastId) => {
-            if (!_lastDeleted) {
+            const deleted = _lastDeleted;
+            // CLAUDE CODE: Taken and hidden before the request, since each request puts the line back once more.
+            _lastDeleted = null;
+            bootstrap.Toast.getInstance(document.getElementById(toastId))?.hide();
+            if (!deleted) {
                 showToast('Nothing to undo', 'warning');
                 return;
             }
 
             try {
-                await API.post('/api/chunks/restore', _lastDeleted);
-
-                // Dismiss the toast
-                const el = document.getElementById(toastId);
-                if (el) {
-                    const toast = bootstrap.Toast.getInstance(el);
-                    if (toast) toast.hide();
-                }
-
-                _lastDeleted = null;
-                clearTimeout(_undoTimer);
-                showToast('Line restored', 'success');
-                await loadChunks(true);
+                await API.post('/api/chunks/restore', deleted);
             } catch (e) {
-                showLineError('Undo failed', e);
+                // Another line may have been deleted since: its undo stays.
+                if (!showLineError('Undo failed', e) && !_lastDeleted) offerUndo(deleted);
+                return;
             }
+            showToast('Line restored', 'success');
+            await loadChunks(true);
         };
 
         window.stopOthers = (player) => {
@@ -3649,10 +3645,10 @@
             return `${error ? `${error} ` : ''}${action} replaces the Editor's ${lines === null ? '' : `${lines} `}lines.`;
         }
 
-        // CLAUDE CODE: Asks before the Editor's lines are replaced; true when there are none.
-        async function confirmReplacingLines(action, status = null) {
+        // CLAUDE CODE: Asks before the Editor's lines are replaced, `note` first; true when there are none.
+        async function confirmReplacingLines(action, status = null, note = '') {
             status ??= await API.get('/api/project/status');
-            return status.lines === 0 || showConfirm(`${replacingLinesWarning(action, status)} ${BACKUP_FIRST}`);
+            return status.lines === 0 || showConfirm([note, `${replacingLinesWarning(action, status)} ${BACKUP_FIRST}`].filter(Boolean).join('\n\n'));
         }
 
         // CLAUDE CODE: The only_failed of a Generate Script request, null when the user cancels: whether
@@ -3661,15 +3657,17 @@
         // be used can hide them (null).
         async function askOnlyFailed(singleSpeaker) {
             const status = await API.get('/api/project/status');
-            const { retry_lines: failed, retry_skips: kept, waiting_answers: waiting } = status;
+            const { retry_lines: failed, retry_skips: kept, retry_excluded: excluded, waiting_answers: waiting } = status;
+            const otherSettings = excluded && `${excluded} line(s) lost their speakers in failed script chunks, but the script was written with other settings (model, language, chunk size, prompts or sampling) or another character guide. With those, a retry could ask the LLM only for these lines; with the current ones only the whole script can be written again.`;
             if (singleSpeaker || (!failed && !waiting)) {
                 if (failed === null && !singleSpeaker) {
                     status.error += ' Because of this, lines that lost their speakers in failed script chunks, if there are any, cannot be asked for again alone.';
                 }
-                return await confirmReplacingLines('Generate Script', status) ? false : null;
+                return await confirmReplacingLines('Generate Script', status, singleSpeaker ? '' : otherSettings) ? false : null;
             }
             const choice = await showChoice([
                 waiting && 'The answers of the last retry wait: a retry puts them into the lines first.',
+                otherSettings,
                 failed && `${failed} line(s) lost their speakers in failed script chunks. A retry asks the LLM only for them; every other line and its clip stay as they are.`,
                 kept && `${kept} more failed line(s) stay as they are in a retry: they were edited since the script was written, or the app cannot tell them from others with the same words.`,
                 replacingLinesWarning('Writing the whole script again', status),
