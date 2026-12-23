@@ -7,6 +7,8 @@ import time
 import tempfile
 import unicodedata
 
+import paths
+
 
 def is_gemini_model(model_name):
     # CLAUDE CODE: Gemini's OpenAI-compatible API rejects non-OpenAI sampling
@@ -52,6 +54,21 @@ def read_book(path: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def read_prompt_file(name: str, language: str, count: int) -> tuple[str, ...]:
+    """The `count` prompts of prompts/<language>/<name>.txt, which '---SEPARATOR---' divides. Read on every
+    call, so an edit of the file needs no restart."""
+    path = os.path.join(paths.REPO_DIR, "prompts", language, f"{name}.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            prompts = tuple(part.strip() for part in f.read().split("---SEPARATOR---"))
+    except (OSError, ValueError) as e:
+        raise PromptFileError(path, f"The {language} prompts cannot be read from {path}: {e}") from e
+    if len(prompts) != count:
+        raise PromptFileError(
+            path, f"{path} must have {count} prompts divided by '---SEPARATOR---', and has {len(prompts)}")
+    return prompts
+
+
 # CLAUDE CODE: What is lost with a damaged project file that the user deletes and the app makes again.
 _LOST_WITH_FILE = {"text_check.json": "the approvals of text differences"}
 
@@ -74,6 +91,14 @@ class MissingBookError(ProjectFileError):
 
     def __init__(self, path: str):
         Exception.__init__(self, "the book of this project is missing: upload it again")
+        self.path = path
+
+
+class PromptFileError(ProjectFileError):
+    """A shipped prompt file is missing or its content cannot be used."""
+
+    def __init__(self, path: str, message: str):
+        Exception.__init__(self, message)
         self.path = path
 
 
@@ -134,10 +159,10 @@ def read_config(path):
     return config
 
 
-def read_or_exit(read, path):
-    """read(path) for a stage script: a file that cannot be used ends the script with exit code 1."""
+def read_or_exit(read, *args):
+    """read(*args) for a stage script: a file that cannot be used ends the script with exit code 1."""
     try:
-        return read(path)
+        return read(*args)
     except (ProjectFileError, OSError) as e:
         print(f"Error: {e}")
         sys.exit(1)

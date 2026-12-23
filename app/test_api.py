@@ -627,31 +627,46 @@ def test_config_impact_counts_without_saving():
 
 
 def test_get_default_prompts():
-    r = get("/api/default_prompts")
-    assert_status(r, 200)
-    data = r.json()
-    assert_key(data, "system_prompt")
-    assert_key(data, "user_prompt")
-    if not data["system_prompt"]:
-        raise TestFailure("system_prompt is empty")
-    assert_key(data, "review_system_prompt")
-    assert_key(data, "review_user_prompt")
-    if not data["review_system_prompt"]:
-        raise TestFailure("review_system_prompt is empty")
-    if not data["review_user_prompt"]:
-        raise TestFailure("review_user_prompt is empty")
-    assert_key(data, "persona_system_prompt")
-    assert_key(data, "persona_user_prompt")
-    assert_key(data, "persona_advanced_prompt")
-    if not data["persona_system_prompt"]:
-        raise TestFailure("persona_system_prompt is empty")
-    if not data["persona_user_prompt"]:
-        raise TestFailure("persona_user_prompt is empty")
-    if not data["persona_advanced_prompt"]:
-        raise TestFailure("persona_advanced_prompt is empty")
-    if data.get("generation", {}).get("chunk_size") != 3000 or set(data["generation"]) != set(
-            get("/api/config").json()["generation"]):
-        raise TestFailure(f"Expected the default generation settings: {data.get('generation')}")
+    config, replies = get("/api/config").json(), {}
+    for language in ("English", "Russian"):
+        r = get("/api/default_prompts", params={"language": language})
+        assert_status(r, 200, language)
+        replies[language] = r.json()
+        generation = replies[language].pop("generation")
+        if set(replies[language]) != set(config["prompts"]) or not all(replies[language].values()):
+            raise TestFailure(f"{language}: not every prompt has a text: {replies[language]}")
+        if generation["chunk_size"] != 3000 or set(generation) != set(config["generation"]):
+            raise TestFailure(f"Expected the default generation settings: {generation}")
+    for name in ("system_prompt", "review_system_prompt"):
+        if [bool(re.search("[а-я]", replies[language][name])) for language in replies] != [False, True]:
+            raise TestFailure(f"{name} has the examples of the wrong language")
+    for params in ({}, {"language": "Ukrainian"}, {"language": "russian"}):
+        assert_status(get("/api/default_prompts", params=params), 422, str(params))
+
+
+def test_saved_prompts_follow_the_language():
+    """The complete form saved in one language: another Language alone changes the prompts, and a prompt of
+    the user stays."""
+    original = get("/api/config").json()
+    shipped = {}
+    for language in ("English", "Russian"):
+        shipped[language] = get("/api/default_prompts", params={"language": language}).json()
+        del shipped[language]["generation"]
+    own = {"user_prompt": f"{TEST_PREFIX}prompt {{chunk}}"}
+    try:
+        for body, expected in (
+                ({"language": "Russian", "prompts": shipped["Russian"]}, shipped["Russian"]),
+                ({"language": "English"}, shipped["English"]),
+                ({"language": "Russian", "prompts": {**shipped["English"], **own}}, {**shipped["Russian"], **own}),
+                ({"language": "English"}, {**shipped["English"], **own}),
+                ({"prompts": shipped["Russian"]}, shipped["English"])):
+            assert_status(post("/api/config", json=body), 200)
+            prompts = get("/api/config").json()["prompts"]
+            if prompts != expected:
+                raise TestFailure(f"Unexpected prompts after {body.get('language')}: "
+                                  f"{[name for name in expected if prompts[name] != expected[name]]}")
+    finally:
+        assert_status(post("/api/config", json={key: original[key] for key in ("language", "prompts")}), 200)
 
 
 # ── Section: Capabilities ───────────────────────────────────
@@ -1756,6 +1771,70 @@ def test_unreachable_drama3_fails_the_line():
             delete(f"/api/clone_voices/{reference.json()['voice_id']}")
 
 
+def test_reference_in_another_language_has_no_route():
+    """Uploaded and designed clips have the language of the book; after another Language nothing renders
+    their voices, and the impact check names the speakers before the save."""
+    require_chunks()
+    require_local()
+    language = get("/api/config").json()["language"]
+    other = "English" if language == "Russian" else "Russian"
+    speaker = get("/api/chunks").json()[0]["speaker"]
+    previews = os.path.join(shared["data_dir"], "designed_voices", "previews")
+    os.makedirs(previews, exist_ok=True)
+    preview = os.path.join(previews, f"{TEST_PREFIX}preview.wav")
+    write_wav(preview)
+    clips = {}      # {path: recorded language}
+    with open(preview, "rb") as f:
+        upload = post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")})
+    assert_status(upload, 200)
+    uploaded = next(v for v in get("/api/clone_voices/list").json() if v["id"] == upload.json()["voice_id"])
+    clips[f"clone_voices/{uploaded['filename']}"] = uploaded["language"]
+    designed = []
+    try:
+        for sent in ({}, {"language": other}):      # the preview's language, else the book's
+            name = f"{TEST_PREFIX}{'other' if sent else 'book'}"
+            r = post("/api/voice_design/save", json={"name": name, "description": "x", "sample_text": "x",
+                                                     "preview_file": os.path.basename(preview), **sent})
+            assert_status(r, 200)
+            designed.append(r.json()["voice_id"])
+            voice = next(v for v in get("/api/voice_design/list").json() if v["id"] == designed[-1])
+            clips[f"designed_voices/{voice['filename']}"] = voice["language"]
+        if list(clips.values()) != [language, language, other]:
+            raise TestFailure(f"The library does not have the languages of its clips: {clips}")
+        r = post("/api/voice_design/save", json={"name": "x", "description": "x", "sample_text": "x",
+                                                 "preview_file": os.path.basename(preview), "language": "Ukrainian"})
+        assert_status(r, 422)
+
+        unknown = "clone_voices/of_the_user.wav"
+        shutil.copyfile(preview, os.path.join(shared["data_dir"], unknown))
+        for path, recorded in {**clips, unknown: None}.items():
+            save_voices({"type": "clone", "ref_audio": path, "ref_text": "Lorem."})
+            saved = next(v for v in get("/api/voices").json() if v["name"] == speaker)["config"]
+            if saved.get("ref_language") != recorded:
+                raise TestFailure(f"{path} is {recorded}, and its voice has {saved.get('ref_language')}")
+            impact = post("/api/config/impact", json={"language": other}).json()
+            route = get("/api/routes").json()[speaker]
+            if recorded == other:
+                refused, silenced = [route.get("error", "")], []
+            elif recorded == language:
+                refused, silenced = [impact["route_errors"].get(speaker, "")], [speaker]
+            else:
+                refused, silenced = [], []
+            if [s for s in impact["loses_route"] if s == speaker] != silenced or ("error" in route) != (recorded == other):
+                raise TestFailure(f"{path} ({recorded}): unexpected routes: {route}, after the change: {impact}")
+            for reason in refused:
+                if language not in reason or other not in reason:
+                    raise TestFailure(f"The refusal does not name both languages: {reason!r}")
+            r = post("/api/chunks/0/generate") if recorded == other else None
+            if r is not None and (r.status_code != 409 or speaker not in r.json()["route_errors"]):
+                raise TestFailure(f"A line without a route was not refused: {r.text}")
+    finally:
+        save_voices(RYAN)
+        for voice_id in designed:
+            delete(f"/api/voice_design/{voice_id}")
+        delete(f"/api/clone_voices/{upload.json()['voice_id']}")
+
+
 # ── Section: Projects ───────────────────────────────────────
 
 PROJECT = f"{TEST_PREFIX}project"
@@ -2203,6 +2282,8 @@ def test_voice_design_preview():
     data = r.json()
     assert_key(data, "audio_url")
     assert_key(data, "duration")
+    if data.get("language") != get("/api/config").json()["language"]:
+        raise TestFailure(f"The reply does not name the language of the preview: {data}")
     if not data["duration"] > 0:
         raise TestFailure(f"Expected a positive preview duration, got {data['duration']}")
     shared["preview_file"] = data["audio_url"].split("/")[-1]
@@ -2444,6 +2525,7 @@ def run_all_tests():
     run_test("save_persona_prompts_roundtrip", test_save_persona_prompts_roundtrip)
     run_test("config_impact_counts_without_saving", test_config_impact_counts_without_saving)
     run_test("get_default_prompts", test_get_default_prompts)
+    run_test("saved_prompts_follow_the_language", test_saved_prompts_follow_the_language)
 
     section("Capabilities")
     run_test("capabilities_are_exactly_the_core_set", test_capabilities_are_exactly_the_core_set)
@@ -2528,6 +2610,7 @@ def run_all_tests():
     run_test("routes_endpoint", test_routes_endpoint)
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
     run_test("unreachable_drama3_fails_the_line", test_unreachable_drama3_fails_the_line)
+    run_test("reference_in_another_language_has_no_route", test_reference_in_another_language_has_no_route)
 
     section("Projects")
     run_test("projects_list", test_projects_list)

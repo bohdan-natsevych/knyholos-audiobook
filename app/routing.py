@@ -69,6 +69,11 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
             raise RouteError(speaker, "its clone voice has no reference clip with a transcript: set both in the Voices tab")
         if not os.path.isfile(data_path(reference)):
             raise RouteError(speaker, f"the reference clip of its voice is missing: {reference}")
+        # The designer and the upload record it; the language of any other clip is not known.
+        spoken = voice.get("ref_language")
+        if spoken and spoken != config["language"]:
+            raise RouteError(speaker, f"the reference clip of its voice is {spoken}, and the book's language is "
+                                      f"{config['language']}: design or upload a reference in {config['language']}")
         return clone_route(config)
     if voice_type == "custom" and voice.get("voice"):
         return custom_route(config)

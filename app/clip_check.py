@@ -15,6 +15,7 @@ import queue
 import re
 import threading
 
+import config_store
 import ref_check
 
 # Lines with fewer words are not checked: they practically never end early, and
@@ -90,8 +91,8 @@ def ending_heard(expected, heard, language=None):
 
     The line's last word must be among the last three heard words (Whisper may
     add a word or two at the end), and its last TAIL_WORDS words must match a
-    run of the last heard words. `language` (a Whisper language name) spells out
-    the line's numbers the way Whisper writes them.
+    run of the last heard words. `language` (the setting's name) spells out the
+    line's numbers the way Whisper writes them.
     """
     codes = has_code(expected)
     return _ending_heard(_words(expected, language, codes), _words(heard, language, codes))
@@ -267,23 +268,24 @@ def compare_words(expected, heard, language=None):
 
 
 def check_clip(path, text, language, whole=False):
-    """(ok, transcript heard, reason it failed or "") for a clip of `text`.
+    """(ok, transcript heard, reason it failed or "") for a clip of `text`, spoken in
+    `language` (a name in config_store.LANGUAGE_CODES).
 
     whole=False hears the clip's last seconds and checks only its ending;
     whole=True hears the whole clip (whole_line_problem)."""
     import soundfile as sf
 
     seconds = sf.info(path).duration
-    digits = has_code(text)
+    digits, code = has_code(text), config_store.LANGUAGE_CODES[language]
     if whole:
-        heard = ref_check.transcribe(path, language=language, last_seconds=None, digits=digits)
+        heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits)
         reason = whole_line_problem(text, heard, seconds, language)
         return not reason, heard, reason
     heard = ""
     for n, window in enumerate(TAIL_WINDOWS_SECONDS):
         if n and seconds <= window:
             break  # this window would hear the same audio again
-        heard = ref_check.transcribe(path, language=language, last_seconds=window, digits=digits)
+        heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits)
         if ending_heard(text, heard, language):
             return True, heard, ""
     return False, heard, "ends early"

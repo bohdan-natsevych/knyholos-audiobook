@@ -21,18 +21,34 @@ HEADING_INSTRUCT = "Professional audiobook narration, neutral and even."
 # underscores (spaces allowed), or the asterism character.
 _SCENE_BREAK_RE = re.compile(r"^(?:[*#~=_\-–—•·]\s*){3,}$|^⁂$")
 
-_HEADING_WORDS = (
+_ENGLISH_HEADING_WORDS = (
     "chapter", "part", "book", "volume", "prologue", "epilogue", "introduction",
     "conclusion", "interlude", "afterword", "foreword", "preface", "act",
+)
+# CLAUDE CODE: The heading words of a book by its language. A Russian book can have English headings too.
+_HEADING_WORDS = {"English": _ENGLISH_HEADING_WORDS, "Russian": (
+    *_ENGLISH_HEADING_WORDS,
     "глава", "часть", "книга", "том", "пролог", "эпилог", "интермедия", "интерлюдия",
     "предисловие", "послесловие", "вступление", "заключение",
-)
+)}
 # "<heading word> [anything]" or a bare chapter number / Roman numeral, e.g.
 # "Chapter 3", "Part Two: The Road", "12", "IV.". Optional markdown "#" prefix.
-_HEADING_RE = re.compile(
-    r"^(?:#+\s*)?(?:(?:" + "|".join(_HEADING_WORDS) + r")(?:\s+\S.*)?|\d{1,3}\.?|(?-i:[IVXLCDM]{1,7})\.?)$",
+_HEADING_RE = {language: re.compile(
+    r"^(?:#+\s*)?(?:(?:" + "|".join(heading_words) + r")(?:\s+\S.*)?|\d{1,3}\.?|(?-i:[IVXLCDM]{1,7})\.?)$",
     re.IGNORECASE,
-)
+) for language, heading_words in _HEADING_WORDS.items()}
+# CLAUDE CODE: The usual forms in English books, which can end like a sentence: "CHAPTER I.", "Chapter 2. The Mail."
+_ENGLISH_NUMBERED_RE = re.compile(
+    r"^(?:" + "|".join(_ENGLISH_HEADING_WORDS) + r")\s+(?:\d{1,3}|(?-i:[IVXLCDM]{1,7}))\.(?:\s+\S.*)?$", re.IGNORECASE)
+_UNITS = "one|two|three|four|five|six|seven|eight|nine"
+# CLAUDE CODE: The only English heading in lower case: "chapter one", "part iv", "book 2". Anything more can be
+# the rest of a sentence.
+_LOWER_CASE_HEADING_RE = re.compile(
+    r"^(?:" + "|".join(_ENGLISH_HEADING_WORDS) + r")\s+(?:\d{1,3}|(?=[ivxl])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
+    r"|" + _UNITS + r"|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)ty(?:[-\s](?:" + _UNITS + r"))?)$")
+_BARE_NUMERAL_RE = re.compile(r"^(?:\d{1,3}|[IVXLCDM]{1,7})\.?$")
+_SENTENCE_END_RE = re.compile(r"[.!?…][\"'”’)\]]*\s*$")
 _HEADING_MAX_CHARS = 80
 
 
@@ -40,25 +56,49 @@ def is_scene_break(line):
     return bool(_SCENE_BREAK_RE.match(line.strip()))
 
 
-def heading_text(line):
-    """The heading on `line` (markdown "#" removed), or None if it is not a heading.
+def heading_text(line, language):
+    """The heading on `line` (markdown "#" removed) of a book in `language`, or None if it is not a heading.
 
     A heading is one short line that does not end like a sentence, so prose such
-    as "Part of the crowd left." is not taken for one.
+    as "Part of the crowd left." is not taken for one. English headings begin
+    with a capital or have only a number behind the heading word; any other
+    line, such as "part of his face, a black", goes on with the sentence of
+    the line above.
     """
     line = line.strip()
     if not line or len(line) > _HEADING_MAX_CHARS or line[0] in "-–—\"'«":
         return None
-    if not _HEADING_RE.match(line):
+    if not _HEADING_RE[language].match(line):
         return None
     body = line.lstrip("#").strip()
+    if language == "English":
+        if body[0].islower():
+            return body if _LOWER_CASE_HEADING_RE.match(body) else None
+        if _ENGLISH_NUMBERED_RE.match(body) and body[-1] not in ",;:…":
+            return body
     if body[-1] in "!?,;:…" or (body.endswith(".") and not re.match(r"^(?:\d{1,3}|[IVXLCDM]{1,7})\.$", body)):
         return None
     return body
 
 
-def split_book(text):
-    """Split a book into ("text", str), ("scene_break", None) and ("heading", str) parts, in order."""
+def structure_lines(text, language):
+    """(line, kind, heading) for each line of a book in `language`: `kind` is SCENE_BREAK, HEADING or
+    "text", and `heading` is the text of a heading, else None."""
+    lines, above = str(text or "").splitlines(), None
+    for n, line in enumerate(lines):
+        heading = None if is_scene_break(line) else heading_text(line, language)
+        if heading and language == "English" and _BARE_NUMERAL_RE.match(line.strip()) and above == "text":
+            # CLAUDE CODE: The pronoun "I." or a number can be the last line of a paragraph with fixed line lengths.
+            # In a book without blank lines the line above ends its sentence, and text follows.
+            before, after = lines[n - 1], "".join(lines[n + 1:n + 2])
+            if before.strip() and not (_SENTENCE_END_RE.search(before) and after.strip()):
+                heading = None
+        above = SCENE_BREAK if is_scene_break(line) else HEADING if heading is not None else "text"
+        yield line, above, heading
+
+
+def split_book(text, language):
+    """Split a book in `language` into ("text", str), ("scene_break", None) and ("heading", str) parts, in order."""
     parts = []
     lines = []
 
@@ -68,17 +108,12 @@ def split_book(text):
             parts.append(("text", segment))
         lines.clear()
 
-    for line in str(text or "").splitlines():
-        if is_scene_break(line):
+    for line, kind, heading in structure_lines(text, language):
+        if kind == "text":
+            lines.append(line)
+        else:
             flush()
-            parts.append((SCENE_BREAK, None))
-            continue
-        heading = heading_text(line)
-        if heading is not None:
-            flush()
-            parts.append((HEADING, heading))
-            continue
-        lines.append(line)
+            parts.append((kind, heading))
     flush()
     return parts
 

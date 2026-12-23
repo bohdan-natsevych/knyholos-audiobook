@@ -299,19 +299,26 @@ def _in_open_quotations(paragraphs):
     return inside
 
 
-def book_marks(text):
-    """One value per non-space character of `text`, which has the book's lines: the number
-    of its paragraph where the book's own marks make it narration
-    (speaker_checks.speech_codes) outside every quotation of the paragraph, else None,
-    as everywhere in a paragraph with an unknown mark or possibly inside a quotation of an
-    earlier one.
+def book_marks(text, language):
+    """One value per non-space character of `text`, which has the lines of a book in `language`:
+    the number of its paragraph where the book's own marks make it narration
+    (speaker_checks.speech_codes, or english_speech_codes) outside every quotation of the
+    paragraph, else None, as everywhere in a paragraph with an unknown mark or possibly
+    inside a quotation of an earlier one.
     Chunking changes only whitespace, so a chunk's marks are a slice of its book part's."""
-    from speaker_checks import NARRATION, speech_codes
+    from speaker_checks import NARRATION, english_speech_codes, speech_codes
     text = str(text or "")
     plain, ranges = _plain_chars(text)
-    paragraphs = _paragraphs(plain)
     marks = [None] * len(text)
-    if paragraphs is not None:
+    if language == "English":
+        judged, codes = english_speech_codes(plain)
+        paragraph = 0
+        for k, char in enumerate(judged):
+            paragraph += char == "\n"
+            if codes[k] == NARRATION:
+                first, end = ranges[k]
+                marks[first:end] = [paragraph] * (end - first)
+    elif (paragraphs := _paragraphs(plain)) is not None:
         judged, unsure = paragraphs
         lines = judged.split("\n")
         unsure |= _in_open_quotations(lines)
@@ -327,12 +334,12 @@ def book_marks(text):
     return [mark for char, mark in zip(text, marks) if not char.isspace()]
 
 
-def _word_paragraphs(source_text, marks=None):
+def _word_paragraphs(source_text, language, marks=None):
     """For each word of words(source_text): its paragraph in `marks` (book_marks of the
     characters of source_text in the book; without them those of source_text itself) when all
     of it is narration, else None."""
     if marks is None:
-        marks = book_marks(source_text)
+        marks = book_marks(source_text, language)
     elif len(marks) != len("".join(source_text.split())):
         raise ValueError("the marks are not those of the source text")
     values = iter(marks)
@@ -365,7 +372,7 @@ def repair_changed_words(source_text, entries, language, marks=None):
     only a single word is put back."""
     src = located_words(source_text)
     out = [(k, *located) for k, e in enumerate(entries) for located in located_words(e["text"])]
-    narration = [paragraph is not None for paragraph in _word_paragraphs(source_text, marks)]
+    narration = [paragraph is not None for paragraph in _word_paragraphs(source_text, language, marks)]
     runs = []
     for difference in word_differences([word for *_, word in src], [word for *_, word in out], language):
         (i1, i2), (j1, j2) = difference["src"], difference["out"]
@@ -463,7 +470,7 @@ def restore_missing_text(source_text, entries, language, narrator="NARRATOR", so
     """
     if source_entries is None:
         src, spans, src_owner = words(source_text), word_spans(source_text), None
-        paragraphs = _word_paragraphs(source_text, marks)
+        paragraphs = _word_paragraphs(source_text, language, marks)
     else:
         # Entry by entry: digits at the end of one and the start of the next would be one word.
         src, spans, src_owner, offset = [], [], [], 0

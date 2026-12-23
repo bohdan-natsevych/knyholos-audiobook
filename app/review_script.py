@@ -8,9 +8,9 @@ import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import openai
 import config_store
+import review_prompts
 import text_integrity
 from openai import OpenAI
-from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, attempt_messages, carry_field,
@@ -150,8 +150,8 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     `language` setting.
     """
     stats = new_stats() if stats is None else stats
-    sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
-    usr_template = user_prompt_template or REVIEW_USER_PROMPT
+    sys_prompt = system_prompt or review_prompts.load(language)[0]
+    usr_template = user_prompt_template or review_prompts.load(language)[1]
 
     # Build context
     context_parts = []
@@ -260,7 +260,7 @@ def _llm_view(entry):
     return {k: entry.get(k) for k in ("speaker", "text", "instruct")}
 
 
-def source_evidence(batch, book_passage, guide):
+def source_evidence(batch, book_passage, guide, language):
     """Prompt text with the BookPassage of `batch`, the text just before it, and the
     character guide entries for the people involved; "" without the passage (None)."""
     if book_passage is None:
@@ -269,7 +269,7 @@ def source_evidence(batch, book_passage, guide):
     if book_passage.before.strip():
         parts.append("SOURCE TEXT BEFORE THE BATCH (context only):\n" + book_passage.before.strip())
     parts.append("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n" + book_passage.text)
-    cast = _relevant_cast(batch, book_passage.before + " " + book_passage.text, guide)
+    cast = _relevant_cast(batch, book_passage.before + " " + book_passage.text, guide, language)
     if cast:
         from character_guide import format_guide_for_chunk
         parts.append("CHARACTER GUIDE (people in or near this passage; use these labels as \"speaker\"):\n"
@@ -309,15 +309,17 @@ def batch_book_passage(batch_entries, source_chunks, before=(), after=(), *, lan
     return BookPassage(source[start:end], around, preceding)
 
 
-def _relevant_cast(batch, text, guide):
-    """Guide entries for the batch's speakers and for characters named in `text`."""
+def _relevant_cast(batch, text, guide, language):
+    """Guide entries for the batch's speakers and for characters named in `text`, which is in `language`."""
     speakers = {e.get("speaker") for e in batch}
     text_words = set(words(text))
 
     def named(name):
+        name_words = words(name)
+        if language == "English":
+            return bool(name_words) and text_words.issuperset(name_words)
         # Russian names are inflected ("Кеннет" -> "Кеннету"), so a name word
         # matches any text word that starts with it minus its last two letters.
-        name_words = words(name)
         return bool(name_words) and all(
             any(t.startswith(w if len(w) <= 4 else w[:max(4, len(w) - 2)]) for t in text_words)
             for w in name_words)
@@ -344,7 +346,7 @@ def mark_fallback(batch_entries, corrected_entries, language):
             entry["fallback"] = True
 
 
-def speaker_flags(entries, book_text, guide, aliases):
+def speaker_flags(entries, book_text, guide, aliases, language):
     """{entry index: [speaker_checks flag]} for the script lines (structure records left
     out), checked against `book_text`; {} without it. The saved source chunks cannot
     stand in for the book: they lose most paragraph breaks, which mark the dialogue."""
@@ -355,7 +357,7 @@ def speaker_flags(entries, book_text, guide, aliases):
     if single_voice(lines):
         return {}
     flags = {}
-    for f in check_lines(lines, book_text, guide, aliases):
+    for f in check_lines(lines, book_text, guide, aliases, language=language):
         flags.setdefault(index[f["index"]], []).append(f)
     return flags
 
@@ -615,10 +617,7 @@ def main():
     api_key = llm_config["api_key"]
     model_name = llm_config["model_name"]
 
-    # Load custom review prompts or use defaults from review_prompts.txt
-    prompts_config = config["prompts"]
-    review_sys = prompts_config["review_system_prompt"] or REVIEW_SYSTEM_PROMPT
-    review_usr = prompts_config["review_user_prompt"] or REVIEW_USER_PROMPT
+    review_sys, review_usr = read_or_exit(config_store.stage_prompts, config, review_prompts)
 
     generation_config = config["generation"]
     batch_size = generation_config["review_batch_size"]
@@ -678,7 +677,7 @@ def main():
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
     book_text, _, aliases = load_inputs(data_dir())
-    flags = speaker_flags(entries, book_text, guide, aliases)
+    flags = speaker_flags(entries, book_text, guide, aliases, language)
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
     else:
@@ -734,7 +733,7 @@ def main():
                 previous_tail = [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
             source_context = None
         book_passage = batch_book_passage(batch, source_chunks, entries[:start], entries[end:], language=language)
-        evidence = source_evidence(batch, book_passage, guide)
+        evidence = source_evidence(batch, book_passage, guide, language)
         hints = batch_hints(entries, start, end, flags, guide)
         for extra in (evidence, hints):
             if extra:

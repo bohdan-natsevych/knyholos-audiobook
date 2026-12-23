@@ -17,7 +17,6 @@ import clip_check
 import config_store
 import drama3_tts
 import paths
-import ref_check
 import routing
 import script_check
 import text_integrity
@@ -367,7 +366,7 @@ class ProjectManager:
         """The line's clip, rendered by `route`, as _submit_checks takes it."""
         return {"uid": chunk["uid"], "audio_path": chunk["audio_path"], "render_sig": chunk.get("render_sig"),
                 "clip_version": chunk.get("clip_version"), "text": chunk.get("text", ""),
-                "language": ref_check.whisper_language(route.language), "whole": route.check == "whole_line"}
+                "language": route.language, "whole": route.check == "whole_line"}
 
     def _submit_checks(self, jobs, config):
         """Queue clips (_check_job) for the clip check."""
@@ -585,12 +584,13 @@ class ProjectManager:
         if not book_text:
             return lambda: None
         chunks = self.load_chunks()
+        language = self._load_config()["language"]
 
         def check():
             lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
             if speaker_checks.single_voice(lines):
                 return []
-            flags = speaker_checks.check_lines(lines, book_text, guide, aliases)
+            flags = speaker_checks.check_lines(lines, book_text, guide, aliases, language=language)
             return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
                     for f in flags if not chunks[f["index"]].get("speaker_ok")]
         return check
@@ -740,8 +740,7 @@ class ProjectManager:
         check = chunk.get("check") or {}
         if "heard" not in check:
             return None, "This line has no clip check result"
-        language = ref_check.whisper_language(self._load_config()["language"])
-        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], language)
+        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], self._load_config()["language"])
         return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),
                 "audio_path": chunk.get("audio_path"), "clip_version": chunk.get("clip_version"),
                 "ok": check.get("ok"), "accepted": bool(check.get("accepted")),

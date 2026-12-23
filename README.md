@@ -248,7 +248,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 
 **TTS Settings:**
 - **Device** - `auto` (recommended), `cuda`, `cpu`, or `mps`
-- **Language** - The book's language, for speech, the clip checks and the comparison with the book: Russian (default) or English
+- **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
 - **Parallel Workers** - Batch size for fast batch rendering (higher = more VRAM usage)
 - **Batch Seed** - Fixed seed for reproducible batch output (leave empty for random)
 - **Compile Codec** - Enable `torch.compile` for 3-4x faster batch decoding (adds ~30-60s warmup on first generation)
@@ -272,7 +272,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off) and **Voice Takes per Persona** (reference takes designed per speaker, default 3)
 - **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty
 - **Banned Tokens** - Comma-separated list of tokens to ban from LLM output (useful for disabling thinking mode on models like GLM4, DeepSeek-R1, etc.)
-- **Prompt Customization** - System and user prompts used for script generation. Defaults are loaded from `default_prompts.txt` and can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults (picks up edits without restarting the app)
+- **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
 
 ### Script Tab
 Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
@@ -292,7 +292,7 @@ Every script reply must reproduce its part of the book word for word. Words that
 
 Each review reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_failed.json`, and the next review with the same settings reviews only those.
 
-Review prompts are customizable in `review_prompts.txt` (same format as `default_prompts.txt`).
+Review prompts are customizable in `prompts/<language>/review_prompts.txt` (same format as `default_prompts.txt`).
 
 ### Voices Tab
 After script generation, voices are automatically loaded from the annotated script. For each speaker:
@@ -495,14 +495,14 @@ Alexandria exposes a REST API for programmatic access:
 # settings and the voices accept
 curl http://127.0.0.1:4200/api/capabilities
 
-# Get every setting, with its default when config.json does not have it (empty prompts fall
-# through to file defaults). 409 for an invalid config.json, with "problems" and "config": the
+# Get every setting, with its default when config.json does not have it (an empty prompt is the
+# one shipped for the book's language). 409 for an invalid config.json, with "problems" and "config": the
 # settings a save starts from
 curl http://127.0.0.1:4200/api/config
 
-# Get file-based default prompts (hot-reloads from default_prompts.txt) and the default
-# "generation" settings
-curl http://127.0.0.1:4200/api/default_prompts
+# Get the prompts shipped for a language (read from prompts/<language>/ on every request) and the
+# default "generation" settings
+curl "http://127.0.0.1:4200/api/default_prompts?language=English"
 
 # Save settings; those left out keep their values. 422 with "problems" when one is unknown,
 # invalid or not available in this release, and then nothing is saved
@@ -860,23 +860,22 @@ Conda's bundled ffmpeg on Windows often lacks the MP3 encoder (libmp3lame). Alex
 
 ## Prompt Customization
 
-LLM prompts are stored in plain-text files at the project root, split into system prompt and user prompt sections by a `---SEPARATOR---` delimiter:
+LLM prompts are stored in plain-text files, one folder per book language (`prompts/English/`, `prompts/Russian/`), split into system prompt and user prompt sections by a `---SEPARATOR---` delimiter. Both ask for the same result, but each has rules and examples of its own, such as how speech is marked (quotation marks in English, dialogue dashes in Russian) and how names are spelled:
 
 - **`default_prompts.txt`** — Prompts for script generation (annotation)
 - **`review_prompts.txt`** — Prompts for script review (error correction)
 - **`persona_prompts.txt`** — Prompts for persona generation
 
 **How it works:**
-- `app/default_prompts.py` and `app/review_prompts.py` read their respective files and export the prompts
+- **Language** in Setup (the book's language) chooses the folder. Each run's log names the file of every prompt it uses
+- `app/default_prompts.py`, `app/review_prompts.py` and `app/persona_prompts.py` read their respective files
 - Prompts hot-reload from disk on every request, so edits take effect immediately without restarting the app
-- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used. **Save Configuration** writes every prompt shown in the UI into `config.json`, so after editing a prompt file, clear those fields (or click "Reset to Defaults" and save) for the file to take effect
-- The "Reset to Defaults" button in the Web UI fetches the latest file defaults via `/api/default_prompts`
+- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used. **Save Configuration** leaves a prompt empty when it equals the one shipped for any language, so only prompts you changed are stored. After editing a prompt file, reload the page (or click "Reset to Defaults") before you save: a prompt field that still shows the old text would be stored as your own
+- The "Reset to Defaults" button in the Web UI fetches the latest file defaults of the selected language via `/api/default_prompts`
 
 **To customize prompts:**
 1. **Temporary (per-session):** Edit generation prompts directly in the Setup tab's Prompt Customization section
-2. **Permanent (all sessions):** Edit `default_prompts.txt` or `review_prompts.txt` directly — changes are picked up on the next request
-
-**English and Russian books:** The default LLM prompts cover the dialogue conventions of both languages: quotation marks, dash-led dialogue and their attributions. Set **Language** in Setup to the book's language.
+2. **Permanent (all sessions):** Edit the files in `prompts/<language>/` directly — changes are picked up on the next request
 
 ## Project Structure
 
@@ -897,8 +896,9 @@ Alexandria/
 │   ├── review_script.py       # LLM script review (second pass)
 │   ├── config_store.py        # What this release offers; every setting with its default; reads, checks and writes config.json
 │   ├── utils.py               # Shared utilities (atomic JSON writes)
-│   ├── default_prompts.py     # Generation prompt loader (reads default_prompts.txt)
-│   ├── review_prompts.py      # Review prompt loader (reads review_prompts.txt)
+│   ├── default_prompts.py     # Generation prompt loader (prompts/<language>/default_prompts.txt)
+│   ├── review_prompts.py      # Review prompt loader (prompts/<language>/review_prompts.txt)
+│   ├── persona_prompts.py     # Persona prompt loader (prompts/<language>/persona_prompts.txt)
 │   ├── project.py             # Chunk management & batch generation
 │   ├── parse_voices.py        # Voice extraction
 │   ├── config.json            # Runtime configuration (gitignored)
@@ -911,9 +911,7 @@ Alexandria/
 ├── designed_voices/           # Saved Voice Designer outputs (gitignored)
 ├── lora_datasets/             # LoRA training datasets (not available in this release; gitignored)
 ├── lora_models/               # Trained LoRA adapters (not available in this release; gitignored)
-├── default_prompts.txt        # LLM prompts for script generation
-├── review_prompts.txt         # LLM prompts for script review
-├── persona_prompts.txt        # LLM prompts for persona generation
+├── prompts/                   # LLM prompts for script generation, review and personas, per language
 ├── alexandria_local_steps_run.ipynb # Local single-GPU notebook (Windows)
 ├── alexandria_colab_run.ipynb # Google Colab notebook
 ├── install.js                 # Pinokio installer

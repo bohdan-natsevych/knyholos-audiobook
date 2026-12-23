@@ -10,6 +10,8 @@ import difflib
 import re
 import threading
 
+import config_store
+
 ASR_MODEL = "openai/whisper-large-v3-turbo"
 # On CPU, because during persona generation the GPU already holds the
 # VoiceDesign model and part of the LLM, and during rendering the TTS model.
@@ -64,12 +66,6 @@ def set_cpu_threads(threads):
         torch.set_num_threads(threads)
 
 
-def whisper_language(language):
-    """Whisper language name for the `language` setting, or None to auto-detect."""
-    lang = str(language or "").strip().lower()
-    return None if lang in ("", "auto") else lang
-
-
 # CLAUDE CODE: Whisper hears at most 30 s at a time, so a longer clip is heard in
 # windows cut at the quietest 50 ms frame (a pause between words) of each span.
 _WINDOW_FRAME_SECONDS = 0.05
@@ -96,8 +92,9 @@ def speech_windows(audio, sr, max_seconds=28.0, min_seconds=18.0):
 
 def transcribe(wav_path, language=None, last_seconds=None, digits=False):
     """What Whisper hears in the clip: the whole clip (heard in windows, see
-    speech_windows), or only its last `last_seconds`. Numbers come out spelled
-    as words, unless `digits` lets Whisper write them as digits.
+    speech_windows), or only its last `last_seconds`. `language` is the language's
+    code (config_store.LANGUAGE_CODES); without it Whisper detects the language.
+    Numbers come out spelled as words, unless `digits` lets Whisper write them as digits.
 
     CLAUDE CODE: Made to spell out a code such as "KRRJ-1211" or "AL-141-0-CVI-55",
     Whisper loops on it ("ПЯТЬ-ПЯТЬ-ПЯТЬ..."); with digits allowed it writes the code."""
@@ -127,18 +124,14 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False):
 
 
 # CLAUDE CODE: Whisper spells numbers out (see digit_token_ids), so digits in the
-# text are spelled out too before the two are compared. Keys are Whisper language
-# names; num2words has no Chinese, so Chinese text (and Auto) keeps its digits.
-_NUMBER_WORDS_LANG = {"russian": "ru", "english": "en", "german": "de", "french": "fr", "spanish": "es",
-                      "italian": "it", "portuguese": "pt", "japanese": "ja", "korean": "ko"}
-# A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st", "2e", "1\u00ba".
+# text are spelled out too before the two are compared.
+# A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st".
 _NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
 # A number written in groups of three digits ("40,000", "200 000"); it is read as one number.
 DIGIT_GROUPS = re.compile(r"(?<![\d,.])([1-9]\d{0,2})((?:[, \u00a0\u202f]\d{3})+)(?!\d|[,.]\d)")
 # Suffixes that make the number an ordinal (Russian: every suffix except the
 # cardinal case endings, as in "2-\u0445", "5-\u0442\u0438", "7-\u043c\u0438").
-_ORDINAL_SUFFIXES = {"en": {"st", "nd", "rd", "th"}, "fr": {"e", "er", "re", "\u00e8re", "eme", "\u00e8me"},
-                     "es": {"\u00ba", "\u00aa"}, "it": {"\u00ba", "\u00aa"}, "pt": {"\u00ba", "\u00aa"}}
+_EN_ORDINAL_SUFFIXES = {"st", "nd", "rd", "th"}
 _RU_CARDINAL_SUFFIXES = {"\u0445", "\u0443\u0445", "\u0435\u0445", "\u0451\u0445", "\u0442\u0438", "\u043c\u0438", "\u043c\u044f"}
 # Russian number endings have at most 3 letters ("-\u043e\u0433\u043e", "-\u044b\u043c\u0438"); more letters glued to a
 # number are a word of their own. Such a number is usually read as an ordinal: a
@@ -148,14 +141,14 @@ _CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 
 
 def spell_numbers(text, language):
-    """`text` with its numbers written as words in `language` (a Whisper language name).
+    """`text` with its numbers written as words in `language` (the setting's name; None leaves them).
 
     Words come in their base form ("426-\u0439" -> "\u0447\u0435\u0442\u044b\u0440\u0435\u0441\u0442\u0430 \u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u0448\u0435\u0441\u0442\u043e\u0439" even
     where the sentence needs "\u0448\u0435\u0441\u0442\u043e\u043c"); the comparisons are fuzzy enough for that.
     """
-    lang = _NUMBER_WORDS_LANG.get(str(language or "").lower())
-    if not lang:
+    if language is None:
         return text
+    lang = config_store.LANGUAGE_CODES[language]
     from num2words import num2words
 
     def spell(match):
@@ -174,7 +167,7 @@ def spell_numbers(text, language):
         if lang == "ru":
             ordinal = bool(suffix) and suffix not in _RU_CARDINAL_SUFFIXES
         else:
-            ordinal = suffix in _ORDINAL_SUFFIXES.get(lang, ())
+            ordinal = suffix in _EN_ORDINAL_SUFFIXES
         words = num2words(number, lang=lang, to="ordinal" if ordinal else "cardinal")
         keep = "" if ordinal or lang == "ru" or not suffix else " " + match.group(2)
         return f" {words}{keep} "
@@ -224,7 +217,7 @@ def _normalize(text, language=None):
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
     # "Винде'канна") joins it; Whisper writes such a word as one.
     text = re.sub(r"(?<=\w)['\u2019\u02bc](?=\w)", "", text)
-    if language == "russian":
+    if language == "Russian":
         text = latin_to_cyrillic(text)
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())

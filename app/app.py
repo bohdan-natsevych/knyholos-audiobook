@@ -35,9 +35,6 @@ import text_integrity
 
 # Import ProjectManager
 from project import ProjectManager, throughput_text
-from default_prompts import load_default_prompts
-from review_prompts import load_review_prompts
-from persona_prompts import load_persona_prompts
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
 # Setup logging
@@ -348,13 +345,15 @@ class CheckClipsRequest(BaseModel):
 class VoiceDesignPreviewRequest(BaseModel):
     description: str
     sample_text: str
-    language: Optional[Annotated[str, config_store.offered("languages")]] = None
+    language: Optional[Annotated[str, config_store.offered("languages")]] = None  # None = the book's language
 
 class VoiceDesignSaveRequest(BaseModel):
     name: str
     description: str
     sample_text: str
     preview_file: str
+    # The language of the preview, which its reply names; None = the book's language
+    language: Optional[Annotated[str, config_store.offered("languages")]] = None
 
 class LoraTrainingRequest(BaseModel):
     name: str
@@ -781,26 +780,12 @@ def _current_source() -> tuple[str, str] | None:
         return None
 
 
-def _default_prompts() -> dict:
-    """The prompts of the prompt files; a missing review or persona file is left out."""
-    system_prompt, user_prompt = load_default_prompts()
-    prompts = {"system_prompt": system_prompt, "user_prompt": user_prompt}
-    try:
-        prompts["review_system_prompt"], prompts["review_user_prompt"] = load_review_prompts()
-    except RuntimeError:
-        pass
-    try:
-        (prompts["persona_system_prompt"], prompts["persona_user_prompt"],
-         prompts["persona_advanced_prompt"]) = load_persona_prompts()
-    except RuntimeError:
-        pass
-    return prompts
-
 def _with_prompt_texts(config: dict) -> dict:
-    """`config` with the prompts it leaves empty taken from the prompt files."""
+    """`config` with the prompts it leaves empty as they are shipped for its language."""
     prompts = config["prompts"]
     if not all(prompts.values()):
-        prompts.update({name: text for name, text in _default_prompts().items() if not prompts[name]})
+        prompts.update({name: text for name, text in config_store.shipped_prompts(config["language"]).items()
+                        if not prompts[name]})
     return config
 
 @app.get("/api/config")
@@ -825,9 +810,9 @@ async def get_capabilities():
     return config_store.CAPABILITIES
 
 @app.get("/api/default_prompts")
-async def get_default_prompts():
-    """What Reset to Defaults shows: the prompts of the prompt files and the default generation settings."""
-    return {**_default_prompts(), "generation": config_store.GenerationConfig().model_dump()}
+async def get_default_prompts(language: Annotated[str, config_store.offered("languages")]):
+    """The prompts shipped for books in `language`, and in `generation` the default generation settings."""
+    return {**config_store.shipped_prompts(language), "generation": config_store.GenerationConfig().model_dump()}
 
 @app.post("/api/config")
 async def save_config(partial: Dict[str, Any]):
@@ -1232,6 +1217,14 @@ async def cancel_persona():
 
     return {"status": "cancelling"}
 
+def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
+    """The language recorded for a clip that was designed or uploaded here; None for any other file."""
+    folder, filename = os.path.split(os.path.normpath(os.path.join(DATA_DIR, ref_audio or "")))
+    for library, manifest in ((DESIGNED_VOICES_DIR, DESIGNED_VOICES_MANIFEST), (CLONE_VOICES_DIR, CLONE_VOICES_MANIFEST)):
+        if os.path.normcase(folder) == os.path.normcase(library):
+            return next((v.get("language") for v in _load_manifest(manifest) if v["filename"] == filename), None)
+    return None
+
 @app.post("/api/save_voice_config")
 async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     _require_project_ready()
@@ -1240,11 +1233,14 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     # CLAUDE CODE: Merge instead of replace. Voice cards only send the fields
     # they display, so a full replace would wipe fields written by persona
     # generation (e.g. ref_text of a design voice). A field sent as null is
-    # removed, which is how the UI clears alias_of.
+    # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
     for voice_name, config in config_data.items():
         voice_name = voice_name.strip()
         entry = dict(current_config.get(voice_name) or {})
-        entry.update(config.model_dump(exclude_unset=True))
+        sent = config.model_dump(exclude_unset=True)
+        if "ref_audio" in sent and sent["ref_audio"] != entry.get("ref_audio"):
+            entry["ref_language"] = _reference_language(sent["ref_audio"])
+        entry.update(sent)
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}
 
     atomic_json_write(current_config, VOICE_CONFIG_PATH)
@@ -1908,15 +1904,16 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
     if not engine:
         raise HTTPException(status_code=500, detail="Failed to initialize TTS engine")
 
+    language = request.language or config_store.load(CONFIG_PATH).language
     try:
         wav_path, sr = engine.generate_voice_design(
             description=request.description,
             sample_text=request.sample_text,
-            language=request.language,
+            language=language,
         )
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
-        result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
+        result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
         # CLAUDE CODE: A saved preview becomes the reference of a clone voice, whose engine can
         # have a length limit, so the UI warns before saving.
         from utils import audio_duration_seconds
@@ -1945,6 +1942,8 @@ async def voice_design_save(request: VoiceDesignSaveRequest):
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid voice name")
 
+    language = request.language or config_store.load(CONFIG_PATH).language
+
     # Generate unique ID
     voice_id = f"{safe_name}_{int(time.time())}"
     dest_filename = f"{voice_id}.wav"
@@ -1959,6 +1958,7 @@ async def voice_design_save(request: VoiceDesignSaveRequest):
         "name": request.name,
         "description": request.description,
         "sample_text": request.sample_text,
+        "language": language,
         "filename": dest_filename,
     })
     _save_manifest(DESIGNED_VOICES_MANIFEST, manifest)
@@ -2003,7 +2003,7 @@ async def clone_voices_list():
 
 @app.post("/api/clone_voices/upload")
 async def clone_voices_upload(file: UploadFile = File(...)):
-    """Upload an audio file for voice cloning."""
+    """Upload an audio file for voice cloning; it is recorded as speech in the book's language."""
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in ALLOWED_AUDIO_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported format. Use: {', '.join(ALLOWED_AUDIO_EXTS)}")
@@ -2012,6 +2012,7 @@ async def clone_voices_upload(file: UploadFile = File(...)):
     safe_name = project_store.sanitize_name(base_name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid filename")
+    language = config_store.load(CONFIG_PATH).language
 
     voice_id = f"{safe_name}_{int(time.time())}"
     dest_filename = f"{voice_id}{ext}"
@@ -2025,6 +2026,7 @@ async def clone_voices_upload(file: UploadFile = File(...)):
     manifest.append({
         "id": voice_id,
         "name": base_name,
+        "language": language,
         "filename": dest_filename,
     })
     _save_manifest(CLONE_VOICES_MANIFEST, manifest)

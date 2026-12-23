@@ -39,17 +39,21 @@ import numpy as np
 import openai
 import soundfile as sf
 
+import book_structure
 import character_guide
 import clip_check
 import config_store
 import audiocpp_design
+import default_prompts
 import drama3_tts
 import generate_personas
 import generate_script
 import paths
+import persona_prompts
 import project
 import project_store
 import ref_check
+import review_prompts
 import review_script
 import routing
 import speaker_checks
@@ -98,6 +102,18 @@ def _custom_voices(*speakers):
 
 def _source(messages):
     return messages[1]["content"].split("SOURCE TEXT:", 1)[1].strip()
+
+
+@contextlib.contextmanager
+def _broken_prompt_file(language, name):
+    """The path of a prompt file without separators, in a copy of the shipped ones that the code uses."""
+    with tempfile.TemporaryDirectory() as root:
+        shutil.copytree(os.path.join(paths.REPO_DIR, "prompts"), os.path.join(root, "prompts"))
+        path = os.path.join(root, "prompts", language, f"{name}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("One prompt.")
+        with mock.patch.object(paths, "REPO_DIR", root):
+            yield path
 
 
 def _fresh_data_dir(test) -> str:
@@ -367,7 +383,7 @@ class ScriptCheckTests(unittest.TestCase):
 
     def test_a_long_run_of_numbers_is_compared(self):
         numbers = [str(n) for n in range(1001, 1201)]
-        read = ref_check.spell_numbers(", ".join(numbers), "russian")
+        read = ref_check.spell_numbers(", ".join(numbers), "Russian")
         self.assertEqual(self.differences(", ".join(numbers), read, language="Russian"), [])
 
     def test_a_number_too_long_to_read_equals_only_itself(self):
@@ -377,10 +393,11 @@ class ScriptCheckTests(unittest.TestCase):
                 for long in ("1" * 36, number):
                     self.assertEqual(self.differences(f"Код {long}.", f"Код {long}.", language=language), [])
                     self.assertTrue(self.differences(f"Код {long}.", "Код один.", language=language))
-        # Beyond int()'s digit limit, and beyond num2words' Italian numbers.
-        for language, long in (("Russian", "1" * 4301), ("English", "1" * 4301), ("Italian", "1" * 67)):
+        # Beyond int()'s digit limit.
+        long = "1" * 4301
+        for language in ("Russian", "English"):
             with self.subTest(language=language, digits=len(long)):
-                self.assertEqual(ref_check.spell_numbers(long, language.lower()).strip(), long)
+                self.assertEqual(ref_check.spell_numbers(long, language).strip(), long)
                 self.assertTrue(self.differences(f"Код {long}.", "Код один.", language=language))
 
     def test_restored_entry_after_a_number_split_between_entries(self):
@@ -505,12 +522,12 @@ class ScriptCheckTests(unittest.TestCase):
                 source = re.sub(r"(\w\w)(?=\w\w)", rf"\1{mark}", clean)
                 source = re.sub("[–«»]", rf"{mark}\g<0>{mark}", source)
                 self.assertIn(f"во{mark}шёл", source)
-                marks, values = script_check.book_marks(source), []
+                marks, values = script_check.book_marks(source, "Russian"), []
                 chars = [i for i, char in enumerate(source) if not char.isspace()]
                 self.assertEqual(len(marks), len(chars))
                 hidden = {i for m in re.finditer(mark, source) for i in range(*m.span())}
                 self.assertEqual([value for i, value in zip(chars, marks) if i not in hidden],
-                                 script_check.book_marks(clean))
+                                 script_check.book_marks(clean, "Russian"))
                 dropped = source[source.index(f"сп{mark}ро"):source.index(f" {mark}–{mark} Ух")]
                 self.assertEqual(self.restored(source, dropped), ["спросил он тихо."])
                 self.assertEqual(self.restored(source, source[source.index("Ух"):source.index("\nОн по")]), [])
@@ -959,8 +976,9 @@ def _lines(*pairs):
     return [{"speaker": speaker, "text": text} for speaker, text in pairs]
 
 
-def _flags(lines, book, guide=None, aliases=None):
-    return [(f["index"], f["kind"]) for f in speaker_checks.check_lines(lines, book, guide, aliases)]
+def _flags(lines, book, guide=None, aliases=None, language="Russian"):
+    return [(f["index"], f["kind"])
+            for f in speaker_checks.check_lines(lines, book, guide, aliases, language=language)]
 
 
 class SpeakerCheckTests(unittest.TestCase):
@@ -987,14 +1005,14 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("ОРЁЛ", "Сагиттар, чей шлем украшал расправивший крылья орёл, повернулся к "
                                        "своему сеньору:"),
                        ("САГИТТАР", "Мой король?"))
-        flags = speaker_checks.check_lines(lines, self.SAGITTAR, self.GUIDE)
+        flags = speaker_checks.check_lines(lines, self.SAGITTAR, self.GUIDE, language="Russian")
         self.assertEqual([(f["index"], f["kind"], f["speaker"]) for f in flags],
                          [(2, "narration_as_character", "NARRATOR")])
 
     def test_mixed_line_gets_a_split_at_the_attribution(self):
         book = ("   – Когда-то жил писатель, – начал Он, – сочинитель детских рассказов, написавший историю "
                 "о деревянной марионетке.\n")
-        flags = speaker_checks.check_lines(_lines(("ИМПЕРАТОР", book.strip()[2:])), book, self.GUIDE)
+        flags = speaker_checks.check_lines(_lines(("ИМПЕРАТОР", book.strip()[2:])), book, self.GUIDE, language="Russian")
         self.assertEqual([f["kind"] for f in flags], ["mixed_line"])
         self.assertEqual(flags[0]["parts"], [
             {"speaker": "ИМПЕРАТОР", "text": "Когда-то жил писатель,"},
@@ -1004,7 +1022,7 @@ class SpeakerCheckTests(unittest.TestCase):
 
     def test_speech_inside_a_narrator_line_is_flagged_with_a_split(self):
         book = "   Она рассмеялась. Один из её придворных находился в камере поблизости. – Севик?\n"
-        flags = speaker_checks.check_lines(_lines(("NARRATOR", book.strip())), book, self.GUIDE)
+        flags = speaker_checks.check_lines(_lines(("NARRATOR", book.strip())), book, self.GUIDE, language="Russian")
         self.assertEqual([f["kind"] for f in flags], ["speech_in_narration"])
         self.assertEqual(flags[0]["parts"], [
             {"speaker": "NARRATOR", "text": "Она рассмеялась. Один из её придворных находился в камере поблизости."},
@@ -1020,7 +1038,7 @@ class SpeakerCheckTests(unittest.TestCase):
     def test_attribution_that_names_another_character_is_flagged(self):
         book = "   – Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать.\n"
         lines = _lines(("ЗЕФОН", "Да, да,"), ("NARRATOR", "– Лэнд махнул рукой Кровавому Ангелу замолчать."))
-        flags = speaker_checks.check_lines(lines, book, self.GUIDE)
+        flags = speaker_checks.check_lines(lines, book, self.GUIDE, language="Russian")
         self.assertEqual([(f["index"], f["kind"], f["speaker"]) for f in flags], [(0, "attribution", "ЛЭНД")])
         # Another form of the guide name is the same character.
         self.assertEqual(_flags(_lines(("АРХАН ЛЭНД", "Да, да,"),
@@ -1045,8 +1063,8 @@ class SpeakerCheckTests(unittest.TestCase):
         lines = _lines(("ПОЖИЛОЙ", "Беги, Скойя,"), ("NARRATOR", "– сказал отец, глядя ей в глаза."),
                        ("ПИЛОТ", "Сестра,"), ("NARRATOR", "– громче повторил он. Марея прижала палец к губам."),
                        ("ЛЭНД", "Почему?"), ("NARRATOR", "– Когда Кровавый Ангел не ответил, Лэнд продолжил."))
-        self.assertEqual([f for f in speaker_checks.check_lines(lines, book, guide) if f["kind"] == "attribution"],
-                         [])
+        self.assertEqual([f for f in speaker_checks.check_lines(lines, book, guide, language="Russian")
+                          if f["kind"] == "attribution"], [])
 
     def test_gender_that_contradicts_the_guide_is_flagged(self):
         book = ("   – Дом, – произнёс он.\n"
@@ -1078,7 +1096,7 @@ class SpeakerCheckTests(unittest.TestCase):
         lines = _lines(("ДИОКЛЕТИАН", "Боги,"), ("NARRATOR", "– сказал Диоклетиан."),
                        ("ДИОКЛЕТИАН", "Я изучал их предания."), ("NARRATOR", "Это не просто статуи героев."),
                        ("ДИОКЛЕТИАН", "Многие из них изображают ложных богов."), ("NARRATOR", "Зефон кивнул."))
-        flags = speaker_checks.check_lines(lines, book, guide)
+        flags = speaker_checks.check_lines(lines, book, guide, language="Russian")
         self.assertEqual([(f["index"], f["kind"], f["paragraph_speakers"]) for f in flags],
                          [(3, "speech_in_narration", ["ДИОКЛЕТИАН"])])
 
@@ -1110,13 +1128,97 @@ class SpeakerCheckTests(unittest.TestCase):
                 "Новый голос раздался в воксе.\n")
         lines = _lines(("СКВОЯ", "Скойя кивнула."), ("НРАВОТ", "Ярик и Ярин молчали."),
                        ("НОВЫЙ ГОЛОС", "Новый голос раздался в воксе."))
-        flags = [f for f in speaker_checks.check_lines(lines, book, self.GUIDE) if f["kind"] == "unknown_label"]
+        flags = [f for f in speaker_checks.check_lines(lines, book, self.GUIDE, language="Russian")
+                 if f["kind"] == "unknown_label"]
         self.assertEqual([(f["index"], f["speaker"]) for f in flags], [(0, "СКОЙЯ"), (1, None)])
         self.assertTrue(speaker_checks._known_in_book("НОВОГО", sorted(script_check.words("новый"))))
         # Two real characters with similar names are both in the book.
         lines = _lines(("ЯРИК", "Ярик и Ярин молчали."), ("ЯРИН", "Ярик и Ярин молчали."))
-        self.assertEqual([f for f in speaker_checks.check_lines(lines, book + book, self.GUIDE)
+        self.assertEqual([f for f in speaker_checks.check_lines(lines, book + book, self.GUIDE, language="Russian")
                           if f["kind"] == "unknown_label"], [])
+
+    ENGLISH_GUIDE = [{"label": "ELENA", "also_called": ["Elena"], "gender": "female"},
+                     {"label": "MARCUS", "also_called": ["Marcus"], "gender": "male"},
+                     {"label": "O'NEIL", "also_called": ["Dr. O'Neil"], "gender": "male"}]
+    # A paragraph and its lines, split as they should be.
+    ENGLISH = (
+        ('"We should leave," he said, pulling on his coat. "Now, before they notice."',
+         ("MARCUS", "We should leave,"), ("NARRATOR", "he said, pulling on his coat."),
+         ("MARCUS", "Now, before they notice.")),
+        ("“I don’t know,” said Elena. “Isn’t it O’Neil’s?”",
+         ("ELENA", "I don’t know,"), ("NARRATOR", "said Elena."), ("ELENA", "Isn’t it O’Neil’s?")),
+        ("“I don’t know,” said Elena. “Isn’t it O’Neil’s?”",
+         ("ELENA", "“I don’t know,”"), ("NARRATOR", "said Elena."), ("ELENA", "“Isn’t it O’Neil’s?”")),
+        ("Marcus cleared his throat and said, “Good morning.”",
+         ("NARRATOR", "Marcus cleared his throat and said,"), ("MARCUS", "Good morning.")),
+        ("‘Don’t touch the dogs’ dinner,’ she told Marcus. ‘It’s Dr O’Neil’s “gift”, not ours.’",
+         ("ELENA", "Don’t touch the dogs’ dinner,"), ("NARRATOR", "she told Marcus."),
+         ("ELENA", "It’s Dr O’Neil’s “gift”, not ours.")),
+        ("'Don't touch it,' said Marcus. 'It isn't yours.'",
+         ("MARCUS", "Don't touch it,"), ("NARRATOR", "said Marcus."), ("MARCUS", "It isn't yours.")),
+        ("‘Yes’, said Marcus, ‘I know’.",
+         ("MARCUS", "Yes"), ("NARRATOR", "said Marcus,"), ("MARCUS", "I know")),
+        ("“I told you”—he struck the table—“to leave.”",
+         ("MARCUS", "I told you"), ("NARRATOR", "he struck the table"), ("MARCUS", "to leave.")),
+        ("“It was raining—it always rains—when we came.\n\n“Nobody was at home.”",
+         ("MARCUS", "It was raining—it always rains—when we came."), ("MARCUS", "Nobody was at home.")),
+        ("‘Give 'em the dogs' dinner,’ said Elena. ‘He said, “Go!” and left.’",
+         ("ELENA", "Give 'em the dogs' dinner,"), ("NARRATOR", "said Elena."), ("ELENA", "He said, “Go!” and left.")),
+        ("‘He told me, “My story begins in the East.\n\n‘“It was hot,” he said.’",
+         ("MARCUS", "He told me, “My story begins in the East."), ("MARCUS", "“It was hot,” he said.")),
+        # A title, a thought, apostrophes, a name that is not the speaker's.
+        ("They called the old house “The Folly,” and nobody went near it.",
+         ("NARRATOR", "They called the old house “The Folly,” and nobody went near it.")),
+        ("“The Folly,” as they called it, was empty.", ("NARRATOR", "“The Folly,” as they called it, was empty.")),
+        ("“Yes, sir,” was the answer.", ("MARCUS", "Yes, sir,"), ("NARRATOR", "was the answer.")),
+        ("“What a fool,” he thought, and he smiled.", ("NARRATOR", "“What a fool,” he thought, and he smiled.")),
+        ("'Tis late, and the dogs' dinner is cold. Give 'em the rest of the '90s wine.",
+         ("NARRATOR", "'Tis late, and the dogs' dinner is cold. Give 'em the rest of the '90s wine.")),
+        ("“Stop!” Elena’s brother cried. “Wait!” He told Elena to stay. “Go,” he told Elena.",
+         ("MARCUS", "Stop!"), ("NARRATOR", "Elena’s brother cried."), ("MARCUS", "Wait!"),
+         ("NARRATOR", "He told Elena to stay."), ("MARCUS", "Go,"), ("NARRATOR", "he told Elena.")),
+        # Lines of a fixed width: a paragraph is its blank-line block.
+        ("“I do not want it, and I do\nnot care to know it. Leave this house at\nonce,” said Elena,\nand she shut the\n"
+         "door.\n\nMarcus went out into the rain\nwithout a word.",
+         ("ELENA", "I do not want it, and I do not care to know it. Leave this house at once,"),
+         ("NARRATOR", "said Elena, and she shut the door. Marcus went out into the rain without a word.")))
+
+    def test_right_labels_of_an_english_book_are_not_flagged(self):
+        for book, *pairs in self.ENGLISH:
+            with self.subTest(book=book):
+                self.assertEqual(_flags(_lines(*pairs), book, self.ENGLISH_GUIDE, language="English"), [])
+
+    def test_wrong_labels_of_an_english_book_are_flagged(self):
+        for quotes in ("“”", '""', "‘’", "''"):
+            book = "“We should leave,” said Marcus, and he took Elena’s coat. “Now.”".replace(
+                "“", quotes[0]).replace("”", quotes[1])
+            speech, narration, rest = "We should leave,", "said Marcus, and he took Elena’s coat.", "Now."
+            whole = f"{speech} {narration} {rest}"
+            for name, pairs, expected in (
+                    ("the narrator speaks", [("NARRATOR", whole)], [(0, "speech_in_narration")]),
+                    ("narration in the line", [("MARCUS", whole)], [(0, "mixed_line")]),
+                    ("a character narrates", [("MARCUS", speech), ("MARCUS", narration), ("MARCUS", rest)],
+                     [(1, "narration_as_character")]),
+                    ("another speaker", [("ELENA", speech), ("NARRATOR", narration), ("MARCUS", rest)],
+                     [(0, "attribution")])):
+                with self.subTest(name, quotes=quotes):
+                    self.assertEqual(_flags(_lines(*pairs), book, self.ENGLISH_GUIDE, language="English"), expected)
+        flags = speaker_checks.check_lines(_lines(("MARCUS", book)), book, self.ENGLISH_GUIDE, language="English")
+        self.assertEqual([(p["speaker"], p["text"]) for p in flags[0]["parts"]], [
+            ("MARCUS", "'We should leave,'"), ("NARRATOR", narration), ("MARCUS", "'Now.'")])
+
+    def test_quotes_that_cannot_be_paired_give_no_flag(self):
+        for book in ('"We should leave, he said. " Now', 'He was 5\'10" tall and "strong.',
+                     "“We „should” leave,“ he said.", "— We should leave, he said.", "«We should leave», he said.",
+                     # A closing ' or ’ that can be an apostrophe, and a ‘ that can be one.
+                     *BookMarkTests.LOR, "'I saw the boys' mother. She was 'ere,' he said.", "‘I saw the boys’ mother.",
+                     "‘4th. Hudson came. Same old platform.", "‘Tis late.", "'Tis late.", "They called him 'Enry.",
+                     "‘ Sit down, ’ said Elena.", "' Sit down, ' said Elena.", "He said‘Sit down’ to Elena.",
+                     "“Yes,” said Elena. ‘ Sit down, ’ said Marcus.",
+                     "‘He said, “Go,’ Elena told him. Marcus left."):
+            for speaker in ("MARCUS", "NARRATOR"):
+                with self.subTest(book=book, speaker=speaker):
+                    self.assertEqual(_flags(_lines((speaker, book)), book, self.ENGLISH_GUIDE, language="English"), [])
 
     def test_inputs_come_from_the_project_files(self):
         root = tempfile.mkdtemp()
@@ -1140,11 +1242,52 @@ class SpeakerCheckTests(unittest.TestCase):
 class BookStructureTests(unittest.TestCase):
     def test_scene_breaks_and_headings(self):
         book = "Chapter 1\n\nText one.\n\n* * *\n\nText two.\n\nIV\n\nPart of the crowd left."
-        self.assertEqual(split_book(book), [(HEADING, "Chapter 1"), ("text", "Text one."), (SCENE_BREAK, None),
-                                            ("text", "Text two."), (HEADING, "IV"), ("text", "Part of the crowd left.")])
+        self.assertEqual(split_book(book, "English"), [(HEADING, "Chapter 1"), ("text", "Text one."), (SCENE_BREAK, None),
+                                                       ("text", "Text two."), (HEADING, "IV"),
+                                                       ("text", "Part of the crowd left.")])
 
     def test_dialogue_line_is_not_a_heading(self):
-        self.assertEqual([k for k, _ in split_book("– Chapter one, he said")], ["text"])
+        self.assertEqual([k for k, _ in split_book("– Chapter one, he said", "English")], ["text"])
+
+    def test_headings_follow_the_language(self):
+        for heading, languages in (("Chapter 3", ["English", "Russian"]), ("Глава 3", ["Russian"]), ("XII.", ["English", "Russian"]),
+                                   ("Epilogue", ["English", "Russian"]), ("Часть первая", ["Russian"])):
+            for language in ("English", "Russian"):
+                with self.subTest(heading, language=language):
+                    self.assertEqual([k for k, _ in split_book(f"{heading}\n\nText.", language)],
+                                     [HEADING, "text"] if language in languages else ["text"])
+
+    def test_english_heading_forms(self):
+        for heading in ("CHAPTER I.", "Chapter 12. The Mail.", "CHAPTER 105. Does the Whale Diminish?", "Part One",
+                        "# Chapter 4."):
+            with self.subTest(heading):
+                self.assertEqual(split_book(f"{heading}\n\nText.", "English"),
+                                 [(HEADING, heading.lstrip("# ")), ("text", "Text.")])
+        # In lower case with nothing but a number.
+        for heading in ("chapter one", "chapter 12", "part iv", "book twenty-one", "# act two"):
+            with self.subTest(heading):
+                self.assertEqual(split_book(f"Text.\n\n{heading}\n\nText.", "English"),
+                                 [("text", "Text."), (HEADING, heading.lstrip("# ")), ("text", "Text.")])
+        # The second line of a paragraph with fixed line lengths, and sentences.
+        for line in ("part of his face, extending down past the cheekbones, a black vizard", "Chapter 3 was short.",
+                     "Part of it was gone. 3. was left.", "chapter one was short", "chapter one.", "part of it",
+                     "book one by one", "act mild"):
+            with self.subTest(line):
+                self.assertEqual(split_book(f"He covered\n{line}", "English"), [("text", f"He covered\n{line}")])
+
+    def test_a_bare_numeral_in_an_english_paragraph_is_no_heading(self):
+        for text in ("“Who was it?” Elena asked. She knew it as well as\nI.", "They were nine, and the year was\n12.",
+                     "He lived at No.\n12."):
+            with self.subTest(text):
+                self.assertEqual(split_book(f"{text}\n\nMarcus nodded.", "English"),
+                                 [("text", f"{text}\n\nMarcus nodded.")])
+                self.assertIn(HEADING, [kind for kind, _ in split_book(f"{text}\n\nMarcus nodded.", "Russian")])
+        # The last one is a book whose paragraphs have no blank lines between them.
+        for before in ("", "Text.\n\n", "Part One\n", "Text\n***\n", "He left.\n", "“Go.”\n"):
+            for numeral in ("I", "IV.", "12"):
+                with self.subTest(before=before, numeral=numeral):
+                    self.assertEqual(split_book(f"{before}{numeral}\nText.", "English")[-2:],
+                                     [(HEADING, numeral), ("text", "Text.")])
 
 
 class ScriptGenerationTests(unittest.TestCase):
@@ -1256,7 +1399,7 @@ class ScriptGenerationTests(unittest.TestCase):
     def test_prompts_of_all_chunks_start_with_the_same_guide(self):
         # The LLM server reuses the work on the start that a prompt shares with the previous one.
         guide = [{"label": "КЕННЕТ", "gender": "male", "also_called": ["Кеннет"], "about": "captain"}]
-        prompts = [generate_script._build_user_prompt(generate_script.DEFAULT_USER_PROMPT, f"Text {n}.", n, 3,
+        prompts = [generate_script._build_user_prompt(default_prompts.load("Russian")[1], f"Text {n}.", n, 3,
                                                       _entries("Before."), guide) for n in (1, 2, 3)]
         self.assertIn("- КЕННЕТ (male); also called: Кеннет — captain", os.path.commonprefix(prompts))
 
@@ -1281,8 +1424,7 @@ class ScriptGenerationTests(unittest.TestCase):
         with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", self.progress_path), \
                 contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
             entries = generate_script.script_items(
-                client, "m", items, fingerprint, None, generate_script.DEFAULT_SYSTEM_PROMPT,
-                generate_script.DEFAULT_USER_PROMPT, SAMPLING, "Russian")
+                client, "m", items, fingerprint, None, *default_prompts.load("Russian"), SAMPLING, "Russian")
         return entries, out.getvalue()
 
     def stats(self, output):
@@ -1614,10 +1756,10 @@ class BookMarkTests(unittest.TestCase):
         self.tmp = _fresh_data_dir(self)
 
     def first_chunk(self):
-        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE)
+        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE, "Russian")
         chunk = items[0][1]
         self.assertNotIn("\n", chunk)
-        return chunk, generate_script.chunk_marks(self.BOOK, items)[0]
+        return chunk, generate_script.chunk_marks(self.BOOK, items, "Russian")[0]
 
     def dropping(self, dropped, rejected=None):
         """A fake LLM that copies the source without `dropped`; its reply to `rejected` has a wrong word."""
@@ -1651,8 +1793,8 @@ class BookMarkTests(unittest.TestCase):
 
     def test_changed_words_are_judged_by_the_book(self):
         book = self.BOOK + "\nОни долго шли вдоль реки и молчали." * 10
-        items = generate_script.book_items(book, 600)
-        chunk, marks = items[0][1], generate_script.chunk_marks(book, items)[0]
+        items = generate_script.book_items(book, 600, "Russian")
+        chunk, marks = items[0][1], generate_script.chunk_marks(book, items, "Russian")[0]
         self.assertNotIn("\n", chunk)
         for name, words, others, put_back in (
                 ("narration", "медленно поднимался", "быстро поднялся", True),
@@ -1700,8 +1842,8 @@ class BookMarkTests(unittest.TestCase):
     def test_marks_of_a_book_with_headings_breaks_and_markup(self):
         book = "\n".join(["Глава 1", "Город\u00a0спал &lt;Ур&gt;.", "– Пора.", "***",
                           "[Картинка: _4.jpg] Ветер стих, – сказал он.", "– Да, – ответил он."])
-        items = generate_script.book_items(book, 3000)
-        marks = generate_script.chunk_marks(book, items)
+        items = generate_script.book_items(book, 3000, "Russian")
+        marks = generate_script.chunk_marks(book, items, "Russian")
         chunks = [value for kind, value in items if kind == "text"]
         self.assertEqual(len(marks), len(chunks))
         narration = []
@@ -1713,8 +1855,8 @@ class BookMarkTests(unittest.TestCase):
         self.assertEqual(narration, [["городспал", "ур"], ["ветерстих", "сказалон", "ответилон"]])
 
     def test_a_retry_of_failed_chunks_judges_by_the_book(self):
-        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE)
-        marks = generate_script.chunk_marks(self.BOOK, items)
+        items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE, "Russian")
+        marks = generate_script.chunk_marks(self.BOOK, items, "Russian")
         chunks = [value for _, value in items]
         progress = os.path.join(self.tmp, "progress.json")
 
@@ -1741,13 +1883,115 @@ class BookMarkTests(unittest.TestCase):
         self.assertIn("сразу спросил Вальдор.", [e["text"] for e in entries])
 
 
+    # The Sign of the Four, with straight and with curly single quotation marks.
+    LOR = ("'Lor' bless you, sir, he is that, and forward. He gets a'most too much for me to manage, "
+           "'specially when my man is away days at a time.'",
+           "‘Lor’ bless you, sir, he is that, and forward. He gets a’most too much for me to manage, "
+           "’specially when my man is away days at a time.")
+
+    def restored(self, book, dropped):
+        """What is put back into a reply that left `dropped` out of its chunk of an English book."""
+        items = generate_script.book_items(book, 3000, "English")
+        marks = generate_script.chunk_marks(book, items, "English")
+        chunks = [value for kind, value in items if kind == "text"]
+        self.assertEqual([len(m) for m in marks], [len("".join(chunk.split())) for chunk in chunks])
+        [(chunk, chunk_marks)] = [(c, m) for c, m in zip(chunks, marks) if dropped in c]
+        reply = _entries(*[t for t in chunk.split(dropped) if script_check.words(t)])
+        return script_check.restore_missing_text(chunk, reply, "English", marks=chunk_marks)[1]
+
+    def test_speech_with_doubtful_marks_is_not_restored(self):
+        gloria = "‘4th. Hudson came. Same old platform.\n\n‘7th. Set the pips on McCauley.\n\n‘9th. McCauley cleared.’"
+        for book, dropped in (
+                (self.LOR[0], "He gets a'most too much for me to manage,"),
+                (self.LOR[1], "He gets a’most too much for me to manage,"),
+                ("'I saw the boys' mother. She was 'ere,' he said.", "She was 'ere,"),
+                (gloria, "‘7th. Set the pips on McCauley."), (gloria.replace("‘", "'").replace("’", "'"), "Hudson came."),
+                ("Elena stood up.\n\n‘Tis late.\n\nMarcus nodded.", "‘Tis late."),
+                ("Elena stood up.\n\n'Tis late.\n\nMarcus nodded.", "'Tis late."),
+                ("Marcus stood up. ‘ Sit down, ’ said Elena.", "‘ Sit down, ’"),
+                ("Marcus stood up. ' Sit down, ' said Elena.", "' Sit down, '"),
+                ("“Yes,” said Elena. ‘ Sit down, ’ said Marcus.", "‘ Sit down, ’"),
+                ("“Yes,” said Elena. ‘Sit down,’ said Marcus.", "‘Sit down,’")):
+            with self.subTest(book=book, dropped=dropped):
+                self.assertIn(dropped, book)
+                self.assertEqual(self.restored(book, dropped), [])
+
+    def test_an_open_quotation_of_an_english_book_lasts_until_it_closes(self):
+        letter = "\n\n".join(["Elena unfolded it.", "“{}ear John,", "I am well.", "I saw “The Folly” today.",
+                             "“The Folly” is empty.", "Come soon, all of you.", "Mary.”", "Marcus nodded.",
+                             "“Well?” asked Elena.", "He shrugged."])
+        for quotes in ("“”", '""', "‘’", "''"):
+            # "'dear" can be an elided word, until the letter closes.
+            for first in "Dd":
+                book = letter.format(first).replace("“", quotes[0]).replace("”", quotes[1])
+                for dropped in ("I am well.", "today.", "is empty.", "Come soon, all of you."):
+                    with self.subTest(quotes=quotes, first=first, dropped=dropped):
+                        self.assertEqual(self.restored(book, dropped), [])
+                for dropped in ("Elena unfolded it.", "Marcus nodded.", "He shrugged."):
+                    with self.subTest(quotes=quotes, first=first, dropped=dropped):
+                        self.assertEqual(self.restored(book, dropped), [dropped])
+
+    def test_an_apostrophe_that_looks_like_an_opening_mark_is_no_open_quotation(self):
+        for line in ("They called him 'Enry.", "They called him ‘Enry.", "'Enry had gone.", "‘Enry had gone."):
+            with self.subTest(line):
+                book = f"{line}\n\nHe was late.\n\n“Come in,” said Elena.\n\nMarcus sat down."
+                self.assertEqual(self.restored(book, "Marcus sat down."), ["Marcus sat down."])
+
+    def test_chunks_of_an_english_book_are_judged_as_the_whole_book(self):
+        for between in ("***", "CHAPTER II.", "Chapter 2\n\n***"):
+            book = f"“My story begins in the East.\n\n{between}\n\nIt was a hot day.\n\n“I was young.”\n\nHe sighed."
+            with self.subTest(between):
+                self.assertEqual(self.restored(book, "It was a hot day."), [])
+                self.assertEqual(self.restored(book, "He sighed."), ["He sighed."])
+                spoken = _lines(("NARRATOR", "It was a hot day."), ("MARCUS", "It was a hot day."))
+                for line in spoken:
+                    self.assertEqual(_flags([line], book, [{"label": "MARCUS"}], language="English"), [])
+        # The next paragraph of a speech can stand behind a scene break.
+        book = "“My story begins in the East.\n\n***\n\n“It was a hot day.”"
+        self.assertEqual([f["kind"] for f in speaker_checks.check_lines(
+            _lines(("NARRATOR", "My story begins in the East.")), book, language="English")], ["speech_in_narration"])
+
+    def test_narration_of_an_english_book_is_restored(self):
+        book = "\n\n".join([
+            "The rain had stopped—at last.", "“Where is he?” asked Marcus—he didn’t look up. “Answer me!”",
+            "“He’s dead.”", "'He was a good man,' said Elena.", "They called him \"The Duke,\" and nobody knew why."])
+        items = generate_script.book_items(book, 3000, "English")
+        [chunk], [marks] = [value for _, value in items], generate_script.chunk_marks(book, items, "English")
+        for dropped, narration in (("The rain had stopped—at last.", True), ("asked Marcus—he didn’t look up.", True),
+                                   ("said Elena.", True), ("Answer me!", False), ("“He’s dead.”", False),
+                                   ("'He was a good man,'", False), ("\"The Duke,\"", False)):
+            with self.subTest(dropped):
+                self.assertIn(dropped, chunk)
+                reply = _entries(*[t for t in chunk.split(dropped) if script_check.words(t)])
+                self.assertEqual(script_check.restore_missing_text(chunk, reply, "English", marks=marks)[1],
+                                 [dropped] if narration else [])
+
+
 class CharacterGuideTests(unittest.TestCase):
+    def test_the_guide_prompt_has_examples_of_the_language(self):
+        english, russian = character_guide.guide_prompt("English"), character_guide.guide_prompt("Russian")
+        self.assertNotRegex(english, "[А-Яа-яЁё]|Russian|example_")
+        self.assertRegex(russian, "[А-Яа-я]")
+        for prompt in (english, russian):
+            for field in ("{guide}", "{part}", "{section}"):
+                self.assertEqual(prompt.count(field), 1)
+
+    def test_english_names_are_not_inflected(self):
+        """"Marcus" is no form of "march", so only the names themselves are counted and found."""
+        book = "Marcus Reed came in. Marcus sat down. Marcus's coat was wet. March was cold, and the marches were long. " \
+               "Reed. " + "The reeds moved. " * 5
+        guide = [{"label": "MARCUS REED", "also_called": ["Marcus", "Reed"], "about": ""}]
+        self.assertEqual(character_guide.prefer_common_names(guide, book, "English"), {"MARCUS REED": "MARCUS"})
+        for text, found in (("The marches were long.", []), ("Marcus's coat was wet.", ["MARCUS"])):
+            self.assertEqual([e["label"] for e in review_script._relevant_cast(
+                [{"speaker": "NARRATOR"}], text, [{"label": "MARCUS", "also_called": []}], "English")], found)
+
     def test_failed_section_is_not_marked_done(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "character_guide.json")
         book = "Some text. " * 20
-        args = (book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+        args = (book, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with mock.patch.object(character_guide, "GUIDE_PATH", path):
             with self.assertRaises(character_guide.GuideSectionFailed):
                 character_guide.build_character_guide(FakeClient(lambda m: ("not json", "stop")), "m", *args)
@@ -1758,7 +2002,8 @@ class CharacterGuideTests(unittest.TestCase):
 
     def test_a_guide_that_was_cut_off_says_to_raise_max_tokens(self):
         path = os.path.join(_fresh_data_dir(self), "character_guide.json")
-        args = ("Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+        args = ("Some text. " * 20, generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192,
+                "Russian")
         for reply, advised in ((('[{"label": "ANNA"', "length"), True), (("not json", "stop"), False)):
             with self.subTest(reply), mock.patch.object(character_guide, "GUIDE_PATH", path), \
                     contextlib.redirect_stdout(io.StringIO()), \
@@ -1809,12 +2054,12 @@ class CharacterGuideTests(unittest.TestCase):
                  {"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "about": ""},
                  {"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "about": ""},
                  {"label": "СЕВИК", "also_called": ["герольд"], "about": ""}]
-        renamed = character_guide.prefer_common_names(guide, book)
+        renamed = character_guide.prefer_common_names(guide, book, "Russian")
         # "Ра" is too short to count reliably; СЕВИК is another character's label.
         self.assertEqual(renamed, {"КОНСТАНТИН ВАЛЬДОР": "ВАЛЬДОР", "АРХАН ЛЭНД": "ЛЭНД"})
         self.assertEqual(guide[0]["also_called"], ["кустодий", "Константин Вальдор"])
         self.assertEqual(guide[1]["about"], "Serves ВАЛЬДОР.")
-        self.assertEqual(character_guide.prefer_common_names(guide, book), {})
+        self.assertEqual(character_guide.prefer_common_names(guide, book, "Russian"), {})
 
     def test_renamed_labels_are_saved_with_the_guide(self):
         tmp = tempfile.mkdtemp()
@@ -1825,7 +2070,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ЛЭНД"])
@@ -1876,7 +2121,7 @@ class CharacterGuideTests(unittest.TestCase):
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
             guide = character_guide.build_character_guide(
                 FakeClient(lambda m: (reply, "stop")), "m", "Деврам Севик пришёл.",
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
@@ -1891,11 +2136,11 @@ class CharacterGuideTests(unittest.TestCase):
                  {"label": "СЕВИК", "also_called": [], "gender": "male", "about": "Courtier."}]
         sections = generate_script.split_into_chunks(book, max_size=len(book) + 2000)
         with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
-            character_guide._save_progress(character_guide._fingerprint(book, 110000, "m", 8192),
+            character_guide._save_progress(character_guide._fingerprint(book, 110000, "m", 8192, "Russian"),
                                            len(sections), len(sections), guide)
             built = character_guide.build_character_guide(
                 FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", book,
-                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192)
+                generate_script.split_into_chunks, generate_script.clean_json_string, 110000, 8192, "Russian")
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
@@ -1989,13 +2234,13 @@ class ReviewTests(unittest.TestCase):
         guide = [{"label": "КЕННЕТ", "gender": "male", "also_called": []},
                  {"label": "ANNA", "gender": "female", "also_called": []}]
         passage = review_script.batch_book_passage(batch, sources, language="Russian")
-        evidence = review_script.source_evidence(batch, passage, guide)
+        evidence = review_script.source_evidence(batch, passage, guide, "Russian")
         before, after = evidence.split("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n")
         self.assertIn("Old chunk text.\n\nEarlier words here.", before)
         self.assertTrue(after.startswith(passage.text + "\n\nCHARACTER GUIDE"), after)
         self.assertIn("КЕННЕТ", evidence)
         self.assertNotIn("ANNA", evidence)
-        self.assertEqual(review_script.source_evidence(batch, None, guide), "")
+        self.assertEqual(review_script.source_evidence(batch, None, guide, "Russian"), "")
 
     def test_the_text_before_a_passage_has_one_length(self):
         chunks = ["а " * 400, "Начало главы.", "Он встал. Капитан вышел."]
@@ -2014,12 +2259,12 @@ class ReviewTests(unittest.TestCase):
                 ("ДИОКЛЕТИАН", "Я изучал их предания."), ("NARRATOR", "Это не просто статуи героев."),
                 ("ДИОКЛЕТИАН", "Многие из них изображают ложных богов,"), ("NARRATOR", "– сказал Диоклетиан."),
                 ("АРХИМАНДРИТ", "Дом,"), ("NARRATOR", "– произнёс архимандрит."))]
-        flags = review_script.speaker_flags(entries, book, guide, {})
+        flags = review_script.speaker_flags(entries, book, guide, {}, "Russian")
         self.assertEqual(sorted(flags), [2])
         # Single-speaker mode labels every line with one name, "Narrator" by default.
         one_voice = [structure_entry(SCENE_BREAK)] + [dict(e, speaker="Narrator") for e in entries[1:]]
-        self.assertEqual(review_script.speaker_flags(one_voice, book, guide, {}), {})
-        self.assertEqual(review_script.speaker_flags(entries, "", guide, {}), {})
+        self.assertEqual(review_script.speaker_flags(one_voice, book, guide, {}, "Russian"), {})
+        self.assertEqual(review_script.speaker_flags(entries, "", guide, {}, "Russian"), {})
         hints = review_script.batch_hints(entries, 1, len(entries), flags, guide)
         self.assertIn("SPEAKER CHECKS", hints)
         self.assertIn('entry 2 (NARRATOR) "Это не просто статуи героев."', hints)
@@ -3569,7 +3814,7 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("innkeeper", prompt)
         self.assertIn("voice_traits", prompt)
         prompt = generate_personas._compile_character_prompt(
-            {"name": "ANNA"}, generate_personas.PERSONA_ADVANCED_PROMPT, None, "1. A calm passage.")
+            {"name": "ANNA"}, persona_prompts.load("Russian")[2], None, "1. A calm passage.")
         self.assertIn("ref_choice", prompt)
         self.assertIn("1. A calm passage.", prompt)
 
@@ -3615,7 +3860,7 @@ class PersonaTests(unittest.TestCase):
                 mock.patch.object(ref_check, "trim_silent_edges", lambda path: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             return generate_personas._design_reference(Engine(), "Girl, 6.", ref_text,
-                                                       takes=len(heard_texts), language="ru"), made
+                                                       takes=len(heard_texts), language="Russian"), made
 
     SENTENCE = "Мы пойдём туда завтра утром, когда рассветёт."   # 45 characters, about 4 s
 
@@ -3795,6 +4040,7 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual([c.split()[0] for c in candidates], ["Первый", "Второй", "Код", "Глава"])
         # Latin letters alone are a Latin book's text, not a code.
         self.assertFalse(generate_personas._hard_to_hear("The name of the maker, no doubt."))
+        self.assertFalse(generate_personas._hard_to_hear("A naïve question, no doubt."))
         self.assertTrue(generate_personas._hard_to_hear("Пакс империалис, pax imperialis."))
         # Only as many as the limit, the easy ones kept.
         candidates, _ = generate_personas.ref_candidates(lines, [], "A", limit=3)
@@ -4328,7 +4574,7 @@ class ClipCheckTests(unittest.TestCase):
         # Real render of chunk 13 of example1.txt: an invented name written with a stress apostrophe.
         self.assertTrue(clip_check.ending_heard(
             "охранять дорогу от атаки… ну скажем, Винде'канна.",
-            "охранять дорогу от атаки, ну скажем, виндеканно.", "russian"))
+            "охранять дорогу от атаки, ну скажем, виндеканно.", "Russian"))
 
     def test_short_lines_are_not_checked(self):
         self.assertFalse(clip_check.needs_check("Да, господин."))
@@ -4336,14 +4582,14 @@ class ClipCheckTests(unittest.TestCase):
 
     def test_review_marks_each_word(self):
         line, heard = clip_check.compare_words(
-            self.LINE, "т. Если дойдет до драки, хватайте всех и волакити к бургомистру.", "russian")
+            self.LINE, "т. Если дойдет до драки, хватайте всех и волакити к бургомистру.", "Russian")
         states = dict(zip([w for w, _ in line], [s for _, s in line]))
         self.assertEqual(states["спор."], "before")          # before the part the transcript covers
         self.assertEqual(states["драки,"], "same")
         self.assertEqual(states["волоките"], "similar")      # misheard
         self.assertEqual(states["Вопросы?"], "missing")      # the cut ending
         self.assertEqual(heard[0], ["т.", "before"])
-        line, heard = clip_check.compare_words("Их было 5-ти.", "их было пяти и всё", "russian")
+        line, heard = clip_check.compare_words("Их было 5-ти.", "их было пяти и всё", "Russian")
         self.assertEqual(line, [["Их", "same"], ["было", "same"], ["5-ти.", "similar"]])
         self.assertEqual([s for _, s in heard], ["same", "same", "similar", "extra", "extra"])
 
@@ -4364,36 +4610,36 @@ class ClipCheckTests(unittest.TestCase):
         # Whisper spells numbers out, so a line written with digits must still pass.
         self.assertTrue(clip_check.ending_heard(
             "В этом году луна будет светить в 426-й раз.",
-            "В этом году Луна будет светить в четыреста двадцать шестой раз.", "russian"))
+            "В этом году Луна будет светить в четыреста двадцать шестой раз.", "Russian"))
         self.assertTrue(clip_check.ending_heard(
             "Их было не больше 5-ти, а потом пришли ещё 12.",
-            "их было не больше пяти а потом пришли еще двенадцать", "russian"))
+            "их было не больше пяти а потом пришли еще двенадцать", "Russian"))
         self.assertTrue(clip_check.ending_heard(
-            "The parade passed by on the 21st", "the parade passed by on the twenty-first", "english"))
+            "The parade passed by on the 21st", "the parade passed by on the twenty-first", "English"))
         self.assertFalse(clip_check.ending_heard(
-            "В этом году луна будет светить в 426-й раз.", "В этом году Луна будет светить", "russian"))
-        self.assertGreater(ref_check.text_match("Мне 30 лет.", "Мне тридцать лет.", "russian"), 0.95)
+            "В этом году луна будет светить в 426-й раз.", "В этом году Луна будет светить", "Russian"))
+        self.assertGreater(ref_check.text_match("Мне 30 лет.", "Мне тридцать лет.", "Russian"), 0.95)
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
         # Letters glued to a number beyond an ending are a word; such a number is read as an ordinal.
-        self.assertEqual(ref_check._normalize("Глава 23РАССВЕТ", "russian"), "глава двадцать третий рассвет")
+        self.assertEqual(ref_check._normalize("Глава 23РАССВЕТ", "Russian"), "глава двадцать третий рассвет")
         # Digit groups are one number; leading zeros and the letters of a code are read one by one.
-        self.assertEqual(ref_check._normalize("Warhammer 40,000 и 200 000", "russian"),
+        self.assertEqual(ref_check._normalize("Warhammer 40,000 и 200 000", "Russian"),
                          "вархаммер сорок тысяч и двести тысяч")
-        self.assertEqual(ref_check._normalize("AL-141-0-CVI-55-(0023)", "russian"),
+        self.assertEqual(ref_check._normalize("AL-141-0-CVI-55-(0023)", "Russian"),
                          "ал сто сорок один ноль кви пятьдесят пять ноль ноль двадцать три")
 
     def test_latin_words_match_their_cyrillic_transcript(self):
         # Real accepted renders of example1.txt: Whisper writes Latin words in Cyrillic.
         problem = clip_check.whole_line_problem
         self.assertEqual(problem("Император покорил всех и Pax Imperialis поднялся из руин.",
-                                 "Император покорил всех, и Пакс Империалис поднялся из руин.", 5.0, "russian"), "")
+                                 "Император покорил всех, и Пакс Империалис поднялся из руин.", 5.0, "Russian"), "")
         self.assertEqual(problem("В богохульных текстах, погребённых в Гексархионских хранилищах, оно называлосьcruciamen.",
                                  "В богохульных текстах, погребенных в гексархионских хранилищах, оно называлось «круциамен».",
-                                 7.0, "russian"), "")
+                                 7.0, "Russian"), "")
         self.assertEqual(problem("Warhammer 40,000 всегда был о том, что всё рушится на части.",
-                                 "Вор Хаммерд Сорок Тысяч всегда был о том, что все рушится на части.", 6.0, "russian"), "")
+                                 "Вор Хаммерд Сорок Тысяч всегда был о том, что все рушится на части.", 6.0, "Russian"), "")
         self.assertEqual(problem("Император покорил всех и Pax Imperialis поднялся из руин.",
-                                 "Император покорил всех, и Пакс Империалис Чарли поднялся из руин.", 5.0, "russian"),
+                                 "Император покорил всех, и Пакс Империалис Чарли поднялся из руин.", 5.0, "Russian"),
                          "extra words")
 
     def test_lines_with_codes_are_heard_with_digits(self):
@@ -4407,20 +4653,20 @@ class ClipCheckTests(unittest.TestCase):
         sf.write(path, np.zeros(16000 * 5, dtype=np.float32), 16000)
         line = "KRRJ-1211 (F) приказал остановиться."
         with mock.patch.object(ref_check, "transcribe", return_value="KRRJ-1211 (F) приказал остановиться") as hear:
-            self.assertTrue(clip_check.check_clip(path, line, "russian", whole=True)[0])
-            clip_check.check_clip(path, "Он приказал всем остановиться.", "russian")
+            self.assertTrue(clip_check.check_clip(path, line, "Russian", whole=True)[0])
+            clip_check.check_clip(path, "Он приказал всем остановиться.", "Russian")
         self.assertEqual([c.kwargs["digits"] for c in hear.call_args_list], [True, False])
         # Real renders of example1.txt: Whisper groups a code's digits its own way, so the digits of a
         # line with a code are left out on both sides; the clip may still be as long as the whole line.
         problem = clip_check.whole_line_problem
         self.assertEqual(problem("– произнесла AL-141-0-CVI-55-(0023).", "Произнесла АЛ-10410CVI-55-0023.",
-                                 7.5, "russian"), "")
-        self.assertEqual(problem("Эхо-Эхо-71 задумался.", "Эхо-эхо 71 задумался.", 2.5, "russian"), "")
+                                 7.5, "Russian"), "")
+        self.assertEqual(problem("Эхо-Эхо-71 задумался.", "Эхо-эхо 71 задумался.", 2.5, "Russian"), "")
         self.assertEqual(problem("существо. AL-141-0-CVI-55-(0023)запустила в своих замедленных мозговых процессах",
                                  "существо. AL-1410CVI-55-0023 запустила в своих замедленных мозговых процессах",
-                                 6.0, "russian"), "")
+                                 6.0, "Russian"), "")
         self.assertEqual(problem("существо. AL-141-0-CVI-55-(0023)запустила в своих замедленных мозговых процессах",
-                                 "существо. AL-1410CVI-55-0023 запустила мозговых процессах", 6.0, "russian"),
+                                 "существо. AL-1410CVI-55-0023 запустила мозговых процессах", 6.0, "Russian"),
                          "misses words")
 
     def test_text_match_scores_a_long_reference_text_by_its_differences(self):
@@ -4433,7 +4679,7 @@ class ClipCheckTests(unittest.TestCase):
                  "Яя спит! Мама сейчас спит! Я знабить тут, все ли ень спи! Я тоже спая и не укьяй, а козек! "
                  "Они убежали, Ёзовье! Хачу козю, яя обаят! Я, я хочу китос козю сейчас! Пасиму, у него "
                  "язисована Иллиса!")
-        self.assertGreater(ref_check.text_match(expected, heard, "russian"), 0.7)
+        self.assertGreater(ref_check.text_match(expected, heard, "Russian"), 0.7)
 
 
     def test_speech_windows_cut_at_a_quiet_point(self):
@@ -4451,11 +4697,11 @@ class ClipCheckTests(unittest.TestCase):
                                "Если дойдет до драки, хватайте всех и волоките к бургомистру.", "Вопросы?")
         self.assertEqual(" ".join((first, middle, last)), self.LINE)
         problem = clip_check.whole_line_problem
-        self.assertEqual(problem(self.LINE, self.LINE, 14.0, "russian"), "")
-        self.assertEqual(problem(self.LINE, middle + " " + last, 10.0, "russian"), "misses words")
-        self.assertEqual(problem(self.LINE, self.LINE + " " + self.LINE, 28.0, "russian"), "repeats words")
-        self.assertEqual(problem(self.LINE, self.LINE, 60.0, "russian"), "too long")
-        self.assertEqual(problem(self.LINE, first + " " + middle, 13.0, "russian"), "ends early")
+        self.assertEqual(problem(self.LINE, self.LINE, 14.0, "Russian"), "")
+        self.assertEqual(problem(self.LINE, middle + " " + last, 10.0, "Russian"), "misses words")
+        self.assertEqual(problem(self.LINE, self.LINE + " " + self.LINE, 28.0, "Russian"), "repeats words")
+        self.assertEqual(problem(self.LINE, self.LINE, 60.0, "Russian"), "too long")
+        self.assertEqual(problem(self.LINE, first + " " + middle, 13.0, "Russian"), "ends early")
 
     # Real Drama 3 renders of example1.txt (chunks 2, 4, 23) with their whole-clip transcripts.
     REPEAT_LINE = 'Долина Маверс открывалась перед ними постепенно, как цветок распускает лепестки на рассвете. Это было лучшим сравнением, которое пришло Кеннету в голову. Они двигались по дороге над долиной, направляясь в сторону ближайшего спуска, и по мере того, как уходила утренняя мгла, видели все больше и больше. Сначала крыши домов лежащего у подножия горы городка, потом панораму полей и лугов, затем серую ленту реки, окруженной блестящими стеклышками рыбных прудов.'
@@ -4466,23 +4712,23 @@ class ClipCheckTests(unittest.TestCase):
     LOOP_HEARD = 'Хорошо. Это около трех миль от Муша. Тирандиха. Если нужно отлучиться, обращайтесь ко мне или своему десятнику. Центр долины под охраной парней из тринадцатого и восьмого полков. Дальний конец долины выпал четвертому. Значит, Это не наши. Хорошо. Это около трех миль от Мше. За городом будет торг, на который соберутся люди со всей долины. Все местные рода. Между некоторыми до сих пор существует вражда. Потому не дайте себя втянуть в любой спор. Если дойдет до драки, хватайте всех и волоките к бургомистру. Вопросы?'
 
     def test_repeated_phrase_in_a_long_line_fails(self):
-        self.assertEqual(clip_check.whole_line_problem(self.REPEAT_LINE, self.REPEAT_HEARD, 39.5, "russian"),
+        self.assertEqual(clip_check.whole_line_problem(self.REPEAT_LINE, self.REPEAT_HEARD, 39.5, "Russian"),
                          "repeats words")
-        self.assertEqual(clip_check.whole_line_problem(self.LOOP_LINE, self.LOOP_HEARD, 42.1, "russian"),
+        self.assertEqual(clip_check.whole_line_problem(self.LOOP_LINE, self.LOOP_HEARD, 42.1, "Russian"),
                          "repeats words")
 
     def test_inserted_junk_word_fails(self):
-        self.assertEqual(clip_check.whole_line_problem(self.JUNK_LINE, self.JUNK_HEARD, 11.9, "russian"),
+        self.assertEqual(clip_check.whole_line_problem(self.JUNK_LINE, self.JUNK_HEARD, 11.9, "Russian"),
                          "extra words")
 
     def test_small_transcript_differences_pass(self):
         problem = clip_check.whole_line_problem
         # Whisper adds a preposition, hears a child's lisp as other words, or appends a sign-off.
         self.assertEqual(problem("Это было лучшим сравнением, которое пришло Кеннету в голову.",
-                                 "Это было лучшим сравнением, которое пришло к Кеннету в голову.", 5.0, "russian"), "")
+                                 "Это было лучшим сравнением, которое пришло к Кеннету в голову.", 5.0, "Russian"), "")
         self.assertEqual(problem("Яя спит. Мама сисяс пьиет. Я озьна бить тут.",
-                                 "Яя спит, мама сися спит, Я ось набить тут.", 7.1, "russian"), "")
-        self.assertEqual(problem(self.LINE, self.LINE + " Спасибо.", 14.0, "russian"), "")
+                                 "Яя спит, мама сися спит, Я ось набить тут.", 7.1, "Russian"), "")
+        self.assertEqual(problem(self.LINE, self.LINE + " Спасибо.", 14.0, "Russian"), "")
 
     # Real Drama 3 render of chunk 911 of example1.txt, cut by the server after "мягким": the clip
     # reads the first sentence twice, Whisper writes it once, so only the two dropped words show.
@@ -4490,7 +4736,7 @@ class ClipCheckTests(unittest.TestCase):
     DROP_HEARD = 'Черноволосый мужчина, представленный как Бален Дит Варес, отозвался мягким. Но улыбка была как у злого пса.'
 
     def test_dropped_phrase_inside_the_line_fails(self):
-        self.assertEqual(clip_check.whole_line_problem(self.DROP_LINE, self.DROP_HEARD, 15.0, "russian"),
+        self.assertEqual(clip_check.whole_line_problem(self.DROP_LINE, self.DROP_HEARD, 15.0, "Russian"),
                          "misses words")
 
     def test_unwritten_laughter_and_joined_name_pass(self):
@@ -4500,11 +4746,11 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(problem(
             'Местные быстро смекнули, прямо с неба падает добро, которое не исчезнет, вот так то. Много животных было… ха–ха–ха… присвоено. Это была настоящая гонка – кто окажется быстрее: мы или ближайший горожанин.',
             'Местные быстро смекнули. Прямо с неба падает добро, которое не исчезнет. Вот так-то. Много животных было присвоено. Это была настоящая гонка. Кто окажется быстрее? Мы или ближайший горожанин?',
-            15.0, "russian"), "")
+            15.0, "Russian"), "")
         self.assertEqual(problem(
             'Берения–кас–Онелль преждевременно рожает. Должна быть двойня, трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе, от племянницы чародея другого и не ждали.',
             'Берения Касанель преждевременно рожает. Должна быть двойня. Трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе. От племянницы-чародея другого и не ждали.',
-            14.0, "russian"), "")
+            14.0, "Russian"), "")
 
     def test_other_word_boundaries_pass_but_junk_spoken_into_them_fails(self):
         # Real complete renders of example1.txt that failed before: a word glued in the book,
@@ -4512,21 +4758,21 @@ class ClipCheckTests(unittest.TestCase):
         problem = clip_check.whole_line_problem
         self.assertEqual(problem("Он наполовинуподнял руку с оружием, прежде чем Диоклетиан встал перед ним:",
                                  "Он наполовину поднял руку с оружием, прежде чем Диоклетиан встал перед ним.",
-                                 6.0, "russian"), "")
+                                 6.0, "Russian"), "")
         self.assertEqual(problem("Не правда. Ты плакал ночью, когда умерла твоя мать. Ты просто не помнишь.",
                                  "Неправда. Ты плакал ночью, когда умерла твоя мать. Ты просто не помнишь.",
-                                 6.0, "russian"), "")
-        self.assertEqual(problem("Чжаньмадао покачал головой:", "Джань Мадао покачал головой.", 3.0, "russian"), "")
+                                 6.0, "Russian"), "")
+        self.assertEqual(problem("Чжаньмадао покачал головой:", "Джань Мадао покачал головой.", 3.0, "Russian"), "")
         self.assertEqual(problem(
             "Глава 23РАССВЕТ. ПРИЧИНА ПРОСВЕЩЕНИЯ. КОГДА ОСТАНУТСЯ ТОЛЬКО ПЕПЕЛ И ПЫЛЬ",
             "Глава двадцать третья. Рассвет. Причина просвещения. Когда останутся только пепел и пыль.",
-            8.0, "russian"), "")
+            8.0, "Russian"), "")
         self.assertEqual(problem("Чжаньмадао покачал головой и отвернулся к окну.",
-                                 "Кхем Джань Мадао покачал головой и отвернулся к окну.", 4.0, "russian"),
+                                 "Кхем Джань Мадао покачал головой и отвернулся к окну.", 4.0, "Russian"),
                          "extra words")
         self.assertEqual(problem("Он наполовинуподнял руку с оружием, прежде чем Диоклетиан встал перед ним:",
                                  "Он наполовину ааам поднял руку с оружием, прежде чем Диоклетиан встал перед ним.",
-                                 6.0, "russian"), "extra words")
+                                 6.0, "Russian"), "extra words")
 
     def test_whole_check_hears_the_whole_clip(self):
         out = tempfile.mkdtemp()
@@ -4534,7 +4780,7 @@ class ClipCheckTests(unittest.TestCase):
         path = os.path.join(out, "clip.wav")
         sf.write(path, np.zeros(16000 * 14, dtype=np.float32), 16000)
         with mock.patch.object(ref_check, "transcribe", return_value=self.LINE) as transcribe:
-            self.assertEqual(clip_check.check_clip(path, self.LINE, "russian", whole=True), (True, self.LINE, ""))
+            self.assertEqual(clip_check.check_clip(path, self.LINE, "Russian", whole=True), (True, self.LINE, ""))
         self.assertEqual(transcribe.call_count, 1)
         self.assertIsNone(transcribe.call_args.kwargs.get("last_seconds"))
 
@@ -4544,7 +4790,7 @@ class ClipCheckTests(unittest.TestCase):
         path = os.path.join(out, "clip.wav")
         sf.write(path, np.zeros(16000 * 14, dtype=np.float32), 16000)
         with mock.patch.object(ref_check, "transcribe", return_value="Между некоторыми до сих пор"):
-            self.assertEqual(clip_check.check_clip(path, self.LINE, "russian"),
+            self.assertEqual(clip_check.check_clip(path, self.LINE, "Russian"),
                              (False, "Между некоторыми до сих пор", "ends early"))
 
 
@@ -4902,6 +5148,265 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNot(new, engine)
         self.assertEqual((settings["tts"]["clone_engine"], changed["tts"]["clone_engine"], new.config),
                          ("drama3", "qwen", changed))
+
+
+class LanguageProfileTests(unittest.TestCase):
+    """The book's language (the `language` setting) alone decides the prompts, the checks, the speech
+    recognition and which references can be used."""
+    CODES = {"English": "en", "Russian": "ru"}
+    # {argv of each stage: the module of its prompts}. The personas stop before voice design.
+    STAGES = {("generate_script", "book.txt"): default_prompts, ("review_script",): review_prompts,
+              ("generate_personas", "--advanced", "--compile-only"): persona_prompts}
+    OWN = {"system_prompt": "Script.", "user_prompt": "{context}\nSOURCE TEXT:\n{chunk}",
+           "review_system_prompt": "Review.", "review_user_prompt": "{context}\nENTRIES:\n{batch}",
+           "persona_system_prompt": "Persona.", "persona_user_prompt": "Basic.",
+           "persona_advanced_prompt": "Compile {character_ref} {ref_candidates}"}
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.config = os.path.join(self.root, "config.json")
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def saved_prompts(self):
+        return {name: text for name, text in config_store.effective(self.config)["prompts"].items() if text}
+
+    def run_stage(self, stage, fails_after=None):
+        """(output, system prompts the LLM got) of a stage on a book of two chunks and their script. The
+        LLM is down after `fails_after` replies."""
+        name, *arguments = stage
+        chunks = ["Alpha one goes here.", "Beta two goes here."]
+        with open(self.path("book.txt"), "w", encoding="utf-8") as f:
+            f.write("\n\n***\n\n".join(chunks))
+        utils.atomic_json_write([dict(e, src=n) for n, e in enumerate(_entries(*chunks))],
+                                self.path("annotated_script.json"))
+        utils.atomic_json_write({"chunks": chunks}, self.path("script_sources.json"))
+        for file in os.listdir(self.root):
+            if file.endswith("_progress.json"):
+                os.remove(self.path(file))
+        systems = []
+
+        def reply(messages):
+            if fails_after is not None and len(systems) >= fails_after:
+                raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
+            systems.append(messages[0]["content"])
+            if name == "generate_script":
+                return json.dumps(_entries(_source(messages))), "stop"
+            if name == "review_script":
+                batch = messages[1]["content"].rsplit("ENTRIES", 1)[1]
+                return batch[batch.index("["):], "stop"
+            return '{"NARRATOR": {"features": ["calm"]}, "description": "A calm voice."}', "stop"
+        out, module = io.StringIO(), sys.modules[name]
+        files = {"SCRIPT_PROGRESS_PATH": "script_progress.json", "SCRIPT_SOURCES_PATH": "script_sources.json",
+                 "REVIEW_PROGRESS_PATH": "review_progress.json", "REVIEW_FAILED_PATH": "review_failed.json",
+                 "GUIDE_PATH": "character_guide.json"}
+        with mock.patch.multiple(module, OpenAI=lambda **kw: FakeClient(reply),
+                                 **{k: self.path(v) for k, v in files.items() if hasattr(module, k)}), \
+                mock.patch.object(sys, "argv", [name, *(self.path(a) if a == "book.txt" else a for a in arguments)]), \
+                mock.patch("time.sleep"), contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
+            module.main()
+        return out.getvalue(), set(systems)
+
+    def test_every_offered_language_has_its_rules(self):
+        for rules in (config_store.LANGUAGE_CODES, book_structure._HEADING_WORDS, character_guide._GUIDE_EXAMPLES,
+                      generate_personas._LAST_REF_TEXT):
+            self.assertEqual(sorted(rules), config_store.CAPABILITIES["languages"])
+
+    def test_prompts_follow_the_language(self):
+        for module in self.STAGES.values():
+            for language in self.CODES:
+                path = os.path.join(paths.REPO_DIR, "prompts", language, f"{module.__name__}.txt")
+                with self.subTest(module.__name__, language=language), open(path, encoding="utf-8") as f:
+                    prompts = module.load(language)
+                    self.assertEqual(prompts, tuple(part.strip() for part in f.read().split("---SEPARATOR---")))
+                    self.assertEqual(len(prompts), len(module.SETTINGS))
+                    if language == "English":
+                        self.assertNotRegex("".join(prompts), "[А-Яа-яЁё]|Russian|Cyrillic")
+        for module in (default_prompts, review_prompts):
+            self.assertRegex("".join(module.load("Russian")), "[А-Яа-я]")
+        with self.assertRaisesRegex(utils.PromptFileError, "French.*default_prompts.txt"):
+            default_prompts.load("French")
+        for stage, module in self.STAGES.items():
+            for language in self.CODES:
+                changed = module.SETTINGS[0]
+                for own in ({}, {changed: self.OWN[changed]}):
+                    with self.subTest(stage=stage[0], language=language, own=own):
+                        utils.atomic_json_write({"language": language, "prompts": own,
+                                                 "generation": {"character_guide_section_chars": 0}}, self.config)
+                        output, systems = self.run_stage(stage)
+                        self.assertIn({**config_store.shipped_prompts(language), **own}[changed], systems, output)
+                        file = f"prompts/{language}/{module.__name__}.txt"
+                        self.assertIn("Prompts: " + "; ".join(
+                            f"{name} from {'the settings' if name in own else file}" for name in module.SETTINGS) + "\n",
+                            output)
+
+    def test_a_stage_names_a_prompt_file_that_cannot_be_used(self):
+        utils.atomic_json_write({"language": "English"}, self.config)
+        for stage, module in self.STAGES.items():
+            with self.subTest(stage[0]), _broken_prompt_file("English", module.__name__) as path:
+                output, systems = self.run_stage(stage)
+                self.assertEqual(systems, set())
+                self.assertIn(f"Error: {path} must have {len(module.SETTINGS)} prompts", output)
+
+    def test_a_saved_copy_of_a_shipped_prompt_is_no_prompt_of_the_user(self):
+        """The page sends every prompt as its field shows it, so a changed Language alone changes the prompts."""
+        def form(language, **prompts):
+            """What the page sends: Windows line ends, and the outer blank lines a user may leave."""
+            return {"language": language, "prompts": {
+                name: "\n" + text.replace("\n", "\r\n") + "\r\n\r\n"
+                for name, text in {**config_store.shipped_prompts(language), **prompts}.items()}}
+        russian = form("Russian")
+        for body in (russian, {"language": "English"}, form("English"), {**russian, "language": "English"},
+                     {"prompts": {name: " \n" for name in self.OWN}}):
+            config_store.save(self.config, body)
+            self.assertEqual(self.saved_prompts(), {})
+        # A copy that the file has already goes with the next save.
+        utils.atomic_json_write({"prompts": russian["prompts"]}, self.config)
+        config_store.save(self.config, {"language": "English"})
+        self.assertEqual(self.saved_prompts(), {})
+        # A prompt of the user stays, whatever the language.
+        for body in (form("Russian", user_prompt="Mine. {chunk}"), {"language": "English"}, {"language": "Russian"}):
+            config_store.save(self.config, body)
+            self.assertEqual([text.strip() for text in self.saved_prompts().values()], ["Mine. {chunk}"])
+
+    def test_whisper_gets_the_language_code(self):
+        path = self.path("take.wav")
+        sf.write(path, np.full(48000, 1000, dtype=np.int16), 24000)
+        heard = []
+
+        def transcribe(wav_path, language=None, **kwargs):
+            heard.append(language)
+            return "This is line number one."
+        engine = types.SimpleNamespace(max_clone_ref_seconds=lambda: 30.0,
+                                       generate_voice_design=lambda description, sample_text: (path, 24000))
+        with mock.patch.object(ref_check, "transcribe", transcribe), contextlib.redirect_stdout(io.StringIO()):
+            for language, code in self.CODES.items():
+                heard.clear()
+                self.assertEqual(config_store.LANGUAGE_CODES[language], code)
+                for whole in (False, True):
+                    self.assertTrue(clip_check.check_clip(path, "This is line number one.", language, whole=whole)[0])
+                generate_personas._design_reference(engine, "Calm.", "This is line number one.", language=language)
+                # The check of a rendered line.
+                config_store.save(self.config, {"language": language})
+                utils.atomic_json_write(_custom_voices("A"), self.path("voice_config.json"))
+                utils.atomic_json_write([{"speaker": "A", "text": "This is line number one.", "instruct": ""}],
+                                        self.path("annotated_script.json"))
+                pm = project.ProjectManager(self.root)
+                pm.engine = _Engine()
+                pm.generate_chunk_audio(0)
+                pm.clip_checker.wait()
+                self.assertEqual(heard, [code] * 4)
+                os.remove(pm.chunks_path)
+
+    def test_language_is_in_every_checkpoint_fingerprint(self):
+        """The LLM is down after its first reply, which leaves the checkpoint."""
+        for stage in self.STAGES:
+            with self.subTest(stage[0]):
+                found = []
+                for language in (*self.CODES, "Russian"):
+                    utils.atomic_json_write({"language": language, "prompts": self.OWN, "generation": {
+                        "character_guide_section_chars": 0, "review_batch_size": 1}}, self.config)
+                    self.run_stage(stage, fails_after=1)
+                    [progress] = [file for file in os.listdir(self.root) if file.endswith("_progress.json")]
+                    with open(self.path(progress), encoding="utf-8") as f:
+                        found.append(json.load(f)["fingerprint"])
+                self.assertNotEqual(found[0], found[1])
+                self.assertEqual(found[1], found[2])
+
+    def test_reference_in_another_language_is_refused(self):
+        with open(self.path("ref.wav"), "wb") as f:
+            f.write(b"x")
+        voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
+        for language, other in (("English", "Russian"), ("Russian", "English")):
+            for recorded in ({}, {"ref_language": None}, {"ref_language": language}):
+                route = routing.resolve("ANNA", {"ANNA": {**voice, **recorded}}, _settings(language))
+                self.assertEqual(route.language, language)
+            voices = {"ANNA": {**voice, "ref_language": other}, "ANN": {"alias_of": "ANNA"},
+                      "BOB": {"type": "custom", "voice": "Ryan", "ref_language": other}}
+            for speaker in ("ANNA", "ANN"):
+                with self.assertRaises(routing.RouteError) as caught:
+                    routing.resolve(speaker, voices, _settings(language))
+                self.assertEqual(caught.exception.speaker, speaker)
+                for name in (speaker, language, other):
+                    self.assertIn(name, str(caught.exception))
+            self.assertEqual(routing.resolve("BOB", voices, _settings(language)).engine, "qwen_custom")
+
+    def test_a_switched_language_names_the_speakers_it_silences(self):
+        with open(self.path("ref.wav"), "wb") as f:
+            f.write(b"x")
+        clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
+        utils.atomic_json_write({"ANNA": {**clone, "ref_language": "Russian"}, "OLD": clone, **_custom_voices("BOB")},
+                                self.path("voice_config.json"))
+        utils.atomic_json_write([{"speaker": s, "text": "Да.", "instruct": ""} for s in ("ANNA", "OLD", "BOB")],
+                                self.path("annotated_script.json"))
+        pm = project.ProjectManager(self.root)
+        pm.load_chunks()
+        lost = pm.routes_lost(_settings("English"))
+        self.assertEqual((lost["loses_route"], list(lost["route_errors"])), (["ANNA"], ["ANNA"]))
+
+    def test_designed_references_have_the_language_of_the_book(self):
+        take = self.path("take.wav")
+        sf.write(take, np.full(2400, 1000, dtype=np.int16), 24000)
+        voices = {"ANNA": {"type": "clone", "ref_language": "Russian"}}
+        for language in self.CODES:
+            with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello.", None)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(generate_personas._save_generated_preview(
+                    self.root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 1, "language": language}))
+            self.assertEqual(voices["ANNA"]["ref_language"], language)
+            with open(self.path("designed_voices/manifest.json"), encoding="utf-8") as f:
+                self.assertEqual([entry["language"] for entry in json.load(f)], [language])
+
+    def test_the_english_examples_are_of_no_book(self):
+        """They are invented, so that the prompts are not made for the books they are tested with."""
+        texts = [*(prompt for module in self.STAGES.values() for prompt in module.load("English")),
+                 character_guide.guide_prompt("English")]
+        self.assertNotRegex("\n".join(texts), r"(?i)\b(Kenneth|Valdor|Diocletian|Sevik|Watson|Holmes|Lestrade|Stamford"
+                                              r"|Elizabeth|Lizzy|Bennet|Darcy|Gatsby|Eyre|Reed|Rochester|Hawkins|Hannay)\b")
+
+    def test_the_examples_of_the_prompts_pass_the_checks(self):
+        """A reply like the examples is what the script and the review accept, word for word, with nothing
+        to repair or restore, and in English the speaker checks agree with its labels (the Russian ones do
+        not know the straight quotation marks of some examples)."""
+        def compared(source, entries, language):
+            self.assertEqual(entry_problems(entries, require_instruct="instruct" in entries[0]), [])
+            self.assertEqual(text_problems(source, entries, language), [])
+            self.assertEqual(script_check.repair_changed_words(source, entries, language), (entries, []))
+            self.assertEqual(script_check.restore_missing_text(source, entries, language), (entries, []))
+            if language == "English":
+                # All but the quotation marks around speech is copied, dashes too.
+                self.assertEqual(*(re.sub(r"[\s“”\"‘’']", "", text)
+                                   for text in (" ".join(e["text"] for e in entries), source)))
+                guide = [{"label": e["speaker"]} for e in entries]
+                self.assertEqual(speaker_checks.check_lines(entries, source, guide, language=language), [])
+        for language in self.CODES:
+            prompts = "\n".join([*default_prompts.load(language), *review_prompts.load(language)])
+            # Source: '...' -> LABEL: "..." -> LABEL: "..."
+            arrows = re.findall(r"Source: '([\s\S]+?)'\n\s*→ (.+)", prompts)
+            self.assertGreaterEqual(len(arrows), {"English": 9, "Russian": 5}[language])
+            for source, reply in arrows:
+                with self.subTest(language, source=source):
+                    source = re.sub(r"\n +", "\n", source)     # the lines are indented in the prompt
+                    entries = [dict(zip(("speaker", "text"), re.fullmatch(r'([^:]+): "(.*)"', part).groups()))
+                               for part in reply.strip().split(" → ")]
+                    compared(source, entries, language)
+            # From '...' [and '...']: a JSON array
+            arrays = re.findall(r"^.*From ('.+'):\n(\[\n.+?\n\])", prompts, re.M | re.S)
+            self.assertEqual(len(arrays), 1)
+            for source, reply in arrays:
+                compared("\n".join(re.findall(r"'(.+?)'(?= and '|$)", source)), json.loads(reply), language)
+            # WRONG: entries, RIGHT: entries: the review moves, splits and merges words, it changes none.
+            pairs = re.findall(r"^ *WRONG[^\n{]*((?:\s*\{.*\}\n)+) *RIGHT[^\n{]*((?:\s*\{.*\}\n?)+)", prompts, re.M)
+            self.assertGreaterEqual(len(pairs), 7)
+            for sides in pairs:
+                wrong, right = ([json.loads(line) for line in side.strip().splitlines()] for side in sides)
+                with self.subTest(language, right=right):
+                    self.assertEqual(entry_problems(right), [])
+                    self.assertEqual(text_problems(" ".join(e["text"] for e in wrong), right, language), [])
 
 
 class ProjectTests(unittest.TestCase):
@@ -6022,6 +6527,28 @@ class ProjectApiTests(unittest.TestCase):
     def saved_chunks(self, name):
         with open(os.path.join(self.root, "projects", name, "files", "chunks.json"), encoding="utf-8") as f:
             return json.load(f)
+
+    def test_a_prompt_file_that_cannot_be_used_is_named(self):
+        def request(method, url, **kwargs):
+            async def send():
+                transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
+                async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
+                    return await client.request(method, url, **kwargs)
+            return asyncio.run(send())
+        with open(self.config, encoding="utf-8") as f:
+            saved = f.read()
+        for language in ("English", "Russian"):
+            with _broken_prompt_file(language, "review_prompts") as path:
+                for method, url, body in (("POST", "/api/config", {"language": "English"}),
+                                          ("POST", "/api/config/impact", {"language": "English"}),
+                                          ("GET", f"/api/default_prompts?language={language}", None)):
+                    with self.subTest(url, broken=language):
+                        reply = request(method, url, json=body)
+                        self.assertEqual(reply.status_code, 409, reply.text)
+                        self.assertIn(f"{path} must have 2 prompts", reply.json()["detail"])
+                        self.assertEqual(reply.json()["file"], "review_prompts.txt")
+        with open(self.config, encoding="utf-8") as f:
+            self.assertEqual(f.read(), saved)
 
     def test_accepted_work_is_busy_before_it_starts(self):
         app = self.app

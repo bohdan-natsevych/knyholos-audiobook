@@ -23,7 +23,7 @@ from script_check import words
 
 GUIDE_PATH = data_path("character_guide.json")
 
-GUIDE_PROMPT = """You are preparing a character guide that will help turn a book into an audiobook script.
+_GUIDE_PROMPT = """You are preparing a character guide that will help turn a book into an audiobook script.
 Read the BOOK SECTION and return ONLY the CHANGES to the CURRENT GUIDE.
 
 Return ONLY a JSON array, most important characters first. One object per character who speaks or might speak:
@@ -34,12 +34,12 @@ Include only:
 - characters from the CURRENT GUIDE whose entry this section changes (more ways the text refers to them, a revealed name, a correction). Return the complete updated entry under the same label.
 Do NOT repeat characters that stay the same. If nothing changes, return [].
 
-- "label": the name the book uses most often for this person (e.g. ЛИДИЯ, not a full formal name), in UPPERCASE, in the book's alphabet (a Russian book gives e.g. КЕННЕТ; never transliterate). If the name is never given, a short generic label in the book's language (e.g. БУРГОМИСТР).
-- "also_called": other ways the text refers to this person, copied exactly as written in the book: full names, surnames, titles, ranks, roles, nicknames, descriptions (e.g. "лейтенант", "девочка", "малышка"). Only words that really refer to this person.
+- "label": the name the book uses most often for this person (e.g. {example_label}), in UPPERCASE, {example_spelling}. If the name is never given, a short generic label {example_generic}.
+- "also_called": other ways the text refers to this person, copied exactly as written in the book: full names, surnames, titles, ranks, roles, nicknames, descriptions {example_names}. Only words that really refer to this person.
 - "about": at most 15 English words: role, relationships, traits that help recognise who is speaking. Refer to other characters by their labels.
-- "replaces": labels from the CURRENT GUIDE that turn out to be this same person, e.g. when the text shows that ДЕВОЧКА is МЕЕХАЛА, return МЕЕХАЛА with "replaces": ["ДЕВОЧКА"]. Leave it out otherwise.
-- One person never gets two entries. When a short and a full form of a name (СЕВИК / ДЕВРАМ СЕВИК) refer to the same person, give one entry with the other forms in "also_called", and if the CURRENT GUIDE already has another form as a label, list that label in "replaces".
-- Do not include the narrator.
+- "replaces": labels from the CURRENT GUIDE that turn out to be this same person, e.g. when the text shows {example_replaced}. Leave it out otherwise.
+- One person never gets two entries. When a short and a full form of a name {example_forms} refer to the same person, give one entry with the other forms in "also_called", and if the CURRENT GUIDE already has another form as a label, list that label in "replaces".
+- {example_narrator}
 
 CURRENT GUIDE:
 {guide}
@@ -47,15 +47,45 @@ CURRENT GUIDE:
 BOOK SECTION ({part}):
 {section}"""
 
+# CLAUDE CODE: The parts of the prompt that differ by the language of the book.
+_GUIDE_EXAMPLES = {
+    "English": {
+        "label": 'ROSALIND, not a full formal name; MRS. HARTLEY for a person the book always calls so',
+        "spelling": 'spelled as in the book (e.g. OWEN)',
+        "generic": '(e.g. MAYOR)',
+        "names": '(e.g. "the lieutenant", "the girl", "Roz")',
+        "replaced": 'that GIRL is JOANNA, return JOANNA with "replaces": ["GIRL"]',
+        "forms": '(HARTLEY / THOMAS HARTLEY)',
+        "narrator": 'Do not include a narrator who takes no part in the story. In a book told in the first person, "I" is one of the characters: include them under the name the others use for them, and describe them like everybody else.',
+    },
+    "Russian": {
+        "label": 'ЛИДИЯ, not a full formal name',
+        "spelling": "in the book's alphabet (a Russian book gives e.g. КЕННЕТ; never transliterate)",
+        "generic": "in the book's language (e.g. БУРГОМИСТР)",
+        "names": '(e.g. "лейтенант", "девочка", "малышка")',
+        "replaced": 'that ДЕВОЧКА is МЕЕХАЛА, return МЕЕХАЛА with "replaces": ["ДЕВОЧКА"]',
+        "forms": '(СЕВИК / ДЕВРАМ СЕВИК)',
+        "narrator": "Do not include the narrator.",
+    },
+}
+
+
+def guide_prompt(language):
+    """The prompt for a book in `language`, with {guide}, {part} and {section} to fill in."""
+    prompt = _GUIDE_PROMPT
+    for name, example in _GUIDE_EXAMPLES[language].items():
+        prompt = prompt.replace(f"{{example_{name}}}", example)
+    return prompt
+
 
 class GuideSectionFailed(Exception):
     """A book section got no usable guide reply; progress up to it is saved."""
 
 
-def _fingerprint(book_content, section_chars, model_name, max_tokens):
+def _fingerprint(book_content, section_chars, model_name, max_tokens, language):
     """Identify what a saved guide depends on: book, sectioning, model, prompt and reply limit."""
     payload = json.dumps({"format": "guide-v3", "section_chars": section_chars, "model": model_name,
-                          "max_tokens": max_tokens, "prompt": GUIDE_PROMPT, "book": book_content},
+                          "max_tokens": max_tokens, "prompt": guide_prompt(language), "book": book_content},
                          ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -185,14 +215,14 @@ def _merge_changes(guide, changes):
 
 
 def build_character_guide(client, model_name, book_content, split_into_chunks, clean_json_string,
-                          section_chars, max_tokens, max_retries=2):
-    """Return the character guide (list of dicts), building or resuming it as needed."""
+                          section_chars, max_tokens, language, max_retries=2):
+    """Return the character guide (list of dicts) of a book in `language`, building or resuming it as needed."""
     guide = _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
-                           section_chars, max_tokens, max_retries)
+                           section_chars, max_tokens, language, max_retries)
     merged = merge_name_forms(guide)
     for old, new in merged.items():
         print(f"Character guide: {old} merged into {new} (another form of the same name)")
-    renamed = prefer_common_names(guide, book_content)
+    renamed = prefer_common_names(guide, book_content, language)
     for old, new in renamed.items():
         print(f"Character guide: label {old} -> {new} (the book uses the short name more often)")
     if merged or renamed:
@@ -203,12 +233,12 @@ def build_character_guide(client, model_name, book_content, split_into_chunks, c
 
 
 def _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
-                   section_chars, max_tokens, max_retries):
+                   section_chars, max_tokens, language, max_retries):
     """The guide from the LLM's reading of the book section by section, resumed from saved progress."""
     # Balanced sections: e.g. a 150k-char book with 110k sections gives 2 x ~75k, not 110k + 40k.
     n_sections = max(1, math.ceil(len(book_content) / section_chars))
     sections = split_into_chunks(book_content, max_size=math.ceil(len(book_content) / n_sections) + 2000)
-    fingerprint = _fingerprint(book_content, section_chars, model_name, max_tokens)
+    fingerprint = _fingerprint(book_content, section_chars, model_name, max_tokens, language)
     done, guide = _load_progress(fingerprint)
     if done >= len(sections):
         print(f"Using saved character guide ({len(guide)} characters).")
@@ -222,7 +252,7 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
         if i <= done:
             continue
         print(f"Reading section {i}/{len(sections)} for the character guide ({len(section)} chars)...")
-        prompt = (GUIDE_PROMPT
+        prompt = (guide_prompt(language)
                   .replace("{guide}", json.dumps(guide, ensure_ascii=False) if guide else "[] (none yet)")
                   .replace("{part}", f"part {i} of {len(sections)}")
                   .replace("{section}", section))
@@ -389,19 +419,21 @@ def guide_label_fixes(entries, guide):
 
 # CLAUDE CODE: Russian names are inflected ("Вальдор" -> "Вальдора", "Вальдором"),
 # so a name word of 4+ letters matches a book word that starts with it minus its
-# last two letters (at least 4) and is at most 3 letters longer.
-def _name_word_matches(book_word, name_word):
+# last two letters (at least 4) and is at most 3 letters longer. An English name has one form.
+def _name_word_matches(book_word, name_word, language):
+    if language == "English":
+        return book_word == name_word
     stem = name_word[:max(4, len(name_word) - 2)]
     return book_word.startswith(stem) and len(book_word) <= len(name_word) + 3
 
 
-def _count_name(book_words, name_words):
+def _count_name(book_words, name_words, language):
     n = len(name_words)
     return sum(1 for i in range(len(book_words) - n + 1)
-               if all(_name_word_matches(book_words[i + k], name_words[k]) for k in range(n)))
+               if all(_name_word_matches(book_words[i + k], name_words[k], language) for k in range(n)))
 
 
-def prefer_common_names(guide, book_content):
+def prefer_common_names(guide, book_content, language):
     """Make a full-name label the part of it the book uses more often on its own,
     e.g. КОНСТАНТИН ВАЛЬДОР -> ВАЛЬДОР when the text mostly says "Вальдор", so
     the label matches the text the script LLM reads. In place; returns {old: new}.
@@ -418,7 +450,7 @@ def prefer_common_names(guide, book_content):
             continue
         label_words = set(words(label))
         others = [e for e in guide if e is not entry]
-        full_count = _count_name(book_words, words(label))
+        full_count = _count_name(book_words, words(label), language)
         best, best_count = None, full_count
         for name in entry.get("also_called", []):
             name_words = words(name)
@@ -431,7 +463,7 @@ def prefer_common_names(guide, book_content):
             if words(short) != name_words:
                 continue
             # Every full-name occurrence also contains the short name.
-            alone = _count_name(book_words, name_words) - full_count
+            alone = _count_name(book_words, name_words, language) - full_count
             if alone > best_count:
                 best, best_count = short, alone
         if best:

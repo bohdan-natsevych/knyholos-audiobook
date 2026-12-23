@@ -4,11 +4,12 @@ import json
 import re
 import argparse
 import hashlib
+import itertools
 import config_store
+import default_prompts
 import text_integrity
 from openai import OpenAI
-from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
-from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
+from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
 from character_guide import guide_label_fixes
 from paths import config_path, data_path
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model, read_book, read_or_exit
@@ -344,8 +345,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                               restore_missing_text, text_problems, words)
 
     stats = new_stats() if stats is None else stats
-    sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
-    usr_template = user_prompt_template or DEFAULT_USER_PROMPT
+    sys_prompt = system_prompt or default_prompts.load(language)[0]
+    usr_template = user_prompt_template or default_prompts.load(language)[1]
     user_prompt = _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
                                      previous_source)
     label = label or f"{chunk_num}/{total_chunks}"
@@ -501,15 +502,15 @@ def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, p
         return first + second
 
 
-def book_items(book_content, chunk_size):
-    """The book as LLM text chunks and structure records, in reading order.
+def book_items(book_content, chunk_size, language):
+    """A book in `language` as LLM text chunks and structure records, in reading order.
 
     Returns a list of ("text", chunk) and (kind, heading_or_None) tuples, where
     kind is book_structure.SCENE_BREAK or HEADING. Text chunks never span a
     scene break or heading.
     """
     items = []
-    for kind, value in split_book(book_content):
+    for kind, value in split_book(book_content, language):
         if kind == "text":
             items.extend(("text", chunk) for chunk in split_into_chunks(value, max_size=chunk_size))
         else:
@@ -517,13 +518,21 @@ def book_items(book_content, chunk_size):
     return items
 
 
-def chunk_marks(book_content, items):
-    """For each text chunk of `items` (book_items of book_content), the script_check.book_marks
+def chunk_marks(book_content, items, language):
+    """For each text chunk of `items` (book_items of book_content in `language`), the script_check.book_marks
     of its non-space characters, judged in the book's paragraphs: split_into_chunks joins the
     sentences of a long block with spaces."""
     from script_check import book_marks
 
-    marks = [mark for kind, value in split_book(book_content) if kind == "text" for mark in book_marks(value)]
+    if language == "English":
+        # CLAUDE CODE: The whole book, as the speaker checks read it: a quotation can go on behind a scene break.
+        every, marks = iter(book_marks(book_content, language)), []
+        for line, kind, _ in structure_lines(book_content, language):
+            of_line = list(itertools.islice(every, len("".join(line.split()))))
+            marks += of_line if kind == "text" else []
+    else:
+        marks = [mark for kind, value in split_book(book_content, language) if kind == "text"
+                 for mark in book_marks(value, language)]
     result, start = [], 0
     for kind, chunk in items:
         if kind == "text":
@@ -730,7 +739,7 @@ def run_single_speaker(book_content, speaker_name, instruct, language):
     where character detection is unnecessary."""
     speaker_name = speaker_name.strip() or "Narrator"
     entries = []
-    for kind, value in split_book(book_content):
+    for kind, value in split_book(book_content, language):
         if kind == "text":
             entries.extend({"speaker": speaker_name, "text": segment, "instruct": instruct}
                            for segment in split_into_chunks(value, max_size=SINGLE_SPEAKER_MAX_CHARS))
@@ -787,10 +796,7 @@ def main():
     api_key = llm_config["api_key"]
     model_name = llm_config["model_name"]
 
-    # Load custom prompts or use defaults
-    prompts_config = config["prompts"]
-    system_prompt = prompts_config["system_prompt"] or DEFAULT_SYSTEM_PROMPT
-    user_prompt_template = prompts_config["user_prompt"] or DEFAULT_USER_PROMPT
+    system_prompt, user_prompt_template = read_or_exit(config_store.stage_prompts, config, default_prompts)
 
     # Load generation settings
     generation_config = config["generation"]
@@ -811,7 +817,7 @@ def main():
 
     # Split into chunks at natural boundaries; scene breaks and headings become
     # structure records that are not sent to the LLM.
-    items = book_items(book_content, chunk_size)
+    items = book_items(book_content, chunk_size, language)
     total_chunks = sum(1 for kind, _ in items if kind == "text")
     print(f"Split into {total_chunks} chunks at paragraph/sentence boundaries "
           f"and {len(items) - total_chunks} scene breaks/headings")
@@ -824,6 +830,7 @@ def main():
             character_guide = build_character_guide(
                 client, model_name, book_content, split_into_chunks, clean_json_string,
                 section_chars=guide_section_chars, max_tokens=sampling["max_tokens"],
+                language=language,
             )
         except GuideSectionFailed as e:
             print(f"Error: {e}")
@@ -835,7 +842,7 @@ def main():
                                       user_prompt_template, sampling, character_guide, language)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
                                system_prompt, user_prompt_template, sampling,
-                               language, marks=chunk_marks(book_content, items))
+                               language, marks=chunk_marks(book_content, items, language))
 
     if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")

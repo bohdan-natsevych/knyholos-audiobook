@@ -15,12 +15,12 @@ from openai import OpenAI
 import soundfile as sf
 
 import config_store
+import persona_prompts
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
                    read_json_object, read_or_exit)
 from script_check import words as _text_words
 from paths import config_path, data_dir
-from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
 
 PERSONA_PROGRESS_FILE = "persona_progress.json"
 
@@ -336,17 +336,17 @@ def _passages(texts):
 
 
 # CLAUDE CODE: Whisper mishears digits and codes («KRRJ-1211 (F)», «AL-141-0-CVI-55») and Latin
-# words in a non-Latin book, so a reference holding them scores low in the take check
+# words in a Russian book, so a reference holding them scores low in the take check
 # (ref_check.text_match) although the take is fine. Such passages are offered last.
 _DIGIT = re.compile(r"[0-9]")
 _LATIN = re.compile(r"[A-Za-z]")
-_NON_LATIN_LETTER = re.compile(r"[^\W\d_A-Za-z]")
+_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 
 
 def _hard_to_hear(passage):
-    """True when `passage` holds digits, or Latin letters next to letters of another alphabet."""
+    """True when `passage` holds digits, or both Latin and Cyrillic letters."""
     return bool(_DIGIT.search(passage)
-                or (_LATIN.search(passage) and _NON_LATIN_LETTER.search(passage)))
+                or (_LATIN.search(passage) and _CYRILLIC.search(passage)))
 
 
 def _spread(items, limit):
@@ -906,6 +906,11 @@ def _fallback_compiled_persona(character_ref):
 
 
 
+# CLAUDE CODE: The reference text of a persona whose speaker has no line with text.
+_LAST_REF_TEXT = {"English": "{speaker} speaks in a clear, natural voice.",
+                  "Russian": "{speaker} говорит ясным, естественным голосом."}
+
+
 def shorten_ref_text(text, max_chars):
     """Whole leading sentences of `text` within max_chars; if the first sentence
     alone is too long, it is cut at the last comma or space before max_chars."""
@@ -951,7 +956,8 @@ def _remove_files(paths):
 def _design_reference(engine, description, ref_text, takes=1, language=None):
     """Design up to `takes` reference clips and return (wav_path, ref_text, check) of the best.
 
-    The text is cut to REF_TEXT_MAX_CHARS. Each take is trimmed of silent edges
+    The text, in `language` (a name in config_store.LANGUAGE_CODES; without it Whisper
+    detects the language), is cut to REF_TEXT_MAX_CHARS. Each take is trimmed of silent edges
     and must fit the clone reference limit (a too-long take shortens the text for
     the next one). Takes are transcribed; one without speech is dropped. The take
     whose transcript matches its text best wins, then the one closest to
@@ -978,7 +984,7 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
             too_long += 1
             ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
             continue
-        heard = " ".join(str(transcribe(wav_path, language) or "").split())
+        heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES.get(language)) or "").split())
         if not heard:
             print(f"Take {take}: {seconds:.1f}s, no speech heard.")
             rejected.append(wav_path)
@@ -1088,6 +1094,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     Qwen clones add to every line's instruct, gets only the stable voice_traits,
     so a mood in the description does not compete with each line's own emotion.
     """
+    language = (design_opts or {}).get("language")
     try:
         wav_path, ref_text, check = _design_reference(engine, description, ref_text, **(design_opts or {}))
         dest_dir = os.path.join(root, "designed_voices")
@@ -1107,6 +1114,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             "type": "clone",
             "ref_audio": os.path.relpath(dest_path, root).replace('\\\\', '/'),
             "ref_text": ref_text,
+            "ref_language": language,
             "description": description,
             "character_style": voice_traits,
             "seed": -1
@@ -1161,6 +1169,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
                 "name": speaker,
                 "description": description,
                 "sample_text": ref_text,
+                "language": language,
                 "filename": os.path.basename(dest_path)
             })
             _atomic_json_write(manifest, manifest_path)
@@ -1318,7 +1327,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         if not ref_text:
             ref_text = chosen_ref_text(parsed, candidates, lines)
         if not ref_text:
-            ref_text = f"{speaker} speaks in a clear, natural voice."
+            ref_text = _LAST_REF_TEXT[design_opts["language"]].format(speaker=speaker)
         if not description:
             print(f"Warning: Empty compiled description for {speaker}, skipping")
             continue
@@ -1577,11 +1586,8 @@ def main():
     model_name = config["llm"]["model_name"]
     client = OpenAI(base_url=config["llm"]["base_url"], api_key=config["llm"]["api_key"])
 
-    # Load persona prompts from config, fall back to defaults
-    prompts_cfg = config["prompts"]
-    persona_system = prompts_cfg["persona_system_prompt"] or PERSONA_SYSTEM_PROMPT
-    persona_user = prompts_cfg["persona_user_prompt"] or PERSONA_USER_PROMPT
-    persona_advanced = prompts_cfg["persona_advanced_prompt"] or PERSONA_ADVANCED_PROMPT
+    persona_system, persona_user, persona_advanced = read_or_exit(
+        config_store.stage_prompts, config, persona_prompts)
 
     # Load existing voice_config (preserve other fields)
     voice_saver = VoiceConfigSaver(voice_config_path)
@@ -1631,11 +1637,7 @@ def main():
     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
     # LLM-written description is vague and voice design varies run to run.
     narrator_description = config["generation"]["narrator_voice_description"].strip()
-    from ref_check import whisper_language
-    design_opts = {
-        "takes": config["generation"]["persona_voice_takes"],
-        "language": whisper_language(config["language"]),
-    }
+    design_opts = {"takes": config["generation"]["persona_voice_takes"], "language": config["language"]}
     progress_path = os.path.join(root, PERSONA_PROGRESS_FILE)
     fingerprint = hashlib.sha256(json.dumps({
         "advanced": bool(args.advanced),
@@ -1643,6 +1645,7 @@ def main():
         "alias_check": bool(args.alias_check),
         "narrator_description": narrator_description,
         "voice_takes": design_opts["takes"],
+        "language": design_opts["language"],
         "speakers": selected_speakers,
         "guide": guide,
         "script": script,

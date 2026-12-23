@@ -142,7 +142,7 @@
                             <div class="col-md-3" id="tts-language-group">
                                 <label class="form-label">Language</label>
                                 <select class="form-select" id="tts-language"></select>
-                                <div class="form-text">The book's language: for speech, the clip checks and the comparison with the book.</div>
+                                <div class="form-text">The book's language: for the prompts, speech, the reference clips, the clip checks and the comparison with the book.</div>
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Clone Voice Engine</label>
@@ -548,7 +548,7 @@
                         </div>
                         <div class="col-md-6">
                             <label class="form-label fw-bold">Sample Text</label>
-                            <textarea class="form-control" id="design-sample-text" rows="3" placeholder="The ancient library stood at the crossroads of two forgotten paths, its weathered stone walls covered in ivy.">The ancient library stood at the crossroads of two forgotten paths, its weathered stone walls covered in ivy that had been growing for centuries.</textarea>
+                            <textarea class="form-control" id="design-sample-text" rows="3"></textarea>
                             <div class="form-text">Text to synthesize with the designed voice</div>
                         </div>
                     </div>
@@ -1499,6 +1499,37 @@
             }));
         }
 
+        // CLAUDE CODE: {language: {setting: text}} of the shipped prompts. A prompt field with one of them, or
+        // with nothing, follows the Language field; any other text is the user's own prompt and stays.
+        let shippedPrompts = {};
+
+        const defaultPrompts = language => API.get('/api/default_prompts?language=' + encodeURIComponent(language));
+
+        async function loadShippedPrompts() {
+            const replies = await Promise.all(capabilities.languages.map(defaultPrompts));
+            shippedPrompts = Object.fromEntries(replies.map(({ generation, ...prompts }, i) => [capabilities.languages[i], prompts]));
+        }
+
+        document.getElementById('tts-language').addEventListener('change', (e) => {
+            for (const [name, id] of Object.entries(CONFIG_FIELDS.prompts)) {
+                const field = document.getElementById(id), text = field.value.trim();
+                if (!text || Object.values(shippedPrompts).some(prompts => prompts[name] === text)) {
+                    field.value = shippedPrompts[e.target.value][name];
+                }
+            }
+        });
+
+        // CLAUDE CODE: The Designer's sample text, in the language of the book, until the user writes one.
+        const DESIGN_SAMPLES = {
+            English: 'The ancient library stood at the crossroads of two forgotten paths, its weathered stone walls covered in ivy that had been growing for centuries.',
+            Russian: 'Древняя библиотека стояла на перекрёстке двух забытых дорог, и её каменные стены давно заросли плющом, который рос здесь веками.'
+        };
+
+        function showDesignSample(language) {
+            const field = document.getElementById('design-sample-text'), text = field.value.trim();
+            if (!text || Object.values(DESIGN_SAMPLES).includes(text)) field.value = DESIGN_SAMPLES[language];
+        }
+
         // CLAUDE CODE: True while the form shows the settings that a save starts from. A save of the
         // form before that would replace the user's settings.
         let configLoaded = false;
@@ -1510,6 +1541,7 @@
             let reply, problems = [], error = '';
             try {
                 await loadCapabilities();
+                await loadShippedPrompts();
                 reply = await API.get('/api/config');
             } catch (e) {
                 console.error("Failed to load config", e);
@@ -1526,6 +1558,7 @@
                 showSettings(app, reply);
                 Object.entries(sections).forEach(([section, fields]) => showSettings(fields, reply[section]));
                 toggleTTSMode();
+                showDesignSample(reply.language);
                 configLoaded = true;
             }
             showConfigError(error, problems);
@@ -1548,10 +1581,10 @@
                    <ul class="mb-0">${problems.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul>`;
         }
 
-        // Reset prompts and generation settings to factory defaults
+        // Reset prompts (to those of the selected language) and generation settings to factory defaults
         window.resetPrompts = async () => {
             try {
-                const { generation, ...prompts } = await API.get('/api/default_prompts');
+                const { generation, ...prompts } = await defaultPrompts(document.getElementById('tts-language').value);
                 showSettings(CONFIG_FIELDS.prompts, prompts);
                 showSettings(CONFIG_FIELDS.generation, generation);
             } catch (e) {
@@ -1594,6 +1627,7 @@
                 if (!await confirmStaleLines(config)) return;
                 await API.post('/api/config', config);
                 showConfigError('');
+                showDesignSample(config.language);
                 showToast('Configuration Saved!', 'success');
             } catch (e) {
                 showToast('Error saving config: ' + e.message, 'error');
@@ -3710,12 +3744,12 @@
             document.getElementById('audio-player-container').style.display = 'none';
             document.getElementById('file-upload').value = '';
             selectionCount++;  // a file that still waits for its question is not selected any more
+            resetDesignerForm();
             await loadConfig();
             // CLAUDE CODE: The voices first: the lines' speaker lists are made from them.
             await loadVoices();
             await loadChunks(true);
             await loadProjects();
-            resetDesignerForm();
             await loadDesignedVoices();
         }
 
@@ -3846,6 +3880,7 @@
 
                 // Extract filename from URL for save
                 window._currentPreviewFile = result.audio_url.split('/').pop().split('?')[0];
+                window._currentPreviewLanguage = result.language;
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed: ${escapeHtml(e.message)}</span>`;
             } finally {
@@ -3863,7 +3898,8 @@
                     name: name,
                     description: document.getElementById('design-description').value.trim(),
                     sample_text: document.getElementById('design-sample-text').value.trim(),
-                    preview_file: window._currentPreviewFile
+                    preview_file: window._currentPreviewFile,
+                    language: window._currentPreviewLanguage
                 });
                 document.getElementById('design-voice-name').value = '';
                 window._editingDesignedVoiceId = null;

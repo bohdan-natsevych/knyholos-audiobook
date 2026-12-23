@@ -12,6 +12,9 @@ from typing import Annotated, List, Literal, Optional
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo
 from pydantic_core import PydanticCustomError
 
+import default_prompts
+import persona_prompts
+import review_prompts
 from utils import ProjectFileError, atomic_json_write, read_config
 
 # CLAUDE CODE: The only list of what this release offers. The settings, the voices and the routes are checked
@@ -22,6 +25,8 @@ CAPABILITIES = {
     "voice_types": ["custom", "clone", "design"],
     "tts_modes": ["local"],
 }
+# The codes of the languages, as Whisper and num2words take them.
+LANGUAGE_CODES = {"English": "en", "Russian": "ru"}
 
 
 def not_available(feature: str) -> str:
@@ -126,7 +131,7 @@ SAMPLING_SETTINGS = ("max_tokens", "temperature", "top_p", "top_k", "min_p", "pr
 
 
 class PromptConfig(_Settings):
-    """An empty prompt means the one in the prompt file."""
+    """The user's own prompts. An empty one means the prompt shipped for the book's language."""
     system_prompt: Optional[str] = None
     user_prompt: Optional[str] = None
     review_system_prompt: Optional[str] = None
@@ -137,7 +142,8 @@ class PromptConfig(_Settings):
 
 
 class AppConfig(_Settings):
-    # The book's language: for speech, speech recognition and the comparison with the book
+    # The book's language: for the prompts, the comparison with the book, the speaker checks, speech,
+    # speech recognition and the reference clips
     language: Annotated[str, offered("languages")] = "Russian"
     # CLAUDE CODE: A missing section is validated as an empty one, so that a problem names its section.
     llm: LLMConfig = Field(default_factory=dict)
@@ -179,6 +185,33 @@ def effective(path: str) -> dict:
     return load(path).model_dump()
 
 
+def shipped_prompts(language: str) -> dict[str, str]:
+    """{setting: prompt} of every prompt shipped for `language`."""
+    return {setting: prompt for module in (default_prompts, review_prompts, persona_prompts)
+            for setting, prompt in zip(module.SETTINGS, module.load(language))}
+
+
+def stage_prompts(config: dict, module) -> tuple[str, ...]:
+    """The prompts of a stage with these settings (effective), whose prompt module is `module`: the user's own,
+    else those of the book's language. Prints where each one is from."""
+    language, own = config["language"], config["prompts"]
+    print("Prompts: " + "; ".join(
+        f"{setting} from {'the settings' if own[setting] else f'prompts/{language}/{module.__name__}.txt'}"
+        for setting in module.SETTINGS))
+    return tuple(own[setting] or prompt for setting, prompt in zip(module.SETTINGS, module.load(language)))
+
+
+def _without_shipped_prompts(config: AppConfig) -> AppConfig:
+    """`config` with only the user's own prompts. The page sends the text of every prompt field, and a saved
+    copy of a shipped prompt would stay when the language changes."""
+    shipped = [shipped_prompts(language) for language in CAPABILITIES["languages"]]
+    own = {}
+    for setting, prompt in config.prompts:
+        text = (prompt or "").replace("\r\n", "\n").strip()
+        own[setting] = prompt if text and all(text != prompts[setting] for prompts in shipped) else None
+    return config.model_copy(update={"prompts": PromptConfig(**own)})
+
+
 def after_save(path: str, partial: dict) -> AppConfig:
     """What save(path, partial) would write; raises as it does."""
     try:
@@ -188,7 +221,7 @@ def after_save(path: str, partial: dict) -> AppConfig:
             raise
         current = e.usable
     try:
-        return AppConfig.model_validate(_merge(current.model_dump(), partial))
+        return _without_shipped_prompts(AppConfig.model_validate(_merge(current.model_dump(), partial)))
     except ValidationError as e:
         problems = _problems(e)
         raise InvalidSettings(path, f"The settings are invalid: {'; '.join(problems)}.", problems) from e
