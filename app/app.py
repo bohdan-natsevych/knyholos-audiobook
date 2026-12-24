@@ -1631,12 +1631,16 @@ async def save_voice_config(request: SaveVoicesRequest):
     _require_project_ready()
     # CLAUDE CODE: The persona process writes the voices too: one that it finishes between the comparison and the
     # write here would be lost, and its old clip is deleted.
-    with file_lock(VOICE_CONFIG_PATH):
-        voices = read_json_object(VOICE_CONFIG_PATH)
-        if request.revision != voice_assets.voices_revision(voices):
-            raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
-        saved = _change_voices(voices, request.voices)
-        atomic_json_write(voices, VOICE_CONFIG_PATH)
+    try:
+        with file_lock(VOICE_CONFIG_PATH, timeout=2):
+            voices = read_json_object(VOICE_CONFIG_PATH)
+            if request.revision != voice_assets.voices_revision(voices):
+                raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
+            saved = _change_voices(voices, request.voices)
+            atomic_json_write(voices, VOICE_CONFIG_PATH)
+    except TimeoutError as e:   # a short wait: no other request is served meanwhile
+        raise HTTPException(status_code=409, detail="Another process is saving the voices, so nothing was saved: "
+                                                    "try again.") from e
     return {"status": "saved", "revision": voice_assets.voices_revision(voices),
             "voices": {name: voices[name] for name in saved}}
 
@@ -1677,6 +1681,7 @@ def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]
 class RefCheckChoice(BaseModel):
     take: int = 0                      # index into the voice's ref_check.takes (best first)
     use: Literal["script", "heard"]    # reference text: the script text or what Whisper heard
+    ref_audio: str                     # that of the check (ref_check.ref_audio) whose takes the user was shown
 
 
 @app.post("/api/voices/{speaker}/ref_check")
@@ -1691,6 +1696,9 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
     voice_config = read_json_object(VOICE_CONFIG_PATH)
     if speaker not in voice_config:
         raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
+    check = (voice_config[speaker] or {}).get("ref_check")
+    if check and check.get("ref_audio") != choice.ref_audio:
+        raise VoicesChanged(f"{speaker} has another voice now, so nothing was changed: open Fix again.")
     try:
         resolve_ref_check(DATA_DIR, voice_config, speaker, choice.take, choice.use,
                           save=lambda: atomic_json_write(voice_config, VOICE_CONFIG_PATH))

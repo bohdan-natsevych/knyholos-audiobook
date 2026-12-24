@@ -1896,10 +1896,7 @@
 
                     if (!status.running) {
                         clearInterval(interval);
-                        // Refresh voices and caches
-                        try { await loadVoices(); } catch (e) { /* ignore */ }
-                        try { window._designedVoicesCache = await API.get('/api/voice_design/list'); } catch (e) { }
-                        try { window._cloneVoicesCache = await API.get('/api/clone_voices/list'); } catch (e) { }
+                        await queueVoiceWork(updateVoiceCards).catch(e => showToast('The voices could not be read: ' + e.message, 'error'));
                         showToast('Persona generation finished', 'success');
                         statusSpan.innerText = '';
                         if (cancelButton) {
@@ -1943,6 +1940,17 @@
             if (current && !others.some(v => v.name === current)) others.push({ name: current, has_voice: true });
             return '<option value="">-- None --</option>' + others.map(v =>
                 `<option value="${escapeHtml(v.name)}"${v.name === current ? ' selected' : ''}${v.has_voice ? '' : ' disabled'}>${escapeHtml(v.name)}${v.has_voice ? '' : ' (no voice yet)'}</option>`).join('');
+        }
+
+        // The options of a card's list of clips, for the clip that the card has.
+        function clipOptions(refAudio) {
+            const uploaded = window._cloneVoicesCache || [], designed = window._designedVoicesCache || [];
+            const isClip = v => !!refAudio && refAudio.includes(v.filename);
+            const group = (label, kind, clips) => clips.length ? `<optgroup label="${label}">${clips.map(v =>
+                `<option value="${kind}:${escapeHtml(v.id)}" ${isClip(v) ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}</optgroup>` : '';
+            return '<option value="">-- Select voice or enter path manually --</option>'
+                + group('Uploaded Voices', 'clone', uploaded) + group('Designed Voices', 'design', designed)
+                + `<option value="__manual__" ${refAudio && ![...uploaded, ...designed].some(isClip) ? 'selected' : ''}>Custom path...</option>`;
         }
 
         // What is wrong with the saved reference clip of a voice: its lines cannot be rendered.
@@ -2032,14 +2040,7 @@
                                     <div class="row g-2 mb-2 align-items-center">
                                         <div class="col">
                                             <select class="form-select designed-voice-select" onchange="onDesignedVoiceSelect(this)">
-                                                <option value="">-- Select voice or enter path manually --</option>
-                                                ${(window._cloneVoicesCache || []).length ? `<optgroup label="Uploaded Voices">
-                                                    ${(window._cloneVoicesCache || []).map(v => `<option value="clone:${v.id}" ${config.ref_audio && config.ref_audio.includes(v.filename) ? 'selected' : ''}>${v.name}</option>`).join('')}
-                                                </optgroup>` : ''}
-                                                ${(window._designedVoicesCache || []).length ? `<optgroup label="Designed Voices">
-                                                    ${(window._designedVoicesCache || []).map(v => `<option value="design:${v.id}" ${config.ref_audio && config.ref_audio.includes(v.filename) ? 'selected' : ''}>${v.name}</option>`).join('')}
-                                                </optgroup>` : ''}
-                                                <option value="__manual__" ${config.ref_audio && !(window._cloneVoicesCache || []).some(v => config.ref_audio.includes(v.filename)) && !(window._designedVoicesCache || []).some(v => config.ref_audio.includes(v.filename)) && config.ref_audio ? 'selected' : ''}>Custom path...</option>
+                                                ${clipOptions(config.ref_audio)}
                                             </select>
                                         </div>
                                         <div class="col-auto">
@@ -2144,14 +2145,25 @@
             return problems;
         }
 
-        function showLostEdits(speakers) {
-            if (speakers.length) {
-                showToast(`${speakers.join(', ')}: the voice was changed meanwhile, for example by persona generation, so your change was not saved. The card shows the new voice.`, 'warning', 10000);
+        // CLAUDE CODE: Why an edit of a card was dropped. No edit goes without this message.
+        const LOST_EDITS = {
+            changed: 'the voice was changed meanwhile, for example by persona generation, so your change was not saved. The card shows the new voice.',
+            clip: 'the chosen clip is in no voice library any more, so your change was not saved. The card shows the saved voice.',
+            speaker: 'no line has this speaker any more, so the change of its voice was not saved.',
+            project: 'the change of the voice was not saved before the project or the book changed.'
+        };
+
+        // `lost`: {speaker: a key of LOST_EDITS}
+        function showLostEdits(lost) {
+            for (const [why, text] of Object.entries(LOST_EDITS)) {
+                const speakers = Object.keys(lost).filter(name => lost[name] === why);
+                if (speakers.length) showToast(`${speakers.join(', ')}: ${text}`, 'warning', 10000);
             }
         }
 
-        // CLAUDE CODE: Draws all cards anew. Edits that are not saved stay, unless the voice was changed elsewhere or its
-        // clip is gone; `keepEdits` false: the cards are those of another project or book.
+        // CLAUDE CODE: Draws all cards anew. Edits that are not saved stay, unless the voice was changed elsewhere, the
+        // clip that they choose was deleted or the speaker has no lines any more (showLostEdits); `keepEdits`
+        // false: the cards are those of another project or book.
         const loadVoices = (keepEdits = true) => queueVoiceWork(() => drawVoiceCards(keepEdits));
 
         async function drawVoiceCards(keepEdits) {
@@ -2168,16 +2180,19 @@
                 showToast('The voices could not be read: ' + error, 'error');
                 return;
             }
-            const edits = {}, lost = [];
-            for (const card of keepEdits ? voiceCards().filter(isCardChanged) : []) {
+            const edits = {}, lost = {};
+            for (const card of voiceCards().filter(isCardChanged)) {
                 const name = card.dataset.voice, settings = cardSettings(card);
                 const voice = voices.find(v => v.name === name);
-                const audio = settings.type === 'clone' ? settings.ref_audio : '';
+                // A voice can keep a clip that no library lists, so only a clip that the edit chooses must be there.
+                const audio = settings.type === 'clone' && settings.ref_audio !== (voiceData(name)?.config.ref_audio || '') ? settings.ref_audio : '';
                 const gone = !problems.length && [['clone_voices/', window._cloneVoicesCache], ['designed_voices/', window._designedVoicesCache]]
                     .some(([folder, clips]) => audio.startsWith(folder) && !clips.some(v => folder + v.filename === audio));
-                if (!voice || gone) continue;
-                if (sameJson(voice.config, voiceData(name)?.config)) edits[name] = settings;
-                else lost.push(name);
+                if (!keepEdits) lost[name] = 'project';
+                else if (!voice) lost[name] = 'speaker';
+                else if (!sameJson(voice.config, voiceData(name)?.config)) lost[name] = 'changed';
+                else if (gone) lost[name] = 'clip';
+                else edits[name] = settings;
             }
             window._voicesData = voices;
             voicesRevision = revision;
@@ -2203,8 +2218,8 @@
             reviewNavRefresh();
         }
 
-        // CLAUDE CODE: Brings the cards up to date with the saved voices after a save, during a persona run and after a
-        // refusal. A card whose voice was changed elsewhere is drawn anew; the others stay as they are, since the
+        // CLAUDE CODE: Brings the cards up to date with the saved voices after a save, during and after a persona run and
+        // after a refusal. A card whose voice was changed elsewhere is drawn anew; the others stay as they are, since the
         // user may be typing in one.
         async function updateVoiceCards() {
             const { voices, revision } = await readVoices();
@@ -2212,20 +2227,23 @@
             if (!sameJson(voices.map(v => v.name), before.map(v => v.name))) return drawVoiceCards(true);
             const isChanged = voices.map((v, i) => !sameJson(v.config, before[i].config));
             const otherChoices = voices.some((v, i) => v.has_voice !== before[i].has_voice);
-            if (isChanged.includes(true)) await readVoiceLibraries();
+            const clips = JSON.stringify([window._cloneVoicesCache, window._designedVoicesCache]);
+            await readVoiceLibraries();
+            const otherClips = clips !== JSON.stringify([window._cloneVoicesCache, window._designedVoicesCache]);
             window._voicesData = voices;
             voicesRevision = revision;
             showPersonaNewOnly();
-            const lost = [];
+            const lost = {};
             voiceCards().forEach((card, i) => {
                 const voice = voices[i];
                 if (isChanged[i]) {
                     const drawn = drawVoiceCard(voice, i);
-                    if (isCardChanged(card) && JSON.stringify(cardSettings(card)) !== drawn.dataset.saved) lost.push(voice.name);
+                    if (isCardChanged(card) && JSON.stringify(cardSettings(card)) !== drawn.dataset.saved) lost[voice.name] = 'changed';
                     card.replaceWith(drawn);
                     return;
                 }
                 card.querySelector('.voice-problems').innerHTML = voiceProblems(voice);
+                if (otherClips) card.querySelector('.designed-voice-select').innerHTML = clipOptions(card.querySelector('.ref-audio').value);
                 if (otherChoices) {
                     const select = card.querySelector('.alias-select');
                     select.innerHTML = aliasOptions(voice.name, select.value);
@@ -4513,7 +4531,7 @@
         window.showRefCheck = (btn) => {
             const speaker = btn.closest('.voice-card').dataset.voice;
             const voice = (window._voicesData || []).find(v => v.name === speaker);
-            const takes = voice.config.ref_check.takes;
+            const { takes, ref_audio } = voice.config.ref_check;
             document.getElementById('refCheckTitle').textContent = `Check the reference clip: ${speaker}`;
             document.getElementById('refCheckTakes').innerHTML = takes.map((t, i) => `
                 <div class="border rounded p-2 mb-3">
@@ -4535,12 +4553,16 @@
                 const take = parseInt(document.querySelector('input[name="refCheckTake"]:checked').value, 10);
                 const use = document.querySelector('input[name="refCheckUse"]:checked').value;
                 try {
-                    await API.post(`/api/voices/${encodeURIComponent(speaker)}/ref_check`, { take, use });
+                    await API.post(`/api/voices/${encodeURIComponent(speaker)}/ref_check`, { take, use, ref_audio });
                     modal.hide();
                     showToast(`${speaker}: take ${take + 1} with the ${use === 'script' ? 'script text' : "text Whisper heard"} is now the reference.`, 'success');
                     await loadVoices();
                 } catch (e) {
                     showToast(`Could not apply the choice: ${e.message}`, 'error');
+                    if (e.reply?.voices_changed) {
+                        modal.hide();
+                        await loadVoices();
+                    }
                 }
             };
             modal.show();

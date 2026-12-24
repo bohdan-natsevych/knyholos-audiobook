@@ -1342,19 +1342,41 @@ def save_voices(voice):
 
 
 def test_ref_check_unknown_voice_404():
-    r = post(f"/api/voices/{TEST_PREFIX}no_such_voice/ref_check", json={"take": 0, "use": "script"})
+    r = post(f"/api/voices/{TEST_PREFIX}no_such_voice/ref_check", json={"take": 0, "use": "script", "ref_audio": "a.wav"})
     assert_status(r, 404)
 
 
 def test_ref_check_without_open_check_400():
     # The voice saved by test_save_voice_config has no text check to fix.
-    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "script"})
+    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "script", "ref_audio": "a.wav"})
     assert_status(r, 400)
 
 
 def test_ref_check_rejects_unknown_text_choice():
-    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "llm"})
+    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "llm", "ref_audio": "a.wav"})
     assert_status(r, 422)
+
+
+def test_ref_check_of_another_clip_is_refused():
+    """The Fix window was opened with another check than the voice has now; without its clip nothing is applied."""
+    require_local()
+    path = os.path.join(shared["data_dir"], "voice_config.json")
+    before = read(path)
+    take = {"audio": "designed_voices/takes/x.wav", "match": 0.5, "heard": "Hm.", "text": "Hello."}
+    voice = {"type": "clone", "ref_audio": "designed_voices/x.wav", "ref_text": "Hello.",
+             "ref_check": {"ref_audio": "designed_voices/x.wav", "takes": [take]}}
+    url = f"/api/voices/{TEST_PREFIX}voice/ref_check"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({f"{TEST_PREFIX}voice": voice}, f)
+        assert_status(post(url, json={"take": 0, "use": "script"}), 422)
+        r = post(url, json={"take": 0, "use": "script", "ref_audio": "designed_voices/old.wav"})
+        assert_status(r, 409)
+        if r.json().get("voices_changed") is not True or json.loads(read(path)) != {f"{TEST_PREFIX}voice": voice}:
+            raise TestFailure(f"A refused fix must change nothing: {r.text}, {read(path)}")
+    finally:
+        with open(path, "wb") as f:
+            f.write(before)
 
 
 def test_generate_personas_rejects_unknown_speakers():
@@ -2624,7 +2646,7 @@ def test_interrupted_open_blocks_work():
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
             ("/api/save_voice_config", {"json": {"revision": "", "voices": {f"{TEST_PREFIX}voice": {"type": "custom"}}}}),
-            (f"/api/voices/{TEST_PREFIX}voice/ref_check", {"json": {"use": "script"}}),
+            (f"/api/voices/{TEST_PREFIX}voice/ref_check", {"json": {"use": "script", "ref_audio": "a.wav"}}),
             (line_url(0), {"json": {"text": f"{TEST_PREFIX}edited"}}),
             (line_url(0, "/insert"), {}),
             ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
@@ -3359,6 +3381,7 @@ def run_all_tests():
     run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
     run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
+    run_test("ref_check_of_another_clip_is_refused", test_ref_check_of_another_clip_is_refused)
     run_test("generate_personas_rejects_unknown_speakers", test_generate_personas_rejects_unknown_speakers)
     run_test("generate_personas_discovery_only_needs_advanced", test_generate_personas_discovery_only_needs_advanced)
     run_test("generate_personas_compile_only_needs_advanced_alone",

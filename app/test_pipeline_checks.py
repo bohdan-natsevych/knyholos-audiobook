@@ -9132,7 +9132,7 @@ class ProjectApiTests(ProjectAppCase):
                 "voice_config.json": {"voices": lambda: app.get_voices(app.Response()), "speaker checks": app.get_speaker_checks,
                                       "save voices": lambda: self.voices_request({"A": app.VoiceConfigItem()}),
                                       "ref check": lambda: app.resolve_voice_ref_check(
-                                          "A", app.RefCheckChoice(use="script"))}}.items():
+                                          "A", app.RefCheckChoice(use="script", ref_audio="a.wav"))}}.items():
             for content in ("{broken", "[]"):
                 repair = self.damage(name, content)
                 for what, call in readers.items():
@@ -9818,6 +9818,19 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(replies[0].status_code, 409)
         self.assertEqual({s: v["voice"] for s, v in self.voices().items()}, {"A": "Aiden", "B": "Dylan"})
 
+    def test_a_save_that_cannot_have_the_voices_says_so_soon(self):
+        before = self.read("voice_config.json")
+        with utils.file_lock(self.app.VOICE_CONFIG_PATH):
+            start = time.monotonic()
+            reply = self.save_voices({"A": {"type": "custom", "voice": "Aiden"}})
+            waited = time.monotonic() - start
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertIn("try again", reply.json()["detail"])
+        self.assertNotIn("voices_changed", reply.json())
+        self.assertLess(waited, 4)
+        self.assertEqual(self.read("voice_config.json"), before)
+        self.assertEqual(self.save_voices({"A": {"type": "custom", "voice": "Aiden"}}).status_code, 200)
+
     def test_an_empty_line_needs_no_voice(self):
         self.pm.insert_chunk(uid_at(self.pm, 1))
         self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NOBODY"})
@@ -10389,7 +10402,8 @@ class ProjectApiTests(ProjectAppCase):
     def voice_changes(self):
         app = self.app
         return {"voices": lambda: asyncio.run(self.voices_request({"A": app.VoiceConfigItem(type="clone")})),
-                "ref check": lambda: asyncio.run(app.resolve_voice_ref_check("A", app.RefCheckChoice(use="script")))}
+                "ref check": lambda: asyncio.run(app.resolve_voice_ref_check(
+                    "A", app.RefCheckChoice(use="script", ref_audio="a.wav")))}
 
     def test_lines_do_not_change_while_a_run_will_replace_them(self):
         before = self.pm.load_chunks()
@@ -11080,10 +11094,32 @@ class VoiceAssetTests(ProjectAppCase):
 
     def library_changes(self):
         """{name: request that changes the clip or the entry of a library voice "v"}"""
-        return {"fix": lambda: self.request("POST", "/api/voices/A/ref_check", {"take": 0, "use": "heard"}),
+        return {"fix": lambda: self.fix("designed_voices/v.wav"),
                 "update": lambda: self.update_design("v", os.path.basename(self.path("designed_voices/previews/new.wav"))),
                 "designed": lambda: self.request("DELETE", "/api/voice_design/v"),
                 "uploaded": lambda: self.request("DELETE", "/api/clone_voices/v")}
+
+    def fix(self, ref_audio, take=0):
+        return self.request("POST", "/api/voices/A/ref_check", {"take": take, "use": "heard", "ref_audio": ref_audio})
+
+    def test_a_fix_is_for_the_check_that_the_window_shows(self):
+        self.voice_with_a_check()
+        shown = "designed_voices/v.wav"
+        new = {"audio": self.clip("designed_voices/takes/n1.wav", 6), "match": 0.4, "heard": "New.", "text": "New text."}
+        voice = {**self.clone(self.clip("designed_voices/new.wav", 8)), "ref_check": {
+            "ref_audio": "designed_voices/new.wav", "takes": [new, {**new, "audio": self.clip("designed_voices/takes/n2.wav", 7)}]}}
+        old = self.voices()
+        self.set_voices({"A": voice})       # a persona run that ended while the window was open
+        before = project_files_of(self.root)
+        for body in ({"take": 0, "use": "heard"}, {"take": 0, "use": "heard", "ref_audio": None}):
+            self.assertEqual(self.request("POST", "/api/voices/A/ref_check", body).status_code, 422)
+        reply = self.fix(shown, take=1)
+        self.assertEqual((reply.status_code, reply.json().get("voices_changed")), (409, True), reply.text)
+        self.assertIn("A has another voice now", reply.json()["detail"])
+        self.assertEqual(project_files_of(self.root), before)
+        # The voice of another speaker does not matter.
+        self.set_voices({**old, "B": {"type": "custom", "voice": "Ryan"}})
+        self.assertEqual(self.fix(shown).status_code, 200)
 
     def voice_with_a_check(self):
         self.clip("designed_voices/previews/new.wav", 9)
@@ -11683,6 +11719,7 @@ class PersonaStageTests(ProjectAppCase):
 
         def server(engine):
             run.checks += 1
+            at_start()
         out = io.StringIO()
         with mock.patch.multiple(tts.TTSEngine, generate_voice_design=take, check_voice_design=server), \
                 mock.patch.object(generate_personas, "OpenAI", lambda **kw: FakeClient(reply)), \
@@ -11719,7 +11756,6 @@ class PersonaStageTests(ProjectAppCase):
         self.assertEqual(len(self.pm.load_chunks()), 3)
         self.assertTrue(self.status()["compile_current"])
         for flags in ((), ("--design-only",)):
-            at_start()
             with self.subTest(flags):
                 before = project_files_of(self.root)
                 run = self.run_personas(self.ADVANCED, *flags, llm=False)
@@ -11874,42 +11910,6 @@ class PersonaStageTests(ProjectAppCase):
                 run = self.run_personas("--new-only")
                 self.assertEqual("The voice of ANNA." in run.designs, designed, run.output)
 
-    def test_narrator_override_matches_case_and_single_name(self):
-        lines = [("Narrator", "It was late."), ("Vera", "She came in."), ("ANNA", "Good evening."), ("Olga", "Hi.")]
-        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
-        for narration, single in (({}, None), ({"narrator": "VERA"}, "Vera"),
-                                  ({"narrator": "Vera", "relabelled": "Olga"}, "Olga")):
-            for mode in ((), (self.ADVANCED,)):
-                with self.subTest(single, mode=mode):
-                    self.write("voice_config.json", {})
-                    utils.save_narration(self.root, "multi", **{"narrator": "NARRATOR", **narration})
-                    self.settings(narrator_voice_description=" Deep and calm. ")
-                    run = self.run_personas(*mode)
-                    described = [s for s in ("Vera", "ANNA", "Olga") if s != single]
-                    self.assertEqual(sorted(set(run.llm) - {"discover"}), sorted(described))
-                    voices = {s: v["description"] for s, v in self.read("voice_config.json").items()}
-                    self.assertEqual(voices, {"Narrator": "Deep and calm.", **{s: f"The voice of {s}." for s in described},
-                                              **({single: "Deep and calm."} if single else {})})
-                    self.assertEqual(self.status()["stage"], "designed")
-                    # Another description makes the narrator's voice again, without the LLM.
-                    self.settings(narrator_voice_description="High.")
-                    run = self.run_personas(*mode, llm=False)
-                    self.assertEqual((run.code, run.designs), (0, ["High."] * (2 if single else 1)), run.output)
-
-    def test_a_named_speaker_gets_a_new_voice(self):
-        """Generate Selected: also instead of a voice of the user. A run that was stopped goes on with the rest."""
-        _write_tone(self.path("mine.wav"))
-        self.write("voice_config.json", {"ANNA": {"type": "clone", "ref_audio": "mine.wav", "ref_text": "Mine."}})
-        self.run_personas()
-        before = self.clips()
-        self.assertEqual(before["ANNA"], "mine.wav")
-
-        def fails(description):
-            if "BORIS" in description:
-                raise RuntimeError("no voice")
-        named = ("--speakers", "BORIS,ANNA")
-        run = self.run_personas(*named, design=fails)
-        self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
     def designed_clips(self):
         return {f"designed_voices/{name}" for name in os.listdir(self.path("designed_voices")) if name.endswith(".wav")}
 
@@ -11987,6 +11987,42 @@ class PersonaStageTests(ProjectAppCase):
         self.assertNotIn("BORIS had", run.output)
         self.assertIn(text.format("BORIS", "lora"), self.run_personas().output)
 
+    def test_narrator_override_matches_case_and_single_name(self):
+        lines = [("Narrator", "It was late."), ("Vera", "She came in."), ("ANNA", "Good evening."), ("Olga", "Hi.")]
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
+        for narration, single in (({}, None), ({"narrator": "VERA"}, "Vera"),
+                                  ({"narrator": "Vera", "relabelled": "Olga"}, "Olga")):
+            for mode in ((), (self.ADVANCED,)):
+                with self.subTest(single, mode=mode):
+                    self.write("voice_config.json", {})
+                    utils.save_narration(self.root, "multi", **{"narrator": "NARRATOR", **narration})
+                    self.settings(narrator_voice_description=" Deep and calm. ")
+                    run = self.run_personas(*mode)
+                    described = [s for s in ("Vera", "ANNA", "Olga") if s != single]
+                    self.assertEqual(sorted(set(run.llm) - {"discover"}), sorted(described))
+                    voices = {s: v["description"] for s, v in self.read("voice_config.json").items()}
+                    self.assertEqual(voices, {"Narrator": "Deep and calm.", **{s: f"The voice of {s}." for s in described},
+                                              **({single: "Deep and calm."} if single else {})})
+                    self.assertEqual(self.status()["stage"], "designed")
+                    # Another description makes the narrator's voice again, without the LLM.
+                    self.settings(narrator_voice_description="High.")
+                    run = self.run_personas(*mode, llm=False)
+                    self.assertEqual((run.code, run.designs), (0, ["High."] * (2 if single else 1)), run.output)
+
+    def test_a_named_speaker_gets_a_new_voice(self):
+        """Generate Selected: also instead of a voice of the user. A run that was stopped goes on with the rest."""
+        _write_tone(self.path("mine.wav"))
+        self.write("voice_config.json", {"ANNA": {"type": "clone", "ref_audio": "mine.wav", "ref_text": "Mine."}})
+        self.run_personas()
+        before = self.clips()
+        self.assertEqual(before["ANNA"], "mine.wav")
+
+        def fails(description):
+            if "BORIS" in description:
+                raise RuntimeError("no voice")
+        named = ("--speakers", "BORIS,ANNA")
+        run = self.run_personas(*named, design=fails)
+        self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
         # Generate Personas would leave out BORIS, who has a voice, with "Only speakers without a voice".
         self.assertRegex(run.output, r"did not get a generated voice: BORIS\..*Use Generate Selected again")
         after = self.clips()
