@@ -28,9 +28,10 @@ AUTO_KEPT = 10
 OPEN_JOURNAL = ".project_open.json"
 
 TEXT_CHECK = "text_check.json"
+PERSONA_FILES = ("persona_lines.json", "persona_progress.json")
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", "persona_progress.json", TEXT_CHECK, "m4b_cover.jpg")
+                "review_failed.json", *PERSONA_FILES, TEXT_CHECK, "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
 LINKED_OUTPUTS = ("cloned_audiobook.mp3", "audiobook.m4b", "audacity_export.zip")
 CLIPS_DIR = "voicelines"
@@ -41,7 +42,10 @@ CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict,
-           TEXT_CHECK: dict}
+           TEXT_CHECK: dict, **dict.fromkeys(PERSONA_FILES, dict)}
+# CLAUDE CODE: Those that the app makes again. A damaged one is left out of a revision, which then opens
+# without it; all that is lost is what nobody can read any more (text_check.json: the approvals).
+_REMADE = (TEXT_CHECK, *PERSONA_FILES)
 _MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
                     "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
                     "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
@@ -268,9 +272,7 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
         try:
             parsed[rel] = _parse(rel, data)
         except utils.ProjectFileError as e:
-            # CLAUDE CODE: A revision without a text check opens and is checked again. All that a
-            # damaged one could add are approvals nobody can read.
-            if rel == TEXT_CHECK:
+            if rel in _REMADE:
                 writer.left_out.add(rel)
                 continue
             if not allow_damaged:

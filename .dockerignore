@@ -24,6 +24,8 @@ voice_config.json
 voices.json
 annotated_script.json
 chunks.json
+persona_progress.json
+persona_lines.json
 ENVIRONMENT
 .git
 .github

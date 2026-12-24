@@ -1320,12 +1320,20 @@ def test_generate_personas_discovery_only_needs_advanced():
 
 def test_generate_personas_compile_only_needs_advanced_alone():
     # CLAUDE CODE: Rejected before the run starts, so no persona generation begins.
-    for payload, reason in (({"compile_only": True}, "advanced"),
-                            ({"advanced": True, "discovery_only": True, "compile_only": True}, "either")):
+    for payload, reason in (({"compile_only": True}, "advanced"), ({"design_only": True}, "advanced"),
+                            ({"advanced": True, "discovery_only": True, "compile_only": True}, "either"),
+                            ({"advanced": True, "design_only": True, "compile_only": True}, "either")):
         r = post("/api/generate_personas", json=payload)
         assert_status(r, 400)
         if reason not in r.text:
             raise TestFailure(f"Expected '{reason}' in the error, got {r.text}")
+
+
+def test_personas_status():
+    r = get("/api/personas/status")
+    assert_status(r, 200)
+    if r.json() != {"stage": "none", "speakers": [], "lines_current": False, "compile_current": False}:
+        raise TestFailure(f"Expected no persona run, got {r.text}")
 
 
 # ── Section 7: Chunks ───────────────────────────────────────
@@ -3208,6 +3216,7 @@ def run_all_tests():
     run_test("generate_personas_discovery_only_needs_advanced", test_generate_personas_discovery_only_needs_advanced)
     run_test("generate_personas_compile_only_needs_advanced_alone",
              test_generate_personas_compile_only_needs_advanced_alone)
+    run_test("personas_status", test_personas_status)
 
     section("Chunks")
     run_test("get_chunks", test_get_chunks)

@@ -89,7 +89,9 @@ def read_prompt_file(name: str, language: str, count: int) -> tuple[str, ...]:
 
 # CLAUDE CODE: What is lost with a damaged project file that the user deletes and the app makes again.
 _LOST_WITH_FILE = {"text_check.json": "the approvals of text differences",
-                   "character_guide.json": "the character guide, which the next script run builds again"}
+                   "character_guide.json": "the character guide, which the next script run builds again",
+                   "persona_lines.json": "the compiled personas, which the next persona run makes again",
+                   "persona_progress.json": "the compiled personas, which the next persona run makes again"}
 
 
 class ProjectFileError(Exception):

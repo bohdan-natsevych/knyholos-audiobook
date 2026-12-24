@@ -7,23 +7,21 @@ import argparse
 import copy
 import filecmp
 import tempfile
-import hashlib
 import openai
 from openai import OpenAI
 import soundfile as sf
 
 import config_store
 import persona_prompts
+import persona_stages
 import voice_assets
 from tts import TTSEngine, sanitize_filename
-from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
-                   multi_voice_or_exit, project_book, read_json_object, read_or_exit)
+from persona_stages import load_character_guide
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, multi_voice_or_exit,
+                   read_json_object, read_or_exit)
 from script_check import words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, similar_speakers, spelling_key
 from paths import config_path, data_dir
-
-PERSONA_PROGRESS_FILE = "persona_progress.json"
-
 
 class LLMUnavailableError(Exception):
     """The LLM API kept failing (network, quota, server error), as opposed to a bad answer."""
@@ -40,21 +38,9 @@ def _chat(client, max_retries=2, **kwargs):
                 raise LLMUnavailableError(str(e)) from e
 
 
-def _load_persona_progress(path, fingerprint):
-    """Return saved progress for this exact script and settings, or a fresh state."""
-    fresh = {"fingerprint": fingerprint, "discovery_batches_done": 0, "speakers_done": [], "aliases": None}
-    if not os.path.exists(path):
-        return fresh
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            progress = json.load(f)
-    except (json.JSONDecodeError, ValueError, OSError) as e:
-        print(f"Warning: ignoring unreadable persona checkpoint ({e})")
-        return fresh
-    if progress.get("fingerprint") != fingerprint:
-        print("Ignoring persona checkpoint from a different script or persona settings.")
-        return fresh
-    return progress
+def _fresh_progress(fingerprint, speakers, batch_size):
+    return {"fingerprint": fingerprint, "speakers": list(speakers), "batch_size": batch_size, "voice_aliases": {},
+            "discovery_batches_done": 0, "discovered": False, "compiled": {}, "speakers_done": [], "aliases": None}
 
 
 def extract_json_object(text):
@@ -550,13 +536,6 @@ class VoiceConfigSaver:
                 current[speaker] = copy.deepcopy(entry)
                 self._saved[speaker] = copy.deepcopy(entry)
         _atomic_json_write(current, self.path)
-
-
-def load_character_guide(root, enabled):
-    """{label: guide entry} of the project's book (character_guide.load_for)."""
-    from character_guide import load_for
-    _, book_id = project_book(root) or (None, None)
-    return {e["label"]: e for e in load_for(root, book_id, enabled)}
 
 
 def _guide_facts(guide, speaker):
@@ -1186,6 +1165,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         progress["discovery_batches_done"] = batch_number
         checkpoint()
 
+    progress["discovered"] = True
     if stop_after == "discovery":
         return 0
     print("Compiling character reference files into final voice personas.")
@@ -1255,10 +1235,6 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         failed += not _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, compiled[speaker],
                                                design_opts, progress, checkpoint)
         time.sleep(0.5)
-    if stop_after == "compile":
-        # CLAUDE CODE: Tells the notebook that designing the voices needs no LLM.
-        progress["compile_finished"] = True
-        checkpoint()
     return failed
 
 
@@ -1461,13 +1437,17 @@ def main():
     parser.add_argument("--compile-only", action="store_true",
                         help="With --advanced: run discovery and compile the personas, without voice design; "
                              "the next run with the same settings designs their voices without the LLM")
+    parser.add_argument("--design-only", action="store_true",
+                        help="With --advanced: design the voices of the compiled personas; an error when that "
+                             "would need the LLM")
     args = parser.parse_args()
-    for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only")):
-        if flag and not args.advanced:
-            print(f"Error: {name} needs --advanced.")
-            sys.exit(1)
-    if args.discovery_only and args.compile_only:
-        print("Error: use either --discovery-only or --compile-only.")
+    partial = [name for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only"),
+                                       (args.design_only, "--design-only")) if flag]
+    if partial and not args.advanced:
+        print(f"Error: {partial[0]} needs --advanced.")
+        sys.exit(1)
+    if len(partial) > 1:
+        print(f"Error: use either {' or '.join(partial)}.")
         sys.exit(1)
     stop_after = "discovery" if args.discovery_only else "compile" if args.compile_only else None
 
@@ -1479,11 +1459,8 @@ def main():
     multi_voice_or_exit(root)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
-    try:
-        script = load_speaker_lines(root)
-    except ProjectFileError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    lines, lines_current = read_or_exit(persona_stages.run_lines, root, config)
+    script = lines["lines"]
     if not script:
         print("Error: no script lines in chunks.json or annotated_script.json. Generate script first.")
         sys.exit(1)
@@ -1520,6 +1497,13 @@ def main():
     config["tts"]["compile_codec"] = False
     engine = TTSEngine(config)
 
+    guide = read_or_exit(persona_stages.guide_of, root, config)
+    fingerprint = persona_stages.fingerprint(lines["digest"], guide, config, args.advanced, args.alias_check)
+    progress = read_or_exit(persona_stages.read_progress, root)
+    usable_progress = progress.get("fingerprint") == fingerprint
+    aliases = dict(progress["voice_aliases"]) if usable_progress else {}
+    persona_stages.put_aliases(voice_config, aliases)
+
     selected_speakers = list(samples.keys())
     if args.new_only:
         selected_speakers = [s for s in selected_speakers if s not in voice_config]
@@ -1527,23 +1511,26 @@ def main():
         allow = {s.strip() for s in args.speakers.split(",") if s.strip()}
         selected_speakers = [s for s in selected_speakers if s in allow]
 
-    guide = read_or_exit(load_character_guide, root, config["generation"]["character_guide_section_chars"] > 0) \
-        if selected_speakers else {}
-    if guide:
-        print(f"Using the character guide ({len(guide)} characters) for persona facts.")
     if selected_speakers:
+        if guide:
+            print(f"Using the character guide ({len(guide)} characters) for persona facts.")
         # CLAUDE CODE: Also without a guide: the aliases it gave before hold.
-        selected_speakers, auto_aliases = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
-        if auto_aliases:
-            voice_saver.save(voice_config)
+        selected_speakers, by_guide = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
         report_same_person_candidates(selected_speakers, samples, guide)
-    if selected_speakers:
         names = list(dict.fromkeys(list(voice_config) + list(samples)))
-        selected_speakers, spelled = apply_same_spelling_aliases(selected_speakers, names, voice_config)
-        if spelled:
-            voice_saver.save(voice_config)
+        selected_speakers, by_spelling = apply_same_spelling_aliases(selected_speakers, names, voice_config)
+        aliases.update({speaker: {key: voice_config[speaker][key] for key in ("alias_of", "alias_source")}
+                        for speaker in (*by_guide, *by_spelling)})
+
+    if args.design_only:
+        stale = persona_stages.stale_reason(progress, lines_current, fingerprint, selected_speakers)
+        if stale:
+            print(f"Error: the compiled personas are stale ({stale}): compile again.")
+            sys.exit(1)
 
     if not selected_speakers:
+        if aliases and stop_after is None:
+            voice_saver.save(voice_config)
         print("No speakers to process.")
         return
 
@@ -1562,29 +1549,30 @@ def main():
     # LLM-written description is vague and voice design varies run to run.
     narrator_description = config["generation"]["narrator_voice_description"].strip()
     design_opts = {"takes": config["generation"]["persona_voice_takes"], "language": config["language"]}
-    progress_path = os.path.join(root, PERSONA_PROGRESS_FILE)
-    fingerprint = hashlib.sha256(json.dumps({
-        "advanced": bool(args.advanced),
-        "batch_size": args.batch_size,
-        "alias_check": bool(args.alias_check),
-        "narrator_description": narrator_description,
-        "voice_takes": design_opts["takes"],
-        "language": design_opts["language"],
-        "speakers": selected_speakers,
-        "guide": guide,
-        "script": script,
-    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    progress = _load_persona_progress(progress_path, fingerprint)
+    progress_path = os.path.join(root, persona_stages.PROGRESS_FILE)
+    # A finished run is no checkpoint: the next one makes the voices again.
+    if (not usable_progress or (progress.get("finished") and not args.design_only)
+            or not set(selected_speakers) <= set(progress["speakers"])
+            or not (progress["discovered"] or progress["batch_size"] == args.batch_size)):
+        if progress and not progress.get("finished"):
+            print("Ignoring persona checkpoint from a different script or persona settings.")
+        progress = _fresh_progress(fingerprint, selected_speakers, args.batch_size)
+    progress["voice_aliases"] = aliases
     if progress["discovery_batches_done"] or progress["speakers_done"]:
         print(f"Resuming from checkpoint: {len(progress['speakers_done'])} speaker(s) done, "
               f"{progress['discovery_batches_done']} discovery batch(es) done, "
-              f"{len(progress.get('compiled', {}))} persona(s) compiled")
+              f"{len(progress['compiled'])} persona(s) compiled")
+    if not lines_current:
+        _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
 
     def checkpoint():
         # CLAUDE CODE: voice_config is written first. If the process dies
         # between the two writes, the checkpoint lags behind and that speaker
         # is redone; it can never claim a speaker whose voice was not saved.
-        voice_saver.save(voice_config)
+        # A run that designs no voices has no backup, so it leaves the voices alone; the
+        # aliases it found wait in the checkpoint.
+        if stop_after is None:
+            voice_saver.save(voice_config)
         _atomic_json_write(progress, progress_path)
 
     try:
@@ -1621,10 +1609,8 @@ def main():
         print("Progress is saved; run Generate Personas again to resume.")
         sys.exit(1)
 
-    voice_saver.save(voice_config)
-    print(f"Updated voice_config saved to {voice_config_path}")
     if stop_after:
-        _atomic_json_write(progress, progress_path)
+        checkpoint()
         if stop_after == "discovery":
             print("Discovery done. Run Generate Personas (Advanced, same batch size) again to compile "
                   "the personas and design their voices.")
@@ -1632,13 +1618,13 @@ def main():
             print("Personas compiled. Run Generate Personas (Advanced, same batch size) again with the voice "
                   "design server to design their voices; it needs no LLM.")
         return
+    progress["finished"] = not failed
+    checkpoint()
+    print(f"Updated voice_config saved to {voice_config_path}")
     if failed:
-        _atomic_json_write(progress, progress_path)
         print(f"Error: {failed} speaker(s) did not get a generated voice. "
               f"Run Generate Personas again to retry only those.")
         sys.exit(1)
-    if os.path.exists(progress_path):
-        os.remove(progress_path)
 
 
 if __name__ == '__main__':

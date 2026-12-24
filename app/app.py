@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 import config_store
 import failed_parts
 import paths
+import persona_stages
 import project_store
 import routing
 import text_integrity
@@ -504,6 +505,7 @@ class GeneratePersonasRequest(BaseModel):
     speakers: List[str] = []  # CLAUDE CODE: only these speakers; empty = every speaker
     discovery_only: bool = False  # CLAUDE CODE: advanced discovery only (generate_personas --discovery-only)
     compile_only: bool = False  # CLAUDE CODE: advanced discovery and compilation, no voice design (--compile-only)
+    design_only: bool = False  # CLAUDE CODE: advanced voice design of the compiled personas, no LLM (--design-only)
 
 class PreparerConfig(BaseModel):
     audio_filename: str
@@ -1490,16 +1492,16 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     - asks the configured LLM to produce a short `description` and `ref_text` for each character,
     - uses the VoiceDesign model to synthesize a preview and saves it,
     - updates `voice_config.json` with a clone-style reference for each character.
+    `GET /api/personas/status` says which of these stages are done.
     """
     _require_project_ready()
     _require_project_idle()
     _require_multi_voice()
-    if request.discovery_only and not request.advanced:
-        raise HTTPException(status_code=400, detail="discovery_only needs advanced")
-    if request.compile_only and not request.advanced:
-        raise HTTPException(status_code=400, detail="compile_only needs advanced")
-    if request.discovery_only and request.compile_only:
-        raise HTTPException(status_code=400, detail="use either discovery_only or compile_only")
+    stages = [name for name in ("discovery_only", "compile_only", "design_only") if getattr(request, name)]
+    if stages and not request.advanced:
+        raise HTTPException(status_code=400, detail=f"{stages[0]} needs advanced")
+    if len(stages) > 1:
+        raise HTTPException(status_code=400, detail=f"use either {' or '.join(stages)}")
 
     # CLAUDE CODE: generate_personas.py takes the list comma-separated and
     # silently skips names that are not speakers of the script lines.
@@ -1523,15 +1525,19 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if request.advanced:
         batch_size = max(1, min(int(request.batch_size or 40), 200))
         command.extend(["--advanced", "--batch-size", str(batch_size)])
-        if request.discovery_only:
-            command.append("--discovery-only")
-        if request.compile_only:
-            command.append("--compile-only")
+        command.extend("--" + name.replace("_", "-") for name in stages)
     if request.speakers:
         command.extend(["--speakers", ",".join(request.speakers)])
     _start_task(background_tasks, "persona", run_process, command, "persona")
     return {"status": "started", "advanced": request.advanced, "speakers": request.speakers,
-            "discovery_only": request.discovery_only, "compile_only": request.compile_only, "backup": backup}
+            "discovery_only": request.discovery_only, "compile_only": request.compile_only,
+            "design_only": request.design_only, "backup": backup}
+
+@app.get("/api/personas/status")
+async def get_personas_status():
+    """How far the last persona run got and whether its results are those of the current lines and settings
+    (persona_stages.status)."""
+    return persona_stages.status(DATA_DIR, config_store.effective(CONFIG_PATH))
 
 
 @app.post("/api/cancel_persona")

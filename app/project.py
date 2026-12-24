@@ -250,6 +250,55 @@ class _LineRoutes:
         return self._file_stats[path]
 
 
+def chunk_text_limit(voice_config, config):
+    """CLAUDE CODE: text_limit for group_into_chunks when the engine of clone voices has a
+    limit (Route.max_input_chars): the longest text whose Drama 3 input
+    (drama3_tts.compose_input: the line's direction, and the voice's traits under
+    line_and_traits) fits it, so each line is one generation pass. Speakers without a voice
+    yet count as clone voices (persona voices are). None for an engine without a limit."""
+    limit = routing.clone_route(config).max_input_chars
+    if limit is None:
+        return None
+    mode = config["tts"]["clone_instruct_mode"]
+    lines = _LineRoutes(voice_config, config)
+
+    def text_limit(speaker, instruct):
+        try:
+            if lines.voice({"speaker": speaker})[1].max_input_chars is None:
+                return MAX_CHUNK_CHARS * 100
+        except routing.RouteError:
+            pass
+        try:
+            voice = voice_config.get(routing.canonical_speaker(speaker, voice_config)) or {}
+        except routing.RouteError:
+            voice = {}
+        direction = "" if mode == "reference_only" else instruct
+        traits = (voice.get("character_style") or voice.get("default_style") or "") \
+            if mode == "line_and_traits" else ""
+        return limit - len(drama3_tts.compose_input("", direction, traits))
+    return text_limit
+
+
+def _grouped(entries, voice_config, config):
+    """The script's `entries` as the Editor groups them into lines."""
+    return group_into_chunks(entries, max_chars=config["tts"]["max_chunk_chars"],
+                             text_limit=chunk_text_limit(voice_config, config))
+
+
+def editor_lines(root_dir, config):
+    """[{"speaker", "text"}] of the Editor's lines; before the Editor was opened, of the lines that the script
+    becomes then. Writes nothing. Raises ProjectFileError for a file that cannot be used."""
+    lines = load_speaker_lines(root_dir)
+    try:
+        if not lines or read_json_list(os.path.join(root_dir, "chunks.json")):
+            return lines
+    except FileNotFoundError:
+        pass
+    entries = read_json_list(os.path.join(root_dir, "annotated_script.json"))
+    voice_config = read_json_object(os.path.join(root_dir, "voice_config.json"))
+    return [{"speaker": row["speaker"], "text": row["text"]} for row in _grouped(entries, voice_config, config)]
+
+
 class ExportBlocked(Exception):
     """Some spoken chunks have no matching, decodable audio."""
 
@@ -858,8 +907,7 @@ class ProjectManager:
 
     def _new_rows(self, entries, config):
         """The script's `entries` as new lines, whose "id" _numbered gives them."""
-        rows = group_into_chunks(entries, max_chars=config["tts"]["max_chunk_chars"],
-                                 text_limit=self._chunk_text_limit(config))
+        rows = _grouped(entries, self._load_voice_config(), config)
         for row in rows:
             row["uid"] = _new_uid()
             row["status"] = "pending" # pending, generating, done, error
@@ -938,35 +986,6 @@ class ProjectManager:
         if places:
             atomic_json_write(self._numbered(rows), self.chunks_path)
         return rows, put
-
-    def _chunk_text_limit(self, config):
-        """CLAUDE CODE: text_limit for group_into_chunks when the engine of clone voices has a
-        limit (Route.max_input_chars): the longest text whose Drama 3 input
-        (drama3_tts.compose_input: the line's direction, and the voice's traits under
-        line_and_traits) fits it, so each line is one generation pass. Speakers without a voice
-        yet count as clone voices (persona voices are). None for an engine without a limit."""
-        limit = routing.clone_route(config).max_input_chars
-        if limit is None:
-            return None
-        mode = config["tts"]["clone_instruct_mode"]
-        voice_config = self._load_voice_config()
-        lines = _LineRoutes(voice_config, config)
-
-        def text_limit(speaker, instruct):
-            try:
-                if lines.voice({"speaker": speaker})[1].max_input_chars is None:
-                    return MAX_CHUNK_CHARS * 100
-            except routing.RouteError:
-                pass
-            try:
-                voice = voice_config.get(routing.canonical_speaker(speaker, voice_config)) or {}
-            except routing.RouteError:
-                voice = {}
-            direction = "" if mode == "reference_only" else instruct
-            traits = (voice.get("character_style") or voice.get("default_style") or "") \
-                if mode == "line_and_traits" else ""
-            return limit - len(drama3_tts.compose_input("", direction, traits))
-        return text_limit
 
     def save_chunks(self, chunks):
         with self._chunks_lock:

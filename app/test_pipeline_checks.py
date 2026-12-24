@@ -52,6 +52,7 @@ import generate_personas
 import generate_script
 import paths
 import persona_prompts
+import persona_stages
 import project
 import project_store
 import ref_check
@@ -213,8 +214,7 @@ class DataRootTests(unittest.TestCase):
     def test_personas_read_lines_from_the_data_dir(self):
         os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
         seen = []
-        with mock.patch.object(generate_personas, "load_speaker_lines",
-                               side_effect=lambda root: seen.append(root) or []), \
+        with mock.patch.object(project, "load_speaker_lines", side_effect=lambda root: seen.append(root) or []), \
                 mock.patch.object(sys, "argv", ["generate_personas.py"]), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(SystemExit):
@@ -3588,8 +3588,8 @@ class GuideOfTheBookTests(unittest.TestCase):
         flags = [(f["index"], f["kind"], f["speaker"]) for f in project.ProjectManager(self.root).speaker_checks()]
         os.remove(self.path("chunks.json"))
         personas = self.run_stage(generate_personas, "--advanced", "--compile-only")
-        with open(self.path("voice_config.json"), encoding="utf-8") as f:
-            aliases = {speaker: voice["alias_of"] for speaker, voice in json.load(f).items() if voice.get("alias_of")}
+        found = utils.read_json(self.path("persona_progress.json"))["voice_aliases"]
+        aliases = {speaker: voice["alias_of"] for speaker, voice in found.items()}
         os.remove(self.path("persona_progress.json"))
         review = self.run_stage(review_script)
         with open(self.path("annotated_script.json"), encoding="utf-8") as f:
@@ -3620,8 +3620,8 @@ class GuideOfTheBookTests(unittest.TestCase):
                 self.save_script()
                 prompts = self.run_stage(generate_personas, "--advanced", "--compile-only")
                 self.assertEqual(any("Keeps an inn." in p for p in prompts), facts)
-                with open(self.path("voice_config.json"), encoding="utf-8") as f:
-                    self.assertEqual({s: v["alias_of"] for s, v in json.load(f).items() if "alias_of" in v}, aliases)
+                found = utils.read_json(self.path("persona_progress.json"))["voice_aliases"]
+                self.assertEqual({s: v["alias_of"] for s, v in found.items()}, aliases)
 
     def test_an_alias_of_the_guide_is_kept_without_the_guide(self):
         self.LINES_B = [*self.LINES_B[:4], ("ВЕРА ИЛЬИНА", "Поздно,"), self.LINES_B[5]]
@@ -5589,7 +5589,6 @@ class PersonaTests(unittest.TestCase):
             self.assertEqual((len(prompts), save.call_count), (2, 0))
             self.assertIn("compiling an audiobook character reference", prompts[1])
             self.assertEqual(progress["compiled"]["A"]["description"], "A calm man.")
-            self.assertTrue(progress["compile_finished"])
             self.assertEqual(run(None), 0)
         # The third run designs the voice from the compiled persona, without the LLM.
         self.assertEqual(len(prompts), 2)
@@ -7913,7 +7912,8 @@ class ProjectTests(unittest.TestCase):
         voice = {"type": "clone", "ref_audio": "gone.wav", "ref_text": "Ref.", "character_style": "x" * 100}
         utils.atomic_json_write({"A": voice, "A2": {"alias_of": "A"}, "ONE": {"alias_of": "TWO"}, "TWO": {"alias_of": "ONE"}},
                                 self.pm.voice_config_path)
-        limit = self.pm._chunk_text_limit(_settings(clone_instruct_mode="line_and_traits", drama3_max_input_chars=300))
+        limit = project.chunk_text_limit(self.pm._load_voice_config(),
+                                         _settings(clone_instruct_mode="line_and_traits", drama3_max_input_chars=300))
         self.assertLess(limit("A", ""), 200)
         self.assertEqual((limit("A2", ""), limit(" A2 ", "")), (limit("A", ""),) * 2)
         self.assertGreater(limit("ONE", ""), 200)   # a circle of aliases has no voice
@@ -11161,6 +11161,198 @@ class VoiceAssetTests(ProjectAppCase):
             self.assertEqual(run.returncode, 1, run.stderr.decode("utf-8", "replace"))
             self.assertIn("designed_voices/manifest.json is unreadable", run.stdout.decode("utf-8"))
         self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
+
+
+class PersonaStageTests(ProjectAppCase):
+    """The stages of a persona run (discovery, compilation, voice design): what each one does again. Every run is
+    a process of its own for the code: nothing but the files of the project goes from one to the next."""
+    LINES = [("NARRATOR", "It was late."), ("NARRATOR", "She came in."), ("ANNA", "Good evening, everyone."),
+             ("BORIS", "You are late again.")]
+    ADVANCED = "--advanced"
+
+    def setUp(self):
+        super().setUp()
+        os.remove(self.app.CHUNKS_PATH)
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in self.LINES])
+        self.write("voice_config.json", {})
+        self.settings()
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def write(self, name, data):
+        utils.atomic_json_write(data, self.path(name))
+
+    def read(self, name):
+        return utils.read_json_object(self.path(name))
+
+    def settings(self, language="English", model="m", prompts=None, tts=None, **generation):
+        self.write("config.json", {
+            "language": language, "llm": {"model_name": model}, "tts": {"check_clips": False, **(tts or {})},
+            "prompts": prompts or {},
+            "generation": {"character_guide_section_chars": 0, "persona_voice_takes": 1, **generation}})
+
+    def run_personas(self, *arguments, llm=True, design=lambda description: None):
+        """A run of generate_personas.py: `code`, `output`, `llm` (what it asked the LLM: "discover" or the
+        speaker whose persona it compiled) and `designs` (the description of each take). Without `llm` that server
+        is down; design(description) can raise."""
+        run = types.SimpleNamespace(code=0, output="", llm=[], designs=[], checks=0)
+        said = []
+
+        def reply(messages):
+            prompt = messages[1]["content"]
+            if not llm:
+                raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
+            if "Script batch:" in prompt:
+                run.llm.append("discover")
+                return json.dumps({speaker: {"features": ["calm"]} for speaker, _ in self.LINES}), "stop"
+            speaker = re.search(r'"name": "([^"]+)"|SPEAKER: *(\S+)', prompt)
+            run.llm.append(speaker[1] or speaker[2])
+            return json.dumps({"description": f"The voice of {run.llm[-1]}.", "ref_choice": 1,
+                               "voice_traits": "Calm."}), "stop"
+
+        def take(engine, description, sample_text, **kwargs):
+            run.designs.append(description)
+            design(description)
+            said.append(sample_text)
+            return _write_tone(self.path(f"designed_voices/previews/{len(said)}.wav"), 1000 + len(said)), 24000
+
+        def server(engine):
+            run.checks += 1
+        out = io.StringIO()
+        with mock.patch.multiple(tts.TTSEngine, generate_voice_design=take, check_voice_design=server), \
+                mock.patch.object(generate_personas, "OpenAI", lambda **kw: FakeClient(reply)), \
+                mock.patch.object(ref_check, "transcribe", lambda *args, **kwargs: said[-1]), \
+                mock.patch.object(sys, "argv", ["generate_personas.py", *arguments]), \
+                mock.patch("time.sleep"), contextlib.redirect_stdout(out):
+            try:
+                generate_personas.main()
+            except SystemExit as e:
+                run.code = e.code
+        run.output = out.getvalue()
+        return run
+
+    def status(self):
+        return asyncio.run(self.app.get_personas_status())
+
+    def edit_line(self, speaker, text):
+        line = next(c for c in self.pm.load_chunks() if c["speaker"] == speaker)
+        self.pm.update_chunk(line["uid"], {"text": text})
+
+    def test_compile_then_design_makes_no_llm_call(self):
+        self.assertEqual(self.status(), {"stage": "none", "speakers": [], "lines_current": False,
+                                         "compile_current": False})
+        speakers = ["NARRATOR", "ANNA", "BORIS"]
+        for stage, flag in (("discovered", "--discovery-only"), ("compiled", "--compile-only")):
+            run = self.run_personas(self.ADVANCED, flag)
+            self.assertEqual((run.code, run.designs, run.checks), (0, [], 0), run.output)
+            self.assertEqual(self.status(), {"stage": stage, "speakers": speakers, "lines_current": True,
+                                             "compile_current": stage == "compiled"})
+        # The two lines of the narrator are one line of the Editor, which is opened only now.
+        self.assertEqual([line["text"] for line in self.read("persona_lines.json")["lines"]],
+                         ["It was late. She came in.", "Good evening, everyone.", "You are late again."])
+        self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))
+        self.assertEqual(len(self.pm.load_chunks()), 3)
+        self.assertTrue(self.status()["compile_current"])
+        for flags in ((), ("--design-only",)):
+            with self.subTest(flags):
+                before = project_files_of(self.root)
+                run = self.run_personas(self.ADVANCED, *flags, llm=False)
+                self.assertEqual((run.code, len(run.designs), run.checks), (0, 3, 1), run.output)
+                self.assertEqual(sorted(self.read("voice_config.json")), sorted(speakers))
+                self.assertEqual(self.status()["stage"], "designed")
+                for name in os.listdir(self.root):
+                    if os.path.isfile(self.path(name)) and name not in before:
+                        os.remove(self.path(name))
+                for name, data in before.items():
+                    with open(self.path(name), "wb") as f:
+                        f.write(data)
+
+    def test_edited_line_makes_compilation_stale(self):
+        for change, reason in (
+                (lambda: None, None),
+                (lambda: self.edit_line("ANNA", "Good night."), "the lines changed since"),
+                (lambda: self.pm.relabel_speaker("BORIS", "ANNA"), "the lines changed since"),
+                (lambda: self.settings("Russian"), "the settings or the character guide changed since"),
+                (lambda: os.remove(self.path("persona_progress.json")), "no persona is compiled")):
+            with self.subTest(reason):
+                self.settings()
+                self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in self.LINES])
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.app.CHUNKS_PATH)
+                self.assertEqual(self.run_personas(self.ADVANCED, "--compile-only").code, 0)
+                self.pm.load_chunks()
+                change()
+                self.assertEqual(self.status()["compile_current"], reason is None)
+                self.assertEqual(self.status()["lines_current"], reason != "the lines changed since")
+                before = project_files_of(self.root)
+                run = self.run_personas(self.ADVANCED, "--design-only")
+                if reason:
+                    self.assertEqual((run.code, run.checks, run.llm, run.designs), (1, 0, [], []))
+                    self.assertIn(f"Error: the compiled personas are stale ({reason}): compile again.\n", run.output)
+                    self.assertEqual(project_files_of(self.root), before)
+                else:
+                    self.assertEqual((run.code, run.llm, len(run.designs)), (0, [], 3), run.output)
+
+    def test_a_design_only_run_names_the_speakers_without_a_persona(self):
+        self.run_personas(self.ADVANCED, "--compile-only", "--speakers", "ANNA")
+        self.assertFalse(self.status()["compile_current"])
+        run = self.run_personas(self.ADVANCED, "--design-only")
+        self.assertIn("stale (there is none for NARRATOR, BORIS): compile again", run.output)
+        self.assertEqual(self.run_personas(self.ADVANCED, "--design-only", "--speakers", "ANNA").designs,
+                         ["The voice of ANNA."])
+
+    def test_a_partial_run_leaves_the_voices_alone(self):
+        """It has no backup. The aliases it found are set when the voices are made."""
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in
+                                             [*self.LINES, ("Anna.", "Sit down.")]])
+        self.write("voice_config.json", _custom_voices("X"))
+        for flag in ("--discovery-only", "--compile-only"):
+            self.assertEqual(self.run_personas(self.ADVANCED, flag).code, 0)
+            self.assertEqual(self.read("voice_config.json"), _custom_voices("X"))
+            self.assertEqual(self.read("persona_progress.json")["voice_aliases"],
+                             {"ANNA": {"alias_of": "Anna.", "alias_source": "spelling"}})
+        self.assertTrue(self.status()["compile_current"])
+        run = self.run_personas(self.ADVANCED, "--design-only")
+        self.assertEqual((run.code, run.llm), (0, []), run.output)
+        voices = self.read("voice_config.json")
+        self.assertEqual(voices["ANNA"], {"alias_of": "Anna.", "alias_source": "spelling"})
+        self.assertEqual(sorted(voices), ["ANNA", "Anna.", "BORIS", "NARRATOR", "X"])
+
+    def test_files_of_the_stages_that_cannot_be_used(self):
+        self.run_personas(self.ADVANCED, "--compile-only")
+        for name in ("persona_lines.json", "persona_progress.json"):
+            good = self.read(name)
+            for content in ("{broken", "[1]"):
+                with self.subTest(name, content=content):
+                    with open(self.path(name), "w", encoding="utf-8") as f:
+                        f.write(content)
+                    reply = self.request("GET", "/api/personas/status")
+                    self.assertEqual((reply.status_code, reply.json()["file"]), (409, name))
+                    self.assertIn("or delete the file (deleting it loses only the compiled personas",
+                                  reply.json()["detail"])
+                    run = self.run_personas(self.ADVANCED)
+                    self.assertEqual((run.code, run.llm, run.checks), (1, [], 0))
+                    self.assertIn(f"Error: {name} is unreadable", run.output)
+                    # A backup is made without it.
+                    self.save("damaged", overwrite=True)
+                    self.open("damaged")
+                    self.assertFalse(os.path.exists(self.path(name)))
+                    self.write(name, good)
+        self.save("whole")
+        for name in ("persona_lines.json", "persona_progress.json"):
+            os.remove(self.path(name))
+        self.open("whole")
+        self.assertTrue(self.status()["compile_current"])
+
+    def test_the_lines_digest_does_not_know_the_grouping(self):
+        def digest(*lines):
+            return persona_stages.lines_digest([{"speaker": s, "text": t} for s, t in lines])
+        whole = digest(("A", "One two. Three."), ("B", "Four."))
+        self.assertEqual(digest(("A", "One two."), ("", ""), ("A", "Three."), ("B", " Four. ")), whole)
+        for other in ([("A", "One two. Three."), ("B", "Five.")], [("A", "One two."), ("B", "Three. Four.")],
+                      [("A", "One two. Three."), ("C", "Four.")], [("B", "Four."), ("A", "One two. Three.")]):
+            self.assertNotEqual(digest(*other), whole)
 
 
 class ProjectRevisionTests(unittest.TestCase):

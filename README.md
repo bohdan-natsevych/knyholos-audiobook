@@ -657,7 +657,7 @@ curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export; a project is saved without it.
+A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them.
 
 ```bash
 # List saved projects
@@ -687,6 +687,17 @@ curl -X POST http://127.0.0.1:4200/api/generate_personas
 curl -X POST http://127.0.0.1:4200/api/generate_personas \
   -H "Content-Type: application/json" \
   -d '{"advanced": true, "batch_size": 40}'
+
+# In stages, for an LLM and a voice design server that share one GPU: only the LLM's part, then only the voices.
+# design_only fails when the lines, the guide or the settings changed since ("the compiled personas are stale")
+curl -X POST http://127.0.0.1:4200/api/generate_personas \
+  -H "Content-Type: application/json" -d '{"advanced": true, "compile_only": true}'
+curl -X POST http://127.0.0.1:4200/api/generate_personas \
+  -H "Content-Type: application/json" -d '{"advanced": true, "design_only": true}'
+
+# How far the last run got, and whether its lines and compiled personas are those of now. Reply:
+# {"stage": "none" | "discovered" | "compiled" | "designed", "speakers": [...], "lines_current": true, "compile_current": true}
+curl http://127.0.0.1:4200/api/personas/status
 
 # Check persona generation status
 curl http://127.0.0.1:4200/api/status/persona
@@ -939,6 +950,7 @@ Alexandria/
 │   ├── book_structure.py      # Scene breaks and headings
 │   ├── character_guide.py     # Whole-book character guide
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
+│   ├── persona_stages.py      # The lines, checkpoint and status of persona generation
 │   ├── ref_check.py           # Reference clip trimming + Whisper check
 │   ├── review_script.py       # LLM script review (second pass)
 │   ├── config_store.py        # What this release offers; every setting with its default; reads, checks and writes config.json
