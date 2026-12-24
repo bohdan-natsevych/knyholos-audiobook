@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import os
 import json
@@ -251,6 +252,39 @@ def atomic_copy(src_path, target_path, max_retries=5):
         replace_with_retries(tmp_path, target_path, max_retries)
     finally:
         _remove_quietly(tmp_path)
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=10):
+    """Only one holder at a time, of all processes and threads, for a file that several of them read, change and
+    write back. Raises TimeoutError. Not reentrant. The lock is a file in the temporary folder, and the system
+    frees it when its process ends."""
+    name = hashlib.sha256(os.path.normcase(os.path.realpath(path)).encode("utf-8")).hexdigest()[:16]
+    with open(os.path.join(tempfile.gettempdir(), f"alexandria-{name}.lock"), "ab") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)    # the byte that is locked and unlocked
+
+            def set_lock(on):
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def set_lock(on):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if on else fcntl.LOCK_UN)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                set_lock(True)
+                break
+            except OSError as e:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{path} is in use by another process") from e
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            set_lock(False)
 
 
 def replace_with_retries(tmp_path, target_path, max_retries):

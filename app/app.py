@@ -27,8 +27,8 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines, project_book,
-                   read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
+from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, get_speaker, load_speaker_lines,
+                   project_book, read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -120,6 +120,15 @@ async def invalid_settings(request: Request, e: config_store.InvalidSettings):
 @app.exception_handler(project_store.RevisionError)
 async def revision_error(request: Request, e: project_store.RevisionError):
     return JSONResponse({"detail": str(e), "problems": e.problems}, status_code=422)
+
+class VoicesChanged(HTTPException):
+    """409: the request was made with other voices than the saved ones (voice_assets.voices_revision)."""
+    def __init__(self, detail: str):
+        super().__init__(status_code=409, detail=detail)
+
+@app.exception_handler(VoicesChanged)
+async def voices_changed(request: Request, e: VoicesChanged):
+    return JSONResponse({"detail": e.detail, "voices_changed": True}, status_code=e.status_code)
 
 class LinesNotReady(HTTPException):
     """409: the lines may not be rendered or exported yet; `named` joins the detail in the reply."""
@@ -404,7 +413,14 @@ class ChunkUpdate(BaseModel):
     speaker: Optional[str] = None
     pause_after: Optional[int] = None
 
-class BatchGenerateRequest(BaseModel):
+class SaveVoicesRequest(BaseModel):
+    revision: str       # voice_assets.voices_revision of the voices that these settings change
+    voices: Dict[str, VoiceConfigItem]
+
+class RenderRequest(BaseModel):
+    voice_revision: str     # of the voices that the lines are to be rendered with
+
+class BatchGenerateRequest(RenderRequest):
     indices: List[int]
 
 class CheckClipsRequest(BaseModel):
@@ -616,6 +632,14 @@ def _require_settings():
     work that reads them starts, and before its backup: one with damaged voices cannot be opened."""
     config_store.load(CONFIG_PATH)
     read_json_object(VOICE_CONFIG_PATH)
+
+
+def _require_current_voices(voice_revision: str):
+    """409 unless the saved voices are those that a render was asked for with: one that starts beside a save, or
+    from a page that shows older voices, would use a voice that the user does not expect. Call it for every
+    render, after _require_settings and before _require_text_integrity."""
+    if voice_revision != project_manager.voices_revision():
+        raise VoicesChanged("The voices changed: wait for the save and try again.")
 
 
 def _narration() -> dict:
@@ -1265,15 +1289,16 @@ def _convert_upload(upload_path: str) -> str:
     return upload_path
 
 
-def _without_aliases(voices: dict) -> dict:
-    """The voices (voice_config.json) without their aliases, which say who is who in one book. An entry without
-    any other setting goes too; every entry that the page saves has a type and a seed, which alone set nothing."""
-    kept = {}
-    for name, voice in voices.items():
-        voice = {key: value for key, value in (voice or {}).items() if key not in ("alias_of", "alias_source")}
-        if any(value for key, value in voice.items() if key not in ("type", "seed")):
-            kept[name] = voice
-    return kept
+def _clear_voices():
+    """Another book: none of its speakers has a voice before the user, or persona generation, gives it one, also
+    when its name is that of a speaker of the book before. The clips and their library entries stay; without the
+    mark `persona` no new persona of an equal name replaces them. Call it only after the backup."""
+    if any("persona" in entry for entry in voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)):
+        with voice_assets.changed_library(DATA_DIR, voice_assets.DESIGNED) as library:
+            for entry in library:
+                entry.pop("persona", None)
+    if read_json_object(VOICE_CONFIG_PATH):
+        atomic_json_write({}, VOICE_CONFIG_PATH)
 
 
 @app.post("/api/upload")
@@ -1308,7 +1333,9 @@ async def upload_file(file: UploadFile = File(...)):
         # CLAUDE CODE: The same book can be uploaded again, also when its file is gone: its folder names it.
         another_book = book_id not in (os.path.basename(os.path.dirname(state.get("input_file_path") or "")),
                                        current and current[1])
-        voices = read_json_object(VOICE_CONFIG_PATH) if another_book else {}    # 409 before anything changes
+        if another_book:    # what _clear_voices reads: 409 before anything changes
+            read_json_object(VOICE_CONFIG_PATH)
+            voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)
         if current is None or current[1] != book_id:
             backup = _backup_before(f"before uploading {name}")
         # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
@@ -1323,17 +1350,17 @@ async def upload_file(file: UploadFile = File(...)):
             if os.path.exists(path):
                 os.remove(path)
 
-    # CLAUDE CODE: The narration mode and the aliases belong to the book's script. The aliases go first: after a
+    # CLAUDE CODE: The narration mode and the voices belong to the book's script. The voices go first: after a
     # stop in between, the next upload of the new book is still that of another one.
     if another_book:
         state.pop("narration", None)
-        if (kept := _without_aliases(voices)) != voices:
-            atomic_json_write(kept, VOICE_CONFIG_PATH)
+        _clear_voices()
     # The book becomes current only once its text is in place.
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
-    return {"filename": stored_name, "path": file_path, "source_id": book_id, "backup": backup}
+    return {"filename": stored_name, "path": file_path, "source_id": book_id, "backup": backup,
+            "voice_revision": project_manager.voices_revision() if another_book else None}   # None: the voices stay
 
 class GenerateScriptRequest(BaseModel):
     source_id: str
@@ -1450,7 +1477,12 @@ async def get_status(task_name: str):
     return state
 
 @app.get("/api/voices")
-async def get_voices():
+async def get_voices(response: Response):
+    """The speakers of the lines with their voices. The header X-Voices-Revision names these voices: a save and a
+    render send it back."""
+    voice_config = read_json_object(VOICE_CONFIG_PATH)
+    response.headers["X-Voices-Revision"] = voice_assets.voices_revision(voice_config)
+
     # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
     # relabelled or added there gets a voice card.
     voices_list = sorted({line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"]})
@@ -1458,8 +1490,6 @@ async def get_voices():
     if not voices_list:
         return []
 
-    # Combine with config
-    voice_config = read_json_object(VOICE_CONFIG_PATH)
     similar = similar_speakers([name for name in voices_list if not (voice_config.get(name) or {}).get("alias_of")])
     try:
         settings = config_store.effective(CONFIG_PATH)
@@ -1600,15 +1630,27 @@ def _require_alias_voice(speaker: str, voices: dict) -> None:
         f"{owner} has no voice: choose one for {owner} first" if known else f"there is no speaker {owner}"))
 
 @app.post("/api/save_voice_config")
-async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
+async def save_voice_config(request: SaveVoicesRequest):
+    """Change the settings of the named voices. The reply has the new revision and these voices as they are saved."""
     _require_project_ready()
-    current_config = read_json_object(VOICE_CONFIG_PATH)
+    # CLAUDE CODE: The persona process writes the voices too: one that it finishes between the comparison and the
+    # write here would be lost, and its old clip is deleted.
+    with file_lock(VOICE_CONFIG_PATH):
+        voices = read_json_object(VOICE_CONFIG_PATH)
+        if request.revision != voice_assets.voices_revision(voices):
+            raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
+        saved = _change_voices(voices, request.voices)
+        atomic_json_write(voices, VOICE_CONFIG_PATH)
+    return {"status": "saved", "revision": voice_assets.voices_revision(voices),
+            "voices": {name: voices[name] for name in saved}}
 
+def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]) -> List[str]:
+    """Put the sent settings into the voices and return their speakers; 422 for one that cannot be saved."""
     # CLAUDE CODE: Merge instead of replace. Voice cards only send the fields
     # they display, so a full replace would wipe fields written by persona
     # generation (e.g. ref_text of a design voice). A field sent as null is
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
-    new_aliases, new_clips = [], []
+    new_aliases, new_clips, names = [], [], []
     for voice_name, config in config_data.items():
         voice_name = voice_name.strip()
         if not voice_name:
@@ -1624,8 +1666,9 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
             new_aliases.append(voice_name)
         entry.update(sent)
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}
-    # CLAUDE CODE: Only of the aliases and clips that this save sets. The Voices tab sends all its cards, and an
-    # alias that lost its voice or a clip that cannot be used since must not stop the others; the route of its
+        names.append(voice_name)
+    # CLAUDE CODE: Only of the aliases and clips that this save sets. A card is sent with all its fields, and an
+    # alias that lost its voice or a clip that cannot be used since must not stop another change; the route of its
     # lines, or its card and the render, name it.
     for voice_name in new_aliases:
         _require_alias_voice(voice_name, current_config)
@@ -1633,10 +1676,7 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
         settings = config_store.effective(CONFIG_PATH)
         for voice_name in new_clips:
             _refuse_clip(voice_assets.clip_problems(voice_name, current_config, settings), f"{voice_name}: ")
-
-    atomic_json_write(current_config, VOICE_CONFIG_PATH)
-
-    return {"status": "saved"}
+    return names
 
 class RefCheckChoice(BaseModel):
     take: int = 0                      # index into the voice's ref_check.takes (best first)
@@ -1660,7 +1700,8 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
                           save=lambda: atomic_json_write(voice_config, VOICE_CONFIG_PATH))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"status": "ok", "ref_text": voice_config[speaker]["ref_text"]}
+    return {"status": "ok", "ref_text": voice_config[speaker]["ref_text"],
+            "voice_revision": voice_assets.voices_revision(voice_config)}
 
 
 @app.get("/api/audiobook")
@@ -1729,12 +1770,13 @@ async def delete_chunk(uid: str):
     return {"status": "ok", "deleted": deleted, "after_uid": after_uid, "total": len(chunks)}
 
 @app.post("/api/chunks/{uid}/generate")
-async def generate_chunk_endpoint(uid: str, background_tasks: BackgroundTasks):
+async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_tasks: BackgroundTasks):
     _require_lines_kept()
     index, line = project_manager.line(uid)
     if not line.get("text", "").strip():
         raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
     _require_settings()
+    _require_current_voices(request.voice_revision)
     _require_text_integrity()
     _, skipped = _without_fallback_rows([index])
     if skipped:
@@ -1913,6 +1955,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     _require_settings()
+    _require_current_voices(request.voice_revision)
     _require_text_integrity()
 
     workers = config_store.load(CONFIG_PATH).tts.parallel_workers
@@ -1973,6 +2016,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
     _require_settings()
+    _require_current_voices(request.voice_revision)
     _require_text_integrity()
 
     tts = config_store.load(CONFIG_PATH).tts
@@ -2205,7 +2249,8 @@ async def open_project(name: str):
     _resume_lines(f"Open {name}")
     logger.info(f"Project '{name}' opened; the previous one is saved as {backup}")
     return {"status": "opened", "name": name, "backup": backup, "skipped_outputs": opened["skipped_outputs"],
-            "left_files": opened["left_files"], "config_damaged": opened["config_damaged"]}
+            "left_files": opened["left_files"], "config_damaged": opened["config_damaged"],
+            "voice_revision": project_manager.voices_revision()}
 
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):
@@ -2284,7 +2329,7 @@ async def set_narration(request: NarrationRequest):
             atomic_json_write({**voices, "NARRATOR": voice}, VOICE_CONFIG_PATH)
         # CLAUDE CODE: Last, so that a stop before it leaves a book that can be converted.
         save_narration(DATA_DIR, **{**narration, "mode": request.mode, "unreviewed": True})
-    return {"narration": _narration(), "backup": backup}
+    return {"narration": _narration(), "backup": backup, "voice_revision": project_manager.voices_revision()}
 
 @app.get("/api/script/export")
 async def export_script():
@@ -2445,7 +2490,8 @@ async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
         voice_assets.delete_if_unused(DATA_DIR, path)
     logger.info(f"Designed voice updated: '{request.name}' ({voice_id})"
                 + (f"; new clip for {', '.join(moved)}" if moved else ""))
-    return {"status": "updated", "voice_id": voice_id, "moved": moved, "backup": backup}
+    return {"status": "updated", "voice_id": voice_id, "moved": moved, "backup": backup,
+            "voice_revision": project_manager.voices_revision()}
 
 @app.get("/api/voice_design/list")
 async def voice_design_list():

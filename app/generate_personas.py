@@ -18,8 +18,8 @@ import persona_stages
 import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
-from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, multi_voice_or_exit,
-                   read_json_object, read_narration, read_or_exit)
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, file_lock, get_speaker,
+                   multi_voice_or_exit, read_json_object, read_narration, read_or_exit)
 from script_check import words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from paths import config_path, data_dir
@@ -520,12 +520,13 @@ class VoiceConfigSaver:
         return data
 
     def save(self, voice_config):
-        current = self._read()
-        for speaker, entry in voice_config.items():
-            if self._saved.get(speaker) != entry:
-                current[speaker] = copy.deepcopy(entry)
-                self._saved[speaker] = copy.deepcopy(entry)
-        _atomic_json_write(current, self.path)
+        with file_lock(self.path):      # the app saves the voices of the Voices tab during a run
+            current = self._read()
+            for speaker, entry in voice_config.items():
+                if self._saved.get(speaker) != entry:
+                    current[speaker] = copy.deepcopy(entry)
+                    self._saved[speaker] = copy.deepcopy(entry)
+            _atomic_json_write(current, self.path)
 
 
 def _guide_facts(guide, speaker):

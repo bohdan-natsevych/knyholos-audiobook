@@ -8940,6 +8940,27 @@ class ProjectAppCase(unittest.TestCase):
                 return await client.request(method, url, json=body, files=files)
         return asyncio.run(send())
 
+    def revision(self):
+        """The revision of the saved voices; of none while the file is damaged."""
+        try:
+            return self.pm.voices_revision()
+        except utils.ProjectFileError:
+            return ""
+
+    def batch(self, indices):
+        return self.app.BatchGenerateRequest(indices=indices, voice_revision=self.revision())
+
+    def render_request(self):
+        return self.app.RenderRequest(voice_revision=self.revision())
+
+    def save_voices(self, voices):
+        """POST /api/save_voice_config from a page that shows the saved voices."""
+        return self.request("POST", "/api/save_voice_config", {"revision": self.revision(), "voices": voices})
+
+    def voices_request(self, items):
+        """The same as a call of the endpoint, with VoiceConfigItems."""
+        return self.app.save_voice_config(self.app.SaveVoicesRequest(revision=self.revision(), voices=items))
+
     def saved_chunks(self, name):
         with open(os.path.join(self.root, "projects", name, "files", "chunks.json"), encoding="utf-8") as f:
             return json.load(f)
@@ -8966,7 +8987,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_accepted_work_is_busy_before_it_starts(self):
         app = self.app
-        batch = app.BatchGenerateRequest(indices=[0])
+        batch = self.batch([0])
         for name, start in {
                 "script": lambda tasks: app.generate_script(tasks, self.script_request(False)),
                 "review": app.review_script,
@@ -8978,7 +8999,7 @@ class ProjectApiTests(ProjectAppCase):
                 "batch": lambda tasks: app.generate_batch_endpoint(batch, tasks),
                 "fast batch": lambda tasks: app.generate_batch_fast_endpoint(batch, tasks),
                 "check clips": lambda tasks: app.check_clips_endpoint(app.CheckClipsRequest(), tasks),
-                "line": lambda tasks: app.generate_chunk_endpoint(uid_at(self.pm, 0), tasks)}.items():
+                "line": lambda tasks: app.generate_chunk_endpoint(uid_at(self.pm, 0), self.render_request(), tasks)}.items():
             with self.subTest(name):
                 self.assertIsNone(app._project_busy())
                 tasks = app.BackgroundTasks()
@@ -9000,7 +9021,7 @@ class ProjectApiTests(ProjectAppCase):
             busy.append(self.app._project_busy())
             return _Engine.generate_voice(self.pm.engine, *args)
 
-        asyncio.run(self.app.generate_chunk_endpoint(uid_at(self.pm, 0), self.tasks))
+        asyncio.run(self.app.generate_chunk_endpoint(uid_at(self.pm, 0), self.render_request(), self.tasks))
         with mock.patch.object(self.pm.engine, "generate_voice", edit_while_rendering), \
                 contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(self.tasks())
@@ -9032,7 +9053,7 @@ class ProjectApiTests(ProjectAppCase):
             with self.subTest(name):
                 self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
                 tasks = app.BackgroundTasks()
-                asyncio.run(app.generate_batch_fast_endpoint(app.BatchGenerateRequest(indices=[0, 1]), tasks))
+                asyncio.run(app.generate_batch_fast_endpoint(self.batch([0, 1]), tasks))
                 logging.disable(logging.ERROR)
                 with failure, contextlib.redirect_stdout(io.StringIO()):
                     asyncio.run(tasks())
@@ -9104,8 +9125,8 @@ class ProjectApiTests(ProjectAppCase):
                                 "impact": lambda: app.config_impact(config),
                                 "preview": lambda: app.voice_design_preview(app.VoiceDesignPreviewRequest(
                                     description="x", sample_text="x"))},
-                "voice_config.json": {"voices": app.get_voices, "speaker checks": app.get_speaker_checks,
-                                      "save voices": lambda: app.save_voice_config({"A": app.VoiceConfigItem()}),
+                "voice_config.json": {"voices": lambda: app.get_voices(app.Response()), "speaker checks": app.get_speaker_checks,
+                                      "save voices": lambda: self.voices_request({"A": app.VoiceConfigItem()}),
                                       "ref check": lambda: app.resolve_voice_ref_check(
                                           "A", app.RefCheckChoice(use="script"))}}.items():
             for content in ("{broken", "[]"):
@@ -9158,7 +9179,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertTrue(shown["config"]["prompts"]["system_prompt"])
         self.assertIn(problems[0], asyncio.run(app.get_project_status())["error"])
         for what, call in {"text check": app.get_text_check, "lines": lambda: app.get_chunks(mock.Mock(headers={})),
-                           "render": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), self.tasks)}.items():
+                           "render": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), self.render_request(), self.tasks)}.items():
             with self.subTest(what), self.assertRaises(config_store.ConfigError):
                 asyncio.run(call())
         self.assertEqual(json.loads(self.read("config.json")), stored)
@@ -9265,9 +9286,9 @@ class ProjectApiTests(ProjectAppCase):
     def renders(self, tasks=None):
         """{name: call} of every endpoint that renders lines."""
         app, tasks = self.app, tasks or self.tasks
-        batch = app.BatchGenerateRequest(indices=[0, 1])
+        batch = self.batch([0, 1])
         return {name: lambda call=call: asyncio.run(call()) for name, call in {
-            "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), tasks),
+            "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 1), self.render_request(), tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
             "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks)}.items()}
 
@@ -9699,15 +9720,104 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertIn("discrepancies", self.refused_reply(call))
         self.pm.update_chunk(uid_at(self.pm, 1), {"text": "Two."})
         # Only the lines that are asked for need one.
-        batch = app.BatchGenerateRequest(indices=[0])
-        for start in (lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), self.tasks),
+        batch = self.batch([0])
+        for start in (lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), self.render_request(), self.tasks),
                       lambda: app.generate_batch_endpoint(batch, self.tasks)):
             self.assertEqual(asyncio.run(start())["status"], "started")
+
+    def test_render_with_a_stale_voice_revision_is_refused(self):
+        app, before = self.app, self.read("chunks.json")
+        old = self.revision()
+        self.assertEqual(self.save_voices({"B": {"type": "custom", "voice": "Aiden"}}).status_code, 200)
+        uid = uid_at(self.pm, 1)
+        requests = {"line": (f"/api/chunks/{uid}/generate", {}), "batch": ("/api/generate_batch", {"indices": [1]}),
+                    "fast batch": ("/api/generate_batch_fast", {"indices": [1]})}
+        with mock.patch.object(app, "_start_task") as start:
+            for name, (url, body) in requests.items():
+                with self.subTest(name):
+                    reply = self.request("POST", url, {**body, "voice_revision": old})
+                    self.assertEqual((reply.status_code, reply.json()), (409, {
+                        "detail": "The voices changed: wait for the save and try again.", "voices_changed": True}))
+                    self.assertEqual(self.request("POST", url, body).status_code, 422)
+        start.assert_not_called()
+        self.assertEqual((self.read("chunks.json"), app._project_busy()), (before, None))
+        # The answer does not depend on the text, which is checked after it.
+        self.pm.update_chunk(uid, {"text": "Three."})
+        current = self.revision()
+        for name in requests:
+            with mock.patch.object(self, "revision", return_value=old):
+                self.assertIn("voices changed", self.refused(409, self.renders()[name]))
+        self.pm.update_chunk(uid, {"text": "Two."})
+        self.assertEqual((self.revision(), self.renders()["line"]()["status"]), (current, "started"))
+
+    def test_a_save_with_a_stale_revision_changes_nothing(self):
+        reply = self.request("GET", "/api/voices")
+        old = reply.headers["X-Voices-Revision"]
+        self.assertEqual(old, self.revision())
+        saved = self.save_voices({" A ": {"type": "custom", "voice": "Aiden", "alias_of": None}}).json()
+        self.assertEqual(saved, {"status": "saved", "revision": self.revision(),
+                                 "voices": {"A": {"type": "custom", "voice": "Aiden"}}})
+        self.assertNotEqual(saved["revision"], old)
+        before = self.read("voice_config.json")
+        reply = self.request("POST", "/api/save_voice_config", {"revision": old, "voices": {"A": {"voice": "Ryan"}}})
+        self.assertEqual((reply.status_code, reply.json()["voices_changed"]), (409, True))
+        self.assertIn("nothing was saved", reply.json()["detail"])
+        self.assertEqual(self.request("POST", "/api/save_voice_config", {"voices": {}}).status_code, 422)
+        self.assertEqual(self.read("voice_config.json"), before)
+        # The content counts, not the file: the same voices written again are the same revision.
+        utils.atomic_json_write(dict(reversed(self.voices().items())), self.app.VOICE_CONFIG_PATH)
+        self.assertEqual(self.revision(), saved["revision"])
+
+    def test_reading_the_voices_writes_nothing(self):
+        for voices in ({}, {"A": {"type": "custom"}, "B": {"type": "lora", "adapter_id": "x"}}, None):
+            with self.subTest(voices):
+                if voices is None:
+                    os.remove(self.app.VOICE_CONFIG_PATH)
+                else:
+                    utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+                before = project_files_of(self.root)
+                self.assertEqual(self.request("GET", "/api/voices").headers["X-Voices-Revision"], self.revision())
+                self.assertEqual(project_files_of(self.root), before)
+
+    def test_a_save_and_a_persona_run_lose_nothing_of_each_other(self):
+        """The run stores the voice of B while the app checks and writes that of A, and the other way round."""
+        path = self.app.VOICE_CONFIG_PATH
+        saver = generate_personas.VoiceConfigSaver(path)
+        voices = saver.load()
+        voices["B"] = {"type": "custom", "voice": "Serena"}
+        run = threading.Thread(target=saver.save, args=(voices,))
+        real = self.app._change_voices
+
+        def change(*args):
+            run.start()
+            run.join(.3)
+            self.assertTrue(run.is_alive())     # it waits for the end of the save
+            return real(*args)
+        with mock.patch.object(self.app, "_change_voices", change):
+            self.assertEqual(self.save_voices({"A": {"type": "custom", "voice": "Aiden"}}).status_code, 200)
+        run.join()
+        self.assertEqual({s: v["voice"] for s, v in self.voices().items()}, {"A": "Aiden", "B": "Serena"})
+
+        old, replies = self.revision(), []
+        voices["B"] = {"type": "custom", "voice": "Dylan"}
+        save = threading.Thread(target=lambda: replies.append(self.request("POST", "/api/save_voice_config", {
+            "revision": old, "voices": {"A": {"voice": "Eric"}}})))
+        write = generate_personas._atomic_json_write
+
+        def write_late(*args):
+            save.start()
+            save.join(.3)
+            write(*args)
+        with mock.patch.object(generate_personas, "_atomic_json_write", write_late):
+            saver.save(voices)
+        save.join()
+        self.assertEqual(replies[0].status_code, 409)
+        self.assertEqual({s: v["voice"] for s, v in self.voices().items()}, {"A": "Aiden", "B": "Dylan"})
 
     def test_an_empty_line_needs_no_voice(self):
         self.pm.insert_chunk(uid_at(self.pm, 1))
         self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NOBODY"})
-        batch = self.app.BatchGenerateRequest(indices=[0, 1, 2])
+        batch = self.batch([0, 1, 2])
         self.assertEqual(asyncio.run(self.app.generate_batch_endpoint(batch, self.tasks))["status"], "started")
 
     def test_routes_of_the_speakers(self):
@@ -9764,7 +9874,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_voices_are_saved_under_the_label_of_their_speaker(self):
         voice = self.app.VoiceConfigItem(type="custom", voice="Aiden")
-        asyncio.run(self.app.save_voice_config({" B ": voice}))
+        asyncio.run(self.voices_request({" B ": voice}))
         voices = json.loads(self.read("voice_config.json"))
         self.assertEqual((sorted(voices), voices["B"]["voice"]), (["A", "B"], "Aiden"))
 
@@ -9896,9 +10006,9 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write({**_custom_voices("A"), "B": lora}, app.VOICE_CONFIG_PATH)
         # What the Voices tab sends for all its cards: no type for a voice whose type it cannot offer.
         both = {"A": app.VoiceConfigItem(type="custom", voice="Serena", alias_of=None), "B": app.VoiceConfigItem(alias_of=None)}
-        asyncio.run(app.save_voice_config(both))
+        asyncio.run(self.voices_request(both))
         self.assertEqual(json.loads(self.read("voice_config.json")), {"A": {"type": "custom", "voice": "Serena"}, "B": lora})
-        asyncio.run(app.save_voice_config({"B": app.VoiceConfigItem(alias_of="A")}))
+        asyncio.run(self.voices_request({"B": app.VoiceConfigItem(alias_of="A")}))
         self.assertEqual(json.loads(self.read("voice_config.json"))["B"], {**lora, "alias_of": "A"})
         self.assertEqual(asyncio.run(app.get_routes())["B"]["engine"], "qwen_custom")
 
@@ -9909,7 +10019,7 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write(stored, app.VOICE_CONFIG_PATH)
 
         def save(aliases, **voices):
-            asyncio.run(app.save_voice_config({**{s: item(alias_of=alias) for s, alias in aliases.items()}, **voices}))
+            asyncio.run(self.voices_request({**{s: item(alias_of=alias) for s, alias in aliases.items()}, **voices}))
         for aliases, speaker, reason in (
                 ({"C": "NOBODY"}, "C", "no speaker NOBODY"), ({"D": "LOST"}, "D", "no speaker GONE"),
                 ({"C": "D"}, "C", "circle: C -> D -> C"), ({"A": "D"}, "A", "circle: A -> D -> C -> A"),
@@ -9940,7 +10050,7 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in names], app.CHUNKS_PATH)
 
         def similar():
-            return {v["name"]: v["similar"] for v in asyncio.run(app.get_voices()) if v["similar"]}
+            return {v["name"]: v["similar"] for v in asyncio.run(app.get_voices(self.app.Response())) if v["similar"]}
         utils.atomic_json_write({}, app.VOICE_CONFIG_PATH)
         self.assertEqual(similar(), {"HOLMES": ["MR. HOLMES", "MRS. HOLMES"], "ОРЛОВ": ["СЕРГЕЙ ОРЛОВ"]})
         # A speaker with an alias is decided, and is no candidate for others.
@@ -9954,7 +10064,7 @@ class ProjectApiTests(ProjectAppCase):
                   "TWO": {"alias_of": "ONE"}, "LOST": {"alias_of": "GONE"}, "DESIGN": {"type": "design", "description": "Low."}}
         utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in [*voices, "NEW"]], app.CHUNKS_PATH)
         utils.atomic_json_write(voices, app.VOICE_CONFIG_PATH)
-        self.assertEqual({v["name"] for v in asyncio.run(app.get_voices()) if v["has_voice"]}, {"RYAN", "ALIAS", "DESIGN"})
+        self.assertEqual({v["name"] for v in asyncio.run(app.get_voices(self.app.Response())) if v["has_voice"]}, {"RYAN", "ALIAS", "DESIGN"})
 
     def test_a_project_with_deferred_voices_and_settings_opens(self):
         app = self.app
@@ -9968,7 +10078,7 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write({}, self.config)
         with contextlib.redirect_stdout(io.StringIO()):
             self.open()
-        self.assertEqual({v["name"]: v["config"] for v in asyncio.run(app.get_voices())}, voices)
+        self.assertEqual({v["name"]: v["config"] for v in asyncio.run(app.get_voices(self.app.Response()))}, voices)
         self.assertEqual(json.loads(self.read("config.json")), config)
         self.assertEqual(json.loads(asyncio.run(app.get_config()).body)["problems"],
                          ["language: Auto is not available in this release", "tts.mode: external is not available in this release"])
@@ -10008,13 +10118,13 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_work_does_not_start_with_damaged_settings(self):
         app, tasks = self.app, self.tasks
-        batch = app.BatchGenerateRequest(indices=[0])
+        batch = self.batch([0])
         starts = {"script": self.generate, "personas": self.personas,
                   "compile": lambda: self.personas(advanced=True, compile_only=True),
                   **{name: lambda call=call: asyncio.run(call()) for name, call in {
                       "review": lambda: app.review_script(tasks),
                       "contextual review": lambda: app.review_script_contextual(app.ContextualReviewRequest(), tasks),
-                      "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), tasks),
+                      "line": lambda: app.generate_chunk_endpoint(uid_at(self.pm, 0), self.render_request(), tasks),
                       "batch": lambda: app.generate_batch_endpoint(batch, tasks),
                       "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
                       "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}}
@@ -10044,7 +10154,7 @@ class ProjectApiTests(ProjectAppCase):
                 result = self.open()
                 self.assertEqual((result["status"], result["config_damaged"]), ("opened", False))
                 self.assertEqual({rel: self.read(rel) for rel in good}, good)
-                self.assertEqual(len(asyncio.run(self.app.get_voices())), 2)
+                self.assertEqual(len(asyncio.run(self.app.get_voices(self.app.Response()))), 2)
 
     def test_upload_with_a_damaged_text_check_keeps_the_lines(self):
         before = self.read("chunks.json")
@@ -10119,7 +10229,7 @@ class ProjectApiTests(ProjectAppCase):
     def line_changes(self):
         """{name: call} of every endpoint that changes lines or clips."""
         app, tasks, uid = self.app, self.tasks, uid_at(self.pm, 0)
-        batch = app.BatchGenerateRequest(indices=[0])
+        batch = self.batch([0])
         return {name: lambda call=call: asyncio.run(call()) for name, call in {
             "edit": lambda: app.update_chunk(uid, app.ChunkUpdate(text="Edited.")),
             "insert": lambda: app.insert_chunk(uid),
@@ -10129,17 +10239,16 @@ class ProjectApiTests(ProjectAppCase):
             "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
             "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
             "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
-            "render": lambda: app.generate_chunk_endpoint(uid, tasks),
+            "render": lambda: app.generate_chunk_endpoint(uid, self.render_request(), tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
             "fast batch": lambda: app.generate_batch_fast_endpoint(batch, tasks),
             "check clips": lambda: app.check_clips_endpoint(app.CheckClipsRequest(), tasks)}.items()}
 
-    @staticmethod
-    def line_requests(uid):
+    def line_requests(self, uid):
         """{name: (method, path, body)} of every request about one line."""
         line = f"/api/chunks/{uid}"
         return {"edit": ("POST", line, {"text": "Edited."}), "delete": ("DELETE", line, None),
-                "insert": ("POST", f"{line}/insert", None), "render": ("POST", f"{line}/generate", None),
+                "insert": ("POST", f"{line}/insert", None), "render": ("POST", f"{line}/generate", {"voice_revision": self.revision()}),
                 "check review": ("GET", f"{line}/check_review", None), "accept": ("POST", f"{line}/accept", {}),
                 "speaker ok": ("POST", f"{line}/speaker_ok", {"ok": True}),
                 "restore": ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": uid})}
@@ -10219,7 +10328,7 @@ class ProjectApiTests(ProjectAppCase):
     def test_rows_that_change_before_a_line_render_starts(self):
         one, two = (line["uid"] for line in self.pm.load_chunks())
         with mock.patch.object(self.pm.engine, "generate_voice", wraps=self.pm.engine.generate_voice) as render:
-            asyncio.run(self.app.generate_chunk_endpoint(two, self.tasks))
+            asyncio.run(self.app.generate_chunk_endpoint(two, self.render_request(), self.tasks))
             self.pm.insert_chunk(one)
             with contextlib.redirect_stdout(io.StringIO()):
                 asyncio.run(self.tasks())
@@ -10227,7 +10336,7 @@ class ProjectApiTests(ProjectAppCase):
             self.assertEqual([line["status"] for line in self.pm.load_chunks()], ["pending", "pending", "done"])
 
             tasks, clips = self.app.BackgroundTasks(), os.listdir(self.pm.voicelines_dir)
-            asyncio.run(self.app.generate_chunk_endpoint(two, tasks))
+            asyncio.run(self.app.generate_chunk_endpoint(two, self.render_request(), tasks))
             self.pm.delete_chunk(two)
             before = self.read("chunks.json")
             with contextlib.redirect_stdout(io.StringIO()) as log:
@@ -10253,7 +10362,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def voice_changes(self):
         app = self.app
-        return {"voices": lambda: asyncio.run(app.save_voice_config({"A": app.VoiceConfigItem(type="clone")})),
+        return {"voices": lambda: asyncio.run(self.voices_request({"A": app.VoiceConfigItem(type="clone")})),
                 "ref check": lambda: asyncio.run(app.resolve_voice_ref_check("A", app.RefCheckChoice(use="script")))}
 
     def test_lines_do_not_change_while_a_run_will_replace_them(self):
@@ -10264,14 +10373,14 @@ class ProjectApiTests(ProjectAppCase):
                 with self.subTest(task=task, call=name):
                     self.assertEqual(self.refused(409, call), f"{description} is running and will replace the lines: "
                                                               "wait until it has finished.")
-            self.assertEqual(len(asyncio.run(self.app.get_voices())), 2)
+            self.assertEqual(len(asyncio.run(self.app.get_voices(self.app.Response()))), 2)
             self.app.process_state[task]["running"] = False
         self.assertEqual((self.pm.load_chunks(), self.tasks.tasks), (before, []))
 
     def test_voices_can_be_changed_during_a_script_run(self):
         utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
         self.app.process_state["script"]["running"] = True
-        self.assertEqual(self.voice_changes()["voices"](), {"status": "saved"})
+        self.assertEqual(self.voice_changes()["voices"]()["status"], "saved")
 
     def test_nothing_changes_while_an_open_is_interrupted(self):
         utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
@@ -10374,7 +10483,7 @@ class ProjectApiTests(ProjectAppCase):
 
         result = self.convert()
         self.assertEqual(result, {"narration": {"mode": "multi", "narrator": "Ольга", "unreviewed": True},
-                                  "backup": self.revisions()[0]})
+                                  "backup": self.revisions()[0], "voice_revision": self.revision()})
         after = project_files_of(self.root)
         self.assertEqual(json.loads(after.pop("state.json")), {**state, "narration": result["narration"]})
         self.assertEqual(after, before)
@@ -10466,19 +10575,22 @@ class ProjectApiTests(ProjectAppCase):
                "F": {"type": "design", "description": "Old.", "alias_source": "guide"},
                "G": {"type": "custom", "character_style": "Calm.", "alias_of": "B"}}
 
-    def test_another_book_has_no_aliases_of_the_book_before(self):
+    def test_another_book_has_no_voices_of_the_book_before(self):
         utils.atomic_json_write(self.ALIASED, self.pm.voice_config_path)
         for gone in (False, True):
             with self.subTest("the same book", gone=gone):
-                self.upload(b"One. Two.", "again.txt")
+                self.assertIsNone(self.upload(b"One. Two.", "again.txt")["voice_revision"])
                 self.assertEqual(self.voices(), self.ALIASED)
                 os.remove(self.app._current_source()[0])
-        backup = self.upload()["backup"]
-        self.assertEqual(self.voices(), {
-            "B": self.ALIASED["B"], "A": {"type": "custom", "voice": "Ryan"},
-            "F": {"type": "design", "description": "Old."}, "G": {"type": "custom", "character_style": "Calm."}})
-        self.assertEqual(asyncio.run(self.app.get_routes())["A"]["engine"], "qwen_custom")
-        self.open(backup)
+        for failure in (project_store.RevisionError("no room"), OSError(28, "no room")):
+            with mock.patch.object(project_store, "save_auto_revision", side_effect=failure), \
+                    self.assertRaisesRegex(project_store.RevisionError, "nothing was changed"):
+                self.upload()
+            self.assertEqual(self.voices(), self.ALIASED)
+        reply = self.upload()
+        self.assertEqual((self.voices(), reply["voice_revision"]), ({}, self.revision()))
+        self.assertEqual(self.errors().keys(), {"A", "B"})
+        self.open(reply["backup"])
         self.assertEqual(self.voices(), self.ALIASED)
 
     def test_an_upload_without_voices_makes_no_voice_file(self):
@@ -10486,7 +10598,7 @@ class ProjectApiTests(ProjectAppCase):
         self.upload()
         self.assertFalse(os.path.exists(self.pm.voice_config_path))
 
-    def test_a_stop_in_an_upload_never_leaves_the_new_book_with_the_old_aliases(self):
+    def test_a_stop_in_an_upload_never_leaves_the_new_book_with_the_old_voices(self):
         real = self.app.atomic_json_write
         for name in ("voice_config.json", "state.json"):
             with self.subTest(name):
@@ -10502,7 +10614,7 @@ class ProjectApiTests(ProjectAppCase):
                     self.upload(content)
                 self.assertEqual(self.app._current_source(), before)
                 self.assertEqual(self.upload(content)["source_id"], self.app._current_source()[1])
-                self.assertFalse([voice for voice in self.voices().values() if "alias_of" in voice])
+                self.assertEqual(self.voices(), {})
 
     def test_damaged_voices_refuse_another_book_and_stay(self):
         self.damage("voice_config.json")
@@ -10631,7 +10743,8 @@ class ProjectApiTests(ProjectAppCase):
         self.save()
         result = self.open()
         self.assertEqual(result, {"status": "opened", "name": "a", "backup": result["backup"],
-                                  "skipped_outputs": [], "left_files": [], "config_damaged": False})
+                                  "skipped_outputs": [], "left_files": [], "config_damaged": False,
+                                  "voice_revision": self.revision()})
         with mock.patch.object(project_store, "open_revision", return_value={
                 "skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True}):
             result = self.open()
@@ -11008,7 +11121,8 @@ class VoiceAssetTests(ProjectAppCase):
         before = project_files_of(self.root)
         reply = self.update_design("v")
         self.assertEqual((reply.status_code, reply.json()),
-                         (200, {"status": "updated", "voice_id": "v", "moved": [], "backup": None}))
+                         (200, {"status": "updated", "voice_id": "v", "moved": [], "backup": None,
+                                "voice_revision": self.revision()}))
         self.assertEqual(self.library(), [{**entry, "name": "Aunt May", "description": "Bright.",
                                            "sample_text": "Good day."}, other])
         after = project_files_of(self.root)
@@ -11158,14 +11272,54 @@ class VoiceAssetTests(ProjectAppCase):
                 replies = [self.request("GET", "/api/clone_voices/list")]
             else:
                 replies = [self.save_design(preview), self.request("GET", "/api/voice_design/list")]
-            replies.append(self.request("POST", "/api/save_voice_config", {"A": self.clone(f"{folder}/v.wav")}))
+            replies.append(self.save_voices({"A": self.clone(f"{folder}/v.wav")}))
             for reply in replies:
                 self.assertEqual(reply.status_code, 409, reply.text)
                 self.assertIn(f"{rel} is unreadable", reply.json()["detail"])
             self.assertEqual(project_files_of(self.root), before)
             # A clip of no library has no language on record, so the list does not matter.
             self.clip("mine.wav")
-            self.assertEqual(self.request("POST", "/api/save_voice_config", {"A": self.clone("mine.wav")}).status_code, 200)
+            self.assertEqual(self.save_voices({"A": self.clone("mine.wav")}).status_code, 200)
+
+    def test_the_personas_of_another_book_replace_none_of_the_book_before(self):
+        voices = {}
+        self.assertTrue(_design_persona(self.root, voices, "NARRATOR", self.take(1)))
+        self.set_voices(voices)
+        old, clip = voices["NARRATOR"]["ref_audio"], self.path(voices["NARRATOR"]["ref_audio"])
+        [entry] = voice_assets.read_library(self.root, "designed_voices")
+        for _ in self.damaged("designed_voices/manifest.json"):
+            before = project_files_of(self.root)
+            with self.assertRaises(voice_assets.LibraryError):
+                self.upload()
+            self.assertEqual((project_files_of(self.root), self.revisions()), (before, []))
+        self.assertEqual(self.upload(b"One. Two.", "again.txt")["voice_revision"], None)
+        self.assertEqual(voice_assets.read_library(self.root, "designed_voices"), [entry])
+        self.upload()
+        kept = {key: value for key, value in entry.items() if key != "persona"}
+        self.assertEqual(voice_assets.read_library(self.root, "designed_voices"), [kept])
+        voices = self.voices()
+        self.assertEqual(voices, {})
+        self.assertTrue(_design_persona(self.root, voices, "NARRATOR", self.take(2)))
+        self.assertTrue(os.path.exists(clip))
+        library = voice_assets.read_library(self.root, "designed_voices")
+        self.assertEqual((library[0], len(library), library[1]["persona"]), (kept, 2, "NARRATOR"))
+        self.assertNotEqual(voices["NARRATOR"]["ref_audio"], old)
+
+    def test_every_change_of_the_voices_names_the_new_ones(self):
+        self.set_voices({"Olga": {"type": "custom", "voice": "Ryan"}})
+        utils.save_narration(self.root, "single", "Olga")
+        self.save("saved")
+        before = self.revision()
+        reply = self.request("POST", "/api/project/narration", {"mode": "multi"}).json()
+        self.assertEqual(reply["voice_revision"], self.revision())
+        self.assertNotEqual(reply["voice_revision"], before)
+        self.assertEqual(self.request("POST", "/api/projects/saved/open").json()["voice_revision"], before)
+        for change in ("fix", "update"):
+            with self.subTest(change):
+                self.voice_with_a_check()
+                before = self.revision()
+                revision = self.library_changes()[change]().json()["voice_revision"]
+                self.assertEqual((revision == before, revision), (False, self.revision()))
 
     def test_simultaneous_previews_do_not_collide(self):
         """Two renders of design voices start in the same millisecond; one of them fails."""
@@ -11335,7 +11489,7 @@ class ReferenceCheckTests(ProjectAppCase):
         self.voices(A="silent.wav", B="good.wav")
 
         def save(**voices):
-            return self.request("POST", "/api/save_voice_config", voices)
+            return self.save_voices(voices)
 
         def clone(audio, text="Ref."):
             return {"type": "clone", "ref_audio": audio, "ref_text": text, "seed": "-1", "alias_of": None}
@@ -11928,11 +12082,9 @@ class PersonaStageTests(ProjectAppCase):
         _write_tone(self.path("mine.wav"))
         voice = self.read("voice_config.json")["ANNA"]
         card = {"type": "clone", "ref_text": voice["ref_text"], "seed": "-1", "alias_of": None}
-        self.assertEqual(self.request("POST", "/api/save_voice_config",
-                                      {"ANNA": {**card, "ref_audio": voice["ref_audio"]}}).status_code, 200)
+        self.assertEqual(self.save_voices({"ANNA": {**card, "ref_audio": voice["ref_audio"]}}).status_code, 200)
         self.assertEqual(self.read("voice_config.json")["ANNA"]["ref_design"], voice["ref_design"])
-        self.assertEqual(self.request("POST", "/api/save_voice_config",
-                                      {"ANNA": {**card, "ref_audio": "mine.wav"}}).status_code, 200)
+        self.assertEqual(self.save_voices({"ANNA": {**card, "ref_audio": "mine.wav"}}).status_code, 200)
         self.assertFalse({"ref_design", "ref_designer"} & set(self.read("voice_config.json")["ANNA"]))
         self.settings(tts={"voice_design_model": "other"})
         self.assertEqual(self.run_personas().designs, self.voice_of("NARRATOR", "BORIS"))

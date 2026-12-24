@@ -6,6 +6,8 @@ is deleted only through delete_if_unused, after the voice and the entry that rep
 in between leaves a file too many, never a voice without its file. Loads no engine and no torch.
 """
 import contextlib
+import hashlib
+import json
 import os
 import threading
 import uuid
@@ -36,6 +38,12 @@ class LibraryError(ProjectFileError):
         Exception.__init__(self, f"{folder}/{_LIBRARY} is unreadable ({reason}). It was left as it is: fix the file. "
                                  "Deleting it empties this voice library, and the clips stay in the folder.")
         self.path = path
+
+
+def voices_revision(voices: dict) -> str:
+    """The name of exactly these voices (the content of voice_config.json). Whoever read them sends it back with a
+    save or a render, which is refused when they are others by then."""
+    return hashlib.sha256(json.dumps(voices, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def clip_key(data_dir: str, path: str) -> str:

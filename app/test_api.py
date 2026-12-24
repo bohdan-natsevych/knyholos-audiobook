@@ -127,6 +127,15 @@ def delete(path, **kwargs):
     return requests.delete(f"{BASE_URL}{path}", timeout=30, **kwargs)
 
 
+def with_voices(**fields):
+    """The body of a render of the lines with the voices as they are saved now (GET /api/voices names them)."""
+    return {"voice_revision": get("/api/voices").headers.get("X-Voices-Revision", ""), **fields}
+
+
+def post_voices(voices):
+    return post("/api/save_voice_config", json={"revision": with_voices()["voice_revision"], "voices": voices})
+
+
 def require_job_done(task, done):
     """Wait until the background job `task` has ended: while it runs, other work gets 409. `done` is
     in the last line of its log when it succeeded."""
@@ -751,13 +760,13 @@ def test_deferred_voice_types_are_rejected():
         with open(path, "w", encoding="utf-8") as f:
             json.dump(stored, f)
         for voice_type in ("lora", "builtin_lora", "external"):
-            r = post("/api/save_voice_config", json={"ELENA": RYAN, "MARCUS": {"type": voice_type}})
+            r = post_voices({"ELENA": RYAN, "MARCUS": {"type": voice_type}})
             assert_status(r, 422)
             if "MARCUS" not in r.text or f"{voice_type} is not available in this release" not in r.text:
                 raise TestFailure(f"The refusal does not name the speaker and the type: {r.text}")
         if json.loads(read(path)) != stored:
             raise TestFailure(f"A refused save changed the voices: {read(path)}")
-        assert_status(post("/api/save_voice_config", json={"ELENA": RYAN, "MARCUS": {"alias_of": None}}), 200)
+        assert_status(post_voices({"ELENA": RYAN, "MARCUS": {"alias_of": None}}), 200)
         if json.loads(read(path)) != {**stored, "ELENA": RYAN}:
             raise TestFailure(f"The stored voice was changed: {read(path)}")
     finally:
@@ -996,7 +1005,7 @@ def test_upload_backs_up_only_for_another_book():
         raise TestFailure(f"Expected a backup with the previous book, got {backup!r}: {listed}")
 
 
-def test_upload_of_another_book_drops_the_aliases():
+def test_upload_of_another_book_clears_the_voices():
     require_local()
     path = settings_files()["voice_config.json"]
     owner, alias = f"{TEST_PREFIX}owner", f"{TEST_PREFIX}alias"
@@ -1008,7 +1017,7 @@ def test_upload_of_another_book_drops_the_aliases():
         return {name: voice for name, voice in json.loads(read(path)).items() if name in (owner, alias)}
     assert_status(upload(b"A book with aliases."), 200)
     voices = {owner: RYAN, alias: {"alias_of": owner}}
-    assert_status(post("/api/save_voice_config", json=voices), 200)
+    assert_status(post_voices(voices), 200)
     assert_status(upload(b"A book with aliases."), 200)
     if saved() != voices:
         raise TestFailure(f"Uploading the same book changed the voices: {saved()}")
@@ -1022,11 +1031,11 @@ def test_upload_of_another_book_drops_the_aliases():
         raise TestFailure("A refused upload changed the project")
     r = upload(b"The next book.")
     assert_status(r, 200)
-    if saved() != {owner: RYAN}:
-        raise TestFailure(f"Expected the voice without the alias of the book before: {saved()}")
+    if json.loads(read(path)) != {} or r.json()["voice_revision"] != with_voices()["voice_revision"]:
+        raise TestFailure(f"The voices of the book before are still there: {saved()}, {r.text}")
     backup = os.path.join(shared["data_dir"], "projects", r.json()["backup"], "files", "voice_config.json")
-    if json.loads(read(backup))[alias] != voices[alias]:
-        raise TestFailure("The backup lacks the alias")
+    if {name: json.loads(read(backup)).get(name) for name in voices} != voices:
+        raise TestFailure("The backup lacks the voices")
 
 
 def test_upload_cyrillic_name():
@@ -1157,7 +1166,7 @@ def test_conversion_needs_a_known_mode():
 
 
 def test_conversion_allows_review():
-    assert_status(post("/api/save_voice_config", json={"narrator": RYAN}), 200)
+    assert_status(post_voices({"narrator": RYAN}), 200)
     lines = get("/api/chunks").json()
     r = post("/api/project/narration", json={"mode": "multi"})
     assert_status(r, 200)
@@ -1226,7 +1235,7 @@ def test_get_voices():
 
 
 def test_save_voice_config():
-    r = post("/api/save_voice_config", json={
+    r = post_voices({
         f"{TEST_PREFIX}voice": {
             "type": "custom",
             "voice": "Ryan",
@@ -1243,8 +1252,53 @@ def test_save_voice_config():
 RYAN = {"type": "custom", "voice": "Ryan"}
 
 
+def test_save_with_a_stale_revision_409():
+    before = with_voices()["voice_revision"]
+    name = f"{TEST_PREFIX}stale"
+    r = post_voices({name: RYAN})
+    assert_status(r, 200)
+    if r.json()["revision"] != with_voices()["voice_revision"] or r.json()["voices"] != {name: RYAN}:
+        raise TestFailure(f"The reply does not have the saved voices: {r.text}")
+    voices = {name: {**RYAN, "voice": "Aiden"}}
+    r = post("/api/save_voice_config", json={"revision": before, "voices": voices})
+    assert_status(r, 409)
+    if r.json().get("voices_changed") is not True or with_voices()["voice_revision"] == before:
+        raise TestFailure(f"Unexpected refusal: {r.text}")
+    assert_status(post("/api/save_voice_config", json=voices), 422, "a save that names no revision")
+    assert_status(post_voices({name: {"voice": None}}), 200)
+
+
+def test_opening_voices_writes_nothing():
+    require_local()
+    path = settings_files()["voice_config.json"]
+    before = read(path)
+    for _ in range(2):
+        assert_status(get("/api/voices"), 200)
+    if read(path) != before:
+        raise TestFailure("Reading the voices changed them")
+
+
+def test_render_with_a_stale_voice_revision_is_refused():
+    require_chunks()
+    save_voices(RYAN)
+    stale = with_voices(indices=[0])
+    speaker = get("/api/chunks").json()[0]["speaker"]
+    try:
+        assert_status(post_voices({speaker: {**RYAN, "voice": "Aiden"}}), 200)
+        for endpoint in (line_url(0, "/generate"), "/api/generate_batch", "/api/generate_batch_fast"):
+            r = post(endpoint, json=stale)
+            assert_status(r, 409, endpoint)
+            if r.json() != {"detail": "The voices changed: wait for the save and try again.", "voices_changed": True}:
+                raise TestFailure(f"{endpoint}: unexpected refusal: {r.text}")
+            assert_status(post(endpoint, json={"indices": [0]}), 422, f"{endpoint} without the revision")
+        if get("/api/status/audio").json()["running"]:
+            raise TestFailure("A refused render started a task")
+    finally:
+        save_voices(RYAN)
+
+
 def test_save_voice_config_needs_a_speaker_name():
-    r = post("/api/save_voice_config", json={"  ": {"type": "custom"}})
+    r = post_voices({"  ": {"type": "custom"}})
     assert_status(r, 422)
     if "speaker name" not in r.text:
         raise TestFailure(f"The refusal does not say that a name is missing: {r.text}")
@@ -1252,18 +1306,18 @@ def test_save_voice_config_needs_a_speaker_name():
 
 def test_alias_cycle_and_unknown_target_422():
     a, b, c = (f"{TEST_PREFIX}alias_{name}" for name in "abc")
-    assert_status(post("/api/save_voice_config", json={a: RYAN, b: {"alias_of": a}, c: {"type": "custom"}}), 200)
+    assert_status(post_voices({a: RYAN, b: {"alias_of": a}, c: {"type": "custom"}}), 200)
     try:
         for voices, speaker, reason in (({b: {"alias_of": f"{TEST_PREFIX}nobody"}}, b, f"no speaker {TEST_PREFIX}nobody"),
                                         ({a: {"alias_of": b}}, a, "circle"),
                                         ({b: {"alias_of": c}, a: RYAN}, b, f"{c} has no voice")):
-            r = post("/api/save_voice_config", json=voices)
+            r = post_voices(voices)
             assert_status(r, 422, f"{voices}")
             if not r.json()["detail"].startswith(f"{speaker}: ") or reason not in r.json()["detail"]:
                 raise TestFailure(f"The refusal does not name the speaker and the reason: {r.text}")
-        assert_status(post("/api/save_voice_config", json={c: {"alias_of": b}}), 200, "a chain that ends at a voice")
+        assert_status(post_voices({c: {"alias_of": b}}), 200, "a chain that ends at a voice")
     finally:
-        assert_status(post("/api/save_voice_config", json={s: {"alias_of": None} for s in (a, b, c)}), 200)
+        assert_status(post_voices({s: {"alias_of": None} for s in (a, b, c)}), 200)
 
 
 def test_voices_list_similar_speakers():
@@ -1272,7 +1326,7 @@ def test_voices_list_similar_speakers():
     try:
         for index, speaker in enumerate(("XYLOPHA", "MRS. XYLOPHA")):
             assert_status(post(line_url(index), json={"speaker": speaker}), 200)
-        assert_status(post("/api/save_voice_config", json={"XYLOPHA": RYAN, "MRS. XYLOPHA": {"type": "custom"}}), 200)
+        assert_status(post_voices({"XYLOPHA": RYAN, "MRS. XYLOPHA": {"type": "custom"}}), 200)
         voices = {v["name"]: (v["similar"], v["has_voice"]) for v in get("/api/voices").json()}
         if (voices["XYLOPHA"], voices["MRS. XYLOPHA"]) != ((["MRS. XYLOPHA"], True), ([], False)):
             raise TestFailure(f"Unexpected similar speakers or voices: {voices}")
@@ -1283,7 +1337,7 @@ def test_voices_list_similar_speakers():
 
 def save_voices(voice):
     """Give every speaker of the Editor's lines this voice."""
-    assert_status(post("/api/save_voice_config", json={v["name"]: voice for v in get("/api/voices").json()}), 200)
+    assert_status(post_voices({v["name"]: voice for v in get("/api/voices").json()}), 200)
 
 
 def test_ref_check_unknown_voice_404():
@@ -1529,7 +1583,7 @@ def test_damaged_settings_keep_rendered_lines():
                              "/api/config/impact": lambda: post("/api/config/impact", json=body)}
                 if name == "voice_config.json":
                     requests_ = {"/api/chunks": requests_["/api/chunks"], "/api/voices": lambda: get("/api/voices"),
-                                 "/api/save_voice_config": lambda: post("/api/save_voice_config", json=voice)}
+                                 "/api/save_voice_config": lambda: post_voices(voice)}
                 for endpoint, request in requests_.items():
                     r = request()
                     assert_status(r, 409, f"{endpoint} with a damaged {name}")
@@ -1555,9 +1609,9 @@ def test_work_needs_readable_settings():
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
-            (line_url(0, "/generate"), {}),
-            ("/api/generate_batch", {"json": {"indices": []}}),
-            ("/api/generate_batch_fast", {"json": {"indices": []}}),
+            (line_url(0, "/generate"), {"json": with_voices()}),
+            ("/api/generate_batch", {"json": with_voices(indices=[])}),
+            ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
             ("/api/check_clips", {"json": {"indices": []}})]
     for name, path in settings_files().items():
         with damaged_file(path):
@@ -1654,7 +1708,7 @@ def test_requests_about_a_line_that_is_gone():
     uid = delete(gone).json()["deleted"]["uid"]
     before = get("/api/chunks").json()
     replies = {"edit": post(gone, json={"text": "nope"}), "delete": delete(gone), "insert": post(f"{gone}/insert"),
-               "render": post(f"{gone}/generate"), "review": get(f"{gone}/check_review"),
+               "render": post(f"{gone}/generate", json=with_voices()), "review": get(f"{gone}/check_review"),
                "accept": post(f"{gone}/accept"), "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
                "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid})}
     for name, r in replies.items():
@@ -1890,9 +1944,9 @@ def test_damaged_text_check():
     text_check()    # stores text_check.json
     name = f"{TEST_PREFIX}damaged_check"
     calls = [("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
-             (line_url(0, "/generate"), {}),
-             ("/api/generate_batch", {"json": {"indices": []}}),
-             ("/api/generate_batch_fast", {"json": {"indices": []}}),
+             (line_url(0, "/generate"), {"json": with_voices()}),
+             ("/api/generate_batch", {"json": with_voices(indices=[])}),
+             ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
              *((endpoint, {"json": {"allow_partial": True}})
                for endpoint in ("/api/merge", "/api/export_audacity", "/api/merge_m4b"))]
     path = os.path.join(shared["data_dir"], "text_check.json")
@@ -1962,9 +2016,9 @@ def cut_first_line():
 
 def test_render_and_export_are_blocked_by_open_discrepancies():
     audio = get("/api/status/audio").json()
-    work = [(line_url(0, "/generate"), {}),
-            ("/api/generate_batch", {"json": {"indices": [0]}}),
-            ("/api/generate_batch_fast", {"json": {"indices": [0]}}),
+    work = [(line_url(0, "/generate"), {"json": with_voices()}),
+            ("/api/generate_batch", {"json": with_voices(indices=[0])}),
+            ("/api/generate_batch_fast", {"json": with_voices(indices=[0])}),
             ("/api/merge", {}),
             ("/api/merge", {"json": {"allow_partial": True}}),
             ("/api/merge_m4b", {"json": {}}),
@@ -2062,8 +2116,8 @@ def test_lines_without_a_route_are_refused():
         speaker = before[0]["speaker"]
         if list(routes[speaker]) != ["error"] or "lora is not available in this release" not in routes[speaker]["error"]:
             raise TestFailure(f"Unexpected route of a LoRA voice: {routes}")
-        for endpoint, body in ((line_url(0, "/generate"), {}), ("/api/generate_batch", {"json": {"indices": [0]}}),
-                               ("/api/generate_batch_fast", {"json": {"indices": [0]}})):
+        for endpoint, body in ((line_url(0, "/generate"), {"json": with_voices()}), ("/api/generate_batch", {"json": with_voices(indices=[0])}),
+                               ("/api/generate_batch_fast", {"json": with_voices(indices=[0])})):
             r = post(endpoint, **body)
             assert_status(r, 409, endpoint)
             reply = r.json()
@@ -2099,7 +2153,7 @@ def test_one_narrator_renders_without_llm_and_designer():
             return r.json()
 
         def rendered_line():
-            ok(post(line_url(0, "/generate")))
+            ok(post(line_url(0, "/generate"), json=with_voices()))
             deadline = time.time() + 120
             while (line := ok(get("/api/chunks"))[0])["status"] not in ("error", "done") and time.time() < deadline:
                 time.sleep(0.2)
@@ -2114,7 +2168,7 @@ def test_one_narrator_renders_without_llm_and_designer():
                 ok(upload_text(f"{TEST_PREFIX}offline.txt", "Chapter 1\n\nThe rain fell.".encode()))
                 generate_with_one_narrator("Olga")
 
-                ok(post("/api/save_voice_config", json={"Olga": RYAN}))
+                ok(post_voices({"Olga": RYAN}))
                 if (route := ok(get("/api/routes")))["Olga"]["engine"] != "qwen_custom":
                     raise TestFailure(f"Unexpected route of a preset voice: {route}")
                 line = rendered_line()
@@ -2123,7 +2177,7 @@ def test_one_narrator_renders_without_llm_and_designer():
 
                 with open(wav, "rb") as f:
                     reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
-                ok(post("/api/save_voice_config", json={"Olga": {
+                ok(post_voices({"Olga": {
                     "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
                 line = rendered_line()
                 # The line, after a test request with the clip.
@@ -2242,7 +2296,7 @@ def test_unreachable_drama3_fails_the_line():
             route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
             if (route["engine"], route["provider"], route["check"]) != ("drama3", f"audiocpp:{url}", "whole_line"):
                 raise TestFailure(f"Unexpected route of a clone voice: {route}")
-            assert_status(post(line_url(0, "/generate")), 200)
+            assert_status(post(line_url(0, "/generate"), json=with_voices()), 200)
             deadline = time.time() + 60
             while (line := get("/api/chunks").json()[0])["status"] not in ("error", "done") and time.time() < deadline:
                 time.sleep(0.2)
@@ -2308,7 +2362,7 @@ def test_reference_in_another_language_has_no_route():
             for reason in refused:
                 if language not in reason or other not in reason:
                     raise TestFailure(f"The refusal does not name both languages: {reason!r}")
-            r = post(line_url(0, "/generate")) if recorded == other else None
+            r = post(line_url(0, "/generate"), json=with_voices()) if recorded == other else None
             if r is not None and (r.status_code != 409 or speaker not in r.json()["route_errors"]):
                 raise TestFailure(f"A line without a route was not refused: {r.text}")
     finally:
@@ -2373,7 +2427,8 @@ def test_project_save_and_open_round_trip():
         assert_status(r, 200)
         data = r.json()
         backup = listed_project(data.get("backup"))
-        if (set(data) != {"status", "name", "backup", "skipped_outputs", "left_files", "config_damaged"}
+        if (set(data) != {"status", "name", "backup", "skipped_outputs", "left_files", "config_damaged",
+                          "voice_revision"}
                 or data["name"] != PROJECT or data["config_damaged"] is not False):
             raise TestFailure(f"Unexpected answer to an open: {data}")
         if not data["backup"].startswith("auto-") or not backup or backup["kind"] != "auto":
@@ -2512,7 +2567,7 @@ def test_interrupted_open_blocks_work():
             ("/api/review_script", {}),
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
-            ("/api/save_voice_config", {"json": {f"{TEST_PREFIX}voice": {"type": "custom"}}}),
+            ("/api/save_voice_config", {"json": {"revision": "", "voices": {f"{TEST_PREFIX}voice": {"type": "custom"}}}}),
             (f"/api/voices/{TEST_PREFIX}voice/ref_check", {"json": {"use": "script"}}),
             (line_url(0), {"json": {"text": f"{TEST_PREFIX}edited"}}),
             (line_url(0, "/insert"), {}),
@@ -2521,9 +2576,9 @@ def test_interrupted_open_blocks_work():
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
-            (line_url(0, "/generate"), {}),
-            ("/api/generate_batch", {"json": {"indices": []}}),
-            ("/api/generate_batch_fast", {"json": {"indices": []}}),
+            (line_url(0, "/generate"), {"json": with_voices()}),
+            ("/api/generate_batch", {"json": with_voices(indices=[])}),
+            ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
             ("/api/merge", {}),
             ("/api/merge_m4b", {"json": {}}),
             ("/api/export_audacity", {}),
@@ -2666,7 +2721,7 @@ def test_project_survives_another_project_and_a_restart():
         with open(os.path.join(root, "voice.wav"), "rb") as f:
             reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
         os.remove(os.path.join(root, "voice.wav"))
-        ok(post("/api/save_voice_config", json={"Alice": {
+        ok(post_voices({"Alice": {
             "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
         ok(post(line_url(0), json={"text": "An edited line.", "instruct": "Whispers."}))
         ok(post(line_url(1), json={"pause_after": 0}))
@@ -2906,7 +2961,7 @@ def test_clips_that_no_engine_can_use_are_refused():
 
 
 def save_clip(speaker, path, text):
-    return post("/api/save_voice_config", json={speaker: {"type": "clone", "ref_audio": path, "ref_text": text}})
+    return post_voices({speaker: {"type": "clone", "ref_audio": path, "ref_text": text}})
 
 
 def test_clone_voices_list():
@@ -3119,7 +3174,7 @@ def require_new_clips(before, indices):
 
 def test_generate_chunk():
     lines = lines_with_a_voice()
-    assert_status(post(line_url(0, "/generate")), 200)
+    assert_status(post(line_url(0, "/generate"), json=with_voices()), 200)
     # The render of one line has no task to wait for.
     deadline = time.time() + FULL_JOB_SECONDS
     while time.time() < deadline:
@@ -3134,7 +3189,7 @@ def test_generate_chunk():
 
 
 def render_batch(endpoint, lines, indices):
-    r = post(endpoint, json={"indices": indices})
+    r = post(endpoint, json=with_voices(indices=indices))
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
@@ -3219,7 +3274,7 @@ def run_all_tests():
     run_test("upload_returns_source_id", test_upload_returns_source_id)
     run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
     run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)
-    run_test("upload_of_another_book_drops_the_aliases", test_upload_of_another_book_drops_the_aliases)
+    run_test("upload_of_another_book_clears_the_voices", test_upload_of_another_book_clears_the_voices)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
     run_test("refused_uploads_keep_the_book", test_refused_uploads_keep_the_book)
@@ -3241,6 +3296,8 @@ def run_all_tests():
     section("Voices")
     run_test("get_voices", test_get_voices)
     run_test("save_voice_config", test_save_voice_config)
+    run_test("save_with_a_stale_revision_409", test_save_with_a_stale_revision_409)
+    run_test("opening_voices_writes_nothing", test_opening_voices_writes_nothing)
     run_test("save_voice_config_needs_a_speaker_name", test_save_voice_config_needs_a_speaker_name)
     run_test("alias_cycle_and_unknown_target_422", test_alias_cycle_and_unknown_target_422)
     run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
@@ -3288,6 +3345,7 @@ def run_all_tests():
     section("Voice routes")
     run_test("routes_endpoint", test_routes_endpoint)
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
+    run_test("render_with_a_stale_voice_revision_is_refused", test_render_with_a_stale_voice_revision_is_refused)
     run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
     run_test("generate_script_again_asks_only_for_the_failed_lines",
              test_generate_script_again_asks_only_for_the_failed_lines)

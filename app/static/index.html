@@ -1564,6 +1564,37 @@
         // CLAUDE CODE: True while the form shows the settings that a save starts from. A save of the
         // form before that would replace the user's settings.
         let configLoaded = false;
+        // CLAUDE CODE: The form as it was when it showed the saved settings last (formSettings as JSON).
+        let savedSettings = '';
+
+        // The settings in the form; throws for a number field that holds no number.
+        function formSettings() {
+            const { app, ...sections } = CONFIG_FIELDS;
+            const config = readSettings(app);
+            for (const [section, fields] of Object.entries(sections)) config[section] = readSettings(fields);
+            return config;
+        }
+
+        function areSettingsChanged() {
+            if (!configLoaded) return false;
+            try {
+                return JSON.stringify(formSettings()) !== savedSettings;
+            } catch (e) {
+                return true;
+            }
+        }
+
+        // Saves the form; false when the user decides against it, and throws when it cannot be saved.
+        async function saveSettings() {
+            const config = formSettings();
+            if (!await confirmStaleLines(config)) return false;
+            await API.post('/api/config', config);
+            savedSettings = JSON.stringify(config);
+            showConfigError('');
+            showDesignSample(config.language);
+            showToast('Configuration Saved!', 'success');
+            return true;
+        }
 
         async function loadConfig() {
             const uploadsBefore = uploadCount;
@@ -1590,6 +1621,7 @@
                 Object.entries(sections).forEach(([section, fields]) => showSettings(fields, reply[section]));
                 toggleTTSMode();
                 showDesignSample(reply.language);
+                savedSettings = JSON.stringify(formSettings());
                 configLoaded = true;
             }
             showConfigError(error, problems);
@@ -1652,14 +1684,7 @@
             }
 
             try {
-                const { app, ...sections } = CONFIG_FIELDS;
-                const config = readSettings(app);
-                for (const [section, fields] of Object.entries(sections)) config[section] = readSettings(fields);
-                if (!await confirmStaleLines(config)) return;
-                await API.post('/api/config', config);
-                showConfigError('');
-                showDesignSample(config.language);
-                showToast('Configuration Saved!', 'success');
+                await saveSettings();
             } catch (e) {
                 showToast('Error saving config: ' + e.message, 'error');
             }
@@ -1701,8 +1726,7 @@
                 const res = await request;
                 showBackup(res);
                 showProjectStatus();
-                // Another book (then there is a backup) has no aliases, and a save would send those of the old cards.
-                if (res.backup) loadVoices(false);
+                if (res.voice_revision) loadVoices(false);  // another book: no speaker has a voice any more
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -1821,6 +1845,7 @@
                     cancelButton.style.display = '';
                 }
                 const newOnly = !speakers.length && document.getElementById('persona-new-only').checked;
+                await savePendingVoices();
                 showBackup(await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly }));
                 if (!speakers.length) personaNewOnlyChosen = false;
                 pollPersonaStatus();
@@ -1850,9 +1875,15 @@
             const logEl = document.getElementById('voices-logs');
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
+            let seen = 0;
             const interval = setPoll(async () => {
                 try {
                     const status = await API.get('/api/status/persona');
+                    if (status.running && status.logs.length !== seen) {
+                        seen = status.logs.length;
+                        // CLAUDE CODE: The run saves each voice as it is finished, and its card must not show the old one.
+                        queueVoiceWork(updateVoiceCards).catch(() => { /* the next poll, or the end of the run, tries again */ });
+                    }
                     const advanced = !!(document.getElementById('advanced-persona-toggle')?.checked);
                     statusSpan.innerText = status.running ? (advanced ? 'Advanced running...' : 'Running...') : 'Finished';
                     if (cancelButton) {
@@ -1918,30 +1949,6 @@
         function voiceProblems(voice) {
             return voice.problems.length
                 ? `<div class="alert alert-warning py-2 mb-2">Its lines cannot be rendered: ${escapeHtml(voice.problems.join('; '))}</div>` : '';
-        }
-
-        // CLAUDE CODE: After a save, which can give a speaker a voice, take it away or mend its clip. The
-        // fields of the cards stay as they are, since the user may be typing in one.
-        async function refreshVoiceStates() {
-            const voices = await API.get('/api/voices');
-            const saved = new Map(voices.map(v => [v.name, v.has_voice]));
-            document.querySelectorAll('.voice-card').forEach(card => {
-                const voice = voices.find(v => v.name === card.dataset.voice);
-                if (voice) card.querySelector('.voice-problems').innerHTML = voiceProblems(voice);
-            });
-            (window._voicesData || []).forEach(v => {
-                const voice = voices.find(other => other.name === v.name);
-                if (voice) { v.config = voice.config; v.problems = voice.problems; }
-            });
-            const changed = (window._voicesData || []).filter(v => saved.has(v.name) && saved.get(v.name) !== v.has_voice);
-            showPersonaNewOnly();
-            if (!changed.length) return;
-            changed.forEach(v => { v.has_voice = saved.get(v.name); });
-            showPersonaNewOnly();
-            document.querySelectorAll('.voice-card').forEach(card => {
-                const select = card.querySelector('.alias-select');
-                select.innerHTML = aliasOptions(card.dataset.voice, select.value);
-            });
         }
 
         function createVoiceCard(voice, index) {
@@ -2090,10 +2097,50 @@
             debouncedSaveVoices();
         };
 
-        // CLAUDE CODE: `keepUnsaved`: the cards that clipWithoutText keeps from being saved keep their fields, unless the
-        // voice was changed elsewhere or the clip is gone. Not when the cards are those of another project.
-        async function loadVoices(keepUnsaved = true) {
-            // Refresh voice caches so dropdowns are populated
+        // CLAUDE CODE: The names of the voices that the cards show (X-Voices-Revision), null while they could not be
+        // read. A save and a render send it, and the server refuses both when the voices are others by then: this
+        // page never saves an old clip over a new one, and never renders with a voice that it does not show.
+        let voicesRevision = null;
+
+        async function readVoices() {
+            const res = await fetch('/api/voices');
+            await API._handleError(res);
+            return { voices: await res.json(), revision: res.headers.get('X-Voices-Revision') };
+        }
+
+        const voiceData = name => (window._voicesData || []).find(v => v.name === name);
+        const voiceCards = () => [...document.querySelectorAll('.voice-card')];
+        const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+        // CLAUDE CODE: A card knows the settings that it shows when nothing is edited (data-saved), and what differs is
+        // an edit that is not saved yet. Only such cards are saved, so a voice that the user did not choose is
+        // never written.
+        const isCardChanged = card => JSON.stringify(cardSettings(card)) !== card.dataset.saved;
+
+        // The card of a voice; `edits`: cardSettings of a card before that were not saved.
+        function drawVoiceCard(voice, index, edits = null) {
+            const draw = config => {
+                const template = document.createElement('template');
+                template.innerHTML = createVoiceCard({ ...voice, config }, index).trim();
+                return template.content.firstElementChild;
+            };
+            const card = draw(voice.config || {});
+            const shown = edits ? draw({ ...voice.config, ...edits }) : card;
+            shown.dataset.saved = JSON.stringify(cardSettings(card));
+            return shown;
+        }
+
+        // CLAUDE CODE: Everything that reads the voices for the cards or saves these waits for what was asked before,
+        // so that no answer overtakes another. Work in the queue must not wait for loadVoices or savePendingVoices.
+        let voiceWork = Promise.resolve();
+        function queueVoiceWork(work) {
+            const result = voiceWork.then(work);
+            voiceWork = result.catch(() => {});
+            return result;
+        }
+
+        // Reads the voice libraries for the lists of the cards; returns what is wrong with them.
+        async function readVoiceLibraries() {
             const problems = [];
             const library = async (url) => {
                 try {
@@ -2105,33 +2152,46 @@
             };
             window._designedVoicesCache = await library('/api/voice_design/list');
             window._cloneVoicesCache = await library('/api/clone_voices/list');
+            return problems;
+        }
 
+        function showLostEdits(speakers) {
+            if (speakers.length) {
+                showToast(`${speakers.join(', ')}: the voice was changed meanwhile, for example by persona generation, so your change was not saved. The card shows the new voice.`, 'warning', 10000);
+            }
+        }
+
+        // CLAUDE CODE: Draws all cards anew. Edits that are not saved stay, unless the voice was changed elsewhere or its
+        // clip is gone; `keepEdits` false: the cards are those of another project or book.
+        const loadVoices = (keepEdits = true) => queueVoiceWork(() => drawVoiceCards(keepEdits));
+
+        async function drawVoiceCards(keepEdits) {
+            const problems = await readVoiceLibraries();
             const container = document.getElementById('voices-list');
-            let voices = [];
-            let error = null;
+            let voices = [], revision = null, error = null;
             try {
                 await loadCapabilities();
-                voices = await API.get('/api/voices');
+                ({ voices, revision } = await readVoices());
             } catch (e) {
                 error = e.message;
             }
-            const unsaved = {};
-            for (const card of keepUnsaved ? cardsWithoutText() : []) {
-                const name = card.dataset.voice;
-                const audio = card.querySelector('.ref-audio').value;
-                const before = (window._voicesData || []).find(v => v.name === name);
-                const now = voices.find(v => v.name === name);
+            if (error && keepEdits && voiceCards().some(isCardChanged)) {
+                showToast('The voices could not be read: ' + error, 'error');
+                return;
+            }
+            const edits = {}, lost = [];
+            for (const card of keepEdits ? voiceCards().filter(isCardChanged) : []) {
+                const name = card.dataset.voice, settings = cardSettings(card);
+                const voice = voices.find(v => v.name === name);
+                const audio = settings.type === 'clone' ? settings.ref_audio : '';
                 const gone = !problems.length && [['clone_voices/', window._cloneVoicesCache], ['designed_voices/', window._designedVoicesCache]]
                     .some(([folder, clips]) => audio.startsWith(folder) && !clips.some(v => folder + v.filename === audio));
-                if (now && !gone && JSON.stringify(now.config) === JSON.stringify(before?.config)) {
-                    unsaved[name] = { type: 'clone', ref_audio: audio, ref_text: '', alias_of: card.querySelector('.alias-select').value };
-                }
+                if (!voice || gone) continue;
+                if (sameJson(voice.config, voiceData(name)?.config)) edits[name] = settings;
+                else lost.push(name);
             }
             window._voicesData = voices;
-            // CLAUDE CODE: The other cards are drawn anew from the saved settings.
-            if (savedVoiceChange !== voiceChange) {
-                savedVoiceChange = voiceChange;
-            }
+            voicesRevision = revision;
             document.getElementById('voice-save-status').innerHTML = '';
             showPersonaNewOnly();
             // Cache simple names for the Editor's speaker lists
@@ -2146,88 +2206,118 @@
                 reviewNavRefresh();
                 return;
             }
-            container.innerHTML = problems.map(p => `<div class="alert alert-danger">${escapeHtml(p)}</div>`).join('')
-                + voices.map((v, i) => createVoiceCard({ ...v, config: { ...v.config, ...unsaved[v.name] } }, i)).join('');
+            container.innerHTML = problems.map(p => `<div class="alert alert-danger">${escapeHtml(p)}</div>`).join('');
+            container.append(...voices.map((v, i) => drawVoiceCard(v, i, edits[v.name])));
             showCardsWithoutText();
+            showLostEdits(lost);
+            if (cardsToSave().length) debouncedSaveVoices();
             reviewNavRefresh();
         }
 
-        function collectVoiceConfig() {
-            const incomplete = cardsWithoutText();
-            const cards = [...document.querySelectorAll('.voice-card')].filter(card => !incomplete.includes(card));
-            const config = {};
-
-            cards.forEach(card => {
-                const name = card.dataset.voice;
-                const alias = card.querySelector('.alias-select') ? card.querySelector('.alias-select').value : '';
-                const type = card.querySelector('.voice-type:checked')?.value;
-
-                if (!type) {
-                    // CLAUDE CODE: A voice of a type that this release does not offer keeps its settings.
-                    config[name] = {};
-                } else if (type === 'custom') {
-                    config[name] = {
-                        type: 'custom',
-                        voice: card.querySelector('.voice-select').value || null,
-                        character_style: card.querySelector('.character-style').value,
-                        seed: "-1"
-                    };
-                } else if (type === 'clone') {
-                    config[name] = {
-                        type: 'clone',
-                        ref_text: card.querySelector('.ref-text').value,
-                        ref_audio: card.querySelector('.ref-audio').value,
-                        seed: "-1"
-                    };
-                } else if (type === 'builtin_lora') {
-                    const adapterId = card.querySelector('.builtin-lora-select').value;
-                    const adapterEntry = (window._loraModelsCache || []).find(m => m.id === adapterId);
-                    config[name] = {
-                        type: 'builtin_lora',
-                        adapter_id: adapterId,
-                        adapter_path: adapterEntry?.adapter_path || '',
-                        character_style: card.querySelector('.builtin-lora-style').value,
-                        seed: "-1"
-                    };
-                } else if (type === 'lora') {
-                    const adapterId = card.querySelector('.lora-adapter-select').value;
-                    const adapterEntry = (window._loraModelsCache || []).find(m => m.id === adapterId);
-                    config[name] = {
-                        type: 'lora',
-                        adapter_id: adapterId,
-                        adapter_path: adapterEntry?.adapter_path || (adapterId ? `lora_models/${adapterId}` : ''),
-                        character_style: card.querySelector('.lora-character-style').value,
-                        seed: "-1"
-                    };
-                } else if (type === 'design') {
-                    config[name] = {
-                        type: 'design',
-                        description: card.querySelector('.design-description').value,
-                        seed: "-1"
-                    };
+        // CLAUDE CODE: Brings the cards up to date with the saved voices after a save, during a persona run and after a
+        // refusal. A card whose voice was changed elsewhere is drawn anew; the others stay as they are, since the
+        // user may be typing in one.
+        async function updateVoiceCards() {
+            const { voices, revision } = await readVoices();
+            const before = window._voicesData || [];
+            if (!sameJson(voices.map(v => v.name), before.map(v => v.name))) return drawVoiceCards(true);
+            const isChanged = voices.map((v, i) => !sameJson(v.config, before[i].config));
+            const otherChoices = voices.some((v, i) => v.has_voice !== before[i].has_voice);
+            if (isChanged.includes(true)) await readVoiceLibraries();
+            window._voicesData = voices;
+            voicesRevision = revision;
+            showPersonaNewOnly();
+            const lost = [];
+            voiceCards().forEach((card, i) => {
+                const voice = voices[i];
+                if (isChanged[i]) {
+                    const drawn = drawVoiceCard(voice, i);
+                    if (isCardChanged(card) && JSON.stringify(cardSettings(card)) !== drawn.dataset.saved) lost.push(voice.name);
+                    card.replaceWith(drawn);
+                    return;
                 }
-                // CLAUDE CODE: Always sent; null tells the server to clear a previous alias
-                config[name].alias_of = alias || null;
+                card.querySelector('.voice-problems').innerHTML = voiceProblems(voice);
+                if (otherChoices) {
+                    const select = card.querySelector('.alias-select');
+                    select.innerHTML = aliasOptions(voice.name, select.value);
+                }
             });
+            showCardsWithoutText();
+            showLostEdits(lost);
+            reviewNavRefresh();
+        }
+
+        // The settings of a voice as its card shows them.
+        function cardSettings(card) {
+            const type = card.querySelector('.voice-type:checked')?.value;
+            let config = {};    // CLAUDE CODE: A voice of a type that this release does not offer keeps its settings.
+            if (type === 'custom') {
+                config = {
+                    type: 'custom',
+                    voice: card.querySelector('.voice-select').value || null,
+                    character_style: card.querySelector('.character-style').value,
+                    seed: "-1"
+                };
+            } else if (type === 'clone') {
+                config = {
+                    type: 'clone',
+                    ref_text: card.querySelector('.ref-text').value,
+                    ref_audio: card.querySelector('.ref-audio').value,
+                    seed: "-1"
+                };
+            } else if (type === 'builtin_lora') {
+                const adapterId = card.querySelector('.builtin-lora-select').value;
+                const adapterEntry = (window._loraModelsCache || []).find(m => m.id === adapterId);
+                config = {
+                    type: 'builtin_lora',
+                    adapter_id: adapterId,
+                    adapter_path: adapterEntry?.adapter_path || '',
+                    character_style: card.querySelector('.builtin-lora-style').value,
+                    seed: "-1"
+                };
+            } else if (type === 'lora') {
+                const adapterId = card.querySelector('.lora-adapter-select').value;
+                const adapterEntry = (window._loraModelsCache || []).find(m => m.id === adapterId);
+                config = {
+                    type: 'lora',
+                    adapter_id: adapterId,
+                    adapter_path: adapterEntry?.adapter_path || (adapterId ? `lora_models/${adapterId}` : ''),
+                    character_style: card.querySelector('.lora-character-style').value,
+                    seed: "-1"
+                };
+            } else if (type === 'design') {
+                config = {
+                    type: 'design',
+                    description: card.querySelector('.design-description').value,
+                    seed: "-1"
+                };
+            }
+            // CLAUDE CODE: Always sent; null tells the server to clear a previous alias
+            config.alias_of = card.querySelector('.alias-select').value || null;
             return config;
         }
 
         // CLAUDE CODE: The cards that got a clip which has no transcript yet, such as an uploaded one. The server
         // refuses such a clip with all that is sent beside it, so a save leaves these cards out until the text is there.
         function cardsWithoutText() {
-            return [...document.querySelectorAll('.voice-card')].filter(card => {
+            return voiceCards().filter(card => {
                 const audio = card.querySelector('.ref-audio').value;
                 if (card.querySelector('.voice-type:checked')?.value !== 'clone' || !audio
                     || card.querySelector('.ref-text').value.trim()) return false;
-                const before = (window._voicesData || []).find(v => v.name === card.dataset.voice)?.config || {};
+                const before = voiceData(card.dataset.voice)?.config || {};
                 return before.type !== 'clone' || before.ref_audio !== audio || !!before.ref_text;
             });
+        }
+
+        function cardsToSave() {
+            const incomplete = cardsWithoutText();
+            return voiceCards().filter(card => isCardChanged(card) && !incomplete.includes(card));
         }
 
         // Says on each of these cards, and in the save status, that it is not saved. Returns their speakers.
         function showCardsWithoutText() {
             const incomplete = cardsWithoutText();
-            document.querySelectorAll('.voice-card').forEach(card => {
+            voiceCards().forEach(card => {
                 card.querySelector('.clip-without-text').style.display = incomplete.includes(card) ? '' : 'none';
             });
             const speakers = incomplete.map(card => card.dataset.voice);
@@ -2239,11 +2329,7 @@
         }
 
         let _voiceSaveTimer = null;
-        // CLAUDE CODE: The number of the last change of the voice cards, and of the last one saved.
-        let voiceChange = 0;
-        let savedVoiceChange = 0;
         function debouncedSaveVoices() {
-            voiceChange++;
             showCardsWithoutText();
             document.getElementById('voice-save-status').innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
@@ -2253,29 +2339,83 @@
         }
 
         // CLAUDE CODE: Saves the changes of the voice cards that are not saved yet, also after a
-        // save that failed; throws when they cannot be saved. Save Project and Open call it, so
-        // that the changes get into the project they belong to. Returns the speakers it left out (cardsWithoutText).
-        async function savePendingVoices() {
+        // save that failed, and waits for a save that is under way; throws when they cannot be saved. Call it before
+        // everything that uses or replaces the voices. Returns the speakers it left out (cardsWithoutText).
+        const savePendingVoices = () => queueVoiceWork(saveChangedCards);
+
+        async function saveChangedCards() {
             const statusEl = document.getElementById('voice-save-status');
-            if (savedVoiceChange === voiceChange) return showCardsWithoutText();
-            while (savedVoiceChange !== voiceChange) {
-                clearTimeout(_voiceSaveTimer);
-                if (!document.querySelector('.voice-card')) return [];
-                const change = voiceChange;
+            clearTimeout(_voiceSaveTimer);
+            let saved = false;
+            for (let refusals = 0, cards; (cards = cardsToSave()).length;) {
+                const voices = Object.fromEntries(cards.map(card => [card.dataset.voice, cardSettings(card)]));
                 try {
-                    await API.post('/api/save_voice_config', collectVoiceConfig());
+                    const reply = await API.post('/api/save_voice_config', { revision: voicesRevision, voices });
+                    voicesRevision = reply.revision;
+                    saved = true;
+                    // CLAUDE CODE: The user may have edited these cards meanwhile: they are changed against what was sent.
+                    cards.forEach(card => {
+                        const name = card.dataset.voice;
+                        voiceData(name).config = reply.voices[name];
+                        card.dataset.saved = JSON.stringify(voices[name]);
+                    });
                 } catch (e) {
+                    if (e.reply?.voices_changed && ++refusals < 5) {
+                        await updateVoiceCards();
+                        continue;
+                    }
                     statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
                     throw e;
                 }
-                savedVoiceChange = Math.max(savedVoiceChange, change);
+            }
+            if (saved) {
                 statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
                 setTimeout(() => {
-                    if (savedVoiceChange === voiceChange && !cardsWithoutText().length) statusEl.innerHTML = '';
+                    if (!voiceCards().some(isCardChanged)) statusEl.innerHTML = '';
                 }, 2000);
+                // The voices are saved; if this fails, the tab loads the lists again.
+                try { await updateVoiceCards(); } catch (e) { /* see above */ }
+            } else {
+                statusEl.innerHTML = '';
             }
-            try { await refreshVoiceStates(); } catch (e) { /* the voices are saved; the tab loads the lists again */ }
             return showCardsWithoutText();
+        }
+
+        // Saves the changes of the voice cards; returns why not all of them can be saved, '' when they are.
+        async function unsavedVoices() {
+            try {
+                const left = await savePendingVoices();
+                return left.length ? `the new clip of ${left.join(', ')} has no Reference Text.` : '';
+            } catch (e) {
+                return e.message;
+            }
+        }
+
+        // CLAUDE CODE: Call it before every render, and send voice_revision: voicesRevision with it. It saves what the
+        // cards show, asks to save changed settings, and returns false when the user decides against that; throws
+        // when a save fails.
+        async function readyToRender() {
+            if (areSettingsChanged()) {
+                if (!await showConfirm('The settings on the Setup tab were changed but not saved, and a render uses the saved ones. Save them now? To drop the changes, reload the page.')) return false;
+                if (!await saveSettings()) return false;
+            }
+            await savePendingVoices();
+            if (!voicesRevision) await loadVoices();
+            if (!voicesRevision) throw new Error('the voices could not be read.');
+            return true;
+        }
+
+        // Throws when a line would be rendered with another voice than the card of its speaker shows.
+        function requireSavedVoices(lines) {
+            const configs = Object.fromEntries((window._voicesData || []).map(v => [v.name, v.config]));
+            const used = new Set(lines.map(line => resolveVoiceOwner((line.speaker || '').trim(), configs)));
+            const speakers = [...new Set(cardsWithoutText().map(card => card.dataset.voice))].filter(name => used.has(name));
+            if (speakers.length) throw new Error(`the new clip of ${speakers.join(', ')} has no Reference Text yet, so it is not saved: write it in the Voices tab.`);
+        }
+
+        // After a refused render: the next one is asked for with the voices that the cards show then.
+        function showChangedVoices(error) {
+            if (error.reply?.voices_changed) queueVoiceWork(updateVoiceCards).catch(() => { /* the Voices tab loads them again */ });
         }
 
         function updatePersonaPickCount() {
@@ -3195,7 +3335,8 @@
 
         window.generateChunk = async (uid) => {
             try {
-                // First, save any pending edits in this row
+                if (!await readyToRender()) return;
+                // Save any pending edits in this row
                 await saveRowEdits(uid);
 
                 // Skip empty lines
@@ -3206,6 +3347,7 @@
                         showToast('Cannot generate audio for an empty line', 'error');
                         return;
                     }
+                    requireSavedVoices([{ speaker: tr.querySelector(CHUNK_FIELDS.speaker).value }]);
                 }
 
                 // Optimistic UI update
@@ -3227,13 +3369,14 @@
                     }
                 }
 
-                await API.post(`/api/chunks/${encodeURIComponent(uid)}/generate`, {});
+                await API.post(`/api/chunks/${encodeURIComponent(uid)}/generate`, { voice_revision: voicesRevision });
 
                 // Start polling with incremental updates (no full redraw)
                 setTimeout(() => loadChunks(false), 1000);
             } catch (e) {
                 if (!showLineError('Failed to start generation', e)) loadChunks(true); // Revert UI with full redraw
                 showTextCheckRefusal(e);
+                showChangedVoices(e);
             }
         };
 
@@ -3309,6 +3452,7 @@
             let voiceConfig = {};
             let chunks = [];
             try {
+                await savePendingVoices();
                 const voices = await API.get('/api/voices');
                 voices.forEach(v => { voiceConfig[v.name] = v.config || {}; });
                 chunks = await API.get('/api/chunks');
@@ -3388,6 +3532,10 @@
             document.getElementById('btn-regen-speaker').disabled = true;
 
             try {
+                if (!await readyToRender()) {
+                    cancelRender(true);
+                    return;
+                }
                 const chunks = await API.get('/api/chunks');
                 const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
@@ -3402,6 +3550,8 @@
                     cancelRender(true);
                     return;
                 }
+
+                requireSavedVoices(toProcess);
 
                 // Mark all chunks as generating in UI
                 const indices = toProcess.map(c => c.id);
@@ -3418,7 +3568,7 @@
                 }
 
                 // Call batch endpoint for parallel processing
-                const response = await API.post('/api/generate_batch', { indices });
+                const response = await API.post('/api/generate_batch', { indices, voice_revision: voicesRevision });
                 console.log(`Batch generation started: ${response.total_chunks} chunks with ${response.workers} workers`);
                 showSkippedLines(toProcess, response.skipped_fallback);
 
@@ -3465,6 +3615,7 @@
                 // CLAUDE CODE: The rows may already be marked as generating.
                 loadChunks(true);
                 showTextCheckRefusal(e);
+                showChangedVoices(e);
             }
         };
 
@@ -3476,6 +3627,10 @@
             document.getElementById('btn-regen-speaker').disabled = true;
 
             try {
+                if (!await readyToRender()) {
+                    cancelRender(true);
+                    return;
+                }
                 const chunks = await API.get('/api/chunks');
                 const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
@@ -3485,6 +3640,8 @@
                     cancelRender(true);
                     return;
                 }
+
+                requireSavedVoices(toProcess);
 
                 // Mark all chunks as generating in UI
                 const indices = toProcess.map(c => c.id);
@@ -3501,7 +3658,7 @@
                 }
 
                 // Call fast batch endpoint (requires custom Qwen3-TTS)
-                const response = await API.post('/api/generate_batch_fast', { indices });
+                const response = await API.post('/api/generate_batch_fast', { indices, voice_revision: voicesRevision });
                 console.log(`Fast batch started: ${response.total_chunks} chunks (batch_size=${response.batch_size}, seed=${response.batch_seed})`);
                 showSkippedLines(toProcess, response.skipped_fallback);
 
@@ -3546,6 +3703,7 @@
                 // CLAUDE CODE: The rows may already be marked as generating.
                 loadChunks(true);
                 showTextCheckRefusal(e);
+                showChangedVoices(e);
             }
         };
 
@@ -3771,10 +3929,13 @@
         // CLAUDE CODE: What to ask before a selected file becomes the project's book; null when
         // the project has no lines.
         async function replacingBookQuestion(filename) {
+            const unsaved = await unsavedVoices();
             const { lines, error } = await API.get('/api/project/status');
             if (lines === 0 && !error) return null;
             return [error, `"${filename}" becomes the project's book.`,
                     lines !== 0 && `The Editor keeps its ${lines === null ? '' : `${lines} `}lines from the current book until Generate Script runs.`,
+                    'If it is another book, no speaker has a voice any more, also not NARRATOR: the clips stay in the voice libraries, and the backup has the voices.',
+                    unsaved && `The last change of the voice settings is not in that backup, because it cannot be saved: ${unsaved}`,
                     BACKUP_FIRST].filter(Boolean).join(' ');
         }
 
@@ -3874,8 +4035,10 @@
         async function convertToMultiVoice() {
             if (!await showConfirm(`The book becomes a multi-voice book, which can be reviewed and get personas. Its lines and clips stay as they are, and NARRATOR gets the narrator's voice if it has none. ${BACKUP_FIRST}`)) return;
             try {
+                await savePendingVoices();
                 showBackup(await API.post('/api/project/narration', { mode: 'multi' }));
                 showToast('This is now a multi-voice book.', 'success');
+                loadVoices();
             } catch (e) {
                 showToast('The book was not converted: ' + e.message, 'error');
             }
@@ -3994,13 +4157,9 @@
 
         async function openProject(name) {
             if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
-            try {
-                const left = await savePendingVoices();
-                if (left.length) throw new Error(`the new clip of ${left.join(', ')} has no Reference Text.`);
-            } catch (e) {
-                // CLAUDE CODE: An open repairs what refuses the save, so it must stay possible.
-                if (!await showConfirm(`The last change of the voice settings cannot be saved: ${e.message} Open "${name}" without that change?`)) return;
-            }
+            const unsaved = await unsavedVoices();
+            // CLAUDE CODE: An open repairs what refuses the save, so it must stay possible.
+            if (unsaved && !await showConfirm(`The last change of the voice settings cannot be saved: ${unsaved} Open "${name}" without that change?`)) return;
             if (openingProject) return;
             openingProject = true;
             const busyModal = showBusy(`Opening "${name}"...`);

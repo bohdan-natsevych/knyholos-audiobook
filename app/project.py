@@ -21,6 +21,7 @@ import paths
 import routing
 import script_check
 import text_integrity
+import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines,
                    project_book, read_book, read_json_list, read_json_object, read_narration, replace_with_retries,
                    save_narration, source_id)
@@ -855,6 +856,10 @@ class ProjectManager:
         uids = {job["uid"] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
         return {"checked": len(jobs), "failed": failed}
+
+    def voices_revision(self):
+        """voice_assets.voices_revision of the saved voices."""
+        return voice_assets.voices_revision(self._load_voice_config())
 
     def _load_voice_config(self):
         """The voice settings; {} when there are none. Raises ProjectFileError for a damaged file."""

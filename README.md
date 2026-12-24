@@ -317,7 +317,11 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 - Age variants (e.g., "YOUNG ELENA" → "ELENA")
 - Reducing the number of voices to configure
 
-Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused. Uploading another book removes all aliases, since they say who is who in one book; its automatic backup has them, and the voices stay.
+Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
+
+**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them.
+
+**Saving:** the cards save themselves, and only those that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
 
 **Custom Voice Mode:**
 - Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian
@@ -584,17 +588,18 @@ curl http://127.0.0.1:4200/api/status/review
 
 ### Voice Management
 ```bash
-# Get voices and config
-curl http://127.0.0.1:4200/api/voices
+# Get voices and config. The header X-Voices-Revision names the voices as they are now
+curl -i http://127.0.0.1:4200/api/voices
 
 # Parse voices from script
 curl -X POST http://127.0.0.1:4200/api/parse_voices
 
-# Save voice config; 422 for a type that is not available in this release, and then nothing is
-# saved. Fields left out keep their values
+# Save the voices of the named speakers; the others stay, and so do fields left out. 409 with voices_changed
+# when the revision is not that of the saved voices any more, 422 for a type that is not available in this
+# release: then nothing is saved. The reply has the new revision
 curl -X POST http://127.0.0.1:4200/api/save_voice_config \
   -H "Content-Type: application/json" \
-  -d '{"NARRATOR": {"type": "custom", "voice": "Ryan", "character_style": "calm"}}'
+  -d '{"revision": "<X-Voices-Revision>", "voices": {"NARRATOR": {"type": "custom", "voice": "Ryan", "character_style": "calm"}}}'
 
 # Which engine, server, language and clip check each speaker's lines get, or why nothing renders them
 curl http://127.0.0.1:4200/api/routes
@@ -606,6 +611,8 @@ Rendering, merging and exporting, partial previews included, need a clean text c
 The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; a retry (`only_failed` of `/api/generate_script`) asks the LLM again for those that are left.
 
 Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
+
+Every render names the voices it is meant for: `voice_revision` is the `X-Voices-Revision` of `/api/voices`, or `revision` in the reply of a save. When the saved voices are others by then, the answer is 409 with `voices_changed` and nothing is rendered. Merging and exporting need no revision.
 
 A request about one line names it by its `uid` in the list of chunks, not by its position, which changes. When no line has it any more (it was deleted, or its script was replaced), the answer is 409 with `line_gone` and nothing changes: get the chunks again.
 
@@ -636,17 +643,19 @@ curl -X POST http://127.0.0.1:4200/api/chunks/restore \
   -d '{"chunk": <deleted>, "after_uid": "<after_uid>"}'
 
 # Generate audio for single chunk
-curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate \
+  -H "Content-Type: application/json" \
+  -d '{"voice_revision": "<X-Voices-Revision>"}'
 
 # Standard batch render (parallel individual calls)
 curl -X POST http://127.0.0.1:4200/api/generate_batch \
   -H "Content-Type: application/json" \
-  -d '{"indices": [0, 1, 2, 3, 4]}'
+  -d '{"indices": [0, 1, 2, 3, 4], "voice_revision": "<X-Voices-Revision>"}'
 
 # Fast batch render (batched TTS calls, much faster)
 curl -X POST http://127.0.0.1:4200/api/generate_batch_fast \
   -H "Content-Type: application/json" \
-  -d '{"indices": [0, 1, 2, 3, 4]}'
+  -d '{"indices": [0, 1, 2, 3, 4], "voice_revision": "<X-Voices-Revision>"}'
 
 # Merge all chunks into final audiobook (fails while lines are missing or out of date)
 curl -X POST http://127.0.0.1:4200/api/merge
@@ -782,15 +791,17 @@ while True:
     time.sleep(2)
 
 # Configure voices. Every speaker needs one, or rendering answers 409 and renders nothing
-speakers = [v["name"] for v in requests.get(f"{BASE}/api/voices").json()]
+voices = requests.get(f"{BASE}/api/voices")
+speakers = [v["name"] for v in voices.json()]
 voice_config = {name: {"type": "custom", "voice": "Aiden", "character_style": ""} for name in speakers}
 voice_config["NARRATOR"] = {"type": "custom", "voice": "Ryan", "character_style": "calm narrator"}
-requests.post(f"{BASE}/api/save_voice_config", json=voice_config)
+saved = requests.post(f"{BASE}/api/save_voice_config",
+                      json={"revision": voices.headers["X-Voices-Revision"], "voices": voice_config}).json()
 
 # Fast batch render all chunks
 chunks = requests.get(f"{BASE}/api/chunks").json()
 indices = [c["id"] for c in chunks]
-reply = requests.post(f"{BASE}/api/generate_batch_fast", json={"indices": indices})
+reply = requests.post(f"{BASE}/api/generate_batch_fast", json={"indices": indices, "voice_revision": saved["revision"]})
 if not reply.ok:
     raise SystemExit(reply.json())  # why nothing is rendered, e.g. route_errors
 # ... poll until all chunks status == "done" ...
@@ -837,14 +848,15 @@ async function waitForTask(taskName) {
 await waitForTask("script");
 
 // Configure and generate. Every speaker needs a voice, or rendering answers 409 and renders nothing
-const speakers = await (await fetch(`${BASE}/api/voices`)).json();
+const voices = await fetch(`${BASE}/api/voices`);
+const speakers = await voices.json();
 const voiceConfig = Object.fromEntries(speakers.map(v => [v.name, { type: "custom", voice: "Aiden" }]));
 voiceConfig.NARRATOR = { type: "custom", voice: "Ryan", character_style: "calm" };
-await fetch(`${BASE}/api/save_voice_config`, {
+const saved = await (await fetch(`${BASE}/api/save_voice_config`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(voiceConfig)
-});
+  body: JSON.stringify({ revision: voices.headers.get("X-Voices-Revision"), voices: voiceConfig })
+})).json();
 
 // Fast batch render all chunks
 const chunks = await (await fetch(`${BASE}/api/chunks`)).json();
@@ -852,7 +864,7 @@ const indices = chunks.map(c => c.id);
 const reply = await fetch(`${BASE}/api/generate_batch_fast`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ indices })
+  body: JSON.stringify({ indices, voice_revision: saved.revision })
 });
 if (!reply.ok) throw new Error(JSON.stringify(await reply.json()));  // why nothing is rendered
 // ... poll until all chunks done ...
