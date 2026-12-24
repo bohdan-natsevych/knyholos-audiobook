@@ -1322,7 +1322,8 @@ def test_generate_personas_compile_only_needs_advanced_alone():
     # CLAUDE CODE: Rejected before the run starts, so no persona generation begins.
     for payload, reason in (({"compile_only": True}, "advanced"), ({"design_only": True}, "advanced"),
                             ({"advanced": True, "discovery_only": True, "compile_only": True}, "either"),
-                            ({"advanced": True, "design_only": True, "compile_only": True}, "either")):
+                            ({"advanced": True, "design_only": True, "compile_only": True}, "either"),
+                            ({"new_only": True, "speakers": ["A"]}, "use either new_only or speakers")):
         r = post("/api/generate_personas", json=payload)
         assert_status(r, 400)
         if reason not in r.text:
@@ -1332,7 +1333,10 @@ def test_generate_personas_compile_only_needs_advanced_alone():
 def test_personas_status():
     r = get("/api/personas/status")
     assert_status(r, 200)
-    if r.json() != {"stage": "none", "speakers": [], "lines_current": False, "compile_current": False}:
+    # CLAUDE CODE: A run needs no LLM when every speaker has a voice.
+    voices = get("/api/voices").json()
+    voiced = bool(voices) and all(v["has_voice"] and not v["problems"] for v in voices)
+    if r.json() != {"stage": "none", "speakers": [], "lines_current": False, "compile_current": voiced}:
         raise TestFailure(f"Expected no persona run, got {r.text}")
 
 
@@ -2480,8 +2484,10 @@ def test_generate_personas_saves_a_backup():
     offline = {**config["tts"], "voice_design_engine": "audiocpp", "voice_design_url": "http://127.0.0.1:9"}
     assert_status(post("/api/config", json={**body, "tts": offline}), 200)
     try:
-        r = post("/api/generate_personas", json={})
+        r = post("/api/generate_personas", json={"new_only": True})
         assert_status(r, 200)
+        if r.json().get("new_only") is not True:
+            raise TestFailure(f"Expected new_only in the reply, got {r.json()}")
         second = post("/api/generate_personas", json={})
         if not wait_for_task("persona", 120, poll_interval=0.2):
             raise TestFailure("generate_personas did not end within 120s")

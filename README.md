@@ -224,8 +224,8 @@ Each character detected in the script gets a voice card. For each speaker:
 - Choose a voice type: Custom Voice (easiest), Voice Clone, or Voice Design
 - For Custom Voice, pick from 9 presets (Ryan, Serena, Aiden, etc.) and optionally set a character style (e.g., "Heavy Scottish accent")
 - A speaker without a voice is not rendered: no other voice stands in, and rendering its lines is refused with the reason
-- **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters. Another click keeps the voices that you chose and those whose lines, prompts and settings did not change
-- **Generate Selected** — A new voice for each speaker you ticked, whatever it has now
+- **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters. Another click keeps the voices that you chose. With **Only speakers without a voice** (ticked by default once a speaker has a voice) it keeps every other voice too; without it, changed lines, prompts or settings give the generated voices anew
+- **Generate Selected** — A new voice for each speaker you ticked, whatever it has now, except one with an alias. The LLM describes it anew when a voice was already made from its description
 - **Speaker Aliases** — Use the "Alias of" dropdown on any voice card to map a speaker to another character's voice (e.g., set "YOUNG ELENA" as alias of "ELENA"). Aliased speakers use the target's voice config during generation
 - Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) for guidance on each type
 
@@ -306,7 +306,7 @@ Click **Generate Personas** to automatically assign voices to all characters. Th
 
 Several takes are designed per speaker (**Voice Takes per Persona**); each is trimmed and transcribed by Whisper, and the take whose speech best matches its text is kept. The speaker's short `voice_traits` (stable voice, no mood) become its character style. Facts come from the character guide. Speakers that may be the same person under two labels (the guide lists one as a name of the other, or one name is part of the other: "HOLMES" and "MR. HOLMES") are logged as "Check: ..." for you to alias, never merged automatically; the voice card names speakers with similar names too. Titles count: "MR. HOLMES" and "MRS. HOLMES" are two people.
 
-**Generate Personas** makes a voice for every speaker that has none that can be used. A voice that it made before is made again only when something it was made from changed: the lines, the character guide, the model, the prompts or the language (the LLM is asked again, and a persona that comes out the same keeps its voice), or the voice design engine, the number of takes or the narrator description (no LLM). A preset voice, an alias or a clip of your own stays; when nothing can render it, for example after a change of the language, the log says so ("Check: ..."). Clips made by an earlier version count as your own. **Generate Selected** always makes new voices. A speaker whose voice could not be designed keeps what it had and is named at the end of the log; the next click tries only those again. **Narrator Voice Description** in Setup is used for the narrator, also under the name that a converted book gave it.
+**Generate Personas** makes a voice for every speaker that has none that can be used. With **Only speakers without a voice** ticked it does nothing else. Without it, a voice that it made before is made again when something it was made from changed: the lines, the character guide, the model, the prompts or the language (the LLM describes every speaker again, and only a persona that comes out the same keeps its voice, so one edited line can give all generated voices anew), or the voice design engine, the number of takes or the narrator description (no LLM). A preset voice, an alias or a clip of your own stays; when nothing can render it, for example after a change of the language, the log says so ("Check: ..."), also of an alias whose speaker has no usable voice. Clips made by an earlier version count as your own. **Generate Selected** always makes new voices. A speaker whose voice could not be designed keeps what it had and is named at the end of the log; the next click tries only those again, except a speaker that you gave another voice since. The personas of the last run stay until the LLM has answered a run with other lines or settings, so a wrong model name or a stopped LLM loses nothing. **Narrator Voice Description** in Setup is used for the narrator, also under the name that a converted book gave it.
 
 - **Standard mode** — Processes all speakers at once
 - **Advanced mode** — Toggle "Advanced" to control batch size (default 40) for large casts. In advanced mode, speakers are processed in discovery batches, with the LLM receiving dialogue samples to infer voice characteristics
@@ -691,6 +691,11 @@ curl -X POST http://127.0.0.1:4200/api/generate_personas
 curl -X POST http://127.0.0.1:4200/api/generate_personas \
   -H "Content-Type: application/json" \
   -d '{"advanced": true, "batch_size": 40}'
+
+# Only for the speakers that have no usable voice (not together with "speakers"). Without it, changed lines or
+# settings give all generated voices anew
+curl -X POST http://127.0.0.1:4200/api/generate_personas \
+  -H "Content-Type: application/json" -d '{"advanced": true, "new_only": true}'
 
 # In stages, for an LLM and a voice design server that share one GPU: only the LLM's part, then only the voices.
 # design_only fails when the lines, the guide or the settings changed since ("the compiled personas are stale")

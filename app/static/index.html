@@ -516,8 +516,12 @@
                         <button class="btn btn-sm btn-outline-dark ms-2" onclick="convertToMultiVoice()">Convert to multi-voice</button>
                     </div>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
-                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()" title="Makes a voice for every speaker without a usable one, and again for those whose persona or voice design settings changed. Voices that you chose stay."><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()" title="Makes a voice for every speaker without a usable one and, unless 'Only speakers without a voice' is ticked, makes the generated voices anew when the lines or the settings changed. Voices that you chose stay."><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
                         <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Makes a new voice for each of the voices ticked below, whatever it has now" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
+                        <div class="form-check m-0 multi-voice-only" title="For Generate Personas. Not ticked: one changed line of the script is enough for the LLM to describe every speaker again, and each generated voice that it describes differently is made anew.">
+                            <input class="form-check-input" type="checkbox" id="persona-new-only" onchange="personaNewOnlyChosen = true">
+                            <label class="form-check-label" for="persona-new-only">Only speakers without a voice</label>
+                        </div>
                         <div class="form-check form-switch m-0 multi-voice-only">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()" checked>
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
@@ -1698,7 +1702,7 @@
                 showBackup(res);
                 showProjectStatus();
                 // Another book (then there is a backup) has no aliases, and a save would send those of the old cards.
-                if (res.backup) loadVoices();
+                if (res.backup) loadVoices(false);
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -1795,6 +1799,15 @@
         }
 
         // CLAUDE CODE: speakers = the voices ticked on the Voices tab; [] = every speaker.
+        // CLAUDE CODE: "Only speakers without a voice" is ticked while a speaker has a voice that can be used, until the
+        // user sets it for the next run.
+        let personaNewOnlyChosen = false;
+        function showPersonaNewOnly() {
+            if (personaNewOnlyChosen) return;
+            document.getElementById('persona-new-only').checked =
+                (window._voicesData || []).some(v => v.has_voice && !v.problems.length);
+        }
+
         async function generatePersonas(speakers = []) {
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
@@ -1807,7 +1820,9 @@
                 if (cancelButton) {
                     cancelButton.style.display = '';
                 }
-                showBackup(await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers }));
+                const newOnly = !speakers.length && document.getElementById('persona-new-only').checked;
+                showBackup(await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly }));
+                if (!speakers.length) personaNewOnlyChosen = false;
                 pollPersonaStatus();
             } catch (e) {
                 showToast('Failed to start persona generation: ' + e.message, 'error');
@@ -1914,9 +1929,15 @@
                 const voice = voices.find(v => v.name === card.dataset.voice);
                 if (voice) card.querySelector('.voice-problems').innerHTML = voiceProblems(voice);
             });
+            (window._voicesData || []).forEach(v => {
+                const voice = voices.find(other => other.name === v.name);
+                if (voice) { v.config = voice.config; v.problems = voice.problems; }
+            });
             const changed = (window._voicesData || []).filter(v => saved.has(v.name) && saved.get(v.name) !== v.has_voice);
+            showPersonaNewOnly();
             if (!changed.length) return;
             changed.forEach(v => { v.has_voice = saved.get(v.name); });
+            showPersonaNewOnly();
             document.querySelectorAll('.voice-card').forEach(card => {
                 const select = card.querySelector('.alias-select');
                 select.innerHTML = aliasOptions(card.dataset.voice, select.value);
@@ -1944,6 +1965,7 @@
                             <div class="col-md-9">
                                 ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused" data-type="${escapeHtml(config.type)}">${escapeHtml(refusedTypeText(config.type, config.alias_of))}</div>` : ''}
                                 <div class="voice-problems">${voiceProblems(voice)}</div>
+                                <div class="alert alert-warning py-2 mb-2 clip-without-text" style="display:none">Not saved yet: write what this clip says as its Reference Text.</div>
                                 <div class="mb-2">
                                     ${capabilities.voice_types.map(type => `<div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="${type}" ${voiceType === type ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -2068,7 +2090,9 @@
             debouncedSaveVoices();
         };
 
-        async function loadVoices() {
+        // CLAUDE CODE: `keepUnsaved`: the cards that clipWithoutText keeps from being saved keep their fields, unless the
+        // voice was changed elsewhere or the clip is gone. Not when the cards are those of another project.
+        async function loadVoices(keepUnsaved = true) {
             // Refresh voice caches so dropdowns are populated
             const problems = [];
             const library = async (url) => {
@@ -2091,12 +2115,25 @@
             } catch (e) {
                 error = e.message;
             }
+            const unsaved = {};
+            for (const card of keepUnsaved ? cardsWithoutText() : []) {
+                const name = card.dataset.voice;
+                const audio = card.querySelector('.ref-audio').value;
+                const before = (window._voicesData || []).find(v => v.name === name);
+                const now = voices.find(v => v.name === name);
+                const gone = !problems.length && [['clone_voices/', window._cloneVoicesCache], ['designed_voices/', window._designedVoicesCache]]
+                    .some(([folder, clips]) => audio.startsWith(folder) && !clips.some(v => folder + v.filename === audio));
+                if (now && !gone && JSON.stringify(now.config) === JSON.stringify(before?.config)) {
+                    unsaved[name] = { type: 'clone', ref_audio: audio, ref_text: '', alias_of: card.querySelector('.alias-select').value };
+                }
+            }
             window._voicesData = voices;
-            // CLAUDE CODE: The cards are drawn anew from the saved settings.
+            // CLAUDE CODE: The other cards are drawn anew from the saved settings.
             if (savedVoiceChange !== voiceChange) {
                 savedVoiceChange = voiceChange;
-                document.getElementById('voice-save-status').innerHTML = '';
             }
+            document.getElementById('voice-save-status').innerHTML = '';
+            showPersonaNewOnly();
             // Cache simple names for the Editor's speaker lists
             window._voicesNames = voices.map(v => v.name);
             // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
@@ -2110,12 +2147,14 @@
                 return;
             }
             container.innerHTML = problems.map(p => `<div class="alert alert-danger">${escapeHtml(p)}</div>`).join('')
-                + voices.map((v, i) => createVoiceCard(v, i)).join('');
+                + voices.map((v, i) => createVoiceCard({ ...v, config: { ...v.config, ...unsaved[v.name] } }, i)).join('');
+            showCardsWithoutText();
             reviewNavRefresh();
         }
 
         function collectVoiceConfig() {
-            const cards = document.querySelectorAll('.voice-card');
+            const incomplete = cardsWithoutText();
+            const cards = [...document.querySelectorAll('.voice-card')].filter(card => !incomplete.includes(card));
             const config = {};
 
             cards.forEach(card => {
@@ -2173,17 +2212,30 @@
             return config;
         }
 
-        // CLAUDE CODE: The first speaker whose card got a clip that has no transcript yet, such as an uploaded one.
-        // The server refuses it, so the cards are saved when the text is there.
-        function clipWithoutText() {
-            const card = [...document.querySelectorAll('.voice-card')].find(card => {
+        // CLAUDE CODE: The cards that got a clip which has no transcript yet, such as an uploaded one. The server
+        // refuses such a clip with all that is sent beside it, so a save leaves these cards out until the text is there.
+        function cardsWithoutText() {
+            return [...document.querySelectorAll('.voice-card')].filter(card => {
                 const audio = card.querySelector('.ref-audio').value;
                 if (card.querySelector('.voice-type:checked')?.value !== 'clone' || !audio
                     || card.querySelector('.ref-text').value.trim()) return false;
                 const before = (window._voicesData || []).find(v => v.name === card.dataset.voice)?.config || {};
                 return before.type !== 'clone' || before.ref_audio !== audio || !!before.ref_text;
             });
-            return card ? card.dataset.voice : null;
+        }
+
+        // Says on each of these cards, and in the save status, that it is not saved. Returns their speakers.
+        function showCardsWithoutText() {
+            const incomplete = cardsWithoutText();
+            document.querySelectorAll('.voice-card').forEach(card => {
+                card.querySelector('.clip-without-text').style.display = incomplete.includes(card) ? '' : 'none';
+            });
+            const speakers = incomplete.map(card => card.dataset.voice);
+            if (speakers.length) {
+                document.getElementById('voice-save-status').innerHTML =
+                    `<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> not saved: ${escapeHtml(speakers.join(', '))} (no Reference Text)`;
+            }
+            return speakers;
         }
 
         let _voiceSaveTimer = null;
@@ -2192,14 +2244,9 @@
         let savedVoiceChange = 0;
         function debouncedSaveVoices() {
             voiceChange++;
-            const statusEl = document.getElementById('voice-save-status');
-            statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
+            showCardsWithoutText();
+            document.getElementById('voice-save-status').innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
-            const speaker = clipWithoutText();
-            if (speaker) {
-                statusEl.innerHTML += escapeHtml(`: write what the clip of ${speaker} says as its Reference Text`);
-                return;
-            }
             _voiceSaveTimer = setTimeout(() => {
                 savePendingVoices().catch(e => showToast('Voice settings were not saved: ' + e.message, 'error'));
             }, 800);
@@ -2207,13 +2254,13 @@
 
         // CLAUDE CODE: Saves the changes of the voice cards that are not saved yet, also after a
         // save that failed; throws when they cannot be saved. Save Project and Open call it, so
-        // that the changes get into the project they belong to.
+        // that the changes get into the project they belong to. Returns the speakers it left out (cardsWithoutText).
         async function savePendingVoices() {
             const statusEl = document.getElementById('voice-save-status');
-            if (savedVoiceChange === voiceChange) return;
+            if (savedVoiceChange === voiceChange) return showCardsWithoutText();
             while (savedVoiceChange !== voiceChange) {
                 clearTimeout(_voiceSaveTimer);
-                if (!document.querySelector('.voice-card')) return;
+                if (!document.querySelector('.voice-card')) return [];
                 const change = voiceChange;
                 try {
                     await API.post('/api/save_voice_config', collectVoiceConfig());
@@ -2223,9 +2270,12 @@
                 }
                 savedVoiceChange = Math.max(savedVoiceChange, change);
                 statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
-                setTimeout(() => { if (savedVoiceChange === voiceChange) statusEl.innerHTML = ''; }, 2000);
+                setTimeout(() => {
+                    if (savedVoiceChange === voiceChange && !cardsWithoutText().length) statusEl.innerHTML = '';
+                }, 2000);
             }
             try { await refreshVoiceStates(); } catch (e) { /* the voices are saved; the tab loads the lists again */ }
+            return showCardsWithoutText();
         }
 
         function updatePersonaPickCount() {
@@ -3771,8 +3821,9 @@
             const save = (overwrite) => API.post('/api/projects/save', { name, overwrite });
             btn.disabled = true;
             try {
+                let left;
                 try {
-                    await savePendingVoices();
+                    left = await savePendingVoices();
                 } catch (e) {
                     throw new Error(`the voice settings cannot be saved: ${e.message}`);
                 }
@@ -3785,7 +3836,8 @@
                     saved = await save(true);
                 }
                 nameInput.value = '';
-                showToast(`Project "${saved.name}" saved: ${saved.lines} lines, ${saved.clips} clips.`, 'success');
+                showToast(`Project "${saved.name}" saved: ${saved.lines} lines, ${saved.clips} clips.`
+                    + (left.length ? ` Without the new clip of ${left.join(', ')}: it has no Reference Text yet.` : ''), left.length ? 'warning' : 'success');
                 loadProjects();
             } catch (e) {
                 showToast('The project was not saved: ' + e.message, 'error', 10000);
@@ -3926,7 +3978,7 @@
             resetDesignerForm();
             await loadConfig();
             // CLAUDE CODE: The voices first: the lines' speaker lists are made from them.
-            await loadVoices();
+            await loadVoices(false);
             await loadChunks(true);
             await loadProjects();
             await loadDesignedVoices();
@@ -3943,7 +3995,8 @@
         async function openProject(name) {
             if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
             try {
-                await savePendingVoices();
+                const left = await savePendingVoices();
+                if (left.length) throw new Error(`the new clip of ${left.join(', ')} has no Reference Text.`);
             } catch (e) {
                 // CLAUDE CODE: An open repairs what refuses the save, so it must stay possible.
                 if (!await showConfirm(`The last change of the voice settings cannot be saved: ${e.message} Open "${name}" without that change?`)) return;
@@ -4323,6 +4376,7 @@
 
                 // Refresh cache and rebuild voice cards
                 window._cloneVoicesCache = await API.get('/api/clone_voices/list');
+                await savePendingVoices().catch(e => showToast('Voice settings were not saved: ' + e.message, 'error'));
                 await loadVoices();
 
                 showToast(`Uploaded "${file.name}"`, 'success');
@@ -4479,6 +4533,7 @@
                 if (!res.ok) { const err = await res.json(); showToast(err.detail || 'Failed to delete', 'error'); return; }
 
                 window._cloneVoicesCache = await API.get('/api/clone_voices/list');
+                await savePendingVoices().catch(e => showToast('Voice settings were not saved: ' + e.message, 'error'));
                 await loadVoices();
                 showToast('Clone voice deleted', 'success');
             } catch (e) {

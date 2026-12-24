@@ -10287,6 +10287,16 @@ class ProjectApiTests(ProjectAppCase):
     def personas(self, **fields):
         return asyncio.run(self.app.generate_personas(self.tasks, self.app.GeneratePersonasRequest(**fields)))
 
+    def test_personas_of_speakers_without_a_voice(self):
+        for fields in ({}, {"advanced": True}, {"advanced": True, "compile_only": True}):
+            for new_only in (False, True):
+                with self.subTest(fields, new_only=new_only):
+                    self.tasks.tasks.clear()
+                    self.app.process_state["persona"]["running"] = False
+                    self.assertEqual(self.personas(**fields, new_only=new_only)["new_only"], new_only)
+                    [task] = self.tasks.tasks
+                    self.assertEqual("--new-only" in task.args[0], new_only)
+
     def test_personas_that_design_voices_back_up_the_old_ones(self):
         clip = os.path.join(self.root, "designed_voices", "A.wav")
         os.makedirs(os.path.dirname(clip))

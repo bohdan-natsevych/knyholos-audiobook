@@ -504,6 +504,7 @@ class GeneratePersonasRequest(BaseModel):
     advanced: bool = False
     batch_size: int = 40
     speakers: List[str] = []  # CLAUDE CODE: only these speakers; empty = every speaker
+    new_only: bool = False  # CLAUDE CODE: only speakers without a voice that can be used (--new-only)
     discovery_only: bool = False  # CLAUDE CODE: advanced discovery only (generate_personas --discovery-only)
     compile_only: bool = False  # CLAUDE CODE: advanced discovery and compilation, no voice design (--compile-only)
     design_only: bool = False  # CLAUDE CODE: advanced voice design of the compiled personas, no LLM (--design-only)
@@ -1509,6 +1510,8 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         raise HTTPException(status_code=400, detail=f"{stages[0]} needs advanced")
     if len(stages) > 1:
         raise HTTPException(status_code=400, detail=f"use either {' or '.join(stages)}")
+    if request.new_only and request.speakers:
+        raise HTTPException(status_code=400, detail="use either new_only or speakers: named speakers get a new voice")
 
     # CLAUDE CODE: generate_personas.py takes the list comma-separated and
     # silently skips names that are not speakers of the script lines.
@@ -1535,8 +1538,10 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.extend("--" + name.replace("_", "-") for name in stages)
     if request.speakers:
         command.extend(["--speakers", ",".join(request.speakers)])
+    if request.new_only:
+        command.append("--new-only")
     _start_task(background_tasks, "persona", run_process, command, "persona")
-    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers,
+    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
             "design_only": request.design_only, "backup": backup}
 
