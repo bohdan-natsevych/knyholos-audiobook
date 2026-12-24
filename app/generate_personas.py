@@ -487,10 +487,11 @@ def _append_character_ref(ref_dir, speaker, batch_number, character_data):
 
 
 class VoiceConfigSaver:
-    """Loads voice_config.json and saves only the speakers this run changed.
+    """Loads voice_config.json and saves only the speakers this run changed, and of these none whose voice the user
+    changed since this run read or wrote it.
 
-    A persona run takes minutes to hours; writing back the whole file it loaded at
-    the start would undo Voices-tab edits made meanwhile (a new alias, a picked clip).
+    A persona run takes minutes to hours, and the user can choose voices in the Voices tab meanwhile. `kept` has the
+    speakers whose new voice or alias was not saved because of that.
     """
 
     # CLAUDE CODE: Seconds to wait before each new read of a file that exists but
@@ -500,6 +501,7 @@ class VoiceConfigSaver:
     def __init__(self, path):
         self.path = path
         self._saved = {}
+        self.kept = set()
 
     def _read(self):
         """The file's content, {} when it does not exist yet.
@@ -519,11 +521,25 @@ class VoiceConfigSaver:
         self._saved = copy.deepcopy(data)
         return data
 
+    def keep_changed(self, voice_config, speaker, current=None):
+        """True when the user changed the voice of `speaker` since: `voice_config` gets it then instead of the one
+        of this run. `current`: the content of the file."""
+        current = self._read() if current is None else current
+        if current.get(speaker) == self._saved.get(speaker):
+            return False
+        for voices in (voice_config, self._saved):
+            voices.pop(speaker, None)
+            if speaker in current:
+                voices[speaker] = copy.deepcopy(current[speaker])
+        self.kept.add(speaker)
+        print(f"The voice of {speaker} was changed during this run and stays: this run gives {speaker} no voice and no alias.")
+        return True
+
     def save(self, voice_config):
         with file_lock(self.path):      # the app saves the voices of the Voices tab during a run
             current = self._read()
-            for speaker, entry in voice_config.items():
-                if self._saved.get(speaker) != entry:
+            for speaker, entry in list(voice_config.items()):
+                if self._saved.get(speaker) != entry and not self.keep_changed(voice_config, speaker, current):
                     current[speaker] = copy.deepcopy(entry)
                     self._saved[speaker] = copy.deepcopy(entry)
             _atomic_json_write(current, self.path)
@@ -899,7 +915,8 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
 
     The clip gets a file of its own and is checked before the voice changes.
     save() writes voice_config; only then the library of designed voices changes
-    and the old clip goes, when nothing else uses it. Returns False when no usable
+    and the old clip goes, when nothing else uses it. When save() puts another voice into
+    voice_config, which the user chose meanwhile, the new clip goes. Returns False when no usable
     clip was made: nothing has changed then. `made_from`: more settings of the voice,
     which say what it was made from.
 
@@ -943,8 +960,16 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     })
     if takes:
         voice_entry["ref_check"] = {"ref_audio": clip, "takes": takes}
+    old_type = (voice_config.get(speaker) or {}).get("type")
     voice_config[speaker] = voice_entry
     save()
+    if voice_config.get(speaker) is not voice_entry:
+        for path in made:
+            voice_assets.delete_if_unused(root, path)
+        return True
+    if routing.refused_type(old_type):
+        print(f"{speaker} had a voice of the type {old_type}, which is not available in this release: the new voice "
+              "replaces it. The backup made before this run has the old one.")
     try:
         released += _put_in_library(root, speaker, clip, name=speaker, description=description, sample_text=ref_text,
                                     language=language)
@@ -1289,6 +1314,13 @@ def main():
             lines_saved = True
         _atomic_json_write(progress, progress_path)
 
+    def skip(speaker):
+        """The user gave the speaker another voice during this run: there is nothing left to do for it."""
+        if renew is not None and speaker in renew["left"]:
+            persona_stages.mark_renewed(renew, speaker, voice_config)
+        progress["voiced"].append(speaker)
+        checkpoint(done=False)
+
     if not selected_speakers:
         if stop_after:
             checkpoint(done=False)
@@ -1353,6 +1385,9 @@ def main():
                     time.sleep(0.5)
                 if stop_after == "compile":
                     continue
+                if speaker in voice_saver.kept or voice_saver.keep_changed(voice_config, speaker):
+                    skip(speaker)
+                    continue
                 persona = progress["compiled"].get(speaker)
                 description = persona_stages.given_description(speaker, config, narration)
                 if description:
@@ -1374,6 +1409,9 @@ def main():
                                                    persona["ref_text"], design_opts, persona["voice_traits"], made_from,
                                                    save=lambda: checkpoint(done=not to_compile)):
                         failed.append(speaker)
+                        continue
+                    if speaker in voice_saver.kept:
+                        skip(speaker)
                         continue
                     if asked_for:
                         persona_stages.mark_renewed(renew, speaker, voice_config)

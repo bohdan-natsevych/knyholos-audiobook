@@ -5546,7 +5546,7 @@ class PersonaTests(unittest.TestCase):
 
         def finish_copy():
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"BOB": {"type": "design"}}, f)
+                json.dump({"ANNA": {"type": "custom"}, "BOB": {"type": "design"}}, f)
         timer = threading.Timer(0.1, finish_copy)
         timer.start()
         self.addCleanup(timer.cancel)
@@ -11654,10 +11654,10 @@ class PersonaStageTests(ProjectAppCase):
     # What the LLM says of a speaker's voice.
     descriptions = {}
 
-    def run_personas(self, *arguments, llm=True, design=lambda description: None):
+    def run_personas(self, *arguments, llm=True, design=lambda description: None, at_start=lambda: None):
         """A run of generate_personas.py: `code`, `output`, `llm` (what it asked the LLM: "discover" or the
         speaker whose persona it compiled) and `designs` (the description of each take). Without `llm` that server
-        is down; design(description) can raise."""
+        is down; design(description) can raise. at_start() is called when the run has read the voices."""
         run = types.SimpleNamespace(code=0, output="", llm=[], designs=[], checks=0)
         said = []
 
@@ -11719,6 +11719,7 @@ class PersonaStageTests(ProjectAppCase):
         self.assertEqual(len(self.pm.load_chunks()), 3)
         self.assertTrue(self.status()["compile_current"])
         for flags in ((), ("--design-only",)):
+            at_start()
             with self.subTest(flags):
                 before = project_files_of(self.root)
                 run = self.run_personas(self.ADVANCED, *flags, llm=False)
@@ -11909,6 +11910,83 @@ class PersonaStageTests(ProjectAppCase):
         named = ("--speakers", "BORIS,ANNA")
         run = self.run_personas(*named, design=fails)
         self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
+    def designed_clips(self):
+        return {f"designed_voices/{name}" for name in os.listdir(self.path("designed_voices")) if name.endswith(".wav")}
+
+    def test_a_voice_that_the_user_changes_during_the_run_stays(self):
+        """Before the run comes to the speaker, and while it designs the voice; also of a speaker the user named."""
+        preset, alias = {"type": "custom", "voice": "Ryan"}, {"alias_of": "NARRATOR"}
+        for arguments, had_voice in (((), False), ((self.ADVANCED,), False), (("--speakers", "NARRATOR,ANNA,BORIS"), True)):
+            for changed_at, designs in (("ANNA", self.voice_of("NARRATOR", "ANNA")), ("BORIS", self.voice_of(*self.SPEAKERS))):
+                for choice in (preset, alias):
+                    with self.subTest(arguments=arguments, changed_at=changed_at, choice=choice):
+                        shutil.rmtree(self.path("designed_voices"), ignore_errors=True)
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(self.path("persona_progress.json"))
+                        self.write("voice_config.json", {})
+                        if had_voice:
+                            self.assertEqual(self.run_personas().code, 0)
+                        old = self.read("voice_config.json").get("BORIS", {})
+
+                        def change(description):
+                            if description == f"The voice of {changed_at}.":
+                                reply = self.save_voices({"BORIS": choice})
+                                self.assertEqual(reply.status_code, 200, reply.text)
+                                self.chosen = self.read("voice_config.json")["BORIS"]
+                        run = self.run_personas(*arguments, design=change)
+                        self.assertEqual((run.code, run.designs), (0, designs), run.output)
+                        voices = self.read("voice_config.json")
+                        self.assertEqual(voices["BORIS"], self.chosen)
+                        self.assertEqual({**old, **choice}, {k: v for k, v in self.chosen.items() if k in {**old, **choice}})
+                        self.assertEqual(run.output.count("The voice of BORIS was changed during this run and stays"), 1, run.output)
+                        self.assertEqual({s: voices[s]["type"] for s in ("NARRATOR", "ANNA")}, {"NARRATOR": "clone", "ANNA": "clone"})
+                        # No file and no library entry of the voice that was not used.
+                        used = {v["ref_audio"] for v in voices.values() if v.get("ref_audio")}
+                        self.assertEqual(self.designed_clips(), used)
+                        entries = voice_assets.read_library(self.root, "designed_voices")
+                        self.assertEqual({f"designed_voices/{e['filename']}" for e in entries}, used)
+                        self.assertEqual(self.status()["stage"], "designed")
+                        again = self.run_personas()
+                        self.assertEqual((again.code, again.designs), (0, []), again.output)
+                        self.assertEqual(self.read("voice_config.json"), voices)
+
+    def test_an_alias_of_the_run_replaces_no_voice_chosen_meanwhile(self):
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in
+                                             [*self.LINES, ("Anna", "Hello."), ("Boris", "Hello.")]])
+        run = self.run_personas(at_start=lambda: self.save_voices({"ANNA": {"type": "custom", "voice": "Ryan"}}))
+        voices = self.read("voice_config.json")
+        self.assertEqual((run.code, voices["ANNA"].get("alias_of"), voices["ANNA"].get("voice")), (0, None, "Ryan"), run.output)
+        self.assertEqual(voices["BORIS"]["alias_of"], "Boris")
+        self.assertIn("The voice of ANNA was changed during this run and stays", run.output)
+        self.assertNotIn("The voice of BORIS was changed", run.output)
+
+    def test_a_voice_that_cannot_be_saved_leaves_its_clip(self):
+        def locked(description):
+            if "ANNA" in description:
+                patcher.start()
+        patcher = mock.patch.object(generate_personas, "file_lock", side_effect=TimeoutError("in use"))
+        try:
+            with self.assertRaises(TimeoutError):
+                self.run_personas(design=locked)
+        finally:
+            patcher.stop()
+        self.assertEqual(sorted(self.read("voice_config.json")), ["NARRATOR"])
+        self.assertEqual(sorted(clip.split("/")[1].rsplit("_", 1)[0] for clip in self.designed_clips()), ["anna", "narrator"])
+        run = self.run_personas()
+        self.assertEqual((run.code, run.designs), (0, self.voice_of("ANNA", "BORIS")), run.output)
+
+    def test_the_log_names_a_replaced_voice_of_a_type_that_is_not_available(self):
+        self.write("voice_config.json", {"ANNA": {"type": "design", "description": "Low."}, "BORIS": {"type": "lora"}})
+
+        def fails(description):
+            if "BORIS" in description:
+                raise RuntimeError("no voice")
+        run = self.run_personas(design=fails)
+        text = "{} had a voice of the type {}, which is not available in this release: the new voice replaces it"
+        self.assertIn(text.format("ANNA", "design"), run.output)
+        self.assertNotIn("BORIS had", run.output)
+        self.assertIn(text.format("BORIS", "lora"), self.run_personas().output)
+
         # Generate Personas would leave out BORIS, who has a voice, with "Only speakers without a voice".
         self.assertRegex(run.output, r"did not get a generated voice: BORIS\..*Use Generate Selected again")
         after = self.clips()
