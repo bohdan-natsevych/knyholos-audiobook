@@ -1070,7 +1070,10 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             voice_config[speaker] = voice_entry
         return False
 
-    released = voice_assets.voice_files(voice_entry)
+    # CLAUDE CODE: Never a clip in clone_voices/: that is the user's own recording, also when it was put there by
+    # hand and no library entry names it.
+    released = [path for path in voice_assets.voice_files(voice_entry)
+                if voice_assets.clip_key(root, path).startswith(f"{voice_assets.DESIGNED}/")]
     voice_entry.pop("ref_check", None)
     voice_entry.update({
         "type": "clone",

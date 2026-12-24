@@ -1166,7 +1166,7 @@
         </div>
     </div>
 
-    <!-- CLAUDE CODE: Covers the page while a project is opened. Without "fade": Bootstrap ignores hide() during the fade-in. -->
+    <!-- CLAUDE CODE: Covers the page while a project is opened or a designed voice is updated (showBusy). Without "fade": Bootstrap ignores hide() during the fade-in. -->
     <div class="modal" id="projectBusyModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
@@ -3902,6 +3902,14 @@
             await loadDesignedVoices();
         }
 
+        // Covers the page until hide() of the returned modal.
+        function showBusy(text) {
+            const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('projectBusyModal'));
+            document.getElementById('projectBusyText').textContent = text;
+            modal.show();
+            return modal;
+        }
+
         async function openProject(name) {
             if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
             try {
@@ -3912,9 +3920,7 @@
             }
             if (openingProject) return;
             openingProject = true;
-            const busyModal = bootstrap.Modal.getOrCreateInstance(document.getElementById('projectBusyModal'));
-            document.getElementById('projectBusyText').textContent = `Opening "${name}"...`;
-            busyModal.show();
+            const busyModal = showBusy(`Opening "${name}"...`);
             const players = releasePlayers();
             let opened = null;
             try {
@@ -4069,21 +4075,33 @@
             if (!text) { showToast('Please enter sample text.', 'warning'); return; }
             if (!preview && !edited) { showToast('Generate a preview first.', 'warning'); return; }
             if (text !== window._currentPreviewText && !await showConfirm(
-                'The sample text has changed since the audio in the player was made. Clone voices use it as the transcript of that audio. Save the changed text?')) return;
+                'The sample text has changed since the audio in the player was made. Clone voices use it as the transcript of that audio.'
+                + (update && !preview ? ' Voices that already use this audio keep their own transcript.' : '')
+                + ' Save the changed text?')) return;
 
             try {
                 if (update) {
-                    // CLAUDE CODE: The voice cards are loaded anew after the update, which can give voices another clip.
-                    await savePendingVoices();
-                    const result = await API.put(`/api/voice_design/${encodeURIComponent(edited.id)}`, {
-                        name, description, text, preview_file: preview, language: preview ? window._currentPreviewLanguage : null
-                    });
-                    showBackup(result);
-                    showToast(`Voice "${name}" saved.` + (result.moved.length
-                        ? ` New audio for ${result.moved.join(', ')}: their rendered lines are pending.` : ''), 'success');
-                    window._currentPreviewFile = null;
-                    window._currentPreviewText = text;
-                    await loadVoices();
+                    // CLAUDE CODE: The update can give voices another clip, and a save sends the clips of all cards: no
+                    // card may be edited until the cards are loaded anew, also after a failure, which can come when
+                    // the voices are saved already.
+                    const busyModal = showBusy(`Saving "${name}"...`);
+                    try {
+                        await savePendingVoices();
+                        try {
+                            const result = await API.put(`/api/voice_design/${encodeURIComponent(edited.id)}`, {
+                                name, description, text, preview_file: preview, language: preview ? window._currentPreviewLanguage : null
+                            });
+                            showBackup(result);
+                            showToast(`Voice "${name}" saved.` + (result.moved.length
+                                ? ` New audio for ${result.moved.join(', ')}: their rendered lines are pending.` : ''), 'success');
+                            window._currentPreviewFile = null;
+                            window._currentPreviewText = text;
+                        } finally {
+                            await loadVoices();
+                        }
+                    } finally {
+                        busyModal.hide();
+                    }
                 } else {
                     await API.post('/api/voice_design/save', {
                         name, description, sample_text: text,

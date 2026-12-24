@@ -10846,6 +10846,18 @@ class VoiceAssetTests(ProjectAppCase):
             self.assertEqual(sorted(name for name in os.listdir(self.path("designed_voices")) if name.endswith(".wav")),
                              sorted(["mine.wav", clip]))
 
+    def test_a_new_persona_deletes_no_recording_of_the_user(self):
+        """Also one that was put into clone_voices/ by hand and that no library entry names."""
+        for spelling in ("clone_voices/mine.wav", "clone_voices\\mine.wav", self.path("clone_voices/mine.wav")):
+            with self.subTest(spelling):
+                self.clip("clone_voices/mine.wav", 7)
+                voices = self.set_voices({"JACK": self.clone(spelling)})
+                self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(1)))
+                persona = voices["JACK"]["ref_audio"]
+                self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(2)))
+                self.assertEqual([os.path.exists(self.path(rel)) for rel in ("clone_voices/mine.wav", persona)],
+                                 [True, False])
+
     def test_a_clip_that_was_picked_for_another_voice_during_the_run_stays(self):
         clip = self.clip("designed_voices/old.wav", 7)
         self.set_library({"id": "old", "name": "JACK", "filename": "old.wav", "persona": "JACK"})
