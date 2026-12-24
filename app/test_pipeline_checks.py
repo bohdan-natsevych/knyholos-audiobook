@@ -10920,6 +10920,113 @@ class VoiceAssetTests(ProjectAppCase):
                 self.assertEqual((reply.status_code, reply.json().get("file")), (409, os.path.basename(rel)), reply.text)
             self.assertEqual(project_files_of(self.root), before)
 
+    def upload_clip(self, content, name="a.wav"):
+        """The library entry of an uploaded clip."""
+        reply = asyncio.run(self.app.clone_voices_upload(self.app.UploadFile(io.BytesIO(content), filename=name)))
+        entry = next(e for e in self.library("clone_voices") if e["id"] == reply["voice_id"])
+        self.assertEqual(entry["filename"], reply["filename"])
+        return entry
+
+    def save_design(self, preview_file, name="Aunt May", **fields):
+        return self.request("POST", "/api/voice_design/save", {
+            "name": name, "description": "Calm.", "sample_text": "Hello.", "preview_file": preview_file, **fields})
+
+    def test_same_name_uploads_keep_their_bytes(self):
+        with mock.patch.object(self.app.time, "time", return_value=1e9):
+            entries = [self.upload_clip(content) for content in (b"one", b"two")]
+        self.assertEqual([(e["name"], self.content(f"clone_voices/{e['filename']}")) for e in entries],
+                         [("a", b"one"), ("a", b"two")])
+        self.assertEqual(self.library("clone_voices"), entries)
+        self.assertRegex(self.upload_clip(b"x", f"{'Long name ' * 20}.MP3")["filename"], r"^long_name.{0,31}_[0-9a-f]{8}\.mp3$")
+
+    def test_a_failed_upload_leaves_nothing(self):
+        self.upload_clip(b"one")
+        before = project_files_of(self.root)
+
+        async def broken():
+            raise OSError(errno.EIO, "the connection broke")
+        upload = self.app.UploadFile(io.BytesIO(b"two"), filename="a.wav")
+        for failure in (mock.patch.object(upload, "read", broken),
+                        mock.patch.object(voice_assets, "atomic_json_write", side_effect=OSError(errno.ENOSPC, "No space"))):
+            with failure, self.assertRaises(OSError):
+                asyncio.run(self.app.clone_voices_upload(upload))
+            self.assertEqual(project_files_of(self.root), before)
+
+    def test_a_design_is_saved_from_a_preview_only(self):
+        preview = os.path.basename(self.take(1))
+        self.clip("designed_voices/other.wav")
+        for name in ("../other.wav", "..\\other.wav", self.path("designed_voices/other.wav"), "previews/" + preview):
+            self.assertEqual(self.save_design(name).status_code, 400, name)
+        for name in ("other.wav", "..", ""):
+            self.assertEqual(self.save_design(name).status_code, 404, name)
+        self.assertEqual(self.save_design(preview, name="?!").status_code, 400)
+        self.assertEqual(self.library(), [])
+        ids = [self.save_design(preview).json()["voice_id"] for _ in range(2)]
+        self.assertEqual([(e["id"], e["name"], self.content(f"designed_voices/{e['filename']}")) for e in self.library()],
+                         [(voice_id, "Aunt May", self.content(f"designed_voices/previews/{preview}")) for voice_id in ids])
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_a_design_is_not_saved_while_a_persona_run_writes_the_library(self):
+        preview = os.path.basename(self.take(1))
+        for task, status in (("persona", 409), ("audio", 200)):
+            self.app.process_state[task]["running"] = True
+            self.assertEqual(self.save_design(preview).status_code, status, task)
+            self.app.process_state[task]["running"] = False
+        self.assertEqual(len(self.library()), 1)
+
+    def test_a_damaged_library_is_never_read_as_an_empty_one(self):
+        preview = os.path.basename(self.take(1))
+        for rel in self.damaged("designed_voices/manifest.json", "clone_voices/manifest.json"):
+            folder = os.path.dirname(rel)
+            before = project_files_of(self.root)
+            if folder == "clone_voices":
+                with self.assertRaises(voice_assets.LibraryError):
+                    self.upload_clip(b"two")
+                replies = [self.request("GET", "/api/clone_voices/list")]
+            else:
+                replies = [self.save_design(preview), self.request("GET", "/api/voice_design/list")]
+            replies.append(self.request("POST", "/api/save_voice_config", {"A": self.clone(f"{folder}/v.wav")}))
+            for reply in replies:
+                self.assertEqual(reply.status_code, 409, reply.text)
+                self.assertIn(f"{rel} is unreadable", reply.json()["detail"])
+            self.assertEqual(project_files_of(self.root), before)
+            # A clip of no library has no language on record, so the list does not matter.
+            self.assertEqual(self.request("POST", "/api/save_voice_config", {"A": self.clone("mine.wav")}).status_code, 200)
+
+    def test_simultaneous_previews_do_not_collide(self):
+        """Two renders of design voices start in the same millisecond; one of them fails."""
+        utils.atomic_json_write({"language": "English"}, self.config)
+        both, texts = threading.Barrier(3, timeout=10), ("one", "two", "fails")
+
+        class Server:
+            def design(self, description, text, language, seed, output_path):
+                with open(output_path, "wb"):
+                    both.wait()
+                if text == "fails":
+                    raise audiocpp_design.DesignError("no voice")
+                _write_tone(output_path, len(text) * 100 + ord(text[0]))
+
+        engine, made = tts.TTSEngine(config_store.effective(self.config)), {}
+
+        def preview(text):
+            try:
+                made[text] = engine.generate_voice_design("Calm.", text)[0]
+            except audiocpp_design.DesignError as e:
+                made[text] = str(e)
+        threads = [threading.Thread(target=preview, args=(text,)) for text in texts]
+        with mock.patch.object(engine, "_voice_design_client", Server), mock.patch("time.time", return_value=1e9), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(made.pop("fails"), "no voice")
+        previews = self.path("designed_voices/previews")
+        self.assertEqual(sorted(os.listdir(previews)), sorted(os.path.basename(path) for path in made.values()))
+        for text, path in made.items():
+            self.assertRegex(os.path.basename(path), r"^[0-9a-f]{32}\.wav$")
+            self.assertEqual(sf.read(path, dtype="int16")[0][0], len(text) * 100 + ord(text[0]))
+
     def test_a_damaged_library_refuses_personas_before_any_work(self):
         for rel in self.damaged("designed_voices/manifest.json"):
             with self.assertRaisesRegex(voice_assets.LibraryError, "designed_voices/manifest.json is unreadable"):

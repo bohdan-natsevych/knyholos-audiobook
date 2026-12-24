@@ -2053,12 +2053,17 @@
 
         async function loadVoices() {
             // Refresh voice caches so dropdowns are populated
-            try {
-                window._designedVoicesCache = await API.get('/api/voice_design/list');
-            } catch (e) { /* ignore if designer not available */ }
-            try {
-                window._cloneVoicesCache = await API.get('/api/clone_voices/list');
-            } catch (e) { /* ignore if no uploads */ }
+            const problems = [];
+            const library = async (url) => {
+                try {
+                    return await API.get(url);
+                } catch (e) {
+                    problems.push(e.message);
+                    return [];
+                }
+            };
+            window._designedVoicesCache = await library('/api/voice_design/list');
+            window._cloneVoicesCache = await library('/api/clone_voices/list');
 
             const container = document.getElementById('voices-list');
             let voices = [];
@@ -2087,7 +2092,8 @@
                 reviewNavRefresh();
                 return;
             }
-            container.innerHTML = voices.map((v, i) => createVoiceCard(v, i)).join('');
+            container.innerHTML = problems.map(p => `<div class="alert alert-danger">${escapeHtml(p)}</div>`).join('')
+                + voices.map((v, i) => createVoiceCard(v, i)).join('');
             reviewNavRefresh();
         }
 
@@ -3963,7 +3969,8 @@
                         </tbody>
                     </table>`;
             } catch (e) {
-                console.error('Failed to load designed voices:', e);
+                window._designedVoicesCache = [];
+                document.getElementById('designed-voices-list').innerHTML = `<div class="alert alert-danger mb-0">${escapeHtml(e.message)}</div>`;
             }
         }
 

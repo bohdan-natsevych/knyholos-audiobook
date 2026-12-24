@@ -3,6 +3,7 @@ import re
 import json
 import threading
 import shutil
+import uuid
 import numpy as np
 import soundfile as sf
 
@@ -852,34 +853,43 @@ class TTSEngine:
 
         previews_dir = data_path("designed_voices", "previews")
         os.makedirs(previews_dir, exist_ok=True)
-        wav_path = os.path.join(previews_dir, f"preview_{int(time.time() * 1000)}.wav")
+        wav_path = os.path.join(previews_dir, f"{uuid.uuid4().hex}.wav")
 
         t_start = time.time()
-        if self._design_route.provider != "local":
-            self._voice_design_client().design(description, sample_text, lang, seed, wav_path)
-            info = sf.info(wav_path)
-            sr, duration = info.samplerate, info.duration
-        else:
-            import torch
-
-            model = self._init_local_design()
-            if seed >= 0:
-                torch.manual_seed(seed)
-            wavs, sr = model.generate_voice_design(
-                text=sample_text,
-                instruct=description,
-                language=lang,
-                non_streaming_mode=True,
-                max_new_tokens=2048,
-            )
-            if wavs is None or len(wavs) == 0:
-                raise RuntimeError("VoiceDesign model returned no audio")
-            audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]
-            duration = len(audio) / sr
-            self._save_wav(audio, sr, wav_path)
+        try:
+            sr, duration = self._design_to(wav_path, description, sample_text, lang, seed)
+        except Exception:
+            if os.path.exists(wav_path):
+                os.remove(wav_path)
+            raise
         print(f"VoiceDesign ({self._design_route.provider}): done in {time.time() - t_start:.1f}s -> {duration:.1f}s audio")
 
         return wav_path, sr
+
+    def _design_to(self, wav_path, description, sample_text, lang, seed):
+        """generate_voice_design into this file; returns (sample_rate, seconds)."""
+        if self._design_route.provider != "local":
+            self._voice_design_client().design(description, sample_text, lang, seed, wav_path)
+            info = sf.info(wav_path)
+            return info.samplerate, info.duration
+
+        import torch
+
+        model = self._init_local_design()
+        if seed >= 0:
+            torch.manual_seed(seed)
+        wavs, sr = model.generate_voice_design(
+            text=sample_text,
+            instruct=description,
+            language=lang,
+            non_streaming_mode=True,
+            max_new_tokens=2048,
+        )
+        if wavs is None or len(wavs) == 0:
+            raise RuntimeError("VoiceDesign model returned no audio")
+        audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]
+        self._save_wav(audio, sr, wav_path)
+        return sr, len(audio) / sr
 
     def generate_design_voice(self, text, instruct_text, voice_data, output_path):
         """Generate audio using VoiceDesign model with combined description + instruct.

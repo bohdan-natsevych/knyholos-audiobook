@@ -2760,6 +2760,12 @@ def test_voice_design_preview():
     shared["preview_file"] = data["audio_url"].split("/")[-1]
 
 
+def test_voice_design_save_takes_only_a_preview():
+    for name, status in (("../manifest.json", 400), ("previews/x.wav", 400), (f"{TEST_PREFIX}missing.wav", 404)):
+        r = post("/api/voice_design/save", json={"name": "x", "description": "x", "sample_text": "x", "preview_file": name})
+        assert_status(r, status, name)
+
+
 def test_voice_design_save_and_delete():
     preview_file = shared.get("preview_file")
     if not preview_file:
@@ -2838,6 +2844,52 @@ def test_clone_voices_upload_and_delete():
     found = any(v["id"] == voice_id for v in r.json())
     if found:
         raise TestFailure(f"Deleted voice {voice_id} still in list")
+
+
+def test_same_name_uploads_keep_their_bytes():
+    uploads = {}
+    for content in (b"the first voice", b"the second voice"):
+        r = post("/api/clone_voices/upload", files={"file": ("same.wav", io.BytesIO(content), "audio/wav")})
+        assert_status(r, 200)
+        uploads[r.json()["voice_id"]] = content
+    for voice in get("/api/clone_voices/list").json():
+        if voice["id"] in uploads and get(f"/clone_voices/{voice['filename']}").content != uploads.pop(voice["id"]):
+            raise TestFailure(f"{voice} plays another upload")
+        if voice["name"] == "same":
+            assert_status(delete(f"/api/clone_voices/{voice['id']}"), 200)
+    if uploads:
+        raise TestFailure(f"Uploads without an entry of their own: {uploads}")
+
+
+def test_damaged_voice_libraries_are_refused():
+    require_local()
+    calls = {"designed_voices": [lambda: get("/api/voice_design/list"),
+                                 lambda: delete("/api/voice_design/x")],
+             "clone_voices": [lambda: get("/api/clone_voices/list"), lambda: delete("/api/clone_voices/x"),
+                              lambda: post("/api/clone_voices/upload",
+                                           files={"file": ("a.wav", io.BytesIO(b"x"), "audio/wav")})]}
+    for folder, requests_ in calls.items():
+        path = os.path.join(shared["data_dir"], folder, "manifest.json")
+        saved = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                saved = f.read()
+        try:
+            with open(path, "wb") as f:
+                f.write(b'[{"id": ')
+            for request in requests_:
+                r = request()
+                assert_status(r, 409)
+                if f"{folder}/manifest.json is unreadable" not in r.json()["detail"]:
+                    raise TestFailure(f"The refusal does not name the file: {r.text}")
+            with open(path, "rb") as f:
+                if f.read() != b'[{"id": ':
+                    raise TestFailure(f"{path} was written over")
+        finally:
+            os.remove(path)
+            if saved is not None:
+                with open(path, "wb") as f:
+                    f.write(saved)
 
 
 def test_deleted_upload_keeps_playing_for_its_voice():
@@ -3148,6 +3200,7 @@ def run_all_tests():
     section("Voice Design")
     run_test("voice_design_list", test_voice_design_list)
     run_test("voice_design_delete_404", test_voice_design_delete_404)
+    run_test("voice_design_save_takes_only_a_preview", test_voice_design_save_takes_only_a_preview)
     run_test("voice_design_preview", test_voice_design_preview, requires_full=True)
     run_test("voice_design_save_and_delete", test_voice_design_save_and_delete, requires_full=True)
 
@@ -3156,6 +3209,8 @@ def run_all_tests():
     run_test("clone_voices_upload_bad_format", test_clone_voices_upload_bad_format)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
+    run_test("same_name_uploads_keep_their_bytes", test_same_name_uploads_keep_their_bytes)
+    run_test("damaged_voice_libraries_are_refused", test_damaged_voice_libraries_are_refused)
     run_test("deleted_upload_keeps_playing_for_its_voice", test_deleted_upload_keeps_playing_for_its_voice)
 
     section("Persona Generation")

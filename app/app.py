@@ -1537,11 +1537,12 @@ async def cancel_persona():
 
 def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
     """The language recorded for a clip that was designed or uploaded here; None for any other file."""
-    folder, filename = os.path.split(os.path.normpath(os.path.join(DATA_DIR, ref_audio or "")))
-    for library, manifest in ((DESIGNED_VOICES_DIR, DESIGNED_VOICES_MANIFEST), (CLONE_VOICES_DIR, CLONE_VOICES_MANIFEST)):
-        if os.path.normcase(folder) == os.path.normcase(library):
-            return next((v.get("language") for v in _load_manifest(manifest) if v["filename"] == filename), None)
-    return None
+    clip = voice_assets.clip_key(DATA_DIR, ref_audio or "")
+    folder = clip.split("/")[0]
+    if folder not in (voice_assets.DESIGNED, voice_assets.UPLOADED):
+        return None
+    return next((entry.get("language") for entry in voice_assets.read_library(DATA_DIR, folder)
+                 if voice_assets.clip_key(DATA_DIR, voice_assets.library_clip(folder, entry)) == clip), None)
 
 def _require_alias_voice(speaker: str, voices: dict) -> None:
     """422 when the alias of `speaker` leads to no voice."""
@@ -2254,22 +2255,6 @@ async def export_script():
 
 ## ── Voice Designer ──────────────────────────────────────────────
 
-DESIGNED_VOICES_MANIFEST = os.path.join(DESIGNED_VOICES_DIR, "manifest.json")
-
-def _load_manifest(path):
-    """Load a JSON manifest file, returning [] on missing or corrupt file."""
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, ValueError):
-            pass
-    return []
-
-def _save_manifest(path, manifest):
-    """Write a JSON manifest file."""
-    atomic_json_write(manifest, path)
-
 def _delete_library_voice(folder: str, voice_id: str):
     """Take a voice out of a library; its clip stays while a voice of the project has it.
     CLAUDE CODE: A batch render uses the clips that the voices had at its start, so not while one works."""
@@ -2315,47 +2300,44 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         logger.error(f"Voice design preview failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+def _require_design_library_free():
+    """409 while the persona process, which writes the library of designed voices too, runs."""
+    if process_state["persona"]["running"]:
+        raise HTTPException(status_code=409, detail=f"{_PROJECT_TASKS['persona']} is running and saves its voices in "
+                                                    "the library: wait until it has finished.")
+
+def _preview_path(preview_file: str) -> str:
+    """The file of a preview, named as the reply of the preview names it."""
+    if preview_file != os.path.basename(preview_file):
+        raise HTTPException(status_code=400, detail="preview_file is the file name of a preview, without a folder")
+    path = os.path.join(DATA_DIR, voice_assets.DESIGNED, "previews", preview_file)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Preview file not found")
+    return path
+
+def _voice_clip_name(name: str) -> str:
+    """The start of the clip's file name for a library voice called `name`."""
+    clip_name = project_store.sanitize_name(name)
+    if not clip_name:
+        raise HTTPException(status_code=400, detail="Invalid voice name")
+    return clip_name
+
 @app.post("/api/voice_design/save")
 async def voice_design_save(request: VoiceDesignSaveRequest):
     """Save a preview voice as a permanent designed voice."""
-    previews_dir = os.path.join(DESIGNED_VOICES_DIR, "previews")
-    preview_path = os.path.join(previews_dir, request.preview_file)
-
-    if not os.path.exists(preview_path):
-        raise HTTPException(status_code=404, detail="Preview file not found")
-
-    safe_name = project_store.sanitize_name(request.name)
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="Invalid voice name")
-
+    _require_design_library_free()
+    preview_path = _preview_path(request.preview_file)
+    clip_name = _voice_clip_name(request.name)
     language = request.language or config_store.load(CONFIG_PATH).language
-
-    # Generate unique ID
-    voice_id = f"{safe_name}_{int(time.time())}"
-    dest_filename = f"{voice_id}.wav"
-    dest_path = os.path.join(DESIGNED_VOICES_DIR, dest_filename)
-
-    shutil.copy2(preview_path, dest_path)
-
-    # Update manifest
-    manifest = _load_manifest(DESIGNED_VOICES_MANIFEST)
-    manifest.append({
-        "id": voice_id,
-        "name": request.name,
-        "description": request.description,
-        "sample_text": request.sample_text,
-        "language": language,
-        "filename": dest_filename,
-    })
-    _save_manifest(DESIGNED_VOICES_MANIFEST, manifest)
-
-    logger.info(f"Designed voice saved: '{request.name}' as {dest_filename}")
-    return {"status": "saved", "voice_id": voice_id}
+    entry = voice_assets.add_voice(DATA_DIR, voice_assets.DESIGNED, clip_name, preview_path, name=request.name,
+                                   description=request.description, sample_text=request.sample_text, language=language)
+    logger.info(f"Designed voice saved: '{request.name}' as {entry['filename']}")
+    return {"status": "saved", "voice_id": entry["id"]}
 
 @app.get("/api/voice_design/list")
 async def voice_design_list():
     """List all saved designed voices."""
-    return _load_manifest(DESIGNED_VOICES_MANIFEST)
+    return voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)
 
 @app.delete("/api/voice_design/{voice_id}")
 async def voice_design_delete(voice_id: str):
@@ -2366,13 +2348,12 @@ async def voice_design_delete(voice_id: str):
 
 ## ── Clone Voice Uploads ───────────────────────────────────────
 
-CLONE_VOICES_MANIFEST = os.path.join(CLONE_VOICES_DIR, "manifest.json")
 ALLOWED_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg"}
 
 @app.get("/api/clone_voices/list")
 async def clone_voices_list():
     """List all uploaded clone voices."""
-    return _load_manifest(CLONE_VOICES_MANIFEST)
+    return voice_assets.read_library(DATA_DIR, voice_assets.UPLOADED)
 
 @app.post("/api/clone_voices/upload")
 async def clone_voices_upload(file: UploadFile = File(...)):
@@ -2387,25 +2368,21 @@ async def clone_voices_upload(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Invalid filename")
     language = config_store.load(CONFIG_PATH).language
 
-    voice_id = f"{safe_name}_{int(time.time())}"
-    dest_filename = f"{voice_id}{ext}"
-    dest_path = os.path.join(CLONE_VOICES_DIR, dest_filename)
+    voice_assets.read_library(DATA_DIR, voice_assets.UPLOADED)      # 409 before the file is taken
 
-    async with aiofiles.open(dest_path, "wb") as out_file:
-        content = await file.read()
-        await out_file.write(content)
+    received = os.path.join(DATA_DIR, voice_assets.UPLOADED, f".upload_{uuid.uuid4().hex}{ext}")
+    try:
+        os.makedirs(os.path.dirname(received), exist_ok=True)
+        async with aiofiles.open(received, "wb") as out_file:
+            await out_file.write(await file.read())
+        entry = voice_assets.add_voice(DATA_DIR, voice_assets.UPLOADED, safe_name, received, name=base_name,
+                                       language=language)
+    finally:
+        if os.path.exists(received):
+            os.remove(received)
 
-    manifest = _load_manifest(CLONE_VOICES_MANIFEST)
-    manifest.append({
-        "id": voice_id,
-        "name": base_name,
-        "language": language,
-        "filename": dest_filename,
-    })
-    _save_manifest(CLONE_VOICES_MANIFEST, manifest)
-
-    logger.info(f"Clone voice uploaded: '{base_name}' as {dest_filename}")
-    return {"status": "uploaded", "voice_id": voice_id, "filename": dest_filename}
+    logger.info(f"Clone voice uploaded: '{base_name}' as {entry['filename']}")
+    return {"status": "uploaded", "voice_id": entry["id"], "filename": entry["filename"]}
 
 @app.delete("/api/clone_voices/{voice_id}")
 async def clone_voices_delete(voice_id: str):
@@ -2433,6 +2410,20 @@ def deferred(feature: str):
 ## ── LoRA Training ──────────────────────────────────────────────
 
 LORA_MODELS_MANIFEST = os.path.join(LORA_MODELS_DIR, "manifest.json")
+
+def _load_manifest(path):
+    """Load a JSON manifest file, returning [] on missing or corrupt file."""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return []
+
+def _save_manifest(path, manifest):
+    """Write a JSON manifest file."""
+    atomic_json_write(manifest, path)
 
 def _load_builtin_lora_manifest():
     """Load built-in LoRA manifest from HF (with local fallback). Returns ALL entries with download status."""
