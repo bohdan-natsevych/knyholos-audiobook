@@ -9440,6 +9440,106 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done"])
                 self.assertEqual(self.pm.jobs.latest("line").state, "succeeded")
 
+    def slow_whisper(self):
+        """Five lines whose clips are checked, by a Whisper that hears nothing before the returned event is set."""
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": True, "parallel_workers": 1}}, self.config)
+        texts = [f"This is line number {n}." for n in range(5)]
+        self.pm.save_chunks([{"id": n, "uid": f"u{n}", "speaker": "A", "text": text, "instruct": "", "status": "pending"}
+                             for n, text in enumerate(texts)])
+        with open(os.path.join(self.root, "uploads", "x", "book.txt"), "w", encoding="utf-8") as f:
+            f.write(" ".join(texts))
+        hear = threading.Event()
+
+        def check(path, text, language, whole):
+            hear.wait(10)
+            return True, text, ""
+        self.pm.clip_checker = checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check,
+                                                                on_busy=self.pm._checks_busy)
+        self.addCleanup(checker.wait)
+        self.addCleanup(hear.set)
+        return hear
+
+    def checked(self):
+        """Each line's status and whether Whisper heard its clip."""
+        return [(c["status"], (c.get("check") or {}).get("ok")) for c in self.pm.load_chunks()]
+
+    def test_a_cancel_drops_the_clip_checks_of_its_own_job_only(self):
+        """The lines 0 to 2 are the job's. Lines 3 and 4, and line 2 once more, are rendered on their own."""
+        waiting, passed, dropped = ("checking", None), ("done", True), ("done", None)
+        for name in ("generate_batch_endpoint", "generate_batch_fast_endpoint", "check_clips_endpoint"):
+            for locked in (False, True):
+                with self.subTest(name, locked=locked), contextlib.redirect_stdout(io.StringIO()):
+                    hear, tasks = self.slow_whisper(), self.app.BackgroundTasks()
+                    request = self.batch([0, 1, 2])
+                    if name == "check_clips_endpoint":
+                        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+                        hear.set()
+                        self.pm.clip_checker.wait()
+                        hear.clear()
+                        self.pm._update_chunks_by_uid({f"u{n}": {"check": None} for n in range(3)})
+                        request = self.app.CheckClipsRequest(indices=[0, 1, 2])
+                    self.pm.generate_chunk_audio("u3")     # Whisper is at this one
+                    self.pm.generate_chunk_audio("u4")
+                    job = self.pm.jobs.get(asyncio.run(getattr(self.app, name)(request, tasks))["job_id"])
+                    work = threading.Thread(target=lambda: asyncio.run(tasks()))
+                    work.start()
+                    deadline = time.monotonic() + 10
+                    while self.pm.clip_checker.pending() < 5 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.pm.generate_chunk_audio("u2")
+                    self.assertEqual(self.checked(), [waiting] * 5)
+                    unlock = self.locked() if locked else lambda: None
+                    asyncio.run(self.app.cancel_job(job.id))
+                    work.join(20)
+                    self.assertEqual((job.state, job.error), ("cancelled", None))
+                    self.assertEqual(self.checked(), [dropped, dropped, waiting, waiting, waiting])
+                    checks = self.pm.jobs.latest("clip_check")
+                    self.assertEqual((checks.active, checks.cancel.is_set()), (True, False))
+                    hear.set()
+                    self.pm.clip_checker.wait()
+                    self.assertEqual(self.checked(), [dropped, dropped, passed, passed, passed])
+                    self.assertEqual(checks.state, "succeeded")
+                    unlock()
+                    self.pm.save_check_results()
+                    self.assertEqual([c["status"] for c in json.loads(self.read("chunks.json"))], ["done"] * 5)
+
+    def test_clips_whose_check_was_dropped_can_be_checked_at_once(self):
+        hear = self.slow_whisper()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(range(5), -1, 5)
+            while self.pm.clip_checker._hearing is None:
+                time.sleep(0.01)
+            asyncio.run(self.app.cancel_job(self.pm.jobs.latest("clip_check").id))
+            self.assertEqual(self.checked(), [("checking", None)] + [("done", None)] * 4)
+            hear.set()
+            self.pm.clip_checker.wait()
+            hear.clear()
+            asyncio.run(self.app.check_clips_endpoint(self.app.CheckClipsRequest(), self.tasks))
+            work = threading.Thread(target=lambda: asyncio.run(self.tasks()))
+            work.start()
+            deadline = time.monotonic() + 10
+            while self.pm.clip_checker.pending() < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.checked(), [("done", True)] + [("checking", None)] * 4)
+            self.pm.save_check_results()    # a backup in between
+            hear.set()
+            work.join(20)
+        self.assertEqual(self.checked(), [("done", True)] * 5)
+
+    def test_cancelled_clip_checks_release_the_line_of_a_batch_that_still_renders(self):
+        hear = self.slow_whisper()
+
+        def after_item(index):
+            if index == 1:      # Whisper is at line 0; the fields of both lines wait for the end of the batch
+                asyncio.run(self.app.cancel_job(self.pm.jobs.latest("clip_check").id))
+                hear.set()
+        self.pm.engine.line_by_line, self.pm.engine.after_item = True, after_item
+        with contextlib.redirect_stdout(io.StringIO()):
+            job_id = asyncio.run(self.app.generate_batch_fast_endpoint(self.batch([0, 1]), self.tasks))["job_id"]
+            asyncio.run(self.tasks())
+        self.assertEqual(self.pm.jobs.get(job_id).state, "succeeded")
+        self.assertEqual(self.checked()[:2], [("done", True), ("done", None)])
+
     def test_a_cancelled_export_leaves_the_old_file(self):
         self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
         starts = {"cloned_audiobook.mp3": lambda tasks: self.app.merge_audio_endpoint(tasks),
@@ -9482,6 +9582,17 @@ class ProjectApiTests(ProjectAppCase):
         self.addCleanup(process.kill)
         self.assertEqual(process.stdout.readline().strip(), "works")
         return process
+
+    def test_a_stage_holds_its_lock_until_it_ends(self):
+        for name, error, exit_code in (("done", None, 0), ("raises", ValueError("x"), 1), ("exits", SystemExit(3), 3)):
+            with self.subTest(name):
+                self.assertIsNone(jobs.running_stage(self.root))
+                with self.assertRaises(type(error)) if error else contextlib.nullcontext(), jobs.stage_run("review"):
+                    self.assertEqual(jobs.running_stage(self.root), "review")
+                    if error:
+                        raise error
+                self.assertIsNone(jobs.running_stage(self.root))
+                self.assertEqual(json.loads(self.read(".stage_run.json"))["exit_code"], exit_code)
 
     def wait_for_end(self, job):
         deadline = time.monotonic() + 20

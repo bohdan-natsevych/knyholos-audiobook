@@ -2201,8 +2201,8 @@ async def get_project_status():
     """Whether the working project is complete and readable, how many lines it has, how many of those without
     their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), or would ask
     for if the settings and the character guide were those of the script (retry_excluded; all three null while a file
-    that cannot be used hides them), whether answers of the last one wait, the narration mode, and in earlier_run that a stage process runs which
-    was started before the app was started again."""
+    that cannot be used hides them), whether answers of the last one wait, the narration mode, and in earlier_run
+    that a stage process runs which was started before the app was started again."""
     stage = project_manager.jobs.active(*jobs.STAGES)
     interrupted, lines, asked, kept, excluded, waiting, narration, errors = None, None, None, None, None, None, None, []
     try:

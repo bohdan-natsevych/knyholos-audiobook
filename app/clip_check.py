@@ -11,7 +11,6 @@ whole clip, which also catches skipped words, repeated phrases and drawn-out
 sounds or silences that keep the line's ending (whole_line_problem).
 """
 import difflib
-import queue
 import re
 import threading
 
@@ -306,18 +305,20 @@ class ClipChecker:
         self._on_result = on_result
         self._on_busy = on_busy
         self._check_fn = check_fn
-        self._queue = queue.Queue()
         self._cond = threading.Condition()
+        self._queue = []        # the jobs not begun, guarded by _cond
+        self._hearing = None    # the job being checked
         self._pending = 0
         self._thread = None
 
     def submit(self, job):
         with self._cond:
+            self._queue.append(job)
             self._change_pending(1)
+            self._cond.notify_all()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="clip-check", daemon=True)
                 self._thread.start()
-        self._queue.put(job)
 
     def _change_pending(self, change):
         """Caller holds _cond."""
@@ -327,7 +328,9 @@ class ClipChecker:
 
     def _run(self):
         while True:
-            job = self._queue.get()
+            with self._cond:
+                self._cond.wait_for(lambda: self._queue)
+                job = self._hearing = self._queue.pop(0)
             try:
                 try:
                     if job.get("threads"):
@@ -342,6 +345,7 @@ class ClipChecker:
                 print(f"Clip check result could not be saved: {e}")
             finally:
                 with self._cond:
+                    self._hearing = None
                     self._change_pending(-1)
                     self._cond.notify_all()
 
@@ -359,15 +363,18 @@ class ClipChecker:
                 self._cond.wait(0.5)
         return True
 
-    def drop_pending(self):
-        """Take the clips not checked yet off the queue; returns their jobs."""
-        dropped = []
-        while True:
-            try:
-                dropped.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
+    def jobs(self) -> list:
+        """The jobs of the clips that have no result yet, the one being heard included."""
         with self._cond:
-            self._change_pending(-len(dropped))
-            self._cond.notify_all()
+            return ([self._hearing] if self._hearing else []) + self._queue
+
+    def drop_pending(self, mine=lambda job: True):
+        """Take the clips whose check has not begun and for whose job mine(job) is true off the queue;
+        returns their jobs."""
+        with self._cond:
+            dropped = [job for job in self._queue if mine(job)]
+            self._queue = [job for job in self._queue if not mine(job)]
+            if dropped:
+                self._change_pending(-len(dropped))
+                self._cond.notify_all()
         return dropped

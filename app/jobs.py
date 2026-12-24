@@ -222,8 +222,10 @@ def stage_run(kind: str):
     process dies, and says in STAGE_RUN_FILE what runs and at the end how it ended. Exits 1 while another one runs."""
     path = paths.data_path(STAGE_RUN_FILE)
     with contextlib.ExitStack() as stack:
+        lock = file_lock(path, timeout=5)
         try:
-            stack.enter_context(file_lock(path, timeout=5))
+            lock.__enter__()
+            stack.push(lock)
         except TimeoutError:
             print("Error: another script, review or persona run still works on this project.")
             sys.exit(1)

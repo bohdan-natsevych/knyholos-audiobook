@@ -395,6 +395,9 @@ class ProjectManager:
         self._sent_chunk_lists_lock = threading.Lock()
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self._check_job_running = None   # the job of the clips that wait for their check
+        # CLAUDE CODE: Marks the clip checks of the batch render or Check Clips that runs, new for each.
+        # These two never run at the same time (jobs.conflicts).
+        self._batch = None
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy)
 
     def engine_and_settings(self):
@@ -468,10 +471,10 @@ class ProjectManager:
                 "clip_version": chunk.get("clip_version"), "text": chunk.get("text", ""),
                 "language": route.language, "whole": route.check == "whole_line"}
 
-    def _submit_checks(self, jobs, config):
-        """Queue clips (_check_job) for the clip check."""
+    def _submit_checks(self, jobs, config, batch=None):
+        """Queue clips (_check_job) for the clip check; `batch` is _batch for those that belong to it."""
         for job in jobs:
-            self.clip_checker.submit({**job, "threads": config["tts"]["check_threads"],
+            self.clip_checker.submit({**job, "batch": batch, "threads": config["tts"]["check_threads"],
                                       "path": os.path.join(self.root_dir, job["audio_path"])})
 
     def _checks_busy(self, busy):
@@ -483,17 +486,20 @@ class ProjectManager:
             self.jobs.finish(job, "cancelled" if job.cancel.is_set() else "succeeded")
 
     def cancel_checks(self):
-        """Drop the clip checks that have not begun; their lines go back to done, unchecked."""
-        running = self._check_job_running
-        if running:
-            running.cancel.set()
+        """Drop all clip checks that have not begun, when their job (clip_check) is cancelled."""
         self._release_unchecked(self.clip_checker.drop_pending())
 
+    def _release_unchecked(self, jobs):
+        """Lines whose check was dropped go back to done, unchecked."""
+        for job in jobs:
+            self._apply_check_result(job, None, "", None)
+
     def _apply_check_result(self, job, ok, heard, error, reason=""):
-        """Store a check result on its line, unless the line was edited or re-rendered meanwhile.
+        """Store a check result on its line, unless the line was edited or re-rendered meanwhile;
+        `ok` None without an error is a check that was dropped.
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
-        with self._chunks_lock:
+        with self._chunks_lock.in_process():
             unsaved = self._unsaved_clips.get(job["uid"])
             if unsaved is not None:
                 if self._is_checked_clip(unsaved, job):
@@ -591,6 +597,8 @@ class ProjectManager:
                 print(f"Clip check could not run for {line}: {error}")
             fields["status"] = "done"
             fields["check"] = {"audio": job["audio_path"], "error": error}
+        elif ok is None:
+            fields["status"] = "done"
         else:
             fields["status"] = "done" if ok else "error"
             fields["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
@@ -598,20 +606,6 @@ class ProjectManager:
                 fields["check"]["reason"] = reason or "ends early"
                 if report:
                     print(f"Clip check: {line} {fields['check']['reason']}; heard '...{heard[-80:]}'")
-
-    def _release_unchecked(self, jobs):
-        """Lines whose check was dropped (cancelled) go back to done, unchecked."""
-        uids = {(job["uid"], job["audio_path"]) for job in jobs}
-        if not uids:
-            return
-        with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return
-            chunks = self._read_chunks()
-            for chunk in chunks:
-                if chunk.get("status") == "checking" and (chunk["uid"], chunk.get("audio_path")) in uids:
-                    chunk["status"] = "done"
-            atomic_json_write(chunks, self.chunks_path)
 
     def resume_interrupted_checks(self):
         """Queue the check again for lines an earlier run of the app left "checking"
@@ -701,13 +695,13 @@ class ProjectManager:
         self.reset_engine()
 
     def _wait_for_checks(self, cancel_check):
-        """Wait for queued clip checks; on cancel drop the rest. False when cancelled, here or by
-        the cancel of the checks' own job."""
+        """Wait for queued clip checks; on cancel drop those of _batch that have not begun. False when
+        cancelled, here or by the cancel of the checks' own job."""
         checks = self._check_job_running
         cancelled_before = checks is None or checks.cancel.is_set()
         if self.clip_checker.wait(cancel_check):
             return cancelled_before or not checks.cancel.is_set()
-        self.cancel_checks()
+        self._release_unchecked(self.clip_checker.drop_pending(lambda job: job["batch"] is self._batch))
         return False
 
     def accept_clip(self, uid):
@@ -926,8 +920,10 @@ class ProjectManager:
         if not self.refresh_stale():
             return {"checked": 0, "failed": [], "stopped": False}
         wanted = None if indices is None else set(indices)
-        jobs = []
+        jobs, self._batch = [], object()
         with self._chunks_lock:
+            # CLAUDE CODE: Taken before the lines: a check that ends in between has its result on its line.
+            waiting = {(job["uid"], job["clip_version"]) for job in self.clip_checker.jobs()}
             chunks = self._read_chunks()
             for chunk in chunks:
                 path = chunk.get("audio_path")
@@ -936,6 +932,7 @@ class ProjectManager:
                         or chunk.get("status") not in ("done", "checking")
                         or not path or not os.path.exists(os.path.join(self.root_dir, path))
                         or not clip_check.needs_check(chunk.get("text", ""))
+                        or (chunk["uid"], chunk.get("clip_version")) in waiting
                         or (check.get("audio") == path and "ok" in check)):
                     continue
                 try:
@@ -945,8 +942,10 @@ class ProjectManager:
                 chunk["status"] = "checking"
             if jobs:
                 atomic_json_write(chunks, self.chunks_path)
+                for job in jobs:
+                    self._unsaved_checks.pop(job["uid"], None)    # of an earlier check of this clip
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
-        self._submit_checks(jobs, config)
+        self._submit_checks(jobs, config, self._batch)
         stopped = not self._wait_for_checks(cancel_check)
         uids = {job["uid"] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
@@ -1405,8 +1404,9 @@ class ProjectManager:
         replace_with_retries(temp_path, dest, max_retries=8)
         return f"voicelines/{filename}"
 
-    def generate_chunk_audio(self, uid):
-        """Render the line `uid` as it is now. Returns (True, its clip) or (False, why not)."""
+    def generate_chunk_audio(self, uid, batch=None):
+        """Render the line `uid` as it is now, for a batch render with its _batch. Returns (True, its
+        clip) or (False, why not)."""
         try:
             voice_config = self._load_voice_config()
             engine, config = self.engine_and_settings()
@@ -1421,14 +1421,14 @@ class ProjectManager:
                 chunks[index]["status"] = "generating"
                 atomic_json_write(chunks, self.chunks_path)
                 self._unsaved_ends.pop(uid, None)    # the end of an earlier render
-            return self._render_line(index, chunks[index], engine, voice_config, config)
+            return self._render_line(index, chunks[index], engine, voice_config, config, batch)
         except LineGone as e:
             print(f"Line {uid} was not rendered: {e}")
             return False, str(e)
         finally:
             self._rendering.remove(uid)
 
-    def _render_line(self, index, chunk, engine, voice_config, config):
+    def _render_line(self, index, chunk, engine, voice_config, config, batch):
         """generate_chunk_audio for a line that is marked "generating"."""
         uid = chunk["uid"]
         try:
@@ -1467,7 +1467,7 @@ class ProjectManager:
             if missing:
                 return False, "Chunk was deleted while it was rendered"
             if check:
-                self._submit_checks([self._check_job({**chunk, **fields}, route)], config)
+                self._submit_checks([self._check_job({**chunk, **fields}, route)], config, batch)
             return True, audio_path
 
         except Exception as e:
@@ -1863,7 +1863,7 @@ class ProjectManager:
         def render(uid):
             # CLAUDE CODE: A line is marked only when its own render starts, so a cancel, which lets
             # the renders that have started end, leaves the others as they were.
-            return None if cancel_check and cancel_check() else self.generate_chunk_audio(uid)
+            return None if cancel_check and cancel_check() else self.generate_chunk_audio(uid, self._batch)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(render, uid_by_index[idx]): idx for idx in indices}
@@ -2050,7 +2050,7 @@ class ProjectManager:
                     self._unsaved_clips[uid_by_index[idx]] = fields
                 early[idx] = None
                 if job:
-                    self._submit_checks([job], config)
+                    self._submit_checks([job], config, self._batch)
 
             try:
                 batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed,
@@ -2107,7 +2107,7 @@ class ProjectManager:
                 updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
             for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
-            self._submit_checks([job for job in check_jobs if job["uid"] not in deleted], config)
+            self._submit_checks([job for job in check_jobs if job["uid"] not in deleted], config, self._batch)
 
             if progress_callback:
                 progress_callback(len(results["completed"]), len(results["failed"]), total)
@@ -2168,6 +2168,7 @@ class ProjectManager:
         # CLAUDE CODE: Taken before the first pass: rows inserted or deleted in the
         # Editor during the render shift row positions, not uids.
         chunks = self.load_chunks()
+        self._batch = object()
         uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
         try:
             return self._render_and_retry(uids, indices, first_pass, batch_size, progress_callback, cancel_check, log)
