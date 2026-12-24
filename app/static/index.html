@@ -588,8 +588,11 @@
                                     <option value="">-- None --</option>
                                 </select>
                             </div>
-                            <div class="col-md-2">
-                                <button class="btn btn-success w-100" onclick="saveDesignedVoice()">
+                            <div class="col-md-4 d-flex gap-2">
+                                <button class="btn btn-success" id="btn-design-update" style="display:none;" onclick="saveDesignedVoice(true)" title="Change the voice that is open for editing">
+                                    <i class="fas fa-save me-1"></i>Save
+                                </button>
+                                <button class="btn btn-success" id="btn-design-save-as" onclick="saveDesignedVoice(false)">
                                     <i class="fas fa-save me-1"></i>Save Voice
                                 </button>
                             </div>
@@ -1386,9 +1389,11 @@
                 await API._handleError(res);
                 return res.json();
             },
-            post: async (url, data) => {
+            post: (url, data) => API._send('POST', url, data),
+            put: (url, data) => API._send('PUT', url, data),
+            _send: async (method, url, data) => {
                 const res = await fetch(url, {
-                    method: 'POST',
+                    method,
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(data)
                 });
@@ -3938,7 +3943,26 @@
         // --- Voice Designer ---
         window._designedVoicesCache = [];
         window._cloneVoicesCache = [];
-        window._currentPreviewFile = null;
+        window._currentPreviewFile = null;      // a preview that is not saved yet
+        window._currentPreviewText = '';        // what the audio in the player says
+        window._editingDesignedVoice = null;    // the library entry that is open for editing
+
+        // CLAUDE CODE: Save changes the open entry, Save As makes a new one; without an open entry there is only
+        // the second, called Save Voice.
+        function setEditedDesign(voice) {
+            window._editingDesignedVoice = voice;
+            document.getElementById('btn-design-update').style.display = voice ? '' : 'none';
+            document.getElementById('btn-design-save-as').innerHTML = voice
+                ? '<i class="fas fa-copy me-1"></i>Save As' : '<i class="fas fa-save me-1"></i>Save Voice';
+            document.getElementById('btn-design-preview').innerHTML =
+                `<i class="fas fa-wand-magic-sparkles me-1"></i>${voice ? 'Re-design Voice' : 'Generate Preview'}`;
+        }
+
+        // Ends the editing of a library entry. The player and Save Voice stay only for a preview that is not saved yet.
+        function closeEditedDesign() {
+            setEditedDesign(null);
+            if (!window._currentPreviewFile) document.getElementById('design-preview-container').style.display = 'none';
+        }
 
         async function loadDesignedVoices() {
             try {
@@ -3982,12 +4006,8 @@
             document.getElementById('design-alias-select').innerHTML = '<option value="">-- None --</option>';
             document.getElementById('design-preview-container').style.display = 'none';
             document.getElementById('design-status').innerHTML = '';
-            window._editingDesignedVoiceId = null;
+            setEditedDesign(null);
             window._currentPreviewFile = null;
-            const previewButton = document.getElementById('btn-design-preview');
-            if (previewButton) {
-                previewButton.innerHTML = '<i class="fas fa-wand-magic-sparkles me-1"></i>Generate Preview';
-            }
         }
 
         window.generateDesignPreview = async () => {
@@ -4000,8 +4020,9 @@
             if (!sampleText) { showToast('Please enter sample text.', 'warning'); return; }
 
             const btn = document.getElementById('btn-design-preview');
+            const edited = window._editingDesignedVoice, shown = previewContainer.style.display;
             btn.disabled = true;
-            statusEl.innerHTML = window._editingDesignedVoiceId
+            statusEl.innerHTML = edited
                 ? '<i class="fas fa-spinner fa-spin me-1"></i>Re-designing preview (this may take a moment)...'
                 : '<i class="fas fa-spinner fa-spin me-1"></i>Generating preview (this may take a moment on first run)...';
             previewContainer.style.display = 'none';
@@ -4011,6 +4032,8 @@
                     description: description,
                     sample_text: sampleText
                 });
+                // CLAUDE CODE: The form holds another voice by now, and this preview is not of it.
+                if (window._editingDesignedVoice !== edited) { statusEl.innerHTML = ''; return; }
 
                 const audio = document.getElementById('design-preview-audio');
                 audio.src = result.audio_url + '?t=' + Date.now();
@@ -4018,7 +4041,7 @@
                 if (result.warning) {
                     statusEl.innerHTML = `<span class="text-warning"><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(result.warning)}</span>`;
                 } else {
-                    statusEl.innerHTML = window._editingDesignedVoiceId
+                    statusEl.innerHTML = edited
                         ? '<span class="text-success"><i class="fas fa-check me-1"></i>Voice re-designed</span>'
                         : '<span class="text-success"><i class="fas fa-check me-1"></i>Preview ready</span>';
                 }
@@ -4026,28 +4049,50 @@
                 // Extract filename from URL for save
                 window._currentPreviewFile = result.audio_url.split('/').pop().split('?')[0];
                 window._currentPreviewLanguage = result.language;
+                window._currentPreviewText = sampleText;
             } catch (e) {
+                // CLAUDE CODE: The audio from before stays and can be saved.
+                if (window._editingDesignedVoice === edited) previewContainer.style.display = shown;
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed: ${escapeHtml(e.message)}</span>`;
             } finally {
                 btn.disabled = false;
             }
         };
 
-        window.saveDesignedVoice = async () => {
+        window.saveDesignedVoice = async (update) => {
+            const edited = window._editingDesignedVoice;
             const name = document.getElementById('design-voice-name').value.trim();
+            const description = document.getElementById('design-description').value.trim();
+            const text = document.getElementById('design-sample-text').value.trim();
+            const preview = window._currentPreviewFile;
             if (!name) { showToast('Please enter a name for the voice.', 'warning'); return; }
-            if (!window._currentPreviewFile) { showToast('Generate a preview first.', 'warning'); return; }
+            if (!text) { showToast('Please enter sample text.', 'warning'); return; }
+            if (!preview && !edited) { showToast('Generate a preview first.', 'warning'); return; }
+            if (text !== window._currentPreviewText && !await showConfirm(
+                'The sample text has changed since the audio in the player was made. Clone voices use it as the transcript of that audio. Save the changed text?')) return;
 
             try {
-                await API.post('/api/voice_design/save', {
-                    name: name,
-                    description: document.getElementById('design-description').value.trim(),
-                    sample_text: document.getElementById('design-sample-text').value.trim(),
-                    preview_file: window._currentPreviewFile,
-                    language: window._currentPreviewLanguage
-                });
-                document.getElementById('design-voice-name').value = '';
-                window._editingDesignedVoiceId = null;
+                if (update) {
+                    // CLAUDE CODE: The voice cards are loaded anew after the update, which can give voices another clip.
+                    await savePendingVoices();
+                    const result = await API.put(`/api/voice_design/${encodeURIComponent(edited.id)}`, {
+                        name, description, text, preview_file: preview, language: preview ? window._currentPreviewLanguage : null
+                    });
+                    showBackup(result);
+                    showToast(`Voice "${name}" saved.` + (result.moved.length
+                        ? ` New audio for ${result.moved.join(', ')}: their rendered lines are pending.` : ''), 'success');
+                    window._currentPreviewFile = null;
+                    window._currentPreviewText = text;
+                    await loadVoices();
+                } else {
+                    await API.post('/api/voice_design/save', {
+                        name, description, sample_text: text,
+                        ...(preview ? { preview_file: preview, language: window._currentPreviewLanguage } : { copy_of: edited.id })
+                    });
+                    showToast(`Voice "${name}" saved.`, 'success');
+                    document.getElementById('design-voice-name').value = '';
+                    closeEditedDesign();
+                }
                 loadDesignedVoices();
                 // If we're editing a generated persona, propagate alias choice to voice card and trigger save
                 const source = document.getElementById('design-source-name').value;
@@ -4056,7 +4101,7 @@
                     const card = document.querySelector(`.voice-card[data-voice="${source}"]`);
                     if (card) {
                         const aliasSel = card.querySelector('.alias-select');
-                        if (aliasSel) {
+                        if (aliasSel && aliasSel.value !== selectedAlias) {
                             aliasSel.value = selectedAlias || '';
                             updateAliasTexts(card);
                             // Trigger save via existing auto-save debounce
@@ -4078,6 +4123,7 @@
             try {
                 const res = await fetch(`/api/voice_design/${encodeURIComponent(voiceId)}`, {method: 'DELETE'});
                 if (!res.ok) { const err = await res.json(); showToast(err.detail || 'Failed to delete.', 'error'); return; }
+                if (window._editingDesignedVoice?.id === voiceId) closeEditedDesign();
                 loadDesignedVoices();
             } catch (e) {
                 showToast('Error deleting voice: ' + e.message, 'error');
@@ -4113,14 +4159,11 @@
                 // Update preview audio and current preview file
                 const audio = document.getElementById('design-preview-audio');
                 audio.src = `/designed_voices/${voice.filename}?t=${Date.now()}`;
-                window._currentPreviewFile = voice.filename;
-                window._editingDesignedVoiceId = voice.id;
+                window._currentPreviewFile = null;
+                window._currentPreviewText = (voice.sample_text || '').trim();
+                setEditedDesign(voice);
+                document.getElementById('design-status').innerHTML = '';
                 document.getElementById('design-preview-container').style.display = 'block';
-
-                const previewButton = document.getElementById('btn-design-preview');
-                if (previewButton) {
-                    previewButton.innerHTML = '<i class="fas fa-wand-magic-sparkles me-1"></i>Re-design Voice';
-                }
 
                 // Focus description for quick edits
                 document.getElementById('design-description').focus();
@@ -4140,7 +4183,7 @@
             document.getElementById('design-voice-name').value = voiceName;
             document.getElementById('design-source-name').value = voiceName;
             document.getElementById('design-description').value = description;
-            window._editingDesignedVoiceId = voiceName || null;
+            setEditedDesign(null);
             window._currentPreviewFile = null;
             document.getElementById('design-preview-container').style.display = 'none';
 

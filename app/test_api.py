@@ -119,6 +119,10 @@ def post(path, **kwargs):
     return requests.post(f"{BASE_URL}{path}", timeout=kwargs.pop("timeout", 30), **kwargs)
 
 
+def put(path, **kwargs):
+    return requests.put(f"{BASE_URL}{path}", timeout=30, **kwargs)
+
+
 def delete(path, **kwargs):
     return requests.delete(f"{BASE_URL}{path}", timeout=30, **kwargs)
 
@@ -2529,6 +2533,11 @@ def test_interrupted_open_blocks_work():
         for name in ("r", "b"):
             assert_status(delete(f"/api/projects/{name}"), 409, "a project the open needs")
         assert_status(delete(line_url(0)), 409, "deleting a line")
+        for r in (put("/api/voice_design/x", json={"name": "x", "description": "x", "text": "x"}),
+                  delete("/api/voice_design/x"), delete("/api/clone_voices/x")):
+            assert_status(r, 409, "a change of a library voice")
+            if r.json()["detail"] != expected:
+                raise TestFailure(f"{r.request.method} {r.url}: {r.json()['detail']!r}")
         if get("/api/chunks").json() != chunks:
             raise TestFailure("A refused request changed the lines")
     finally:
@@ -2764,6 +2773,74 @@ def test_voice_design_save_takes_only_a_preview():
     for name, status in (("../manifest.json", 400), ("previews/x.wav", 400), (f"{TEST_PREFIX}missing.wav", 404)):
         r = post("/api/voice_design/save", json={"name": "x", "description": "x", "sample_text": "x", "preview_file": name})
         assert_status(r, status, name)
+
+
+def test_voice_design_update():
+    """An edit without new audio changes the entry only; new audio reaches the voices that have the clip, whose
+    lines are pending then; Save As makes another entry."""
+    require_chunks()
+    require_local()
+    root, designed = shared["data_dir"], []
+    previews = os.path.join(root, "designed_voices", "previews")
+    os.makedirs(previews, exist_ok=True)
+    for name in ("one", "two"):
+        write_wav(os.path.join(previews, f"{TEST_PREFIX}{name}.wav"))
+    with open(os.path.join(previews, f"{TEST_PREFIX}two.wav"), "ab") as f:
+        f.write(b"other bytes")
+
+    def entry(voice_id):
+        found = [v for v in get("/api/voice_design/list").json() if v["id"] == voice_id]
+        if len(found) != 1:
+            raise TestFailure(f"The library has {len(found)} entries of {voice_id}")
+        return found[0]
+
+    def update(preview_file, **fields):
+        r = put(f"/api/voice_design/{designed[0]}", json={"name": f"{TEST_PREFIX}may", "description": "Calm.",
+                                                          "text": "Lorem ipsum.", "preview_file": preview_file, **fields})
+        assert_status(r, 200)
+        return r.json()
+
+    try:
+        r = post("/api/voice_design/save", json={"name": f"{TEST_PREFIX}may", "description": "Calm.",
+                                                 "sample_text": "Lorem.", "preview_file": f"{TEST_PREFIX}one.wav"})
+        assert_status(r, 200)
+        designed.append(r.json()["voice_id"])
+        old = entry(designed[0])
+        save_voices({"type": "clone", "ref_audio": f"designed_voices/{old['filename']}", "ref_text": "Lorem."})
+        speaker = get("/api/chunks").json()[0]["speaker"]
+        render_without_tts(root, [0])
+
+        reply = update(None, name=f"{TEST_PREFIX}may two")
+        if reply["moved"] or reply["backup"] or get("/api/chunks").json()[0]["status"] != "done" \
+                or entry(designed[0]) != {**old, "name": f"{TEST_PREFIX}may two", "sample_text": "Lorem ipsum."}:
+            raise TestFailure(f"An edit without audio changed more than the entry: {reply}, {entry(designed[0])}")
+
+        reply = update(f"{TEST_PREFIX}two.wav")
+        new = entry(designed[0])
+        if speaker not in reply["moved"] or not listed_project(reply["backup"]):
+            raise TestFailure(f"The reply does not name the voice and its backup: {reply}")
+        voice = next(v for v in get("/api/voices").json() if v["name"] == speaker)["config"]
+        if (voice["ref_audio"], voice["ref_text"]) != (f"designed_voices/{new['filename']}", "Lorem ipsum."):
+            raise TestFailure(f"The voice does not have the new clip: {voice}")
+        with open(os.path.join(previews, f"{TEST_PREFIX}two.wav"), "rb") as f:
+            if get(f"/designed_voices/{new['filename']}").content != f.read():
+                raise TestFailure("The new clip is not the preview")
+        assert_status(get(f"/designed_voices/{old['filename']}"), 404, "the old clip")
+        if get("/api/chunks").json()[0]["status"] != "pending":
+            raise TestFailure("The line rendered with the old clip is not pending")
+
+        r = post("/api/voice_design/save", json={"name": f"{TEST_PREFIX}june", "description": "Calm.",
+                                                 "sample_text": "Lorem ipsum.", "copy_of": designed[0]})
+        assert_status(r, 200)
+        designed.append(r.json()["voice_id"])
+        if entry(designed[1])["filename"] == entry(designed[0])["filename"] or entry(designed[0]) != new:
+            raise TestFailure("Save As did not make a voice of its own")
+        assert_status(put(f"/api/voice_design/{TEST_PREFIX}fake_id", json={
+            "name": "x", "description": "x", "text": "x", "preview_file": None}), 404)
+    finally:
+        save_voices(RYAN)
+        for voice_id in designed:
+            delete(f"/api/voice_design/{voice_id}")
 
 
 def test_voice_design_save_and_delete():
@@ -3201,6 +3278,7 @@ def run_all_tests():
     run_test("voice_design_list", test_voice_design_list)
     run_test("voice_design_delete_404", test_voice_design_delete_404)
     run_test("voice_design_save_takes_only_a_preview", test_voice_design_save_takes_only_a_preview)
+    run_test("voice_design_update", test_voice_design_update)
     run_test("voice_design_preview", test_voice_design_preview, requires_full=True)
     run_test("voice_design_save_and_delete", test_voice_design_save_and_delete, requires_full=True)
 

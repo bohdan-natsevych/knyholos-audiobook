@@ -10880,11 +10880,13 @@ class VoiceAssetTests(ProjectAppCase):
 
     def library_changes(self):
         """{name: request that changes the clip or the entry of a library voice "v"}"""
-        return {"designed": lambda: self.request("DELETE", "/api/voice_design/v"),
-                "uploaded": lambda: self.request("DELETE", "/api/clone_voices/v"),
-                "fix": lambda: self.request("POST", "/api/voices/A/ref_check", {"take": 0, "use": "heard"})}
+        return {"fix": lambda: self.request("POST", "/api/voices/A/ref_check", {"take": 0, "use": "heard"}),
+                "update": lambda: self.update_design("v", os.path.basename(self.path("designed_voices/previews/new.wav"))),
+                "designed": lambda: self.request("DELETE", "/api/voice_design/v"),
+                "uploaded": lambda: self.request("DELETE", "/api/clone_voices/v")}
 
     def voice_with_a_check(self):
+        self.clip("designed_voices/previews/new.wav", 9)
         for folder in ("designed_voices", "clone_voices"):
             self.clip(f"{folder}/v.wav")
             self.set_library({"id": "v", "name": "v", "description": "Calm.", "sample_text": "Hello.",
@@ -10912,7 +10914,7 @@ class VoiceAssetTests(ProjectAppCase):
         self.voice_with_a_check()
         changes = self.library_changes()
         for rel in self.damaged("designed_voices/manifest.json", "clone_voices/manifest.json", "voice_config.json"):
-            names = {"designed_voices/manifest.json": ("designed", "fix"), "clone_voices/manifest.json": ("uploaded",),
+            names = {"designed_voices/manifest.json": ("designed", "fix", "update"), "clone_voices/manifest.json": ("uploaded",),
                      "voice_config.json": changes}[rel]
             before = project_files_of(self.root)
             for name in names:
@@ -10930,6 +10932,117 @@ class VoiceAssetTests(ProjectAppCase):
     def save_design(self, preview_file, name="Aunt May", **fields):
         return self.request("POST", "/api/voice_design/save", {
             "name": name, "description": "Calm.", "sample_text": "Hello.", "preview_file": preview_file, **fields})
+
+    def update_design(self, voice_id, preview_file=None, name="Aunt May", description="Bright.", text="Good day.", **fields):
+        return self.request("PUT", f"/api/voice_design/{voice_id}", {
+            "name": name, "description": description, "text": text, "preview_file": preview_file, **fields})
+
+    def test_an_edit_without_new_audio_changes_only_the_entry(self):
+        clip = self.clip("designed_voices/v.wav")
+        entry = {"id": "v", "name": "May", "description": "Calm.", "sample_text": "Hello.", "language": "English",
+                 "filename": "v.wav", "persona": "MAY"}
+        other = {"id": "w", "name": "W", "filename": "w.wav"}
+        self.set_library(entry, other)
+        self.set_voices({"A": {**self.clone(clip), "description": "Calm."}})
+        before = project_files_of(self.root)
+        reply = self.update_design("v")
+        self.assertEqual((reply.status_code, reply.json()),
+                         (200, {"status": "updated", "voice_id": "v", "moved": [], "backup": None}))
+        self.assertEqual(self.library(), [{**entry, "name": "Aunt May", "description": "Bright.",
+                                           "sample_text": "Good day."}, other])
+        after = project_files_of(self.root)
+        self.assertEqual([rel for rel in before if after[rel] != before[rel]], ["designed_voices/manifest.json"])
+        self.assertEqual((set(after), self.revisions()), (set(before), []))
+
+    def test_new_audio_moves_the_voices_that_have_the_clip(self):
+        old = self.clip("designed_voices/v.wav")
+        take = self.clip("designed_voices/takes/t1.wav", 5)
+        entry = {"id": "v", "name": "May", "description": "Calm.", "sample_text": "Hello.", "language": "Russian",
+                 "filename": "v.wav", "persona": "MAY"}
+        self.set_library(entry)
+        voices = self.set_voices({
+            "A": {**self.clone(old), "description": "Calm.", "character_style": "Warm.", "ref_language": "Russian", "ref_check": {
+                "ref_audio": old, "takes": [{"audio": take, "match": 0.5, "heard": "Hm.", "text": "Hello."}]}},
+            "NARRATOR": {**self.clone(old.replace("/", "\\")), "description": "Of the user."},
+            "B": {**self.clone(self.clip("clone_voices/b.wav")), "description": "Calm."}, "C": {"alias_of": "A"}, "D": None})
+        self.pm.generate_chunks_batch([0, 1], -1, 2)
+        self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done", "done"])
+        preview = os.path.basename(self.take(9))
+        sound = self.content(f"designed_voices/previews/{preview}")
+
+        reply = self.update_design("v", preview, language="English")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual((reply.json()["moved"], [reply.json()["backup"]]), (["A", "NARRATOR"], self.revisions()))
+        updated, = self.library()
+        clip = f"designed_voices/{updated['filename']}"
+        self.assertEqual(updated, {**entry, "name": "Aunt May", "description": "Bright.", "sample_text": "Good day.",
+                                   "language": "English", "filename": updated["filename"]})
+        self.assertRegex(clip, r"^designed_voices/aunt_may_[0-9a-f]{8}\.wav$")
+        moved = {"type": "clone", "ref_audio": clip, "ref_text": "Good day.", "ref_language": "English"}
+        self.assertEqual(self.voices(), {**voices, "A": {**moved, "description": "Bright.", "character_style": "Warm."},
+                                         "NARRATOR": {**moved, "description": "Of the user."}})
+        self.assertEqual(self.content(clip), sound)
+        self.assertEqual([os.path.exists(self.path(rel)) for rel in (old, take)], [False, False])
+        self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["pending", "done"])
+
+        self.open(reply.json()["backup"])
+        self.assertEqual(self.voices(), voices)
+        self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done", "done"])
+
+    def test_new_audio_for_a_clip_that_no_clone_voice_has(self):
+        """A preset voice with a clip from before keeps it: its rendered lines are signed with that file."""
+        for voices, stays in (({"A": {**_custom_voices("A")["A"], "ref_audio": "designed_voices/v.wav"}}, True), ({}, False)):
+            with self.subTest(stays=stays):
+                self.clip("designed_voices/v.wav")
+                self.set_library({"id": "v", "name": "May", "description": "Calm.", "sample_text": "Hello.",
+                                  "filename": "v.wav"})
+                self.set_voices(voices)
+                reply = self.update_design("v", os.path.basename(self.take(9)))
+                self.assertEqual((reply.json()["moved"], reply.json()["backup"]), ([], None))
+                self.assertEqual((self.voices(), self.revisions()), (voices, []))
+                self.assertEqual(os.path.exists(self.path("designed_voices/v.wav")), stays)
+                self.assertTrue(os.path.isfile(self.path(f"designed_voices/{self.library()[0]['filename']}")))
+
+    def test_a_refused_or_failed_update_changes_nothing(self):
+        self.voice_with_a_check()
+        before = project_files_of(self.root)
+        for status, fields in ((404, {"voice_id": "x"}), (400, {"voice_id": "v", "name": "?!"}),
+                               (400, {"voice_id": "v", "preview_file": "../v.wav"}),
+                               (404, {"voice_id": "v", "preview_file": "gone.wav"}),
+                               (422, {"voice_id": "v", "preview_file": "new.wav", "language": "Ukrainian"})):
+            self.assertEqual(self.update_design(**fields).status_code, status, fields)
+        self.assertEqual((project_files_of(self.root), self.revisions()), (before, []))
+        with mock.patch.object(project_store, "save_auto_revision", side_effect=OSError(errno.ENOSPC, "No space")):
+            self.assertEqual(self.update_design("v", "new.wav").status_code, 422)
+        self.assertEqual(project_files_of(self.root), before)
+        with mock.patch.object(self.app, "atomic_json_write", side_effect=OSError(errno.ENOSPC, "No space")):
+            self.assertEqual(self.update_design("v", "new.wav").status_code, 500)
+        self.assertEqual(project_files_of(self.root), before)
+        # The voices were saved with the new clip, the list was not: both clips stay.
+        with mock.patch.object(voice_assets, "atomic_json_write", side_effect=OSError(errno.ENOSPC, "No space")):
+            self.assertEqual(self.update_design("v", "new.wav").status_code, 500)
+        self.assertTrue(os.path.isfile(self.path(self.voices()["A"]["ref_audio"])))
+        self.assertTrue(os.path.isfile(self.path("designed_voices/v.wav")))
+
+    def test_save_as_copies_the_voice_without_a_new_preview(self):
+        clip = self.clip("designed_voices/v.wav", 3)
+        entry = {"id": "v", "name": "May", "description": "Calm.", "sample_text": "Hello.", "language": "Russian",
+                 "filename": "v.wav", "persona": "MAY"}
+        self.set_library(entry)
+        reply = self.save_design(None, copy_of="v")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        listed, copied = self.library()
+        self.assertEqual(listed, entry)
+        self.assertEqual(copied, {"id": reply.json()["voice_id"], "name": "Aunt May", "description": "Calm.",
+                                  "sample_text": "Hello.", "language": "Russian", "filename": copied["filename"]})
+        self.assertNotEqual(copied["filename"], "v.wav")
+        self.assertEqual(self.content(f"designed_voices/{copied['filename']}"), self.content(clip))
+        self.assertEqual(self.save_design(None, copy_of="x").status_code, 404)
+        for fields in ({}, {"preview_file": "a.wav", "copy_of": "v"}):
+            self.assertEqual(self.save_design(**{"preview_file": None, **fields}).status_code, 422, fields)
+        os.remove(self.path(clip))
+        self.assertEqual(self.save_design(None, copy_of="v").status_code, 404)
+        self.assertEqual(len(self.library()), 2)
 
     def test_same_name_uploads_keep_their_bytes(self):
         with mock.patch.object(self.app.time, "time", return_value=1e9):

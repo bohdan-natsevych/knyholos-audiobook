@@ -337,6 +337,8 @@ Create new voices from text descriptions without needing reference audio.
 - **Describe a voice** in natural language (e.g., "A warm elderly woman with a gentle, raspy voice and a slight Southern drawl")
 - **Preview** the voice with sample text before saving
 - **Save to library** for use as clone voice references in the Voices tab
+- **Edit** a saved voice: **Save** changes it in place, **Save As** makes a new one. New audio also goes to the voices that use it, after a backup of the project; their rendered lines become pending
+- **Delete** takes a voice out of the library; its audio stays while a speaker uses it
 - Uses the Qwen3-TTS VoiceDesign model to synthesize voice characteristics from descriptions
 
 ### Editor Tab
@@ -698,18 +700,25 @@ curl -X POST http://127.0.0.1:4200/api/cancel_persona
 # Preview a voice from text description
 curl -X POST http://127.0.0.1:4200/api/voice_design/preview \
   -H "Content-Type: application/json" \
-  -d '{"description": "A warm, deep male voice", "text": "Hello world."}'
+  -d '{"description": "A warm, deep male voice", "sample_text": "Hello world."}'
 
-# Save a designed voice
+# Save a preview as a designed voice (preview_file: the file name in the preview's audio_url;
+# or copy_of: the id of a designed voice to copy)
 curl -X POST http://127.0.0.1:4200/api/voice_design/save \
   -H "Content-Type: application/json" \
-  -d '{"name": "warm_narrator", "description": "A warm, deep male voice", "text": "Hello world."}'
+  -d '{"name": "warm_narrator", "description": "A warm, deep male voice", "sample_text": "Hello world.", "preview_file": "preview_file_here.wav"}'
+
+# Change a designed voice in place. With preview_file (else null) it gets new audio, and so do the
+# clone voices that use it: the reply names them (moved) and the backup made before
+curl -X PUT http://127.0.0.1:4200/api/voice_design/voice_id_here \
+  -H "Content-Type: application/json" \
+  -d '{"name": "warm_narrator", "description": "A warm, deep male voice", "text": "Hello world.", "preview_file": null}'
 
 # List saved designed voices
 curl http://127.0.0.1:4200/api/voice_design/list
 
-# Delete a designed voice
-curl -X DELETE http://127.0.0.1:4200/api/voice_design/delete/voice_id_here
+# Delete a designed voice (its audio stays while a speaker uses it)
+curl -X DELETE http://127.0.0.1:4200/api/voice_design/voice_id_here
 ```
 
 ### Deferred Features

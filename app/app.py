@@ -414,11 +414,27 @@ class VoiceDesignPreviewRequest(BaseModel):
     language: Optional[Annotated[str, config_store.offered("languages")]] = None  # None = the book's language
 
 class VoiceDesignSaveRequest(BaseModel):
+    """The audio of the new voice is a preview or that of another designed voice."""
     name: str
     description: str
     sample_text: str
-    preview_file: str
+    preview_file: Optional[str] = None
+    copy_of: Optional[str] = None       # id of a designed voice, whose language the new voice has too
     # The language of the preview, which its reply names; None = the book's language
+    language: Optional[Annotated[str, config_store.offered("languages")]] = None
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if (self.preview_file is None) == (self.copy_of is None):
+            raise ValueError("send either preview_file or copy_of")
+        return self
+
+class VoiceDesignUpdateRequest(BaseModel):
+    name: str
+    description: str
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]    # what the audio says
+    preview_file: Optional[str] = None  # new audio; None keeps the clip
+    # The language of the preview, as in VoiceDesignSaveRequest
     language: Optional[Annotated[str, config_store.offered("languages")]] = None
 
 class LoraTrainingRequest(BaseModel):
@@ -2255,6 +2271,12 @@ async def export_script():
 
 ## ── Voice Designer ──────────────────────────────────────────────
 
+def _library_voice(library: list, voice_id: str) -> dict:
+    entry = next((v for v in library if v["id"] == voice_id), None)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Voice not found")
+    return entry
+
 def _delete_library_voice(folder: str, voice_id: str):
     """Take a voice out of a library; its clip stays while a voice of the project has it.
     CLAUDE CODE: A batch render uses the clips that the voices had at its start, so not while one works."""
@@ -2262,9 +2284,7 @@ def _delete_library_voice(folder: str, voice_id: str):
     _require_project_idle()
     read_json_object(VOICE_CONFIG_PATH)     # 409: without it nobody knows whether the clip is in use
     with voice_assets.changed_library(DATA_DIR, folder) as library:
-        entry = next((v for v in library if v["id"] == voice_id), None)
-        if not entry:
-            raise HTTPException(status_code=404, detail="Voice not found")
+        entry = _library_voice(library, voice_id)
         library.remove(entry)
     voice_assets.delete_if_unused(DATA_DIR, voice_assets.library_clip(folder, entry))
 
@@ -2326,13 +2346,70 @@ def _voice_clip_name(name: str) -> str:
 async def voice_design_save(request: VoiceDesignSaveRequest):
     """Save a preview voice as a permanent designed voice."""
     _require_design_library_free()
-    preview_path = _preview_path(request.preview_file)
     clip_name = _voice_clip_name(request.name)
-    language = request.language or config_store.load(CONFIG_PATH).language
-    entry = voice_assets.add_voice(DATA_DIR, voice_assets.DESIGNED, clip_name, preview_path, name=request.name,
+    if request.copy_of is None:
+        source = _preview_path(request.preview_file)
+        language = request.language or config_store.load(CONFIG_PATH).language
+    else:
+        original = _library_voice(voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED), request.copy_of)
+        source = os.path.join(DATA_DIR, voice_assets.library_clip(voice_assets.DESIGNED, original))
+        language = original.get("language")
+        if not os.path.isfile(source):
+            raise HTTPException(status_code=404, detail="The audio of this voice is missing: generate a preview")
+    entry = voice_assets.add_voice(DATA_DIR, voice_assets.DESIGNED, clip_name, source, name=request.name,
                                    description=request.description, sample_text=request.sample_text, language=language)
     logger.info(f"Designed voice saved: '{request.name}' as {entry['filename']}")
     return {"status": "saved", "voice_id": entry["id"]}
+
+@app.put("/api/voice_design/{voice_id}")
+async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
+    """Change a designed voice in place. With `preview_file` it gets new audio, and the clone voices of the
+    project that have the old clip get the new one, after a backup; their rendered lines become pending.
+    The reply names them in `moved`. Without it no voice changes."""
+    _require_project_ready()
+    _require_project_idle()
+    entry = _library_voice(voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED), voice_id)
+    clip_name = _voice_clip_name(request.name)
+    changes = {"name": request.name, "description": request.description, "sample_text": request.text}
+    moved, backup, new_clip, released = [], None, None, []
+    if request.preview_file is not None:
+        preview_path = _preview_path(request.preview_file)
+        changes["language"] = request.language or config_store.load(CONFIG_PATH).language
+        old_clip = voice_assets.library_clip(voice_assets.DESIGNED, entry)
+        released = [old_clip]
+        voices = read_json_object(VOICE_CONFIG_PATH)
+        # CLAUDE CODE: Only clone voices. A voice of another type can have the clip from before, and its rendered
+        # lines are signed with that file, so it keeps it.
+        moved = [speaker for speaker, voice in voices.items()
+                 if voice and voice.get("type") == "clone" and voice.get("ref_audio")
+                 and voice_assets.clip_key(DATA_DIR, voice["ref_audio"]) == voice_assets.clip_key(DATA_DIR, old_clip)]
+        if moved:
+            backup = _backup_before("before updating a designed voice")
+        for speaker in moved:
+            voice = voices[speaker]
+            released += voice_assets.voice_files(voice)
+            voice.pop("ref_check", None)    # it is about the old clip
+            if voice.get("description") == entry.get("description"):
+                voice["description"] = request.description
+    try:
+        if request.preview_file is not None:
+            new_clip = voice_assets.add_clip(DATA_DIR, voice_assets.DESIGNED, clip_name, preview_path)
+            changes["filename"] = os.path.basename(new_clip)
+        if moved:
+            for speaker in moved:
+                voices[speaker].update(ref_audio=new_clip, ref_text=request.text, ref_language=changes["language"])
+            atomic_json_write(voices, VOICE_CONFIG_PATH)
+        with voice_assets.changed_library(DATA_DIR, voice_assets.DESIGNED) as library:
+            _library_voice(library, voice_id).update(changes)
+    except BaseException:
+        if new_clip:
+            voice_assets.delete_if_unused(DATA_DIR, new_clip)
+        raise
+    for path in released:
+        voice_assets.delete_if_unused(DATA_DIR, path)
+    logger.info(f"Designed voice updated: '{request.name}' ({voice_id})"
+                + (f"; new clip for {', '.join(moved)}" if moved else ""))
+    return {"status": "updated", "voice_id": voice_id, "moved": moved, "backup": backup}
 
 @app.get("/api/voice_design/list")
 async def voice_design_list():
