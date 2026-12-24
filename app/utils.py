@@ -287,6 +287,12 @@ def file_lock(path, timeout=10):
             set_lock(False)
 
 
+def lines_lock(chunks_path):
+    """file_lock for who replaces or reads and writes the project's lines (chunks.json): the app
+    (ProjectManager._chunks_lock) and the script and review processes at their end."""
+    return file_lock(chunks_path, timeout=30)
+
+
 def replace_with_retries(tmp_path, target_path, max_retries):
     """os.replace with exponential backoff for Windows file locks (Access is denied / file in use)."""
     for attempt in range(max_retries):

@@ -23,9 +23,10 @@ import script_check
 import text_integrity
 import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines,
-                   project_book, read_book, read_json_list, read_json_object, read_narration, replace_with_retries,
-                   save_narration, source_id)
+                   lines_lock, project_book, read_book, read_json_list, read_json_object, read_narration,
+                   replace_with_retries, save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
+from jobs import JobCancelled, JobRegistry
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
@@ -320,9 +321,36 @@ CHECK_RESULT_SAVE_SECONDS = 60
 CHUNK_LISTS_KEPT = 8
 
 
+class _LinesLock:
+    """Held for every read and write of chunks.json, by one thread of all processes at a time.
+    CLAUDE CODE: A script or review process replaces the lines at its end (utils.lines_lock): without the lock a read
+    before that and its write after it would bring the old lines back."""
+    def __init__(self, chunks_path):
+        self._chunks_path = chunks_path
+        self._thread_lock = threading.Lock()
+        self._process_lock = None
+
+    def __enter__(self):
+        self._thread_lock.acquire()
+        try:
+            process_lock = lines_lock(self._chunks_path)
+            process_lock.__enter__()
+            self._process_lock = process_lock
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def __exit__(self, *error):
+        try:
+            self._process_lock.__exit__(*error)
+        finally:
+            self._thread_lock.release()
+
+
 class ProjectManager:
     def __init__(self, root_dir):
         self.root_dir = root_dir
+        self.jobs = JobRegistry()
         self.script_path = os.path.join(root_dir, "annotated_script.json")
         self.chunks_path = os.path.join(root_dir, "chunks.json")
         self.voicelines_dir = os.path.join(root_dir, "voicelines")
@@ -335,7 +363,7 @@ class ProjectManager:
 
         self.engine = None
         self._engine_lock = threading.Lock()
-        self._chunks_lock = threading.Lock()  # Thread-safe file writes
+        self._chunks_lock = _LinesLock(self.chunks_path)
         # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
         # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
         self._unsaved_clips = {}
@@ -358,7 +386,8 @@ class ProjectManager:
         self._sent_chunk_lists = {}
         self._sent_chunk_lists_lock = threading.Lock()
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
-        self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
+        self._check_job_running = None   # the job of the clips that wait for their check
+        self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy)
 
     def engine_and_settings(self):
         """(the shared TTS engine, the settings it was made from), made anew when config.json has
@@ -436,6 +465,21 @@ class ProjectManager:
         for job in jobs:
             self.clip_checker.submit({**job, "threads": config["tts"]["check_threads"],
                                       "path": os.path.join(self.root_dir, job["audio_path"])})
+
+    def _checks_busy(self, busy):
+        """The clips that wait for their check are one job, from the first until none is left."""
+        if busy:
+            self._check_job_running = self.jobs.adopt("clip_check")
+        else:
+            job, self._check_job_running = self._check_job_running, None
+            self.jobs.finish(job, "cancelled" if job.cancel.is_set() else "succeeded")
+
+    def cancel_checks(self):
+        """Drop the clip checks that have not begun; their lines go back to done, unchecked."""
+        running = self._check_job_running
+        if running:
+            running.cancel.set()
+        self._release_unchecked(self.clip_checker.drop_pending())
 
     def _apply_check_result(self, job, ok, heard, error, reason=""):
         """Store a check result on its line, unless the line was edited or re-rendered meanwhile.
@@ -516,6 +560,8 @@ class ProjectManager:
         if not uids:
             return
         with self._chunks_lock:
+            if not os.path.exists(self.chunks_path):
+                return
             chunks = self._read_chunks()
             for chunk in chunks:
                 if chunk.get("status") == "checking" and (chunk["uid"], chunk.get("audio_path")) in uids:
@@ -539,7 +585,7 @@ class ProjectManager:
         """resume_interrupted_checks for the clips in _waiting_checks that still wait."""
         config = self._load_config()
         with self._chunks_lock:
-            chunks = self._read_chunks()
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             waiting, self._waiting_checks = self._waiting_checks, {}
             stuck = [c for c in chunks if c.get("status") == "checking" and c["uid"] in waiting
                      and c.get("clip_version") == waiting[c["uid"]]]
@@ -609,10 +655,13 @@ class ProjectManager:
         self.reset_engine()
 
     def _wait_for_checks(self, cancel_check):
-        """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
+        """Wait for queued clip checks; on cancel drop the rest. False when cancelled, here or by
+        the cancel of the checks' own job."""
+        checks = self._check_job_running
+        cancelled_before = checks is None or checks.cancel.is_set()
         if self.clip_checker.wait(cancel_check):
-            return True
-        self._release_unchecked(self.clip_checker.drop_pending())
+            return cancelled_before or not checks.cancel.is_set()
+        self.cancel_checks()
         return False
 
     def accept_clip(self, uid):
@@ -761,11 +810,10 @@ class ProjectManager:
 
     def _lines_to_read(self):
         """The rows of chunks.json, or the entries of annotated_script.json while there are none."""
-        if os.path.exists(self.chunks_path):
-            with self._chunks_lock:
-                chunks = self._read_chunks()
-            if chunks:
-                return chunks
+        with self._chunks_lock:
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+        if chunks:
+            return chunks
         return read_json_list(self.script_path) if os.path.exists(self.script_path) else []
 
     def set_speaker_ok(self, uid, ok):
@@ -824,12 +872,13 @@ class ProjectManager:
         """Check up-to-date clips that have no check result yet (all, or those of `indices`).
 
         Lines that fail the check become "error"; Render Pending re-renders
-        them. Returns {"checked": count, "failed": [row ids]}.
+        them. Returns {"checked": count, "failed": [row ids], "stopped": whether cancel_check()
+        left clips unchecked}.
         """
         config = self._load_config()
         lines = _LineRoutes(self._load_voice_config(), config)
         if not self.refresh_stale():
-            return {"checked": 0, "failed": []}
+            return {"checked": 0, "failed": [], "stopped": False}
         wanted = None if indices is None else set(indices)
         jobs = []
         with self._chunks_lock:
@@ -852,10 +901,10 @@ class ProjectManager:
                 atomic_json_write(chunks, self.chunks_path)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
         self._submit_checks(jobs, config)
-        self._wait_for_checks(cancel_check)
+        stopped = not self._wait_for_checks(cancel_check)
         uids = {job["uid"] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
-        return {"checked": len(jobs), "failed": failed}
+        return {"checked": len(jobs), "failed": failed, "stopped": stopped}
 
     def voices_revision(self):
         """voice_assets.voices_revision of the saved voices."""
@@ -887,13 +936,15 @@ class ProjectManager:
         """The lines of chunks.json, built from annotated_script.json when there is none yet;
         [] without either. Raises ProjectFileError for a file that cannot be used."""
         with self._chunks_lock:
-            if os.path.exists(self.chunks_path):
-                return self._read_chunks()
-            if not os.path.exists(self.script_path):
-                return []
-            chunks = self._numbered(self._new_rows(read_json_list(self.script_path), self._load_config()))
-            atomic_json_write(chunks, self.chunks_path)
-            return chunks
+            return self._read_chunks() if os.path.exists(self.chunks_path) else self._build_chunks()
+
+    def _build_chunks(self):
+        """The lines made from annotated_script.json; [] without it. Caller holds _chunks_lock."""
+        if not os.path.exists(self.script_path):
+            return []
+        chunks = self._numbered(self._new_rows(read_json_list(self.script_path), self._load_config()))
+        atomic_json_write(chunks, self.chunks_path)
+        return chunks
 
     def _find_line(self, uid):
         """(the lines of chunks.json, the position of the line `uid` in them); raises LineGone without it. Call it
@@ -1195,7 +1246,10 @@ class ProjectManager:
         if self._waiting_checks:
             self._resume_waiting_checks()   # both files can be read again
         with self._chunks_lock:
-            chunks = self._read_chunks()
+            # CLAUDE CODE: A script or review process may have removed the file since.
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else None
+            if chunks is None:
+                return self._build_chunks()
             changed = False
             for chunk in chunks:
                 if chunk.get("status") == "done" and not lines.is_current(chunk):
@@ -1343,18 +1397,19 @@ class ProjectManager:
 
             print(f"Generating chunk {index}: speaker={speaker}, instruct='{instruct}', text='{text[:50]}...'")
 
-            # Generate to temp file (unique per chunk for parallel processing)
-            temp_path = os.path.join(self.root_dir, f"temp_chunk_{uid}.wav")
-
-            # Pass canonical speaker to the TTS engine so it uses the aliased config
-            engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
-            if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                raise RuntimeError("Generated audio file is missing or empty")
-            if sf.info(temp_path).frames == 0:
-                os.remove(temp_path)
-                raise RuntimeError("Generated audio has 0 duration")
-
-            audio_path = self._store_clip(temp_path, uid, canonical_speaker)
+            # CLAUDE CODE: A name of its own: two jobs can render the same line.
+            temp_path = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav")
+            try:
+                # Pass canonical speaker to the TTS engine so it uses the aliased config
+                engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
+                if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+                    raise RuntimeError("Generated audio file is missing or empty")
+                if sf.info(temp_path).frames == 0:
+                    raise RuntimeError("Generated audio has 0 duration")
+                audio_path = self._store_clip(temp_path, uid, canonical_speaker)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
             fields, check = self._clip_fields(text, audio_path, render_sig, config)
             missing = self._update_chunks_by_uid({uid: fields})
             if missing:
@@ -1434,14 +1489,15 @@ class ProjectManager:
         more = f" and {len(problems) - 10} more" if len(problems) > 10 else ""
         return f"{len(problems)} of {total} lines have no up-to-date audio: {rows}{more}"
 
-    def _write_timeline(self, chunks, wav_path, allow_partial, track_dir=None):
+    def _write_timeline(self, chunks, wav_path, allow_partial, track_dir=None, cancel_check=None):
         """Decode the clips of `chunks` one at a time and write them, with pauses,
         to wav_path (and, with track_dir, to one track per speaker).
 
         Returns (timeline, problems, track_files): timeline is a list of (chunk,
         start_ms, end_ms); problems lists chunks whose clip could not be decoded;
         track_files maps each speaker to its track file, in order of first
-        appearance. Raises ExportBlocked on an undecodable clip unless allow_partial.
+        appearance. Raises ExportBlocked on an undecodable clip unless allow_partial, and
+        JobCancelled when cancel_check() is true.
         """
         pause_ms, same_speaker_pause_ms, scene_pause_ms = self._load_pause_defaults()
         timeline, problems = [], []
@@ -1452,6 +1508,8 @@ class ProjectManager:
         prev = None
         try:
             for chunk in chunks:
+                if cancel_check and cancel_check():
+                    raise JobCancelled
                 full = os.path.join(self.root_dir, chunk["audio_path"])
                 try:
                     segment = AudioSegment.from_file(full)
@@ -1530,8 +1588,9 @@ class ProjectManager:
             return ""
         return " PARTIAL PREVIEW: " + self._problem_summary(problems, total) + "."
 
-    def merge_audio(self, lines_digest, allow_partial=False):
-        """Write cloned_audiobook.mp3. Returns (success, message).
+    def merge_audio(self, lines_digest, allow_partial=False, cancel_check=None):
+        """Write cloned_audiobook.mp3. Returns (success, message). Raises JobCancelled when
+        cancel_check() is true before the end; the old file stays then.
 
         Fails when the lines are not those of `lines_digest` (_prepare_export), and unless
         every line with text has an up-to-date clip, except with allow_partial, which
@@ -1542,25 +1601,25 @@ class ProjectManager:
             output_path = os.path.join(self.root_dir, output_filename)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 wav_path = os.path.join(tmp, "book.wav")
-                _, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial)
+                _, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial, cancel_check=cancel_check)
                 problems += decode_problems
                 tmp_mp3 = os.path.join(tmp, "book.mp3")
-                _run_ffmpeg(["-i", wav_path, "-c:a", "libmp3lame", "-b:a", "128k", tmp_mp3])
+                _run_ffmpeg(["-i", wav_path, "-c:a", "libmp3lame", "-b:a", "128k", tmp_mp3], cancel_check)
                 os.replace(tmp_mp3, output_path)
         except ExportBlocked as e:
             return False, str(e)
         return True, output_filename + self._partial_note(problems, total)
 
-    def export_audacity(self, lines_digest, allow_partial=False):
+    def export_audacity(self, lines_digest, allow_partial=False, cancel_check=None):
         """Export project as an Audacity-compatible zip with per-speaker WAV tracks,
         a LOF file for auto-import, and a labels file for chunk annotations.
-        `lines_digest`: see _prepare_export."""
+        `lines_digest`: see _prepare_export; `cancel_check`: see merge_audio."""
         try:
             chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
             zip_path = os.path.join(self.root_dir, "audacity_export.zip")
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 timeline, decode_problems, track_files = self._write_timeline(
-                    chunks, os.path.join(tmp, "book.wav"), allow_partial, track_dir=tmp)
+                    chunks, os.path.join(tmp, "book.wav"), allow_partial, track_dir=tmp, cancel_check=cancel_check)
                 problems += decode_problems
 
                 speakers_ordered = list(track_files)
@@ -1575,13 +1634,16 @@ class ProjectManager:
                     zf.writestr("project.lof", lof_content)
                     zf.writestr("labels.txt", "\n".join(label_lines) + "\n")
                     for speaker in speakers_ordered:
+                        if cancel_check and cancel_check():
+                            raise JobCancelled
                         zf.write(track_files[speaker], f"{sanitize_filename(speaker)}.wav")
                 os.replace(tmp_zip, zip_path)
         except ExportBlocked as e:
             return False, str(e)
         return True, zip_path + self._partial_note(problems, total)
 
-    def merge_m4b(self, lines_digest, per_chunk_chapters=False, metadata=None, allow_partial=False):
+    def merge_m4b(self, lines_digest, per_chunk_chapters=False, metadata=None, allow_partial=False,
+                  cancel_check=None):
         """Merge audio chunks into an M4B audiobook with chapter markers.
 
         Args:
@@ -1592,6 +1654,7 @@ class ProjectManager:
             metadata: Optional dict with keys: title, author, narrator, year,
                 description, cover_path (absolute path to cover image).
             allow_partial: Export even if some lines have no up-to-date audio.
+            cancel_check: See merge_audio.
 
         Returns:
             tuple: (success: bool, message: str)
@@ -1602,7 +1665,8 @@ class ProjectManager:
             chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 wav_path = os.path.join(tmp, "book.wav")
-                timeline, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial)
+                timeline, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial,
+                                                                    cancel_check=cancel_check)
                 problems += decode_problems
 
                 chapters = self._build_m4b_chapters(timeline, per_chunk_chapters, metadata.get("title"))
@@ -1638,7 +1702,7 @@ class ProjectManager:
                     args += ["-map", "1:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
                 tmp_m4b = os.path.join(tmp, "book.m4b")
                 args += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", tmp_m4b]
-                _run_ffmpeg(args)
+                _run_ffmpeg(args, cancel_check)
                 os.replace(tmp_m4b, output_path)
         except ExportBlocked as e:
             return False, str(e)
@@ -1744,23 +1808,21 @@ class ProjectManager:
                 progress_callback(0, len(unusable), total)
             indices = [idx for idx in indices if idx not in unusable]
 
+        def render(uid):
+            # CLAUDE CODE: A line is marked only when its own render starts, so a cancel, which lets
+            # the renders that have started end, leaves the others as they were.
+            return None if cancel_check and cancel_check() else self.generate_chunk_audio(uid)
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(self.generate_chunk_audio, uid_by_index[idx]): idx
-                for idx in indices
-            }
-
-            cancelled = False
+            futures = {executor.submit(render, uid_by_index[idx]): idx for idx in indices}
             for future in as_completed(futures):
-                if cancel_check and cancel_check():
-                    cancelled = True
-                    print("[CANCEL] Cancellation requested — stopping parallel generation")
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    break
-
                 idx = futures[future]
                 try:
-                    success, msg = future.result()
+                    rendered = future.result()
+                    if rendered is None:
+                        results["cancelled"] += 1
+                        continue
+                    success, msg = rendered
                     if success:
                         results["completed"].append(idx)
                         results["audio_seconds"] += self._clip_seconds(msg)
@@ -1774,15 +1836,6 @@ class ProjectManager:
 
                 if progress_callback:
                     progress_callback(len(results["completed"]), len(results["failed"]), total)
-
-            # Reset remaining "generating" chunks to "pending"
-            if cancelled:
-                done_indices = set(results["completed"]) | {idx for idx, _ in results["failed"]}
-                pending = {uid_by_index[idx] for idx in indices if idx not in done_indices}
-                for chunk in self.load_chunks():
-                    if chunk["uid"] in pending and chunk.get("status") == "generating":
-                        results["cancelled"] += 1
-                self._update_chunks_by_uid({uid: {"status": "pending"} for uid in pending})
 
         results["wall_seconds"] = time.time() - t_start
         print(f"Parallel generation complete: {len(results['completed'])} succeeded, "
@@ -2010,7 +2063,7 @@ class ProjectManager:
         not_run = [uid_by_index[idx] for idx in indices if idx not in attempted]
         results["cancelled"] = len(not_run)
         if not_run:
-            self._update_chunks_by_uid({uid: {"status": "pending"} for uid in not_run})
+            self._release_generating(not_run)
 
         results["wall_seconds"] = time.time() - t_start
         print(f"Batch generation complete: {len(results['completed'])} succeeded, "
@@ -2056,7 +2109,8 @@ class ProjectManager:
         each line as two halves joined into one clip.
 
         Returns first_pass's results plus "check_failed": row ids of lines that
-        still fail after the last retry.
+        still fail after the last retry, and "stopped": whether cancel_check() left
+        something undone.
         """
         # CLAUDE CODE: Taken before the first pass: rows inserted or deleted in the
         # Editor during the render shift row positions, not uids.
@@ -2088,7 +2142,7 @@ class ProjectManager:
         """render_with_checks for the lines `uids`."""
         config = self._load_config()
         results = first_pass(indices)
-        results["check_failed"] = []
+        results["check_failed"], results["stopped"] = [], bool(results["cancelled"])
         if not self._checks_enabled(config):
             return results
         passes = config["tts"]["check_retry_passes"]
@@ -2100,6 +2154,7 @@ class ProjectManager:
             log("Waiting for clip checks...")
             if not self._wait_for_checks(cancel_check):
                 log("[CANCEL] Clip checks stopped; unchecked lines stay done")
+                results["stopped"] = True
                 break
             failed_chunks = [c for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
             results["check_failed"] = [c["id"] for c in failed_chunks]
@@ -2109,7 +2164,10 @@ class ProjectManager:
                 stopped.update(c["uid"] for c in unrendered)
                 log(f"Clip check: {len(unrendered)} line(s) could not be rendered again and keep the clip that "
                     f"failed: rows {', '.join(str(c['id']) for c in unrendered)}: {unrendered[0]['error']}")
-            if not failed_chunks or n > passes or (cancel_check and cancel_check()):
+            if not failed_chunks or n > passes:
+                break
+            if cancel_check and cancel_check():
+                results["stopped"] = True
                 break
             repeated = []
             for c in failed_chunks:
@@ -2150,13 +2208,27 @@ def _write_silence(soundfile, frames, block=48000):
         frames -= n
 
 
-def _run_ffmpeg(args):
-    """Run ffmpeg with `args` (overwriting outputs); raises ExportBlocked on failure."""
+def _run_ffmpeg(args, cancel_check=None):
+    """Run ffmpeg with `args` (overwriting outputs); raises ExportBlocked on failure and
+    JobCancelled, with ffmpeg stopped, when cancel_check() is true."""
     cmd = ["ffmpeg", "-y", "-loglevel", "error"] + args
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError:
         raise ExportBlocked("ffmpeg was not found on PATH")
-    if result.returncode != 0:
-        print(f"FFmpeg stderr: {result.stderr[-500:]}")
-        raise ExportBlocked(f"FFmpeg failed (exit {result.returncode})")
+    with process:
+        deadline = time.monotonic() + 3600
+        while True:
+            try:
+                _, errors = process.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                cancelled = cancel_check and cancel_check()
+                if cancelled or time.monotonic() > deadline:
+                    process.kill()
+                    process.communicate()
+                    raise JobCancelled if cancelled else ExportBlocked("FFmpeg did not finish within an hour")
+    if process.returncode != 0:
+        print(f"FFmpeg stderr: {errors[-500:]}")
+        raise ExportBlocked(f"FFmpeg failed (exit {process.returncode})")

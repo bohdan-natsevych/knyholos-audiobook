@@ -13,12 +13,13 @@ import text_integrity
 from openai import OpenAI
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
 from character_guide import guide_label_fixes, load_for
+from jobs import stage_run
 from paths import config_path, data_dir, data_path
 from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
-                   is_gemini_model, read_book, read_json_object, read_or_exit, save_narration, source_id,
-                   without_thinking)
+                   is_gemini_model, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
+                   source_id, without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -620,13 +621,13 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
     # fails leaves the old script its mode. First, since the app can have state.json open for a
     # moment: the old script then keeps its book passages too.
     save_narration(data_dir(), **narration)
-    atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
-    atomic_json_write(all_entries, output_path)
-
     chunks_path = data_path("chunks.json")
-    if os.path.exists(chunks_path):
-        os.remove(chunks_path)
-        print("Cleared old chunks.json")
+    with lines_lock(chunks_path):
+        atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
+        atomic_json_write(all_entries, output_path)
+        if os.path.exists(chunks_path):
+            os.remove(chunks_path)
+            print("Cleared old chunks.json")
 
     spoken = [e for e in all_entries if e.get("structure") != SCENE_BREAK]
     speakers = set(entry.get("speaker") or entry.get("type") or "UNKNOWN" for entry in spoken)
@@ -1081,4 +1082,5 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    with stage_run("script"):
+        main()

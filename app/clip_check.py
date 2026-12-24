@@ -298,11 +298,13 @@ class ClipChecker:
     optionally "threads" (ref_check.set_cpu_threads; 0 or missing leaves PyTorch's setting),
     plus any keys the caller needs back; on_result(job, ok, heard, error, reason)
     receives each result, with error set (and ok None) when the check itself
-    could not run.
+    could not run. on_busy(True) is called when the first clip is submitted, on_busy(False)
+    when none is left without a result.
     """
 
-    def __init__(self, on_result, check_fn=check_clip):
+    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None):
         self._on_result = on_result
+        self._on_busy = on_busy
         self._check_fn = check_fn
         self._queue = queue.Queue()
         self._cond = threading.Condition()
@@ -311,11 +313,17 @@ class ClipChecker:
 
     def submit(self, job):
         with self._cond:
-            self._pending += 1
+            self._change_pending(1)
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="clip-check", daemon=True)
                 self._thread.start()
         self._queue.put(job)
+
+    def _change_pending(self, change):
+        """Caller holds _cond."""
+        before, self._pending = self._pending, self._pending + change
+        if bool(before) != bool(self._pending):
+            self._on_busy(bool(self._pending))
 
     def _run(self):
         while True:
@@ -334,7 +342,7 @@ class ClipChecker:
                 print(f"Clip check result could not be saved: {e}")
             finally:
                 with self._cond:
-                    self._pending -= 1
+                    self._change_pending(-1)
                     self._cond.notify_all()
 
     def pending(self) -> int:
@@ -360,6 +368,6 @@ class ClipChecker:
             except queue.Empty:
                 break
         with self._cond:
-            self._pending -= len(dropped)
+            self._change_pending(-len(dropped))
             self._cond.notify_all()
         return dropped

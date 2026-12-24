@@ -2,6 +2,7 @@ import asyncio
 import codecs
 import contextlib
 import dataclasses
+import functools
 import os
 import posixpath
 import sys
@@ -33,6 +34,7 @@ from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
 import failed_parts
+import jobs
 import paths
 import persona_stages
 import project_store
@@ -144,6 +146,10 @@ async def route_error(request: Request, e: routing.RouteError):
 async def lines_not_ready(request: Request, e: LinesNotReady):
     return JSONResponse({"detail": e.detail, **e.named}, status_code=e.status_code)
 
+@app.exception_handler(jobs.JobConflict)
+async def job_conflict(request: Request, e: jobs.JobConflict):
+    return JSONResponse({"detail": str(e), "job": {"id": e.job.id, "kind": e.job.kind}}, status_code=409)
+
 @app.exception_handler(LineGone)
 async def line_gone(request: Request, e: LineGone):
     return JSONResponse({"detail": str(e), "line_gone": True}, status_code=409)
@@ -185,7 +191,7 @@ def _put_retried_parts(log) -> dict | None:
 
 def _waiting_answers() -> str | None:
     """That the answers of a script retry wait, and why; None when none do, or while a run may still collect them."""
-    if process_state["script"]["running"]:
+    if project_manager.jobs.active("script"):
         return None
     checkpoint = failed_parts.finished_checkpoint(os.path.join(DATA_DIR, failed_parts.CHECKPOINT))
     return _answers_wait() if checkpoint and "retried" in checkpoint else None
@@ -219,7 +225,35 @@ def _resume_lines(when: str):
     except (ProjectFileError, OSError) as e:
         print(f"{when}: {e}")
 
-_resume_lines("Startup")
+def _follow_earlier_stage(job: jobs.Job):
+    """Wait for the stage process of `job`, which an earlier run of the app started, and end the job as it ended."""
+    exit_code = None
+    try:
+        exit_code = jobs.wait_for_stage(DATA_DIR, job.cancel)
+        _resume_lines("After the earlier run")
+    finally:
+        if exit_code == 0:
+            project_manager.jobs.finish(job, "succeeded")
+        elif exit_code is None and job.cancel.is_set():
+            project_manager.jobs.finish(job, "cancelled")
+        else:
+            project_manager.jobs.finish(job, "failed", "The run stopped before its end." if exit_code is None else
+                                        f"The run failed with return code {exit_code}.")
+
+def _adopt_earlier_stage() -> bool:
+    """Whether a script, review or persona process of an earlier run of the app still works on the project; it is a
+    job of this app then."""
+    kind = jobs.running_stage(DATA_DIR)
+    if kind is None:
+        return False
+    job = project_manager.jobs.adopt(kind, from_earlier_app=True)
+    job.log("This run was started before the app was started again, so its output is not shown here.")
+    print(f"Startup: {job.running_text}")
+    threading.Thread(target=_follow_earlier_stage, args=(job,), daemon=True).start()
+    return True
+
+if not _adopt_earlier_stage():
+    _resume_lines("Startup")
 
 # CORS for development
 app.add_middleware(
@@ -542,63 +576,49 @@ class BatchPreparerRequest(BaseModel):
     min_confidence: float = 0.85
     min_snr: int = 25
 
-# Global state for process tracking
+# CLAUDE CODE: Only for the tasks of features that this release does not offer (see deferred). All other work is a
+# job (jobs.py).
 process_state = {
-    "script": {"running": False, "logs": []},
-    "persona": {"running": False, "logs": [], "cancel": False, "process": None},
-    "audio": {"running": False, "logs": [], "cancel": False},
-    "audacity_export": {"running": False, "logs": []},
-    "m4b_export": {"running": False, "logs": []},
-    "review": {"running": False, "logs": []},
-    "lora_training": {"running": False, "logs": []},
     "dataset_gen": {"running": False, "logs": []},
     "dataset_builder": {"running": False, "logs": [], "cancel": False},
-    "preparer": {"running": False, "logs": [], "cancel": False, "process": None, "status": "idle", "output_file": None},
+    "preparer": {"running": False, "logs": [], "cancel": False, "status": "idle", "output_file": None},
     "batch_preparer": {"running": False, "logs": [], "cancel": False, "tasks": [], "current_task_idx": -1},
 }
 
-# CLAUDE CODE: The tasks that read or write the working project.
-_PROJECT_TASKS = {"script": "script generation", "review": "script review", "persona": "persona generation",
-                  "audio": "audio rendering, checking or merging", "audacity_export": "Audacity export",
-                  "m4b_export": "M4B export"}
 # CLAUDE CODE: The tasks of features that this release does not offer (see deferred).
 _DEFERRED_TASKS = {"lora_training": "LoRA training", "dataset_gen": "LoRA training",
                    "dataset_builder": "The dataset builder", "preparer": "The dataset preparer",
                    "batch_preparer": "The dataset preparer"}
-# CLAUDE CODE: One object per single-line render, from its request until its clip is stored. The
-# line's status does not tell: it is "generating" only once the render runs, and an edit resets it.
-_line_renders = set()
 
 
-def _start_task(background_tasks: BackgroundTasks, task_name: str, task, *args):
-    """Run `task` after the response.
-    CLAUDE CODE: It counts as running from now on, so that nothing can replace the
-    project between the response and its start (_project_busy)."""
-    state = process_state[task_name]
-    state["running"] = True
-    state["logs"] = []
-    if "cancel" in state:
-        state["cancel"] = False
-    background_tasks.add_task(task, *args)
+def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = "project") -> jobs.Job:
+    """Do work(job) after the response, as a new job (jobs.JobRegistry.run).
+    CLAUDE CODE: Call it right after the checks of the request, without an await in between: the job excludes other
+    work from now on. A check that comes before a backup or other changes needs require_free or _require_project_idle."""
+    job = project_manager.jobs.reserve(kind, scope)
+    background_tasks.add_task(project_manager.jobs.run, job, work)
+    return job
+
+
+def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None) -> jobs.Job:
+    """_start_job for a script, review or persona process (run_process)."""
+    return _start_job(background_tasks, kind, functools.partial(run_process, command, after=after))
 
 
 def _project_busy() -> str | None:
-    """What reads or writes the working project in the background, else None."""
-    for task_name, description in _PROJECT_TASKS.items():
-        if process_state[task_name]["running"]:
-            return f"{description} is running"
-    # CLAUDE CODE: A line's status does not tell: after a crash, or with a damaged config.json at
-    # startup, it says "generating" or "checking" although nothing works on the line.
-    if _line_renders or project_manager.clip_checker.pending():
-        return "lines are rendering or being checked"
-    return None
+    """What reads or writes the working project in the background, else None.
+    CLAUDE CODE: A line's status does not tell: after a crash, or with a damaged config.json at
+    startup, it says "generating" or "checking" although nothing works on the line."""
+    job = project_manager.jobs.active()
+    return job.running_text if job else None
 
 
 def _require_project_idle():
-    """409 while background work uses the project."""
-    busy = _project_busy()
-    if busy:
-        raise HTTPException(status_code=409, detail=f"{busy}: wait until it has finished.")
+    """409 (JobConflict) while background work uses the project: for work that needs no job, since it is done before
+    the reply."""
+    job = project_manager.jobs.active()
+    if job:
+        raise jobs.JobConflict(job)
 
 
 def _interrupted_open() -> dict | None:
@@ -657,10 +677,9 @@ def _require_lines_kept():
     """409 while a change of the lines or their clips would be lost: a script or review run
     replaces chunks.json when it ends, and the backup it took does not have the change."""
     _require_project_ready()
-    for task_name in ("script", "review"):
-        if process_state[task_name]["running"]:
-            raise HTTPException(status_code=409, detail=f"{_PROJECT_TASKS[task_name]} is running and will replace "
-                                                        "the lines: wait until it has finished.")
+    job = project_manager.jobs.active("script", "review")
+    if job:
+        raise jobs.JobConflict(job, f"{job.running_text} and will replace the lines: wait until it has finished.")
 
 
 def _require_text_integrity() -> str:
@@ -719,9 +738,9 @@ def _require_routes(indices: List[int]):
                             route_errors=errors)
 
 
-def _log_skipped_rows(skipped: List[str]):
+def _log_skipped_rows(job: jobs.Job, skipped: List[str]):
     if skipped:
-        process_state["audio"]["logs"].append(
+        job.log(
             f"{len(skipped)} line(s) are not rendered, because they lost their speakers in a failed script chunk: "
             "relabel them or mark Speaker is fine in the Editor.")
 
@@ -790,26 +809,26 @@ def _log_line(text):
     return f"{time.strftime('%H:%M:%S')} {text}\n"
 
 
-def run_process(command: List[str], task_name: str, after=None):
-    """Run a subprocess and stream its output into process_state logs. `after`(log) runs when the
+def run_process(command: List[str], job: jobs.Job, after=None):
+    """The work of a job that is a process of its own: its output goes to the job's log. `after`(log) runs when the
     process has ended, however it did and also when it could not start or its log cannot be written, and
-    before the task counts as ended; the task fails with what it raises.
+    before the job ends; the job fails with what it raises. Raises JobFailed or JobCancelled.
 
-    CLAUDE CODE: The output is also saved to logs/<task>_<start time>.log, with the
+    CLAUDE CODE: The output is also saved to logs/<kind>_<start time>.log, with the
     time of each line: the in-memory logs keep only the last lines and are gone after
     a restart."""
-    state = process_state[task_name]
-    state["running"] = True
-    state["logs"] = []
-
-    logger.info(f"Starting task {task_name}: {' '.join(command)}")
+    logger.info(f"Starting {job.kind}: {' '.join(command)}")
     log_file, errors, log_errors = None, [], []
 
+    def log_line(message):
+        job.log(message)
+        if log_file:
+            log_file.write(_log_line(message))
+            log_file.flush()
+
     def log(message):
-        state["logs"].append(message)
         try:
-            if log_file:
-                log_file.write(_log_line(message))
+            log_line(message)
         except OSError as e:
             log_errors.append(e)
 
@@ -817,52 +836,53 @@ def run_process(command: List[str], task_name: str, after=None):
         try:
             return step()
         except Exception as e:
-            logger.error(f"Error running {task_name}: {e}")
-            errors.append(f"Error: {e}")
+            logger.error(f"Error running {job.kind}: {e}")
+            errors.append(str(e))
 
     def run():
         nonlocal log_file
         try:
             os.makedirs(TASK_LOGS_DIR, exist_ok=True)
-            log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
+            log_path = os.path.join(TASK_LOGS_DIR, f"{job.kind}_{time.strftime('%Y%m%d_%H%M%S')}.log")
             log_file = open(log_path, "a", encoding="utf-8")
             log_file.write(_log_line(f"$ {' '.join(command)}"))
         except OSError as e:
             raise RuntimeError(f"the task's log file cannot be written: {e}") from e
-        return _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
+        return _stream_subprocess_to_logs(command, BASE_DIR, log_line, job.cancel.is_set)
 
+    return_code = attempt(run)
+    if after:
+        attempt(lambda: after(log))
+    end = None
+    if errors:
+        for error in reversed(errors):
+            log(f"Error: {error}")
+        end = jobs.JobFailed(errors[0])
+    elif return_code == 0:
+        log(f"Task {job.kind} completed successfully.")
+    elif job.cancel.is_set():
+        log(f"Task {job.kind} cancelled.")
+        end = jobs.JobCancelled()
+    else:
+        log(f"Task {job.kind} failed with return code {return_code}.")
+        end = jobs.JobFailed(f"The process ended with return code {return_code}.")
     try:
-        return_code = attempt(run)
-        if after:
-            attempt(lambda: after(log))
-        if errors:
-            for error in reversed(errors):
-                log(error)
-        elif state.get("cancel"):
-            log(f"Task {task_name} cancelled.")
-        elif return_code == 0:
-            log(f"Task {task_name} completed successfully.")
-        else:
-            log(f"Task {task_name} failed with return code {return_code}.")
-        try:
-            if log_file:
-                log_file.close()
-        except OSError as e:
-            log_errors.append(e)
-        if log_errors:
-            logger.error(f"The log of {task_name} cannot be written: {log_errors[0]}")
-            state["logs"].append(f"Error: the task's log file cannot be written: {log_errors[0]}")
-    finally:
-        state["process"] = None
-        state["running"] = False
+        if log_file:
+            log_file.close()
+    except OSError as e:
+        log_errors.append(e)
+    if log_errors:
+        logger.error(f"The log of {job.kind} cannot be written: {log_errors[0]}")
+        job.log(f"Error: the task's log file cannot be written: {log_errors[0]}")
+    if end:
+        raise end
 
 
-def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_prefix: str = "", max_logs: int = 5000,
-                               log_file=None) -> int:
-    """Run a subprocess, appending its merged stdout/stderr into state['logs'] (and to
-    log_file, if given, every line with its time).
+def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log_prefix: str = "") -> int:
+    """Run a subprocess and call log(line) for each line of its merged stdout/stderr. It is stopped when
+    cancelled() is true, and when log raises, which this raises too.
 
-    Uses a reader thread + Queue so the drain loop can check state['cancel']
+    Uses a reader thread + Queue so the drain loop can check cancelled()
     between reads without any platform-specific I/O multiplexing (e.g. no
     select.select(), which does not work on Windows pipes).
 
@@ -883,9 +903,6 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         env=paths.child_env(),
     )
 
-    if "process" in state:
-        state["process"] = process
-
     log_queue: queue.Queue = queue.Queue()
 
     def _reader(stream, q):
@@ -900,23 +917,17 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
 
     try:
         while True:
+            if cancelled():
+                process.terminate()
             try:
                 line = log_queue.get(timeout=0.05)
             except queue.Empty:
-                if state.get("cancel"):
-                    process.terminate()
                 continue
             if line is None:
                 break
             log_line = line.strip()
             if log_line:
-                entry = f"{log_prefix}{log_line}" if log_prefix else log_line
-                state["logs"].append(entry)
-                if log_file is not None:
-                    log_file.write(_log_line(entry))
-                    log_file.flush()
-                if len(state["logs"]) > max_logs:
-                    state["logs"].pop(0)
+                log(f"{log_prefix}{log_line}")
     except Exception:
         # CLAUDE CODE: The task ends here (its log cannot be written), so its process must
         # not go on changing the project's files.
@@ -924,6 +935,7 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         raise
     finally:
         reader.join()
+        process.stdout.close()
         process.wait()
     return process.returncode
 
@@ -1396,8 +1408,8 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
     if request.only_failed:
         cmd.append("--only-failed")
     backup = _backup_before("before generating the script")
-    _start_task(background_tasks, "script", run_process, cmd, "script", _finish_script_run)
-    return {"status": "started", "backup": backup, "retry_lines": retry_lines}
+    job = _start_stage(background_tasks, "script", cmd, _finish_script_run)
+    return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
 @app.post("/api/review_script")
 async def review_script(background_tasks: BackgroundTasks):
@@ -1411,8 +1423,8 @@ async def review_script(background_tasks: BackgroundTasks):
     _require_no_waiting_answers()
 
     backup = _backup_before("before reviewing the script")
-    _start_task(background_tasks, "review", run_process, [sys.executable, "-u", "review_script.py"], "review")
-    return {"status": "started", "backup": backup}
+    job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"])
+    return {"status": "started", "job_id": job.id, "backup": backup}
 
 @app.post("/api/review_script_contextual")
 async def review_script_contextual(request: ContextualReviewRequest, background_tasks: BackgroundTasks):
@@ -1438,13 +1450,11 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     backup = _backup_before("before reviewing the script")
-    _start_task(
-        background_tasks, "review", run_process,
-        [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)],
-        "review"
-    )
+    job = _start_stage(background_tasks, "review",
+                       [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)])
     return {
         "status": "started",
+        "job_id": job.id,
         "backup": backup,
         "mode": "contextual",
         "window_size": window_size,
@@ -1463,13 +1473,41 @@ async def get_annotated_script():
 
 @app.get("/api/status/{task_name}")
 async def get_status(task_name: str):
+    """The latest job of the task (jobs.KINDS). `running` is true from the request that started it until its end,
+    which `state` and `error` tell; `job_id` is null when there was none."""
     if task_name in _DEFERRED_TASKS:
         raise _not_available(_DEFERRED_TASKS[task_name])
-    if task_name not in process_state:
+    if task_name not in jobs.TASKS:
         raise HTTPException(status_code=404, detail="Task not found")
-    state = dict(process_state[task_name])
-    state.pop("process", None)
-    return state
+    job = project_manager.jobs.latest(task_name)
+    if job is None:
+        return {"running": False, "logs": [], "cancel": False, "job_id": None, "state": None, "error": None,
+                "outputs": {}}
+    # CLAUDE CODE: The state first: a job that ends meanwhile then has its last lines in the logs.
+    state = job.state
+    return {"running": state in ("queued", "running"), "logs": list(job.logs), "cancel": job.cancel.is_set(),
+            "job_id": job.id, "state": state, "error": job.error, "outputs": job.outputs}
+
+def _job(job_id: str) -> jobs.Job:
+    job = project_manager.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="There is no such job (any more)")
+    return job
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    """One job: its `state` is queued, running, succeeded, failed or cancelled."""
+    return _job(job_id).summary()
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    """Ask one job to stop, whatever else runs. What it has finished stays; its `state` tells when it has ended."""
+    job = _job(job_id)
+    if not project_manager.jobs.cancel(job_id):
+        return {"status": "ended", "job_id": job_id, "state": job.state}
+    if job.kind == "clip_check":
+        project_manager.cancel_checks()
+    return {"status": "cancelling", "job_id": job_id, "state": job.state}
 
 @app.get("/api/voices")
 async def get_voices(response: Response):
@@ -1569,8 +1607,9 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.extend(["--speakers", ",".join(request.speakers)])
     if request.new_only:
         command.append("--new-only")
-    _start_task(background_tasks, "persona", run_process, command, "persona")
-    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
+    job = _start_stage(background_tasks, "persona", command)
+    return {"status": "started", "job_id": job.id,
+            "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
             "design_only": request.design_only, "backup": backup}
 
@@ -1580,23 +1619,6 @@ async def get_personas_status():
     (persona_stages.status)."""
     return persona_stages.status(DATA_DIR, config_store.effective(CONFIG_PATH))
 
-
-@app.post("/api/cancel_persona")
-async def cancel_persona():
-    if not process_state["persona"]["running"]:
-        return {"status": "idle"}
-
-    process_state["persona"]["cancel"] = True
-    process_state["persona"]["logs"].append("[CANCEL] Cancellation requested")
-
-    proc = process_state["persona"].get("process")
-    if proc and proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception as e:
-            logger.warning(f"Failed to terminate persona process cleanly: {e}")
-
-    return {"status": "cancelling"}
 
 def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
     """The language recorded for a clip that was designed or uploaded here; None for any other file."""
@@ -1791,41 +1813,38 @@ async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_t
                             "or generate the script again.", fallback_rows=skipped)
     _require_routes([index])
 
-    render = object()
+    def work(job):
+        rendered, message = project_manager.generate_chunk_audio(uid)
+        if not rendered:
+            raise jobs.JobFailed(message)
 
-    def task():
-        try:
-            project_manager.generate_chunk_audio(uid)
-        finally:
-            _line_renders.discard(render)
-
-    _line_renders.add(render)
-    background_tasks.add_task(task)
-    return {"status": "started"}
+    job = _start_job(background_tasks, "line", work, scope=uid)
+    return {"status": "started", "job_id": job.id}
 
 class ExportRequest(BaseModel):
     # Export even if some lines have no up-to-date audio (a partial preview).
     allow_partial: bool = False
 
+def _export(job: jobs.Job, name: str, export):
+    """The work of a merge or export job. export(cancel_check) returns (success, message)."""
+    job.log(f"Starting {name}...")
+    success, message = export(job.cancel.is_set)
+    what = "Merge" if job.kind == "merge" else "Export"
+    job.log(f"{what} {'complete' if success else 'failed'}: {message}")
+    if not success:
+        raise jobs.JobFailed(message)
+
 @app.post("/api/merge")
 async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
     _require_project_ready()
-    # CLAUDE CODE: A merge shares the render's process state: its end would mark a running render as finished.
-    if process_state["audio"]["running"]:
-        raise HTTPException(status_code=400, detail="Audio generation already running")
+    project_manager.jobs.require_free("merge")
     lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
-    def task():
-        process_state["audio"]["logs"] = ["Starting merge..."]
+    def work(job):
         try:
-            success, msg = project_manager.merge_audio(lines_digest, allow_partial=request.allow_partial)
-            if success:
-                process_state["audio"]["logs"].append(f"Merge complete: {msg}")
-            else:
-                process_state["audio"]["logs"].append(f"Merge failed: {msg}")
-        except Exception as e:
-            process_state["audio"]["logs"].append(f"Merge error: {e}")
+            _export(job, "merge", lambda cancel_check: project_manager.merge_audio(
+                lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
         finally:
             # Full conversion is done — free TTS models from VRAM
             engine = project_manager.engine
@@ -1833,15 +1852,17 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
                 try:
                     engine.unload_models()
                 except Exception as e:
-                    process_state["audio"]["logs"].append(f"Model unload warning: {e}")
-            process_state["audio"]["running"] = False
+                    job.log(f"Model unload warning: {e}")
 
-    _start_task(background_tasks, "audio", task)
-    return {"status": "started"}
+    job = _start_job(background_tasks, "merge", work)
+    return {"status": "started", "job_id": job.id}
 
 @app.post("/api/unload")
 async def unload_models_endpoint():
-    """Manually free cached TTS models from VRAM."""
+    """Manually free cached TTS models from VRAM, unless a render uses them."""
+    rendering = project_manager.jobs.active("render", "line")
+    if rendering:
+        raise jobs.JobConflict(rendering)
     engine = project_manager.engine
     if engine is None:
         return {"status": "noop", "unloaded": []}
@@ -1851,26 +1872,16 @@ async def unload_models_endpoint():
 @app.post("/api/export_audacity")
 async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
     _require_project_ready()
-    if process_state["audacity_export"]["running"]:
-        raise HTTPException(status_code=400, detail="Audacity export already running")
+    project_manager.jobs.require_free("audacity_export")
     lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
-    def task():
-        process_state["audacity_export"]["logs"] = ["Starting Audacity export..."]
-        try:
-            success, msg = project_manager.export_audacity(lines_digest, allow_partial=request.allow_partial)
-            if success:
-                process_state["audacity_export"]["logs"].append(f"Export complete: {msg}")
-            else:
-                process_state["audacity_export"]["logs"].append(f"Export failed: {msg}")
-        except Exception as e:
-            process_state["audacity_export"]["logs"].append(f"Export error: {e}")
-        finally:
-            process_state["audacity_export"]["running"] = False
+    def work(job):
+        _export(job, "Audacity export", lambda cancel_check: project_manager.export_audacity(
+            lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
 
-    _start_task(background_tasks, "audacity_export", task)
-    return {"status": "started"}
+    job = _start_job(background_tasks, "audacity_export", work)
+    return {"status": "started", "job_id": job.id}
 
 @app.get("/api/export_audacity")
 async def get_audacity_export():
@@ -1891,35 +1902,26 @@ class M4bExportRequest(BaseModel):
 @app.post("/api/merge_m4b")
 async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: BackgroundTasks):
     _require_project_ready()
-    if process_state["m4b_export"]["running"]:
-        raise HTTPException(status_code=400, detail="M4B export already running")
+    project_manager.jobs.require_free("m4b_export")
     lines_digest = _require_text_integrity()
     _require_speakers(request.allow_partial)
 
-    def task():
-        process_state["m4b_export"]["logs"] = ["Starting M4B export..."]
-        try:
-            meta = {
-                "title": request.title,
-                "author": request.author,
-                "narrator": request.narrator,
-                "year": request.year,
-                "description": request.description,
-                "cover_path": os.path.join(DATA_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(DATA_DIR, "m4b_cover.jpg")) else "",
-            }
-            success, msg = project_manager.merge_m4b(lines_digest, per_chunk_chapters=request.per_chunk_chapters,
-                                                     metadata=meta, allow_partial=request.allow_partial)
-            if success:
-                process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
-            else:
-                process_state["m4b_export"]["logs"].append(f"Export failed: {msg}")
-        except Exception as e:
-            process_state["m4b_export"]["logs"].append(f"Export error: {e}")
-        finally:
-            process_state["m4b_export"]["running"] = False
+    def work(job):
+        cover = os.path.join(DATA_DIR, "m4b_cover.jpg")
+        meta = {
+            "title": request.title,
+            "author": request.author,
+            "narrator": request.narrator,
+            "year": request.year,
+            "description": request.description,
+            "cover_path": cover if os.path.exists(cover) else "",
+        }
+        _export(job, "M4B export", lambda cancel_check: project_manager.merge_m4b(
+            lines_digest, per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
+            allow_partial=request.allow_partial, cancel_check=cancel_check))
 
-    _start_task(background_tasks, "m4b_export", task)
-    return {"status": "started"}
+    job = _start_job(background_tasks, "m4b_export", work)
+    return {"status": "started", "job_id": job.id}
 
 @app.get("/api/audiobook_m4b")
 async def get_audiobook_m4b():
@@ -1946,21 +1948,42 @@ async def delete_m4b_cover():
         os.remove(cover_path)
     return {"status": "removed"}
 
-def _log_check_failures(failed_ids):
+def _log_check_failures(job: jobs.Job, failed_ids):
     """CLAUDE CODE: Report lines that still fail the clip check after its retries."""
     if failed_ids:
         rows = ", ".join(f"#{i + 1}" for i in failed_ids[:30]) + (" ..." if len(failed_ids) > 30 else "")
-        process_state["audio"]["logs"].append(
-            f"Clip check: {len(failed_ids)} line(s) still fail the clip check: {rows}. Listen to them in the Editor "
-            f"and press Accept if the line is complete, or render them again.")
+        job.log(f"Clip check: {len(failed_ids)} line(s) still fail the clip check: {rows}. Listen to them in the Editor "
+                f"and press Accept if the line is complete, or render them again.")
+
+def _render_batch(job: jobs.Job, start: str, indices: List[int], skipped: List[str], batch_size: int, first_pass):
+    """The work of a batch render job: first_pass(indices, progress, cancel_check) renders the lines, then those
+    that fail their clip check are rendered again (ProjectManager.render_with_checks)."""
+    def progress(completed, failed, total):
+        job.log(f"Progress: {completed + failed}/{total} ({completed} done, {failed} failed)")
+
+    cancel_check = job.cancel.is_set
+    job.log(start)
+    _log_skipped_rows(job, skipped)
+    results = project_manager.render_with_checks(indices, lambda idx: first_pass(idx, progress, cancel_check),
+                                                 batch_size, progress, cancel_check, log=job.log)
+    failed, cancelled = results["failed"], results["cancelled"]
+    job.log(f"Batch generation complete: {len(results['completed'])} succeeded, {len(failed)} failed"
+            + (f", {cancelled} cancelled" if cancelled else ""))
+    job.log(f"Measured speed: {throughput_text(results)}")
+    for idx, error in failed:
+        job.log(f"  Chunk {idx} failed: {error}")
+    _log_check_failures(job, results["check_failed"])
+    if results["stopped"]:
+        raise jobs.JobCancelled
+    if failed:
+        raise jobs.JobFailed(f"{len(failed)} of {len(indices)} line(s) were not rendered.")
 
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks in parallel using configured worker count.
     `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
     _require_lines_kept()
-    if process_state["audio"]["running"]:
-        raise HTTPException(status_code=400, detail="Audio generation already running")
+    project_manager.jobs.require_free("render")
     _require_settings()
     _require_current_voices(request.voice_revision)
     _require_text_integrity()
@@ -1971,48 +1994,12 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     _require_routes(indices)
     total = len(indices)
 
-    def progress_callback(completed, failed, total):
-        """Update logs with progress."""
-        process_state["audio"]["logs"].append(
-            f"Progress: {completed + failed}/{total} ({completed} done, {failed} failed)"
-        )
-
-    def cancel_check():
-        return process_state["audio"]["cancel"]
-
-    def task():
-        process_state["audio"]["logs"] = [
-            f"Starting parallel generation of {total} chunks with {workers} workers..."
-        ]
-        _log_skipped_rows(skipped)
-        try:
-            results = project_manager.render_with_checks(
-                indices,
-                lambda idx: project_manager.generate_chunks_parallel(
-                    idx, workers, progress_callback, cancel_check=cancel_check),
-                workers, progress_callback, cancel_check, log=process_state["audio"]["logs"].append,
-            )
-            completed = len(results["completed"])
-            failed = len(results["failed"])
-            cancelled = results.get("cancelled", 0)
-            msg = f"Batch generation complete: {completed} succeeded, {failed} failed"
-            if cancelled:
-                msg += f", {cancelled} cancelled"
-            process_state["audio"]["logs"].append(msg)
-            process_state["audio"]["logs"].append(f"Measured speed: {throughput_text(results)}")
-            if results["failed"]:
-                for idx, err in results["failed"]:
-                    process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")
-            _log_check_failures(results.get("check_failed", []))
-        except Exception as e:
-            logger.error(f"Batch generation error: {e}")
-            process_state["audio"]["logs"].append(f"Batch generation error: {e}")
-        finally:
-            process_state["audio"]["running"] = False
-            process_state["audio"]["cancel"] = False
-
-    _start_task(background_tasks, "audio", task)
-    return {"status": "started", "workers": workers, "total_chunks": total, "skipped_fallback": skipped}
+    job = _start_job(background_tasks, "render", lambda job: _render_batch(
+        job, f"Starting parallel generation of {total} chunks with {workers} workers...", indices, skipped, workers,
+        lambda idx, progress, cancel_check: project_manager.generate_chunks_parallel(
+            idx, workers, progress, cancel_check=cancel_check)))
+    return {"status": "started", "job_id": job.id, "workers": workers, "total_chunks": total,
+            "skipped_fallback": skipped}
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
@@ -2020,8 +2007,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     Requires custom Qwen3-TTS with /generate_batch endpoint.
     `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
     _require_lines_kept()
-    if process_state["audio"]["running"]:
-        raise HTTPException(status_code=400, detail="Audio generation already running")
+    project_manager.jobs.require_free("render")
     _require_settings()
     _require_current_voices(request.voice_revision)
     _require_text_integrity()
@@ -2034,80 +2020,34 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     _require_routes(indices)
     total = len(indices)
 
-    def progress_callback(completed, failed, total):
-        process_state["audio"]["logs"].append(
-            f"Progress: {completed + failed}/{total} ({completed} done, {failed} failed)"
-        )
-
-    def cancel_check():
-        return process_state["audio"]["cancel"]
-
-    def task():
-        process_state["audio"]["logs"] = [
-            f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})..."
-        ]
-        _log_skipped_rows(skipped)
-        try:
-            results = project_manager.render_with_checks(
-                indices,
-                lambda idx: project_manager.generate_chunks_batch(
-                    idx, batch_seed, batch_size, progress_callback, cancel_check=cancel_check),
-                batch_size, progress_callback, cancel_check, log=process_state["audio"]["logs"].append,
-            )
-            completed = len(results["completed"])
-            failed = len(results["failed"])
-            cancelled = results.get("cancelled", 0)
-            msg = f"Batch generation complete: {completed} succeeded, {failed} failed"
-            if cancelled:
-                msg += f", {cancelled} cancelled"
-            process_state["audio"]["logs"].append(msg)
-            process_state["audio"]["logs"].append(f"Measured speed: {throughput_text(results)}")
-            if results["failed"]:
-                for idx, err in results["failed"]:
-                    process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")
-            _log_check_failures(results.get("check_failed", []))
-        except Exception as e:
-            logger.error(f"Batch generation error: {e}")
-            process_state["audio"]["logs"].append(f"Batch generation error: {e}")
-        finally:
-            process_state["audio"]["running"] = False
-            process_state["audio"]["cancel"] = False
-
-    _start_task(background_tasks, "audio", task)
-    return {"status": "started", "batch_seed": batch_seed, "batch_size": batch_size, "total_chunks": total,
-            "skipped_fallback": skipped}
+    job = _start_job(background_tasks, "render", lambda job: _render_batch(
+        job, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...", indices,
+        skipped, batch_size, lambda idx, progress, cancel_check: project_manager.generate_chunks_batch(
+            idx, batch_seed, batch_size, progress, cancel_check=cancel_check)))
+    return {"status": "started", "job_id": job.id, "batch_seed": batch_seed, "batch_size": batch_size,
+            "total_chunks": total, "skipped_fallback": skipped}
 
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
     or request.indices). Lines that fail the check become "error"; Render Pending re-renders them."""
     _require_lines_kept()
-    if process_state["audio"]["running"]:
-        raise HTTPException(status_code=400, detail="Audio generation already running")
+    project_manager.jobs.require_free("check_clips")
     if not project_manager.load_chunks():
         raise HTTPException(status_code=409, detail="No lines to check: generate a script or open a project first.")
     _require_settings()
 
-    def cancel_check():
-        return process_state["audio"]["cancel"]
-
-    def task():
-        process_state["audio"]["logs"] = ["Checking rendered clips with speech recognition..."]
-        try:
-            result = project_manager.check_existing_clips(request.indices, cancel_check=cancel_check)
-            process_state["audio"]["logs"].append(
-                f"Clip check complete: {result['checked']} clip(s) checked, "
+    def work(job):
+        job.log("Checking rendered clips with speech recognition...")
+        result = project_manager.check_existing_clips(request.indices, cancel_check=job.cancel.is_set)
+        job.log(f"Clip check {'stopped' if result['stopped'] else 'complete'}: {result['checked']} clip(s) checked, "
                 f"{len(result['failed'])} fail the clip check")
-            _log_check_failures(result["failed"])
-        except Exception as e:
-            logger.error(f"Clip check error: {e}")
-            process_state["audio"]["logs"].append(f"Clip check error: {e}")
-        finally:
-            process_state["audio"]["running"] = False
-            process_state["audio"]["cancel"] = False
+        _log_check_failures(job, result["failed"])
+        if result["stopped"]:
+            raise jobs.JobCancelled
 
-    _start_task(background_tasks, "audio", task)
-    return {"status": "started"}
+    job = _start_job(background_tasks, "check_clips", work)
+    return {"status": "started", "job_id": job.id}
 
 @app.get("/api/chunks/{uid}/check_review")
 async def chunk_check_review(uid: str):
@@ -2185,25 +2125,6 @@ async def relabel_speaker(request: RelabelRequest):
         raise HTTPException(status_code=400, detail=str(e))
     return {"status": "ok", "changed": changed}
 
-@app.post("/api/cancel_audio")
-async def cancel_audio():
-    """Cancel ongoing audio generation and reset in-progress chunks."""
-    if process_state["audio"]["running"]:
-        process_state["audio"]["cancel"] = True
-        process_state["audio"]["logs"].append("[CANCEL] Cancellation requested")
-        return {"status": "cancelling"}
-    
-    reset_count = 0
-    chunks = project_manager.load_chunks()
-    if chunks:
-        for chunk in chunks:
-            if chunk.get("status") == "generating":
-                chunk["status"] = "pending"
-                reset_count += 1
-        if reset_count:
-            project_manager.save_chunks(chunks)
-    return {"status": "not_running", "reset_chunks": reset_count}
-
 ## ── Projects ───────────────────────────────────────────────────
 
 class ProjectSaveRequest(BaseModel):
@@ -2238,7 +2159,7 @@ async def open_project(name: str):
     CLAUDE CODE: Nothing else may use the project files meanwhile. So this runs in the event
     loop from the busy check to the reset without an await, and so must every endpoint that
     touches the project (declared with `async def`, no await between its reads and writes).
-    The work that runs in threads and child processes is what _project_busy() reports."""
+    The work that runs in threads and child processes has jobs (jobs.py)."""
     await FileSends.finished()
     _require_project_idle()
     try:
@@ -2280,7 +2201,9 @@ async def get_project_status():
     """Whether the working project is complete and readable, how many lines it has, how many of those without
     their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), or would ask
     for if the settings and the character guide were those of the script (retry_excluded; all three null while a file
-    that cannot be used hides them), whether answers of the last one wait, and the narration mode."""
+    that cannot be used hides them), whether answers of the last one wait, the narration mode, and in earlier_run that a stage process runs which
+    was started before the app was started again."""
+    stage = project_manager.jobs.active(*jobs.STAGES)
     interrupted, lines, asked, kept, excluded, waiting, narration, errors = None, None, None, None, None, None, None, []
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
@@ -2313,6 +2236,7 @@ async def get_project_status():
             errors.append(str(e))
     return {"interrupted_open": interrupted, "lines": lines, "retry_lines": asked, "retry_skips": kept,
             "retry_excluded": excluded, "waiting_answers": waiting, "narration": narration,
+            "earlier_run": str(jobs.JobConflict(stage)) if stage and stage.from_earlier_app else None,
             "error": " ".join(dict.fromkeys(errors)) or None}
 
 class NarrationRequest(BaseModel):
@@ -2407,9 +2331,9 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
 
 def _require_design_library_free():
     """409 while the persona process, which writes the library of designed voices too, runs."""
-    if process_state["persona"]["running"]:
-        raise HTTPException(status_code=409, detail=f"{_PROJECT_TASKS['persona']} is running and saves its voices in "
-                                                    "the library: wait until it has finished.")
+    job = project_manager.jobs.active("persona")
+    if job:
+        raise jobs.JobConflict(job, f"{job.running_text} and saves its voices in the library: wait until it has finished.")
 
 def _preview_path(preview_file: str) -> str:
     """The file of a preview, named as the reply of the preview names it."""
@@ -2819,8 +2743,7 @@ async def lora_delete_dataset(dataset_id: str):
 @deferred("LoRA training")
 async def lora_start_training(request: LoraTrainingRequest, background_tasks: BackgroundTasks):
     """Start LoRA training as a subprocess."""
-    if process_state["lora_training"]["running"]:
-        raise HTTPException(status_code=400, detail="LoRA training already running")
+    project_manager.jobs.require_free("lora_training")
 
     # Validate dataset exists
     dataset_dir = os.path.join(LORA_DATASETS_DIR, request.dataset_id)
@@ -2854,10 +2777,11 @@ async def lora_start_training(request: LoraTrainingRequest, background_tasks: Ba
         "--language", request.language,
     ]
 
+    def train(job):
+        run_process(command, job, after=lambda log: on_training_complete())
+
     def on_training_complete():
         """After training subprocess finishes, update manifest if adapter was saved."""
-        run_process(command, "lora_training")
-
         # Check if training produced an adapter
         if os.path.isdir(output_dir) and os.path.exists(os.path.join(output_dir, "training_meta.json")):
             try:
@@ -2881,7 +2805,7 @@ async def lora_start_training(request: LoraTrainingRequest, background_tasks: Ba
             except Exception as e:
                 logger.error(f"Failed to update LoRA manifest: {e}")
 
-    background_tasks.add_task(on_training_complete)
+    _start_job(background_tasks, "lora_training", train)
     return {"status": "started", "adapter_id": adapter_id}
 
 @app.get("/api/lora/models")
@@ -3488,7 +3412,6 @@ async def preparer_start(
         state["cancel"] = False
         state["status"] = "running"
         state["output_file"] = None
-        state["process"] = None
 
         cmd = [sys.executable, "-u", PREPARER_SCRIPT_PATH,
                "--audio", audio_path,
@@ -3497,7 +3420,7 @@ async def preparer_start(
                "--min-confidence", str(config.min_confidence),
                "--min-snr", str(config.min_snr)]
 
-        rc = _stream_subprocess_to_logs(cmd, BASE_DIR, state)
+        rc = _stream_subprocess_to_logs(cmd, BASE_DIR, state["logs"].append, lambda: state["cancel"])
 
         if state.get("cancel"):
             state["status"] = "cancelled"
@@ -3511,7 +3434,6 @@ async def preparer_start(
             state["logs"].append(f"Preparer failed (exit code {rc}).")
 
         state["running"] = False
-        state["process"] = None
 
     background_tasks.add_task(_run)
     return {"status": "started"}
@@ -3523,12 +3445,6 @@ async def preparer_cancel():
     state = process_state["preparer"]
     if not state["running"]:
         raise HTTPException(status_code=400, detail="No preparer is currently running.")
-    proc = state.get("process")
-    if proc:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
     state["cancel"] = True
     return {"status": "cancel_requested"}
 
@@ -3612,7 +3528,8 @@ async def preparer_batch_start(request: BatchPreparerRequest, background_tasks: 
                    "--min-confidence", str(request.min_confidence),
                    "--min-snr", str(request.min_snr)]
 
-            rc = _stream_subprocess_to_logs(cmd, BASE_DIR, state, log_prefix=f"[{i+1}] ")
+            rc = _stream_subprocess_to_logs(cmd, BASE_DIR, state["logs"].append, lambda: state["cancel"],
+                                            log_prefix=f"[{i+1}] ")
 
             if state.get("cancel"):
                 state["tasks"][i]["status"] = "cancelled"

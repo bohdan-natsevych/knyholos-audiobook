@@ -573,8 +573,17 @@ curl -X POST http://127.0.0.1:4200/api/project/narration \
   -H "Content-Type: application/json" \
   -d '{"mode": "multi"}'
 
-# Check status
+# Check status: the latest job of the task, with "running", "logs", "job_id", "state" (queued, running, succeeded,
+# failed or cancelled) and "error"
 curl http://127.0.0.1:4200/api/status/script
+
+# The same for one job, by the job_id in the reply of every request that starts work
+curl http://127.0.0.1:4200/api/jobs/job_id_here
+
+# Cancel one job. What it has finished stays
+curl -X POST http://127.0.0.1:4200/api/jobs/job_id_here/cancel
+
+# Work that would change what a running job reads or writes answers 409, with that job in "job"
 
 # Review script (fix attribution tags, misattributed lines, etc.); 409 while the lines were made from another book
 curl -X POST http://127.0.0.1:4200/api/review_script
@@ -717,8 +726,8 @@ curl http://127.0.0.1:4200/api/personas/status
 # Check persona generation status
 curl http://127.0.0.1:4200/api/status/persona
 
-# Cancel persona generation
-curl -X POST http://127.0.0.1:4200/api/cancel_persona
+# Cancel persona generation (job_id: of its reply or its status)
+curl -X POST http://127.0.0.1:4200/api/jobs/job_id_here/cancel
 ```
 
 ### Voice Designer
@@ -786,6 +795,7 @@ while True:
     if not status["running"]:
         break
     time.sleep(2)
+assert status["state"] == "succeeded", status["error"]
 
 # Configure voices. Every speaker needs one, or rendering answers 409 and renders nothing
 voices = requests.get(f"{BASE}/api/voices")
@@ -838,7 +848,8 @@ async function waitForTask(taskName) {
   while (true) {
     const res = await fetch(`${BASE}/api/status/${taskName}`);
     const data = await res.json();
-    if (!data.running) return data;
+    if (data.state === "succeeded") return data;
+    if (!data.running) throw new Error(data.error || data.state);
     await new Promise(r => setTimeout(r, 2000));
   }
 }

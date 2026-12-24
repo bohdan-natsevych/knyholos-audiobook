@@ -22,6 +22,7 @@ from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, fi
                    multi_voice_or_exit, read_json_object, read_narration, read_or_exit)
 from script_check import words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
+from jobs import stage_run
 from paths import config_path, data_dir
 
 class LLMUnavailableError(Exception):
@@ -1443,4 +1444,5 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    with stage_run("persona"):
+        main()

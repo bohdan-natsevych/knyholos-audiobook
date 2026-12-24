@@ -51,6 +51,7 @@ import drama3_tts
 import failed_parts
 import generate_personas
 import generate_script
+import jobs
 import paths
 import persona_prompts
 import persona_stages
@@ -216,7 +217,7 @@ class DataRootTests(unittest.TestCase):
             self.assertIn("Он шёл.", [entry["text"] for entry in json.load(f)])
         self.assertEqual(os.listdir(cwd), [])
         self.assertEqual(sorted(os.listdir(data)),
-                         ["annotated_script.json", "script_sources.json", "state.json", "uploads"])
+                         [jobs.STAGE_RUN_FILE, "annotated_script.json", "script_sources.json", "state.json", "uploads"])
 
     def test_personas_read_lines_from_the_data_dir(self):
         os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
@@ -286,7 +287,7 @@ class DataRootTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 1, output)
                 self.assertRegex(output, f"(?m)^Error: {error}")
                 after = {}
-                for name in os.listdir(self.tmp):
+                for name in set(os.listdir(self.tmp)) - {jobs.STAGE_RUN_FILE}:
                     with open(os.path.join(self.tmp, name), encoding="utf-8") as f:
                         after[name] = f.read()
                 self.assertEqual(after, before)
@@ -6067,24 +6068,35 @@ class PersonaTests(unittest.TestCase):
 
 
 class TaskLogTests(unittest.TestCase):
+    def run_process(self, command, after=None, cancelled=False):
+        """The job that ran the command."""
+        import app as app_module
+        registry = jobs.JobRegistry()
+        job = registry.reserve("persona")
+
+        def work(job):
+            if cancelled:
+                registry.cancel(job.id)
+                job.logs.clear()
+            app_module.run_process(command, job, after)
+        registry.run(job, work)
+        self.assertIsNone(registry.active())
+        return job
+
     def test_task_output_is_saved_to_a_log_file(self):
         import sys
         import app as app_module
         logs_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, logs_dir)
-        state = {"running": False, "logs": []}
-        with mock.patch.object(app_module, "TASK_LOGS_DIR", logs_dir), \
-                mock.patch.dict(app_module.process_state, {"_test_task": state}):
-            app_module.run_process([sys.executable, "-c", "print('Глава 1'); print(); print('rejected (attempt 1)')"],
-                                   "_test_task")
+        with mock.patch.object(app_module, "TASK_LOGS_DIR", logs_dir):
+            job = self.run_process([sys.executable, "-c", "print('Глава 1'); print(); print('rejected (attempt 1)')"])
         [name] = os.listdir(logs_dir)
-        self.assertTrue(name.startswith("_test_task_") and name.endswith(".log"))
+        self.assertTrue(name.startswith("persona_") and name.endswith(".log"))
         with open(os.path.join(logs_dir, name), encoding="utf-8") as f:
             lines = [line.split(" ", 1)[1] for line in f.read().splitlines()]
         self.assertTrue(lines[0].startswith("$ "))
-        self.assertEqual(lines[1:], ["Глава 1", "rejected (attempt 1)", "Task _test_task completed successfully."])
-        self.assertEqual(state["logs"], lines[1:])
-        self.assertFalse(state["running"])
+        self.assertEqual(lines[1:], ["Глава 1", "rejected (attempt 1)", "Task persona completed successfully."])
+        self.assertEqual((job.logs, job.state, job.error), (lines[1:], "succeeded", None))
 
     def test_log_that_cannot_be_written_ends_the_task(self):
         import sys
@@ -6107,16 +6119,15 @@ class TaskLogTests(unittest.TestCase):
                 ("folder", "file", mock.patch.object(app_module, "TASK_LOGS_DIR", not_a_folder)),
                 ("file", "No space left", mock.patch.object(app_module, "open", side_effect=full, create=True)),
                 ("line", "No space left", mock.patch.object(app_module, "_log_line", line))):
-            state = {"running": False, "logs": [], "process": None}
-            with self.subTest(name), mock.patch.object(app_module, "TASK_LOGS_DIR", os.path.join(root, "logs")), \
-                    mock.patch.dict(app_module.process_state, {"_test_task": state}), broken:
+            with self.subTest(name), mock.patch.object(app_module, "TASK_LOGS_DIR", os.path.join(root, "logs")), broken:
                 logging.disable(logging.ERROR)
                 self.addCleanup(logging.disable, logging.NOTSET)
-                app_module.run_process(child, "_test_task", lambda log: log("the step after it"))
-                self.assertTrue(state["logs"][-1].startswith("Error: "), state["logs"])
-                self.assertIn("the step after it", state["logs"])
-                self.assertIn(reason, state["logs"][-1])
-                self.assertEqual((state["running"], state["process"]), (False, None))
+                job = self.run_process(child, lambda log: log("the step after it"))
+                self.assertTrue(job.logs[-1].startswith("Error: "), job.logs)
+                self.assertIn("the step after it", job.logs)
+                self.assertIn(reason, job.logs[-1])
+                self.assertEqual(job.state, "failed")
+                self.assertIn(reason, job.error)
         time.sleep(1.5)
         self.assertFalse(os.path.exists(alive), "the child went on after its task had ended")
 
@@ -6131,21 +6142,88 @@ class TaskLogTests(unittest.TestCase):
             log("the step after it")
             raise RuntimeError("the step failed")
         after = {"done": lambda log: log("the step after it"), "failed": fail}
-        for name, ended, last in (
-                ("completed", {"return_value": 0}, "Task _test_task completed successfully."),
-                ("failed", {"return_value": 3}, "Task _test_task failed with return code 3."),
-                ("cancelled", {"return_value": 1}, "Task _test_task cancelled."),
-                ("raised", {"side_effect": ValueError("no output")}, "Error: no output")):
+        for name, ended, last, state, error in (
+                ("completed", {"return_value": 0}, "Task persona completed successfully.", "succeeded", None),
+                ("failed", {"return_value": 3}, "Task persona failed with return code 3.", "failed",
+                 "The process ended with return code 3."),
+                ("cancelled", {"return_value": 1}, "Task persona cancelled.", "cancelled", None),
+                ("raised", {"side_effect": ValueError("no output")}, "Error: no output", "failed", "no output")):
             for step in after:
-                state = {"running": False, "logs": [], "process": None, "cancel": name == "cancelled"}
                 with self.subTest(name, step=step), mock.patch.object(app_module, "TASK_LOGS_DIR", logs_dir), \
-                        mock.patch.dict(app_module.process_state, {"_test_task": state}), \
                         mock.patch.object(app_module, "_stream_subprocess_to_logs", **ended):
-                    app_module.run_process(["x"], "_test_task", after[step])
+                    job = self.run_process(["x"], after[step], cancelled=name == "cancelled")
                     expected = [last] if step == "done" else \
                         ["Error: the step failed", *([last] if name == "raised" else [])]
-                    self.assertEqual(state["logs"], ["the step after it", *expected])
-                    self.assertFalse(state["running"])
+                    self.assertEqual(job.logs, ["the step after it", *expected])
+                    self.assertEqual((job.state, job.error), (state, error) if step == "done" else (
+                        "failed", error if name == "raised" else "the step failed"))
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        self.jobs = jobs.JobRegistry()
+
+    def test_what_runs_excludes_what_it_would_be_mixed_with(self):
+        for a, b in ((a, b) for a in jobs.KINDS for b in jobs.KINDS):
+            with self.subTest(a, beside=b):
+                self.assertEqual(jobs.conflicts(a, b), jobs.conflicts(b, a))
+                registry = jobs.JobRegistry()
+                running = registry.reserve(b)
+                if jobs.conflicts(a, b):
+                    with self.assertRaises(jobs.JobConflict) as caught:
+                        registry.reserve(a)
+                    self.assertIs(caught.exception.job, running)
+                    registry.finish(running, "failed")
+                registry.reserve(a)
+        self.assertFalse(jobs.conflicts("line", "render"))
+        self.assertTrue(all(jobs.conflicts("script", kind) for kind in jobs.KINDS))
+
+    def test_late_finish_cannot_reset_the_successor(self):
+        first = self.jobs.reserve("render")
+        self.jobs.start(first)
+        self.jobs.finish(first, "failed", "stopped")
+        second = self.jobs.reserve("render")
+        self.jobs.start(second)
+        self.jobs.finish(first, "succeeded")
+        self.assertEqual((first.state, first.error, second.state), ("failed", "stopped", "running"))
+        self.assertIs(self.jobs.active(), second)
+        self.assertIs(self.jobs.latest("audio"), second)
+
+    def test_immediate_cancel(self):
+        job, work = self.jobs.reserve("render"), mock.Mock()
+        self.assertTrue(self.jobs.cancel(job.id))
+        self.jobs.run(job, work)
+        work.assert_not_called()
+        self.assertEqual((job.state, self.jobs.active()), ("cancelled", None))
+        self.assertFalse(self.jobs.cancel(job.id))
+        self.assertFalse(self.jobs.cancel("nothing"))
+
+    def test_the_state_is_how_the_work_ended(self):
+        logging.disable(logging.ERROR)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        for outcome, expected in (({"return_value": {"n": 1}}, ("succeeded", None, {"n": 1})),
+                                  ({"return_value": None}, ("succeeded", None, {})),
+                                  ({"side_effect": jobs.JobCancelled}, ("cancelled", None, {})),
+                                  ({"side_effect": jobs.JobFailed("no")}, ("failed", "no", {})),
+                                  ({"side_effect": MemoryError()}, ("failed", "MemoryError", {}))):
+            with self.subTest(expected):
+                job = self.jobs.reserve("merge")
+                self.jobs.run(job, mock.Mock(**outcome))
+                self.assertEqual((job.state, job.error, job.outputs), expected)
+        with self.assertRaises(KeyboardInterrupt):
+            self.jobs.run(job := self.jobs.reserve("merge"), mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(job.state, "failed")
+
+    def test_old_jobs_are_forgotten_but_the_latest_of_each_task(self):
+        merge, running = self.jobs.reserve("merge"), self.jobs.reserve("clip_check")
+        self.jobs.finish(merge, "succeeded")
+        lines = [self.jobs.reserve("line", str(n)) for n in range(3)]
+        for job in lines:
+            self.jobs.finish(job, "succeeded")
+        with mock.patch.object(jobs, "FINISHED_KEPT", 1):
+            last = self.jobs.reserve("line", "last")
+        self.assertEqual([self.jobs.get(job.id) for job in (merge, running, *lines, last)],
+                         [merge, running, None, None, lines[2], last])
 
 
 class EpubTextTests(unittest.TestCase):
@@ -7811,7 +7889,8 @@ class ProjectTests(unittest.TestCase):
     def test_check_without_lines_reads_nothing(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
-        self.assertEqual(project.ProjectManager(root).check_existing_clips([]), {"checked": 0, "failed": []})
+        self.assertEqual(project.ProjectManager(root).check_existing_clips([]),
+                         {"checked": 0, "failed": [], "stopped": False})
         self.assertFalse(os.path.exists(os.path.join(root, "chunks.json")))
 
     def test_unreadable_chunks_file_is_kept_and_reported(self):
@@ -8890,6 +8969,11 @@ def project_files_of(root):
     return files
 
 
+def command_of(task):
+    """The command of a stage process that waits to be started (app._start_stage)."""
+    return task.args[1].args[0]
+
+
 class ProjectAppCase(unittest.TestCase):
     """A small project of its own with the app. Endpoints are called as the event loop calls them:
     a started task stays in `tasks` and has not run yet."""
@@ -8913,10 +8997,8 @@ class ProjectAppCase(unittest.TestCase):
                                  {"speaker": "B", "text": "Two.", "instruct": ""}],
                                 os.path.join(self.root, "annotated_script.json"))
         utils.atomic_json_write(_custom_voices("A", "B"), os.path.join(self.root, "voice_config.json"))
-        state = {task: dict(s, running=False, logs=["the last run"]) for task, s in app_module.process_state.items()}
         for patcher in (
                 mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": self.root, "ALEXANDRIA_CONFIG_PATH": self.config}),
-                mock.patch.dict(app_module.process_state, state),
                 mock.patch.multiple(
                     app_module, DATA_DIR=self.root, CONFIG_PATH=self.config,
                     UPLOADS_DIR=os.path.join(self.root, "uploads"),
@@ -8930,9 +9012,26 @@ class ProjectAppCase(unittest.TestCase):
         patcher = mock.patch.object(app_module, "project_manager", self.pm)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.addCleanup(app_module._line_renders.clear)
         self.pm.load_chunks()
         self.tasks = app_module.BackgroundTasks()
+
+    def end_jobs(self):
+        """End what was started and never ran."""
+        while job := self.pm.jobs.active():
+            self.pm.jobs.finish(job, "cancelled")
+
+    @contextlib.contextmanager
+    def running(self, kind):
+        """A job of this kind runs meanwhile."""
+        job = self.pm.jobs.adopt(kind)
+        try:
+            yield job
+        finally:
+            self.pm.jobs.finish(job, "succeeded")
+
+    def logs(self, task):
+        """The log of the task's latest job."""
+        return self.pm.jobs.latest(task).logs
 
     def generate(self, source_id=None):
         return asyncio.run(self.app.generate_script(self.tasks, self.app.GenerateScriptRequest(
@@ -8951,9 +9050,12 @@ class ProjectAppCase(unittest.TestCase):
         return [r["name"] for r in project_store.list_revisions(self.root)]
 
     def refused(self, status, call, *args):
-        """The detail of the HTTPException `call` must raise."""
-        with self.assertRaises(self.app.HTTPException) as caught:
+        """The detail of the HTTPException, or of the JobConflict (a 409), that `call` must raise."""
+        with self.assertRaises((self.app.HTTPException, jobs.JobConflict)) as caught:
             call(*args)
+        if isinstance(caught.exception, jobs.JobConflict):
+            self.assertEqual(status, 409)
+            return str(caught.exception)
         self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
         return caught.exception.detail
 
@@ -9033,10 +9135,8 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertIsNotNone(app._project_busy())
                 self.assertIn("wait until it has finished", self.refused(409, self.save))
                 self.assertNotIn("a", self.revisions())
-                for state in app.process_state.values():
-                    self.assertEqual(state["logs"], [] if state["running"] else ["the last run"])
-                    state.update(running=False, logs=["the last run"])
-                app._line_renders.clear()
+                self.assertEqual(self.pm.jobs.active().logs, [])
+                self.end_jobs()
 
     def test_line_render_is_busy_until_its_clip_is_stored(self):
         busy = []
@@ -9050,7 +9150,7 @@ class ProjectApiTests(ProjectAppCase):
         with mock.patch.object(self.pm.engine, "generate_voice", edit_while_rendering), \
                 contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(self.tasks())
-        self.assertEqual(busy, ["lines are rendering or being checked"])
+        self.assertEqual(busy, ["a line is rendering"])
         self.assertIsNone(self.app._project_busy())
 
     def test_failed_batch_leaves_no_line_generating(self):
@@ -9082,7 +9182,10 @@ class ProjectApiTests(ProjectAppCase):
                 logging.disable(logging.ERROR)
                 with failure, contextlib.redirect_stdout(io.StringIO()):
                     asyncio.run(tasks())
-                self.assertRegex(app.process_state["audio"]["logs"][-1], "^Batch generation error: .*in use")
+                job = self.pm.jobs.latest("audio")
+                self.assertRegex(job.logs[-1], "^Error: .*in use")
+                self.assertEqual(job.state, "failed")
+                self.assertRegex(job.error, "in use")
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], statuses)
                 self.assertIsNone(app._project_busy())
 
@@ -9103,23 +9206,228 @@ class ProjectApiTests(ProjectAppCase):
             self.pm.render_with_checks([0, 1], lambda idx: self.pm.generate_chunks_batch(idx, -1, 2), 2)
         self.assertIn("in use", out.getvalue())
 
-    def test_merge_is_refused_during_a_render(self):
-        # The end of the merge would mark the render as finished.
-        self.app.process_state["audio"]["running"] = True
-        self.refused(400, lambda: asyncio.run(self.app.merge_audio_endpoint(self.tasks)))
-        self.assertEqual(self.tasks.tasks, [])
+    def test_conflicting_jobs_409(self):
+        with self.running("render") as job:
+            for url, body in (("/api/merge", {}), ("/api/export_audacity", {"allow_partial": True}),
+                              ("/api/merge_m4b", {}), ("/api/check_clips", {}),
+                              ("/api/generate_batch", dict(self.batch([0]))),
+                              ("/api/generate_batch_fast", dict(self.batch([0]))),
+                              ("/api/review_script", {})):
+                with self.subTest(url):
+                    reply = self.request("POST", url, body)
+                    self.assertEqual((reply.status_code, reply.json()), (409, {
+                        "detail": "audio rendering is running: wait until it has finished.",
+                        "job": {"id": job.id, "kind": "render"}}))
+        for kind in ("merge", "audacity_export", "m4b_export", "persona"):
+            with self.subTest("line", beside=kind), self.running(kind):
+                self.refused(409, lambda: asyncio.run(self.app.generate_chunk_endpoint(
+                    uid_at(self.pm, 0), self.render_request(), self.tasks)))
+        for kind in ("script", "review", "persona"):
+            with self.subTest("merge", beside=kind), self.running(kind):
+                self.refused(409, lambda: asyncio.run(self.app.merge_audio_endpoint(self.tasks)))
+        self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
+
+    def test_unload_and_open_refused_during_writes(self):
+        self.save()
+        self.pm.engine.unload_models = mock.Mock(return_value=["qwen"])
+        for kind in ("render", "line"):
+            with self.subTest(kind), self.running(kind):
+                self.refused(409, lambda: asyncio.run(self.app.unload_models_endpoint()))
+                self.refused(409, self.open)
+                self.pm.engine.unload_models.assert_not_called()
+        self.assertEqual(asyncio.run(self.app.unload_models_endpoint())["unloaded"], ["qwen"])
+        self.assertEqual(self.open()["status"], "opened")
+
+    def test_the_status_of_a_task_is_that_of_its_latest_job(self):
+        none = {"running": False, "logs": [], "cancel": False, "job_id": None, "state": None, "error": None,
+                "outputs": {}}
+        self.assertEqual(self.request("GET", "/api/status/audio").json(), none)
+        self.assertEqual(self.request("GET", "/api/jobs/nothing").status_code, 404)
+        self.assertEqual(self.request("POST", "/api/jobs/nothing/cancel").status_code, 404)
+        reply = self.request("POST", "/api/merge", {}).json()       # no line is rendered
+        status = self.request("GET", "/api/status/audio").json()
+        self.assertEqual((status["job_id"], status["running"], status["state"]), (reply["job_id"], False, "failed"))
+        self.assertRegex(status["error"], "2 of 2 lines have no up-to-date audio")
+        job = self.request("GET", f"/api/jobs/{reply['job_id']}").json()
+        self.assertEqual({k: job[k] for k in ("kind", "scope", "state", "error", "logs")},
+                         {"kind": "merge", "scope": "project", **{k: status[k] for k in ("state", "error", "logs")}})
+        self.assertEqual(self.request("POST", f"/api/jobs/{job['id']}/cancel").json(),
+                         {"status": "ended", "job_id": job["id"], "state": "failed"})
+        self.assertEqual(self.request("GET", "/api/status/script").json(), none)
+
+    def test_a_job_cancelled_before_its_first_line_changes_nothing(self):
+        before = self.read("chunks.json")
+        for start in (self.app.generate_batch_endpoint, self.app.generate_batch_fast_endpoint,
+                      lambda batch, tasks: self.app.generate_chunk_endpoint(uid_at(self.pm, 0), self.render_request(), tasks),
+                      lambda batch, tasks: self.app.merge_audio_endpoint(tasks, self.app.ExportRequest(allow_partial=True))):
+            tasks = self.app.BackgroundTasks()
+            job_id = asyncio.run(start(self.batch([0, 1]), tasks))["job_id"]
+            self.assertEqual(asyncio.run(self.app.cancel_job(job_id))["status"], "cancelling")
+            asyncio.run(tasks())
+            self.assertEqual(self.pm.jobs.get(job_id).state, "cancelled")
+            self.assertEqual(self.read("chunks.json"), before)
+        self.assertIsNone(self.app._project_busy())
+
+    def test_a_cancelled_batch_keeps_what_is_rendered_and_the_line_of_another_render(self):
+        """The first line of the batch is rendering when it is cancelled, the second in a render of its own."""
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1}}, self.config)
+        for name in ("generate_batch_endpoint", "generate_batch_fast_endpoint"):
+            started, finish, real = threading.Event(), threading.Event(), _Engine.generate_voice
+            self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+            tasks, job_ids = self.app.BackgroundTasks(), []
+
+            def generate_voice(engine, text, *args):
+                if text == "Two.":
+                    started.set()
+                    finish.wait(10)
+                else:
+                    self.assertTrue(started.wait(10))
+                    self.pm.jobs.cancel(job_ids[0])
+                return real(engine, text, *args)
+
+            with self.subTest(name), mock.patch.object(_Engine, "generate_voice", generate_voice), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                asyncio.run(self.app.generate_chunk_endpoint(uid_at(self.pm, 1), self.render_request(), self.tasks))
+                line = self.tasks.tasks.pop()
+                job_ids.append(asyncio.run(getattr(self.app, name)(self.batch([0, 1]), tasks))["job_id"])
+                single = threading.Thread(target=line.func, args=line.args)
+                single.start()
+                self.assertTrue(started.wait(10))
+                asyncio.run(tasks())
+                self.assertEqual(self.pm.jobs.get(job_ids[0]).state, "cancelled")
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "generating"])
+                self.assertEqual(self.app._project_busy(), "a line is rendering")
+                finish.set()
+                single.join()
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done"])
+                self.assertEqual(self.pm.jobs.latest("line").state, "succeeded")
+
+    def test_a_cancelled_export_leaves_the_old_file(self):
+        self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
+        starts = {"cloned_audiobook.mp3": lambda tasks: self.app.merge_audio_endpoint(tasks),
+                  "audiobook.m4b": lambda tasks: self.app.merge_m4b_endpoint(self.app.M4bExportRequest(), tasks),
+                  "audacity_export.zip": lambda tasks: self.app.export_audacity_endpoint(tasks)}
+        for name, start in starts.items():
+            for step in ("_write_timeline", "_run_ffmpeg"):
+                if name.endswith(".zip") and step == "_run_ffmpeg":
+                    continue
+                with self.subTest(name, step=step):
+                    path = os.path.join(self.root, name)
+                    with open(path, "w") as f:
+                        f.write("old")
+                    tasks = self.app.BackgroundTasks()
+                    job = self.pm.jobs.get(asyncio.run(start(tasks))["job_id"])
+                    owner = self.pm if step == "_write_timeline" else project
+                    real = getattr(owner, step)
+
+                    def cancel_first(*args, **kwargs):
+                        self.pm.jobs.cancel(job.id)
+                        return real(*args, **kwargs)
+                    popen = subprocess.Popen
+                    # A process that would go on for a minute stands for a long encoding.
+                    slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+                    with mock.patch.object(owner, step, cancel_first), \
+                            mock.patch.object(project.subprocess, "Popen", lambda cmd, **kw: popen(
+                                slow if step == "_run_ffmpeg" else cmd, **kw)):
+                        asyncio.run(tasks())
+                    self.assertEqual(job.state, "cancelled", job.logs)
+                    with open(path) as f:
+                        self.assertEqual(f.read(), "old")
+                    self.assertEqual([n for n in os.listdir(self.root) if n.startswith("temp_merge_")], [])
+
+    def stage_process(self, code="input()"):
+        """A script process of another run of the app, which works until it gets a line of input."""
+        process = subprocess.Popen(
+            [sys.executable, "-c", f"import jobs\nwith jobs.stage_run('script'):\n  print('works', flush=True)\n  {code}"],
+            cwd=paths.APP_DIR, env=paths.child_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline().strip(), "works")
+        return process
+
+    def wait_for_end(self, job):
+        deadline = time.monotonic() + 20
+        while job.active and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return job.state, job.error
+
+    def test_a_stage_process_that_outlived_its_app_is_busy_until_it_ends(self):
+        self.assertFalse(self.app._adopt_earlier_stage())
+        uid = uid_at(self.pm, 0)
+        for name, code, expected in (("completes", "input()", ("succeeded", None)),
+                                     ("fails", "input(); raise SystemExit(3)", ("failed", "The run failed with return code 3.")),
+                                     ("killed", "input()", ("failed", "The run stopped before its end.")),
+                                     ("cancelled", "input()", ("cancelled", None))):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.pm._update_chunks_by_uid({uid: {"status": "generating"}})
+                process = self.stage_process(code)
+                self.assertTrue(self.app._adopt_earlier_stage())
+                job = self.pm.jobs.latest("script")
+                text = ("script generation is running (it was started before the app was started again): wait until it "
+                        "has finished.")
+                self.assertEqual(self.status()["earlier_run"], text)
+                self.assertEqual(self.refused(409, self.generate), text)
+                self.assertIn("will replace the lines", self.refused(409, lambda: asyncio.run(
+                    self.app.generate_batch_endpoint(self.batch([0]), self.tasks))))
+                time.sleep(0.5)
+                self.assertEqual((job.state, self.pm.load_chunks()[0]["status"]), ("running", "generating"))
+                if name == "cancelled":
+                    asyncio.run(self.app.cancel_job(job.id))
+                elif name == "killed":
+                    process.kill()
+                else:
+                    process.stdin.write("\n")
+                    process.stdin.flush()
+                self.assertEqual(self.wait_for_end(job), expected)
+                self.assertEqual(self.pm.load_chunks()[0]["status"], "pending")
+                self.assertIsNone(self.status()["earlier_run"])
+
+    def test_two_stage_processes_do_not_work_on_one_project(self):
+        process, before = self.stage_process(), project_files_of(self.root)
+        runs = {script: subprocess.Popen([sys.executable, script], cwd=paths.APP_DIR, env=paths.child_env(),
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+                for script in ("generate_script.py", "review_script.py", "generate_personas.py")}
+        for script, run in runs.items():
+            with self.subTest(script):
+                output, _ = run.communicate(timeout=60)
+                self.assertEqual(run.returncode, 1, output)
+                self.assertIn("another script, review or persona run still works on this project", output)
+        self.assertEqual(project_files_of(self.root), before)
+        process.kill()
+
+    def test_a_poll_of_the_lines_does_not_bring_the_old_ones_back(self):
+        """The script process replaces the lines between the read and the write of a poll."""
+        self.pm._update_chunks_by_uid({c["uid"]: {"status": "done"} for c in self.pm.load_chunks()})    # no clip: stale
+        new = [{"speaker": "C", "text": "New.", "instruct": ""}]
+        reads, threads, real = [], [], self.pm._read_chunks
+
+        def replace_lines():
+            with mock.patch.object(generate_script, "SCRIPT_SOURCES_PATH", os.path.join(self.root, "script_sources.json")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                generate_script._write_script_output(new, "New.", "English", ["New."], utils.MULTI_VOICE)
+
+        def read_then_wait():
+            chunks = real()
+            if not threads:
+                threads.append(threading.Thread(target=replace_lines))
+                threads[0].start()
+                threads[0].join(1)
+            return chunks
+        with mock.patch.object(self.pm, "_read_chunks", read_then_wait):
+            self.pm.refresh_stale()
+        threads[0].join(20)
+        self.assertEqual([c["text"] for c in self.pm.refresh_stale()], ["New."])
+        self.assertEqual([c["text"] for c in json.loads(self.read("chunks.json"))], ["New."])
 
     def test_busy_project_is_not_replaced(self):
         self.save()
-        for name, busy in (("render", mock.patch.object(self.app, "_line_renders", {object()})),
-                           ("clip check", mock.patch.object(self.pm.clip_checker, "pending", lambda: 1))):
+        for kind, text in (("line", "a line is rendering"), ("clip_check", "clips are being checked")):
             for call in (self.generate, self.upload, self.save, self.open,
                          lambda: asyncio.run(self.app.review_script(self.tasks)),
                          lambda: asyncio.run(self.app.review_script_contextual(
                              self.app.ContextualReviewRequest(), self.tasks))):
-                with self.subTest(name), busy:
-                    self.assertEqual(self.refused(409, call),
-                                     "lines are rendering or being checked: wait until it has finished.")
+                with self.subTest(kind), self.running(kind):
+                    self.assertEqual(self.refused(409, call), f"{text}: wait until it has finished.")
         self.assertEqual((self.revisions(), self.tasks.tasks), (["a"], []))
 
     def damage(self, name, content="{broken"):
@@ -9362,9 +9670,7 @@ class ProjectApiTests(ProjectAppCase):
         for name, call in calls.items():
             with self.subTest(name, approved=True):
                 self.assertEqual(call()["status"], "started")
-                for state in self.app.process_state.values():
-                    state["running"] = False
-                self.app._line_renders.clear()
+                self.end_jobs()
 
     def test_lines_of_another_book_are_refused_with_what_helps(self):
         self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Completely different words of another book."})
@@ -9396,7 +9702,7 @@ class ProjectApiTests(ProjectAppCase):
             for name, start in reviews.items():
                 with self.subTest(name, book="gone"):
                     self.assertEqual(start()["status"], "started")
-                    self.app.process_state["review"]["running"] = False
+                    self.end_jobs()
 
     def test_only_the_first_discrepancies_are_named(self):
         with mock.patch.object(self.pm, "text_check", return_value={
@@ -9458,7 +9764,7 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertEqual((reply["status"], reply["total_chunks"], reply["skipped_fallback"]), ("started", 1, [uid]))
                 self.run_tasks(tasks)
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "pending"])
-                self.assertIn("1 line(s) are not rendered", " ".join(self.app.process_state["audio"]["logs"]))
+                self.assertIn("1 line(s) are not rendered", " ".join(self.logs("audio")))
         reply = self.refused_reply(self.renders()["line"])
         self.assertEqual(reply["fallback_rows"], [uid])
         self.assertIn("Speaker is fine", reply["detail"])
@@ -9473,7 +9779,7 @@ class ProjectApiTests(ProjectAppCase):
             with self.subTest(name, preview=True):
                 self.assertEqual(call()["status"], "started")
         self.run_tasks(tasks)
-        self.assertRegex(" ".join(self.app.process_state["audio"]["logs"]), "Merge complete: .*PARTIAL PREVIEW: 1 of 2")
+        self.assertRegex(" ".join(self.logs("audio")), "Merge complete: .*PARTIAL PREVIEW: 1 of 2")
 
     def script_stage(self, failing=(), arguments=()):
         """The exit code of the script stage on the project; the LLM's reply to a text with a word of `failing` is wrong."""
@@ -9509,7 +9815,7 @@ class ProjectApiTests(ProjectAppCase):
                 mock.patch.object(self.app, "TASK_LOGS_DIR", os.path.join(self.root, "logs")), \
                 mock.patch.object(self.pm, "put_retried_parts", put or self.pm.put_retried_parts):
             self.run_tasks(tasks)
-        return reply, arguments[1:], self.app.process_state["script"]["logs"]
+        return reply, arguments[1:], self.logs("script")
 
     def partial_script(self):
         """A script whose line "Two." has lost its speaker, with a clip of its other line; returns its rows."""
@@ -9653,11 +9959,10 @@ class ProjectApiTests(ProjectAppCase):
                         utils.atomic_json_write(script, self.app.SCRIPT_PATH)
                         utils.atomic_json_write(checkpoint, os.path.join(self.root, "script_progress.json"))
                         reply = asyncio.run(self.app.generate_script(tasks, self.script_request(True)))
-                        self.assertEqual((reply["retry_lines"], tasks.tasks[0].args[0][-1]), (1, "--only-failed"))
+                        self.assertEqual((reply["retry_lines"], command_of(tasks.tasks[0])[-1]), (1, "--only-failed"))
                     else:
                         asyncio.run(reviews[name != "review"](tasks))
-                for state in self.app.process_state.values():
-                    state["running"] = False
+                self.end_jobs()
                 self.assertIsNone(self.status()["waiting_answers"])
                 first = "NARRATOR" if name == "generate for another line" else "EDITED"
                 self.assertEqual([row["speaker"] for row in self.pm.load_chunks()], [first, "BOB"])
@@ -9671,7 +9976,7 @@ class ProjectApiTests(ProjectAppCase):
         self.generate_voices(True, put=locked)
         with mock.patch.object(self.pm, "put_retried_parts", locked):
             self.assertEqual(self.generate()["status"], "started")
-        self.app.process_state["script"]["running"] = False
+        self.end_jobs()
         self.assertEqual(self.generate_voices(False)[1:], ([], ["Task script completed successfully."]))
         self.assertEqual((self.status()["waiting_answers"], self.retry_lines()), (None, (0, 0)))
 
@@ -9679,7 +9984,7 @@ class ProjectApiTests(ProjectAppCase):
         self.partial_script()
         self.generate_voices(True, put=mock.Mock(side_effect=PermissionError(13, "in use")))
         self.assertTrue(self.status()["waiting_answers"])
-        self.app.process_state["script"]["running"] = True
+        self.pm.jobs.adopt("script")
         self.assertIsNone(self.status()["waiting_answers"])
 
     def test_a_line_that_was_edited_before_the_answer_came_fails_the_task(self):
@@ -9711,20 +10016,20 @@ class ProjectApiTests(ProjectAppCase):
                     asyncio.run(self.app.restore_chunk(self.app.ChunkRestoreRequest(
                         chunk=reply["deleted"], after_uid=reply["after_uid"])))
                     self.assertIn(failed + "The lines changed while the export was starting: start it again.",
-                                  self.app.process_state[task]["logs"])
+                                  self.logs(task))
                     self.assertFalse(os.path.exists(os.path.join(self.root, output)))
         for name, (task, _, output) in logs.items():
             with self.subTest(name, unchanged=True):
                 tasks = self.app.BackgroundTasks()
                 self.exports(False, tasks)[name]()
                 self.run_tasks(tasks)
-                self.assertTrue(os.path.exists(os.path.join(self.root, output)), self.app.process_state[task]["logs"])
+                self.assertTrue(os.path.exists(os.path.join(self.root, output)), self.logs(task))
         for path in (self.app.CHUNKS_PATH, self.app.SCRIPT_PATH):
             os.remove(path)
         tasks = self.app.BackgroundTasks()
         self.exports(False, tasks)["m4b"]()
         self.run_tasks(tasks)
-        self.assertEqual(self.app.process_state["m4b_export"]["logs"][-1], "Export failed: The script has no lines")
+        self.assertEqual(self.logs("m4b_export")[-1], "Export failed: The script has no lines")
 
     def test_lines_without_a_route_are_not_rendered(self):
         app = self.app
@@ -9757,7 +10062,7 @@ class ProjectApiTests(ProjectAppCase):
         uid = uid_at(self.pm, 1)
         requests = {"line": (f"/api/chunks/{uid}/generate", {}), "batch": ("/api/generate_batch", {"indices": [1]}),
                     "fast batch": ("/api/generate_batch_fast", {"indices": [1]})}
-        with mock.patch.object(app, "_start_task") as start:
+        with mock.patch.object(app, "_start_job") as start:
             for name, (url, body) in requests.items():
                 with self.subTest(name):
                     reply = self.request("POST", url, {**body, "voice_revision": old})
@@ -10167,7 +10472,7 @@ class ProjectApiTests(ProjectAppCase):
                 tasks = self.app.BackgroundTasks()
                 self.assertEqual(self.exports(False, tasks)["merge"]()["status"], "started")
                 self.run_tasks(tasks)
-                self.assertIn("Merge complete: cloned_audiobook.mp3", self.app.process_state["audio"]["logs"])
+                self.assertIn("Merge complete: cloned_audiobook.mp3", self.logs("audio"))
 
     def test_at_most_five_fallback_rows_are_named(self):
         uids = [str(n) for n in range(7)]
@@ -10429,18 +10734,18 @@ class ProjectApiTests(ProjectAppCase):
     def test_lines_do_not_change_while_a_run_will_replace_them(self):
         before = self.pm.load_chunks()
         for task, description in (("script", "script generation"), ("review", "script review")):
-            self.app.process_state[task]["running"] = True
+            self.pm.jobs.adopt("render" if task == "audio" else task)
             for name, call in self.line_changes().items():
                 with self.subTest(task=task, call=name):
                     self.assertEqual(self.refused(409, call), f"{description} is running and will replace the lines: "
                                                               "wait until it has finished.")
             self.assertEqual(len(asyncio.run(self.app.get_voices(self.app.Response()))), 2)
-            self.app.process_state[task]["running"] = False
+            self.end_jobs()
         self.assertEqual((self.pm.load_chunks(), self.tasks.tasks), (before, []))
 
     def test_voices_can_be_changed_during_a_script_run(self):
         utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
-        self.app.process_state["script"]["running"] = True
+        self.pm.jobs.adopt("script")
         self.assertEqual(self.voice_changes()["voices"]()["status"], "saved")
 
     def test_nothing_changes_while_an_open_is_interrupted(self):
@@ -10462,10 +10767,10 @@ class ProjectApiTests(ProjectAppCase):
             for new_only in (False, True):
                 with self.subTest(fields, new_only=new_only):
                     self.tasks.tasks.clear()
-                    self.app.process_state["persona"]["running"] = False
+                    self.end_jobs()
                     self.assertEqual(self.personas(**fields, new_only=new_only)["new_only"], new_only)
                     [task] = self.tasks.tasks
-                    self.assertEqual("--new-only" in task.args[0], new_only)
+                    self.assertEqual("--new-only" in command_of(task), new_only)
 
     def test_personas_that_design_voices_back_up_the_old_ones(self):
         clip = os.path.join(self.root, "designed_voices", "A.wav")
@@ -10482,18 +10787,18 @@ class ProjectApiTests(ProjectAppCase):
                 files = os.path.join(self.root, "projects", backup, "files")
                 self.assertTrue(os.path.isfile(os.path.join(files, "designed_voices", "A.wav")))
                 self.assertTrue(os.path.isfile(os.path.join(files, "voice_config.json")))
-                self.app.process_state["persona"]["running"] = False
+                self.end_jobs()
         self.assertEqual(sorted(saved), sorted(self.revisions()))
         for partial in ("discovery_only", "compile_only"):
             self.assertIsNone(self.personas(advanced=True, **{partial: True})["backup"])
-            self.app.process_state["persona"]["running"] = False
+            self.end_jobs()
         self.assertEqual((len(self.revisions()), len(self.tasks.tasks)), (3, 5))
 
     def test_refused_personas_change_nothing(self):
         for task in ("persona", "audio", "review"):
-            self.app.process_state[task]["running"] = True
+            self.pm.jobs.adopt("render" if task == "audio" else task)
             self.assertIn("wait until it has finished", self.refused(409, self.personas))
-            self.app.process_state[task]["running"] = False
+            self.end_jobs()
         self.assertIn("nobody", self.refused(400, lambda: self.personas(speakers=["nobody"])))
         self.refused(400, lambda: self.personas(discovery_only=True))
         with mock.patch.object(project_store, "save_auto_revision", side_effect=OSError(errno.ENOSPC, "No space")), \
@@ -10537,9 +10842,9 @@ class ProjectApiTests(ProjectAppCase):
         with mock.patch.object(project_store, "save_auto_revision", side_effect=OSError(errno.ENOSPC, "No space")), \
                 self.assertRaisesRegex(project_store.RevisionError, "could not be backed up"):
             self.convert()
-        self.app.process_state["audio"]["running"] = True
+        self.pm.jobs.adopt("render")
         self.assertIn("wait until it has finished", self.refused(409, self.convert))
-        self.app.process_state["audio"]["running"] = False
+        self.end_jobs()
         self.assertEqual((self.narration()["mode"], self.revisions()), ("single", []))
 
         result = self.convert()
@@ -10552,8 +10857,7 @@ class ProjectApiTests(ProjectAppCase):
         for name, start in self.multi_voice_work().items():
             with self.subTest(name):
                 start()
-                for state in self.app.process_state.values():
-                    state["running"] = False
+                self.end_jobs()
 
         self.open(result["backup"])
         self.assertEqual(self.narration(), {"mode": "single", "narrator": "Ольга"})
@@ -10735,7 +11039,7 @@ class ProjectApiTests(ProjectAppCase):
         upload = self.app.UploadFile(io.BytesIO(b"Another book."), filename="new.txt")
 
         async def read():
-            self.app.process_state["audio"]["running"] = True
+            self.pm.jobs.adopt("render")
             return b"Another book."
 
         with mock.patch.object(upload, "read", read):
@@ -11170,13 +11474,13 @@ class VoiceAssetTests(ProjectAppCase):
         self.voice_with_a_check()
         before = project_files_of(self.root)
         for task in ("audio", "persona"):
-            self.app.process_state[task]["running"] = True
+            self.pm.jobs.adopt("render" if task == "audio" else task)
             for name, change in self.library_changes().items():
                 with self.subTest(name, task=task):
                     reply = change()
                     self.assertEqual(reply.status_code, 409, reply.text)
                     self.assertIn("wait until it has finished", reply.json()["detail"])
-            self.app.process_state[task]["running"] = False
+            self.end_jobs()
         self.assertEqual(project_files_of(self.root), before)
         for name, change in self.library_changes().items():
             self.assertEqual(change().status_code, 200, name)
@@ -11353,9 +11657,9 @@ class VoiceAssetTests(ProjectAppCase):
     def test_a_design_is_not_saved_while_a_persona_run_writes_the_library(self):
         preview = os.path.basename(self.take(1))
         for task, status in (("persona", 409), ("audio", 200)):
-            self.app.process_state[task]["running"] = True
+            self.pm.jobs.adopt("render" if task == "audio" else task)
             self.assertEqual(self.save_design(preview).status_code, status, task)
-            self.app.process_state[task]["running"] = False
+            self.end_jobs()
         self.assertEqual(len(self.library()), 1)
 
     def test_a_damaged_library_is_never_read_as_an_empty_one(self):
@@ -13578,8 +13882,8 @@ class ClipCheckRenderTests(unittest.TestCase):
         self._config(check_clips=True)
         self.bad_checks_left = 1
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [1]})
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": []})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [1], "stopped": False})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": [], "stopped": False})
         self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
 
     def _damage(self, name):
@@ -13697,7 +14001,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                 repairs.append(self._damage("config.json"))
 
         with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": []})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [], "stopped": False})
         repairs[0]()
         self._assert_all_done()
 

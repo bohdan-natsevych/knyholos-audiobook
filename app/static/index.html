@@ -414,6 +414,7 @@
                 <button class="btn btn-sm btn-outline-dark mt-2" id="btn-open-backup" onclick="openProject(this.dataset.name)"></button>
             </div>
             <div id="project-status-error" class="alert alert-danger d-none" role="alert"></div>
+            <div id="project-earlier-run" class="alert alert-warning d-none" role="alert"></div>
             <div id="project-open-notes" class="alert alert-warning alert-dismissible d-none" role="alert">
                 <div id="project-open-notes-text"></div>
                 <button type="button" class="btn-close" onclick="this.parentElement.classList.add('d-none')" title="Close"></button>
@@ -1849,7 +1850,9 @@
                 }
                 const newOnly = !speakers.length && document.getElementById('persona-new-only').checked;
                 await savePendingVoices();
-                showBackup(await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly }));
+                const started = await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly });
+                personaJob = started.job_id;
+                showBackup(started);
                 if (!speakers.length) personaNewOnlyChosen = false;
                 pollPersonaStatus();
             } catch (e) {
@@ -1862,9 +1865,12 @@
             }
         }
 
+        let personaJob = null;      // the persona run that this page started
+
         async function cancelPersonas() {
+            if (!personaJob) return;
             try {
-                await API.post('/api/cancel_persona', {});
+                await API.post(`/api/jobs/${personaJob}/cancel`, {});
                 const statusSpan = document.getElementById('persona-status');
                 if (statusSpan) {
                     statusSpan.innerText = 'Cancelling...';
@@ -1900,7 +1906,9 @@
                     if (!status.running) {
                         clearInterval(interval);
                         await queueVoiceWork(updateVoiceCards).catch(e => showToast('The voices could not be read: ' + e.message, 'error'));
-                        showToast('Persona generation finished', 'success');
+                        if (status.state === 'succeeded') showToast('Persona generation finished', 'success');
+                        else if (status.state === 'cancelled') showToast('Persona generation cancelled', 'info');
+                        else showToast(`Persona generation failed: ${status.error} The log says more.`, 'error');
                         statusSpan.innerText = '';
                         if (cancelButton) {
                             cancelButton.style.display = 'none';
@@ -3384,15 +3392,21 @@
             }
         };
 
+        let renderJob = null;       // the batch render that this page started
+
+        const cancelJob = id => API.post(`/api/jobs/${id}/cancel`, {});
+
         window.cancelRender = async (skipApi = false) => {
             isRenderingAll = false;
+            const job = renderJob;
+            renderJob = null;
             document.getElementById('btn-batch-fast').style.display = 'inline-block';
             document.getElementById('btn-regen-all').style.display = 'inline-block';
             document.getElementById('btn-cancel-render').style.display = 'none';
             document.getElementById('btn-regen-speaker').disabled = false;
-            if (!skipApi) {
+            if (!skipApi && job) {
                 try {
-                    await API.post('/api/cancel_audio', {});
+                    await cancelJob(job);
                     await loadChunks(false);
                 } catch (e) {
                     showToast('Cancel failed: ' + e.message, 'error');
@@ -3573,6 +3587,12 @@
 
                 // Call batch endpoint for parallel processing
                 const response = await API.post('/api/generate_batch', { indices, voice_revision: voicesRevision });
+                if (!isRenderingAll) {     // cancelled while it was being started
+                    await cancelJob(response.job_id);
+                    loadChunks(true);
+                    return;
+                }
+                renderJob = response.job_id;
                 console.log(`Batch generation started: ${response.total_chunks} chunks with ${response.workers} workers`);
                 showSkippedLines(toProcess, response.skipped_fallback);
 
@@ -3663,6 +3683,12 @@
 
                 // Call fast batch endpoint (requires custom Qwen3-TTS)
                 const response = await API.post('/api/generate_batch_fast', { indices, voice_revision: voicesRevision });
+                if (!isRenderingAll) {     // cancelled while it was being started
+                    await cancelJob(response.job_id);
+                    loadChunks(true);
+                    return;
+                }
+                renderJob = response.job_id;
                 console.log(`Fast batch started: ${response.total_chunks} chunks (batch_size=${response.batch_size}, seed=${response.batch_seed})`);
                 showSkippedLines(toProcess, response.skipped_fallback);
 
@@ -3751,7 +3777,7 @@
                         const status = await API.get('/api/status/audacity_export');
                         if (!status.running) {
                             clearInterval(poll);
-                            if (status.logs.some(l => l.includes("complete"))) {
+                            if (status.state === 'succeeded') {
                                 statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
                                 // Auto-download the zip
                                 const a = document.createElement('a');
@@ -3762,8 +3788,8 @@
                                 document.body.removeChild(a);
                                 setTimeout(() => { statusEl.innerHTML = ''; }, 5000);
                             } else {
-                                const lastLog = status.logs[status.logs.length - 1] || 'Unknown error';
-                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(lastLog)}</span>`;
+                                const reason = status.error || 'cancelled';
+                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(reason)}</span>`;
                             }
                         }
                     } catch (e) {
@@ -3816,7 +3842,7 @@
                         const status = await API.get('/api/status/m4b_export');
                         if (!status.running) {
                             clearInterval(poll);
-                            if (status.logs.some(l => l.includes("complete"))) {
+                            if (status.state === 'succeeded') {
                                 statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
                                 const a = document.createElement('a');
                                 a.href = `/api/audiobook_m4b?t=${Date.now()}`;
@@ -3826,8 +3852,8 @@
                                 document.body.removeChild(a);
                                 setTimeout(() => { statusEl.innerHTML = ''; }, 5000);
                             } else {
-                                const lastLog = status.logs[status.logs.length - 1] || 'Unknown error';
-                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(lastLog)}</span>`;
+                                const reason = status.error || 'cancelled';
+                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(reason)}</span>`;
                             }
                         }
                     } catch (e) {
@@ -3858,7 +3884,7 @@
 
                     if (!status.running) {
                         clearInterval(interval);
-                        if (taskName === 'audio' && status.logs.some(l => l.includes("complete"))) {
+                        if (taskName === 'audio' && status.state === 'succeeded') {
                             // Load audio player
                             const audio = document.getElementById('main-audio');
                             audio.src = `/api/audiobook?t=${new Date().getTime()}`;
@@ -4078,7 +4104,26 @@
             const errorEl = document.getElementById('project-status-error');
             errorEl.classList.toggle('d-none', !error);
             errorEl.textContent = error;
+            showEarlierRun(status.earlier_run);
             return status;
+        }
+
+        // CLAUDE CODE: A script, review or persona process that was started before the app was started again: nothing
+        // else starts until it ends. Asks again until then, and loads what it may have changed.
+        let earlierRunTimer = null;
+
+        function showEarlierRun(text) {
+            const el = document.getElementById('project-earlier-run');
+            const ended = !text && !el.classList.contains('d-none');
+            el.classList.toggle('d-none', !text);
+            el.textContent = text ? text[0].toUpperCase() + text.slice(1) : '';
+            clearTimeout(earlierRunTimer);
+            if (text) {
+                earlierRunTimer = setTimeout(showProjectStatus, 3000);
+            } else if (ended) {
+                reloadLines();
+                queueVoiceWork(updateVoiceCards).catch(e => showToast('The voices could not be read: ' + e.message, 'error'));
+            }
         }
 
         // CLAUDE CODE: Players started with playDetached: they are not in the document.

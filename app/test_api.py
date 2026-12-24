@@ -136,6 +136,18 @@ def post_voices(voices):
     return post("/api/save_voice_config", json={"revision": with_voices()["voice_revision"], "voices": voices})
 
 
+def wait_for_job(job_id, timeout):
+    """The job once it has ended."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = get(f"/api/jobs/{job_id}")
+        assert_status(r, 200)
+        if r.json()["state"] not in ("queued", "running"):
+            return r.json()
+        time.sleep(0.2)
+    raise TestFailure(f"The job {job_id} did not end within {timeout} s")
+
+
 def require_job_done(task, done):
     """Wait until the background job `task` has ended: while it runs, other work gets 409. `done` is
     in the last line of its log when it succeeded."""
@@ -1083,11 +1095,16 @@ def test_generate_script_single_speaker():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    if not wait_for_task("script", 120):
-        raise TestFailure("generate_script did not complete within 120s")
-    logs = get("/api/status/script").json()["logs"]
-    if not logs or logs[-1] != "Task script completed successfully.":
-        raise TestFailure(f"Script generation failed: {logs[-10:]}")
+    job = wait_for_job(data["job_id"], 120)
+    if job["state"] != "succeeded" or job["kind"] != "script":
+        raise TestFailure(f"Script generation failed: {job}")
+    status = get("/api/status/script").json()
+    if (status["job_id"], status["state"], status["running"]) != (job["id"], "succeeded", False):
+        raise TestFailure(f"The status of the task is not that of its job: {status}")
+    ended = post(f"/api/jobs/{job['id']}/cancel", json={})
+    assert_status(ended, 200)
+    if ended.json() != {"status": "ended", "job_id": job["id"], "state": "succeeded"}:
+        raise TestFailure(f"A job that has ended was cancelled: {ended.json()}")
     r = get("/api/chunks")
     assert_status(r, 200)
     if not r.json():
@@ -2714,7 +2731,8 @@ def test_open_recovers_from_unreadable_chunks():
     status = get("/api/project/status").json()
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "retry_lines": 0,
                   "retry_skips": 0, "retry_excluded": 0, "waiting_answers": None,
-                  "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "error": None}:
+                  "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "earlier_run": None,
+                  "error": None}:
         raise TestFailure(f"Unexpected status after the recovery: {status}")
 
 
@@ -3173,13 +3191,9 @@ def test_deleted_upload_keeps_playing_for_its_voice():
 
 # ── Section 13: Persona Generation ──────────────────────────
 
-def test_cancel_persona_not_running():
-    """Cancel endpoint returns idle when not running."""
-    r = post("/api/cancel_persona", json={})
-    assert_status(r, 200)
-    data = r.json()
-    if data.get("status") not in ("idle", "cancelling"):
-        raise TestFailure(f"Expected status idle or cancelling, got {data}")
+def test_unknown_job_404():
+    assert_status(get("/api/jobs/no_such_job"), 404)
+    assert_status(post("/api/jobs/no_such_job/cancel", json={}), 404)
 
 
 # ── Section 14: Merge / Export ──────────────────────────────
@@ -3286,13 +3300,18 @@ def test_generate_batch_fast():
     render_batch("/api/generate_batch_fast", lines, list(range(len(lines))))     # what test_export_audacity exports
 
 
-def test_cancel_audio():
-    """Cancel endpoint works when nothing is running (resets stuck chunks)."""
-    r = post("/api/cancel_audio", json={})
+def test_cancel_batch():
+    lines = lines_with_a_voice()
+    r = post("/api/generate_batch", json=with_voices(indices=list(range(len(lines)))))
     assert_status(r, 200)
-    data = r.json()
-    if data.get("status") not in ("not_running", "cancelling"):
-        raise TestFailure(f"Expected status not_running or cancelling, got {data}")
+    job_id = r.json()["job_id"]
+    assert_status(post(f"/api/jobs/{job_id}/cancel", json={}), 200)
+    job = wait_for_job(job_id, FULL_JOB_SECONDS)
+    if job["state"] != "cancelled":
+        raise TestFailure(f"Expected a cancelled render, got {job['state']}: {job['logs'][-5:]}")
+    left = [line["status"] for line in get("/api/chunks").json() if line["status"] == "generating"]
+    if left:
+        raise TestFailure(f"{len(left)} line(s) are left generating")
 
 
 def test_export_audacity():
@@ -3474,7 +3493,7 @@ def run_all_tests():
     run_test("deleted_upload_keeps_playing_for_its_voice", test_deleted_upload_keeps_playing_for_its_voice)
 
     section("Persona Generation")
-    run_test("cancel_persona_not_running", test_cancel_persona_not_running)
+    run_test("unknown_job_404", test_unknown_job_404)
 
     section("Merge / Export")
     run_test("get_audiobook", test_get_audiobook)
@@ -3487,7 +3506,7 @@ def run_all_tests():
     run_test("generate_chunk", test_generate_chunk, requires_full=True)
     run_test("generate_batch", test_generate_batch, requires_full=True)
     run_test("generate_batch_fast", test_generate_batch_fast, requires_full=True)
-    run_test("cancel_audio", test_cancel_audio)
+    run_test("cancel_batch", test_cancel_batch)
     run_test("export_audacity", test_export_audacity, requires_full=True)
 
 
