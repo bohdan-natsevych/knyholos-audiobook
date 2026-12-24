@@ -363,7 +363,27 @@ class UploadTests(unittest.TestCase):
         entries = written.call_args.args[0]
         self.assertEqual([(e["text"], e.get("structure")) for e in entries],
                          [("Вступление.", None), ("Глава 1", HEADING),
-                          ("– Прощай, – сказала Астарта и ушла\nнавсегда. – Помни\nменя!\n\nГород <Ур> спал.", None)])
+                          ("– Прощай, – сказала Астарта и ушла навсегда. – Помни меня!\n\nГород <Ур> спал.", None)])
+
+    def test_one_narrator_reads_no_line_breaks_or_indents(self):
+        """Whatever the width of the file's lines: the same segments. The blocks of the book stay."""
+        sentences = [f"Предложение номер {n} стоит\nв этой книге." for n in range(40)]
+        plain = "Глава 1\n\nКоротко.\n\n" + " ".join(s.replace("\n", " ") for s in sentences) + "\n\n***\n\nКонец\n\nтут."
+        indent = "\n" + " " * 30
+        book = (f"Глава 1\n\n\tКоротко.\n\n{' ' * 30}" + indent.join(s.replace("\n", indent) for s in sentences)
+                + "\n\n***\n\nКонец\n \nтут.")
+
+        def script(text):
+            with mock.patch.object(generate_script, "_write_script_output") as written, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                generate_script.run_single_speaker(text, "Narrator", "n", "Russian", 100000)
+            return written.call_args.args
+        entries, _, _, sources, _ = script(book)
+        self.assertEqual(entries, script(plain)[0])
+        self.assertNotRegex("".join(e["text"].replace("\n\n", "") for e in entries), r"[\n\t]|  ")
+        self.assertEqual(entries[-1]["text"], "Конец\n\nтут.")
+        self.assertEqual(sources, [value for kind, value in generate_script.book_items(book, 100000, "Russian") if kind == "text"])
+        self.assertEqual(text_integrity.book_discrepancies(book, entries, "Russian"), [])
 
     def test_a_line_break_in_an_epub_paragraph_is_no_blank_line(self):
         def text(body):
@@ -2123,11 +2143,12 @@ class ScriptGenerationTests(unittest.TestCase):
                     self.assertEqual([(e["structure"], e["text"]) for e in script if "structure" in e],
                                      [(HEADING, heading), (SCENE_BREAK, ""), (HEADING, heading)])
                     self.assertEqual(self.read("state.json")["narration"], {"mode": "single", "narrator": narrator})
-                    # Each line has the book passage it is from, as in a multi-voice script.
-                    chunks = self.read("script_sources.json")["chunks"]
+                    # Each line has the book passage it is from, as in a multi-voice script; its spaces are its own.
+                    chunks = [" ".join(chunk.split()) for chunk in self.read("script_sources.json")["chunks"]]
                     lines = [e for e in script if "structure" not in e]
                     self.assertEqual({e["src"] for e in lines}, {0, 1, 2})
-                    self.assertEqual([line["text"] for line in lines if line["text"] not in chunks[line["src"]]], [])
+                    self.assertEqual([line["text"] for line in lines
+                                      if " ".join(line["text"].split()) not in chunks[line["src"]]], [])
                     self.assertTrue(all(len(line["text"]) <= 500 for line in lines))
 
     def test_the_log_names_marks_that_cannot_be_read(self):
@@ -10972,6 +10993,20 @@ class VoiceAssetTests(ProjectAppCase):
                                                            utils.atomic_json_write({}, self.path(rel)), rel)[2]))
             self.assertFalse(os.path.exists(self.path(rel)))
 
+    def test_a_backup_has_the_files_that_are_not_deleted(self):
+        """The same rule says which files a voice has, also one whose text check is damaged."""
+        used = [self.clip(f"designed_voices/{name}.wav") for name in ("clip", "checked", "takes/t1")]
+        unused = self.clip("designed_voices/unused.wav")
+        self.set_voices({"A": {**self.clone(used[0]), "ref_check": {
+                             "ref_audio": used[1], "takes": [None, "x", {"audio": 5}, {}, {"audio": used[2]}]}},
+                         "B": {"type": "custom", "voice": "Ryan", "ref_check": "x"}, "C": {"ref_check": {"takes": 5}}})
+        self.save("a")
+        for clip in (*used, unused):
+            with self.subTest(clip):
+                saved = os.path.exists(self.path(f"projects/a/files/{clip}"))
+                self.assertEqual((saved, voice_assets.delete_if_unused(self.root, clip)),
+                                 (clip != unused, clip == unused))
+
     def test_nothing_is_deleted_while_the_users_are_unknown(self):
         self.set_library()
         self.set_library(folder="clone_voices")
@@ -11556,6 +11591,21 @@ class ReferenceCheckTests(ProjectAppCase):
         self.assertIn("cannot be saved as a voice: the reference clip is 31.00 s long", preview(31)["warning"])
         self.settings("qwen")
         self.assertNotIn("warning", preview(31))
+
+    def test_a_card_names_the_other_language_of_its_clip(self):
+        self.clip("good.wav")
+        clone = {"type": "clone", "ref_audio": "good.wav", "ref_text": "Ref."}
+
+        def problems(**voices):
+            utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+            return {v["name"]: v["problems"] for v in self.request("GET", "/api/voices").json()}
+        shown = problems(A={**clone, "ref_language": "Russian"}, B={**clone, "ref_language": "English"},
+                         C={"alias_of": "A"})
+        self.assertEqual((len(shown["A"]), shown["B"], shown["C"]), (1, [], []))
+        self.assertRegex(shown["A"][0], "Russian.*English")
+        # No voice, a type with a text of its own on the card, and a voice without a clip.
+        self.assertEqual(problems(B={"type": "design", "description": "Low."}, C={"type": "custom", "voice": "Ryan"}),
+                         {"A": [], "B": [], "C": []})
 
     def test_a_save_refuses_only_the_clips_it_changes(self):
         """The Voices tab sends all its cards."""

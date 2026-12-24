@@ -156,10 +156,15 @@ def forget_design(voice: dict) -> None:
 
 
 def voice_files(voice: dict | None) -> list[str]:
-    """The reference clip of a voice and the files of its open text check, as its settings name them."""
-    check = (voice or {}).get("ref_check") or {}
-    return [path for path in ((voice or {}).get("ref_audio"), check.get("ref_audio"),
-                              *(take.get("audio") for take in check.get("takes") or [])) if path]
+    """The reference clip of a voice and the files of its open text check, as its settings name them. A backup
+    copies these files, and delete_if_unused keeps them. Settings of the wrong kind name no file."""
+    def of_kind(kind, value):
+        return value if isinstance(value, kind) else kind()
+
+    voice = of_kind(dict, voice)
+    check = of_kind(dict, voice.get("ref_check"))
+    takes = [of_kind(dict, take).get("audio") for take in of_kind(list, check.get("takes"))]
+    return [path for path in (voice.get("ref_audio"), check.get("ref_audio"), *takes) if path and isinstance(path, str)]
 
 
 def references(data_dir: str) -> dict[str, list[str]]:

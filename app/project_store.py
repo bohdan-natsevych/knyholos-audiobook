@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import utils
+import voice_assets
 
 FORMAT = 1
 REVISIONS_DIR = "projects"
@@ -210,17 +211,6 @@ class _Writer:
         self.files[rel] = entry
 
 
-def _voice_files(voice):
-    """The reference clip of a voice_config entry and those of its open text check."""
-    if not isinstance(voice, dict):
-        return []
-    check = voice.get("ref_check")
-    check = check if isinstance(check, dict) else {}
-    takes = [take.get("audio") for take in check.get("takes") or [] if isinstance(take, dict)]
-    return [path for path in (voice.get("ref_audio"), check.get("ref_audio"), *takes)
-            if path and isinstance(path, str)]
-
-
 def _replaced_by_open(data_dir, name, saved):
     """The working files, except those in `saved`, that opening the revision `name` would
     replace with other content; none when its manifest is unusable.
@@ -293,7 +283,7 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
     # reference is a copy: see _is_linked. A reference that is gone is not an error: the
     # revision holds the project as it is, and its lines and clips are worth saving.
     for speaker, voice in parsed.get("voice_config.json", {}).items():
-        for path in _voice_files(voice):
+        for path in voice_assets.voice_files(voice):
             rel = project_rel(path, f'The reference clip of voice "{speaker}"')
             if rel and os.path.isfile(_path(data_dir, rel)):
                 writer.add(rel)
@@ -359,8 +349,8 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     """Save the working project as projects/<sanitized name>/ and return its manifest.
 
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
-    when the project cannot be saved completely; only a damaged text_check.json is left out
-    without an error. `allow_damaged` saves what there is: a
+    when the project cannot be saved completely; only a damaged text_check.json,
+    persona_lines.json or persona_progress.json is left out without an error. `allow_damaged` saves what there is: a
     project file or config that does not parse is kept as it is and listed in the manifest's
     "damaged", a book, reference or clip outside the data root is left out and its path
     listed in "outside", and every WAV in voicelines/ is saved, also one no line names

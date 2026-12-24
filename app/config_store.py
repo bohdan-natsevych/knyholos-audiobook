@@ -80,7 +80,7 @@ class TTSConfig(_Settings):
     clone_engine: Annotated[str, offered("clone_engines")] = "drama3"
     drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
     drama3_model: str = Field(default="drama-3", min_length=1)
-    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):
+    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer previews):
     # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
     voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
     voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
@@ -121,7 +121,7 @@ class GenerationConfig(_Settings):
     chunk_size: int = Field(default=3000, ge=500)
     max_tokens: int = Field(default=8192, ge=256)  # must stay below the llama-server context
     character_guide_section_chars: int = Field(default=110000, ge=0)  # whole-book character guide section size; 0 = off
-    narrator_voice_description: str = ""  # persona generation uses it for NARRATOR instead of asking the LLM; "" = LLM
+    narrator_voice_description: str = ""  # for NARRATOR and the one narrator of a converted book, instead of asking the LLM; "" = LLM
     # Reference clips designed per persona; the one whose speech matches its text best is kept
     persona_voice_takes: int = Field(default=3, ge=1, le=10)
     temperature: float = Field(default=0.6, ge=0, le=2)

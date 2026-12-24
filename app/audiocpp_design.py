@@ -1,5 +1,5 @@
 """Client for Qwen3-TTS VoiceDesign served by the audio.cpp server (persona reference clips,
-Designer previews, Voice Design voices).
+Designer previews).
 
 The server owns the model and its precision settings (the notebook writes its config);
 this client sends the description, the text, the language and the seed.

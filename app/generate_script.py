@@ -189,11 +189,14 @@ def salvage_json_entries(json_text):
     return entries if entries else None
 
 
+_BLANK_LINES = re.compile(r'\n\s*\n')     # between two blocks of the book
+
+
 def split_into_chunks(text, max_size):
     """Split text into chunks of at most max_size characters at paragraph/sentence boundaries. A block without
     blank lines that is longer is split between sentences and keeps its own whitespace: single line breaks can be
     the book's paragraphs. Only a sentence longer than max_size makes a longer chunk."""
-    paragraphs = re.split(r'\n\s*\n', text)
+    paragraphs = _BLANK_LINES.split(text)
 
     chunks = []
     current_chunk = ""
@@ -929,8 +932,10 @@ def run_single_speaker(book_content, speaker_name, instruct, language, chunk_siz
     entries, source_chunks = [], []
     for kind, value in book_items(book_content, chunk_size, language):
         if kind == "text":
+            # CLAUDE CODE: The lines go to the TTS as they are: no line breaks or indents of the file inside a block.
+            spoken = "\n\n".join(" ".join(block.split()) for block in _BLANK_LINES.split(value))
             entries.extend({"speaker": speaker_name, "text": segment, "instruct": instruct, "src": len(source_chunks)}
-                           for segment in split_into_chunks(value, max_size=SINGLE_SPEAKER_MAX_CHARS))
+                           for segment in split_into_chunks(spoken, max_size=SINGLE_SPEAKER_MAX_CHARS))
             source_chunks.append(value)
         else:
             entries.append(structure_entry(kind, value, speaker=speaker_name))

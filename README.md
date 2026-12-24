@@ -319,7 +319,7 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 
 Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
 
-**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them.
+**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them. A corrected text of the same book counts as another book: its voices are cleared too, and the backup and the libraries have them.
 
 **Saving:** the cards save themselves, and only those that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
 

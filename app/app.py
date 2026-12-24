@@ -1496,14 +1496,17 @@ async def get_voices(response: Response):
     result = []
     for voice_name in voices_list:
         config = voice_config.get(voice_name, {})
+        has_voice = routing.chosen_voice(voice_name, voice_config) is not None
+        type_refused = routing.refused_type(config.get("type"))
+        # The card has a text of its own for a type that is not available and for an alias.
+        own_voice = has_voice and not type_refused and not config.get("alias_of")
         result.append({
             "name": voice_name,
             "config": config,
             "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
-            "has_voice": routing.chosen_voice(voice_name, voice_config) is not None,
-            "type_refused": routing.refused_type(config.get("type")),
-            "problems": [] if settings is None or config.get("alias_of")
-                        else voice_assets.clip_problems(voice_name, voice_config, settings),
+            "has_voice": has_voice,
+            "type_refused": type_refused,
+            "problems": voice_assets.voice_problems(voice_name, voice_config, settings) if own_voice and settings else [],
             "persona_pending": voice_name in missing_speakers
         })
     return result
