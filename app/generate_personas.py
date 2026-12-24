@@ -1365,6 +1365,8 @@ def main():
         selected_speakers, by_spelling = apply_same_spelling_aliases(selected_speakers, names, voice_config)
         aliases.update({speaker: {key: voice_config[speaker][key] for key in ("alias_of", "alias_source")}
                         for speaker in (*by_guide, *by_spelling)})
+    if renew and not args.new_only:
+        renew["left"] = [s for s in renew["left"] if s in selected_speakers]    # an alias gets no voice
 
     def by_llm(speakers):
         return [s for s in speakers if not persona_stages.given_description(s, config, narration)]

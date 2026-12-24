@@ -11651,6 +11651,11 @@ class PersonaStageTests(ProjectAppCase):
         self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("BORIS")), run.output)
         self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA", "BORIS"))
         self.assertEqual(self.run_personas().designs, [])
+        # One of them is an alias and gets no voice: that is no reason to skip the other the next time.
+        self.write("voice_config.json", {**self.read("voice_config.json"),
+                                         "BORIS": {"alias_of": "ANNA", "alias_source": "spelling"}})
+        for _ in range(2):
+            self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA"))
 
     def test_a_stop_loses_no_voice(self):
         """Stopped at every write of a run: the next one makes what is missing, and no voice twice."""
