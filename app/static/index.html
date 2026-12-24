@@ -307,7 +307,7 @@
                             <div class="mb-3">
                                 <label class="form-label">Narrator Voice Description</label>
                                 <textarea class="form-control" id="narrator-voice-description" rows="2" placeholder="e.g. Male, 35 years old, low-pitched deep baritone voice, calm and steady, clear articulation, professional audiobook narrator, even pace."></textarea>
-                                <div class="form-text">Generate Personas designs the NARRATOR voice from this text instead of an LLM-written description. Name gender, age and pitch plainly. Empty = the LLM writes it.</div>
+                                <div class="form-text">Generate Personas designs the narrator's voice from this text instead of an LLM-written description. Name gender, age and pitch plainly. Empty = the LLM writes it.</div>
                             </div>
                             <div class="row mb-3">
                                 <div class="col-md-6">
@@ -516,8 +516,8 @@
                         <button class="btn btn-sm btn-outline-dark ms-2" onclick="convertToMultiVoice()">Convert to multi-voice</button>
                     </div>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
-                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
-                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Generate personas only for the voices ticked below" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()" title="Makes a voice for every speaker without a usable one, and again for those whose persona or voice design settings changed. Voices that you chose stay."><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Makes a new voice for each of the voices ticked below, whatever it has now" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
                         <div class="form-check form-switch m-0 multi-voice-only">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()" checked>
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>

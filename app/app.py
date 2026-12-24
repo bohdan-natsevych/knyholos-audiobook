@@ -1614,6 +1614,7 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
             new_clips.append(voice_name)
         if "ref_audio" in sent and sent["ref_audio"] != entry.get("ref_audio"):
             entry["ref_language"] = _reference_language(sent["ref_audio"])
+            voice_assets.forget_design(entry)
         if sent.get("alias_of") and sent["alias_of"] != entry.get("alias_of"):
             new_aliases.append(voice_name)
         entry.update(sent)
@@ -2427,6 +2428,7 @@ async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
         if moved:
             for speaker in moved:
                 voices[speaker].update(ref_audio=new_clip, ref_text=request.text, ref_language=changes["language"])
+                voice_assets.forget_design(voices[speaker])
             atomic_json_write(voices, VOICE_CONFIG_PATH)
         with voice_assets.changed_library(DATA_DIR, voice_assets.DESIGNED) as library:
             _library_voice(library, voice_id).update(changes)

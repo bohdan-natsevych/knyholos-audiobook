@@ -19,7 +19,7 @@ import voice_assets
 from tts import TTSEngine, sanitize_filename
 from persona_stages import load_character_guide
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, multi_voice_or_exit,
-                   read_json_object, read_or_exit)
+                   read_json_object, read_narration, read_or_exit)
 from script_check import words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, similar_speakers, spelling_key
 from paths import config_path, data_dir
@@ -37,11 +37,6 @@ def _chat(client, max_retries=2, **kwargs):
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
             if attempt == max_retries:
                 raise LLMUnavailableError(str(e)) from e
-
-
-def _fresh_progress(fingerprint, speakers, batch_size):
-    return {"fingerprint": fingerprint, "speakers": list(speakers), "batch_size": batch_size, "voice_aliases": {},
-            "discovery_batches_done": 0, "discovered": False, "compiled": {}, "speakers_done": [], "aliases": None}
 
 
 def extract_json_object(text):
@@ -1004,32 +999,22 @@ def resolve_ref_check(root, voice_config, speaker, take, use, save):
         voice_assets.delete_if_unused(root, path)
 
 
-def _working_clone_reference(root, voice_entry):
-    """True if voice_entry is a clone voice whose reference clip exists and can be read."""
-    ref = voice_entry.get("ref_audio")
-    if voice_entry.get("type") != "clone" or not ref:
-        return False
-    try:
-        return sf.info(ref if os.path.isabs(ref) else os.path.join(root, ref)).frames > 0
-    except Exception:
-        return False
-
-
 def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
-                            voice_traits="", *, save):
+                            voice_traits="", made_from=None, *, save):
     """Design a reference clip for `speaker` and make it the speaker's clone voice.
 
     The clip gets a file of its own and is checked before the voice changes.
     save() writes voice_config; only then the library of designed voices changes
     and the old clip goes, when nothing else uses it. Returns False when no usable
-    clip was made; a previous working clone reference is then kept.
+    clip was made: nothing has changed then. `made_from`: more settings of the voice,
+    which say what it was made from.
 
     The full description only designs the clip. character_style, which local
     Qwen clones add to every line's instruct, gets only the stable voice_traits,
     so a mood in the description does not compete with each line's own emotion.
     """
     language = design_opts["route"].language
-    voice_entry = voice_config.get(speaker) or {}
+    voice_entry = dict(voice_config.get(speaker) or {})
     made, takes = [], []
     try:
         wav_path, ref_text, check = _design_reference(engine, description, ref_text, **design_opts)
@@ -1045,11 +1030,6 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
         print(f"Error generating voice preview for {speaker}: {e}")
         for path in made:
             voice_assets.delete_if_unused(root, path)
-        if _working_clone_reference(root, voice_entry):
-            print(f"Keeping the previous reference clip for {speaker}: {voice_entry['ref_audio']}")
-        else:
-            voice_entry.update({"type": "design", "description": description, "ref_text": ref_text})
-            voice_config[speaker] = voice_entry
         return False
 
     # CLAUDE CODE: Never a clip in clone_voices/: that is the user's own recording, also when it was put there by
@@ -1064,7 +1044,8 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
         "ref_language": language,
         "description": description,
         "character_style": voice_traits,
-        "seed": -1
+        "seed": -1,
+        **(made_from or {})
     })
     if takes:
         voice_entry["ref_check"] = {"ref_audio": clip, "takes": takes}
@@ -1081,19 +1062,17 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     return True
 
 
-def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
-                                    design_opts=None, guide=None, stop_after=None):
-    """Returns the number of speakers whose voice preview could not be generated.
-    stop_after "discovery" stops after the discovery batches (--discovery-only),
-    "compile" after compiling the personas, before any voice design (--compile-only).
-    CLAUDE CODE: Compiled personas are kept in progress["compiled"], so the run that
-    designs their voices, or one resumed after a failed design, makes no LLM call for them."""
-    ref_dir = os.path.join(root, "persona_refs")
+def discover_characters(script, samples, voice_config, client, model_name, root, discovery, checkpoint, max_tokens,
+                        guide=None):
+    """Write the reference files of the speakers discovery["speakers"] (persona_stages.start_discovery) from what
+    the LLM says about them in each batch of the script, from the first batch that is not done."""
+    selected_speakers = discovery["speakers"]
+    ref_dir = os.path.join(root, voice_assets.PERSONA_REFS)
     os.makedirs(ref_dir, exist_ok=True)
 
     # CLAUDE CODE: Discovery appends to the reference files batch by batch, so a
     # run that starts from batch 1 must not build on files from an earlier run.
-    if progress["discovery_batches_done"] == 0:
+    if discovery["batches_done"] == 0:
         for speaker in selected_speakers:
             stale_ref = _character_ref_path(ref_dir, speaker)
             if os.path.exists(stale_ref):
@@ -1101,15 +1080,14 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
 
     owners = _persona_owners(dict.fromkeys([*samples, *selected_speakers]), voice_config, guide)
     left_out = set()
-    batches = list(_batch_entries(script, args.batch_size))
-    print(f"Advanced persona generation enabled.")
+    batches = list(_batch_entries(script, discovery["batch_size"]))
     print(f"Writing per-character reference files to: {ref_dir}")
-    print(f"Processing {len(script)} script entries in {len(batches)} batches of up to {max(1, int(args.batch_size or 40))}")
+    print(f"Processing {len(script)} script entries in {len(batches)} batches of up to {discovery['batch_size']}")
 
     for batch_number, (batch_start, batch) in enumerate(batches, start=1):
         # CLAUDE CODE: Reference files are appended to per batch, so a resumed
         # run must skip finished batches or their observations would be added twice.
-        if batch_number <= progress["discovery_batches_done"]:
+        if batch_number <= discovery["batches_done"]:
             continue
         prompt = _build_batch_discovery_prompt(batch_start, batch, selected_speakers, guide)
         print(f"Advanced discovery batch {batch_number}/{len(batches)} ({len(batch)} entries)")
@@ -1165,265 +1143,120 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             _copy_batch_entries(character, label, batch_start, batch, owners)
             _append_character_ref(ref_dir, label, batch_number, character)
 
-        progress["discovery_batches_done"] = batch_number
+        discovery["batches_done"] = batch_number
         checkpoint()
 
-    progress["discovered"] = True
-    if stop_after == "discovery":
-        return 0
-    print("Compiling character reference files into final voice personas.")
-    failed = 0
-    compiled = progress.setdefault("compiled", {})
-    for speaker in selected_speakers:
-        if speaker in progress["speakers_done"]:
-            continue
-        if speaker in compiled:
-            if stop_after != "compile":
-                failed += not _design_compiled_persona(root, engine, voice_config, ref_dir, speaker,
-                                                       compiled[speaker], design_opts, progress, checkpoint)
-            continue
-        ref = _load_character_ref(ref_dir, speaker)
-        if not ref.get("sample_lines"):
-            ref["sample_lines"] = [line for line in samples.get(speaker, [])[:8] if line]
-            _atomic_json_write(ref, _character_ref_path(ref_dir, speaker))
-
-        print(f"Compiling persona for: {speaker}")
-        description = ""
-        ref_text = ""
-        voice_traits = ""
-        lines = samples.get(speaker, [])
-        candidates, from_narration = ref_candidates(lines, script, speaker)
-        parsed = None
-        if narrator_description and speaker in NARRATOR_LABELS:
-            print(f"Using generation.narrator_voice_description for {speaker}")
-            description = narrator_description
-            ref_text = pick_ref_text(samples.get(speaker, []))
-        else:
-            try:
-                response = _chat(
-                    client,
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt or "You produce concise JSON only."},
-                        {"role": "user", "content": _compile_character_prompt(
-                            ref, advanced_prompt, _guide_facts(guide, speaker),
-                            format_ref_candidates(candidates, from_narration))}
-                    ],
-                    temperature=0.25,
-                    max_tokens=max_tokens,
-                )
-                parsed = extract_json_object(response.choices[0].message.content.strip())
-                if parsed:
-                    description = str(parsed.get("description", "") or "").strip()
-                    voice_traits = str(parsed.get("voice_traits", "") or "").strip()
-            except LLMUnavailableError:
-                raise
-            except Exception as e:
-                print(f"Warning: compile failed for {speaker}: {e}")
-
-        if not description:
-            description, _ = _fallback_compiled_persona(ref)
-        if not ref_text:
-            ref_text = chosen_ref_text(parsed, candidates, lines)
-        if not ref_text:
-            ref_text = _LAST_REF_TEXT[design_opts["route"].language].format(speaker=speaker)
-        if not description:
-            print(f"Warning: Empty compiled description for {speaker}, skipping")
-            continue
-
-        compiled[speaker] = {"description": description, "ref_text": ref_text, "voice_traits": voice_traits}
-        if stop_after == "compile":
-            checkpoint()
-            continue
-        failed += not _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, compiled[speaker],
-                                               design_opts, progress, checkpoint)
-        time.sleep(0.5)
-    return failed
+    # CLAUDE CODE: In one step with the next checkpoint: without it the run goes on from the last batch.
+    discovery.update(done=[*discovery["done"], *selected_speakers], speakers=[], batches_done=0)
 
 
-def _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, persona, design_opts, progress,
-                             checkpoint):
-    """Design the voice of a compiled persona; True when its voice was saved."""
-    voice_entry = voice_config.get(speaker, {})
-    voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace("\\", "/")
-    voice_config[speaker] = voice_entry
-    saved = _save_generated_preview(root, engine, voice_config, speaker, persona["description"],
-                                    persona["ref_text"], design_opts, persona.get("voice_traits", ""),
-                                    save=checkpoint)
-    if saved:
-        progress["speakers_done"].append(speaker)
-    checkpoint()
-    return saved
+def _persona_from_reply(text, speaker, candidates, lines, language, fallback):
+    """{"description", "ref_text", "voice_traits"} from the LLM's reply `text`; `fallback` (a reference file) gives
+    the description when the reply has none."""
+    parsed = extract_json_object(text)
+    description, voice_traits = (str((parsed or {}).get(key, "") or "").strip() for key in ("description", "voice_traits"))
+    persona = {"description": description, "voice_traits": voice_traits,
+               "ref_text": chosen_ref_text(parsed, candidates, lines) or _LAST_REF_TEXT[language].format(speaker=speaker)}
+    if not description:
+        print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{text[:300]}")
+        persona.update(description=_fallback_compiled_persona(fallback)[0], fallback=True)
+    return persona
 
 
-# _atomic_json_write imported from utils
+def compile_from_reference(speaker, script, lines, client, model_name, root, max_tokens, system_prompt, advanced_prompt,
+                           language, guide=None):
+    """The persona (_persona_from_reply) that the LLM makes of the speaker's reference file (discover_characters)."""
+    ref_dir = os.path.join(root, voice_assets.PERSONA_REFS)
+    ref = _load_character_ref(ref_dir, speaker)
+    if not ref.get("sample_lines"):
+        ref["sample_lines"] = [line for line in lines[:8] if line]
+        _atomic_json_write(ref, _character_ref_path(ref_dir, speaker))
+    candidates, from_narration = ref_candidates(lines, script, speaker)
+    text = ""
+    try:
+        text = _reply(client, model_name, system_prompt, _compile_character_prompt(
+            ref, advanced_prompt, _guide_facts(guide, speaker), format_ref_candidates(candidates, from_narration)),
+            0.25, max_tokens)
+    except LLMUnavailableError:
+        raise
+    except Exception as e:
+        print(f"Warning: compile failed for {speaker}: {e}")
+    return _persona_from_reply(text, speaker, candidates, lines, language, ref)
 
 
-def run_basic_persona_generation(selected_speakers, samples, narrator_context, voice_config, client,
-                                 model_name, engine, root, args, progress, checkpoint, max_tokens,
-                                 persona_system, persona_user, narrator_description="", design_opts=None,
-                                 guide=None, script=()):
-    """Returns the number of speakers whose persona or voice preview failed."""
-    print(f"Processing {len(selected_speakers)} speakers")
+def compile_from_samples(speaker, script, lines, narrator_context, client, model_name, max_tokens, system_prompt,
+                         user_prompt, language, guide=None):
+    """The persona (_persona_from_reply) that the LLM makes of a few of the speaker's lines and the narration near them."""
+    candidates, from_narration = ref_candidates(lines, script, speaker)
+    context = "\n".join(narrator_context) if narrator_context else "(No nearby narrator intro lines found.)"
+    facts = _guide_facts(guide, speaker)
+    if facts:
+        context = "Character guide (whole book): " + json.dumps(facts, ensure_ascii=False) + "\n" + context
+    text = _reply(client, model_name, system_prompt, user_prompt.format(
+        speaker=speaker,
+        narrator_context=context,
+        sample_lines="\n".join(lines[:8]),
+        ref_candidates=format_ref_candidates(candidates, from_narration),
+    ), 0.3, max_tokens)
+    return _persona_from_reply(text, speaker, candidates, lines, language, {"name": speaker, "sample_lines": lines})
 
-    # CLAUDE CODE: Alias decisions compare speakers against voice_config as it
-    # was before this run. A resumed run reuses them, because by then
-    # voice_config already holds the speakers finished earlier.
-    if progress.get("aliases") is None:
-        # CLAUDE CODE: Labels spelled the same and guide name forms were aliased in main()
-        # for both modes; similar names were only reported, because a name inside a longer
-        # label (ДАРК / ДЖАЯ Д'АРК) can be another person.
-        resolved_aliases = {}
-        remaining_speakers = list(selected_speakers)
 
-        # Step 2: One-shot batch alias resolution for the remaining speakers (if alias-check is enabled)
-        if args.alias_check and remaining_speakers:
-            print(f"Running one-shot batch alias resolution for {len(remaining_speakers)} candidates...")
-        
-            # Split remaining speakers into chunks of 25 to prevent context/output token exhaustion
-            chunk_size = 25
-            batch_mapping = {}
-        
-            for idx in range(0, len(remaining_speakers), chunk_size):
-                chunk = remaining_speakers[idx:idx + chunk_size]
-                speakers_info = {}
-                for speaker in chunk:
-                    speakers_info[speaker] = {
-                        "sample_lines": samples.get(speaker, []),
-                        "narrator_context": narrator_context.get(speaker, [])
-                    }
-            
-                # Use current configured names plus any previously resolved canonical names as existing references
-                existing_configured = list(voice_config.keys()) + list(batch_mapping.values())
-            
-                print(f"Resolving alias batch {idx//chunk_size + 1} ({len(chunk)} speakers)...")
-                chunk_mapping = _resolve_aliases_batch(client, model_name, speakers_info, existing_configured)
-                batch_mapping.update(chunk_mapping)
+def _reply(client, model_name, system_prompt, user_prompt, temperature, max_tokens):
+    response = _chat(client, model=model_name, temperature=temperature, max_tokens=max_tokens, messages=[
+        {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}])
+    return response.choices[0].message.content.strip()
 
-            # Build case-insensitive normalized lookup mapping to survive LLM key casing changes
-            normalized_mapping = {}
-            for k, v in batch_mapping.items():
-                if k and v:
-                    normalized_mapping[spelling_key(k)] = v
 
-            owners = _persona_owners(dict.fromkeys([*voice_config, *remaining_speakers]), voice_config, guide)
-            for speaker in remaining_speakers:
-                resolved_name = normalized_mapping.get(spelling_key(speaker), speaker)
-                if resolved_name != speaker:
-                    # LLM identified this as an alias!
-                    canonical_target, similar = _speaker_of_reply(resolved_name, owners)
-                    if similar:
-                        print(f"Check: {resolved_name} may be {' or '.join(similar)} (the LLM's name for {speaker}); "
-                              f"{speaker} gets its own voice.")
-                    elif canonical_target and canonical_target != speaker:
-                        print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
-                        resolved_aliases[speaker] = canonical_target
-                    else:
-                        print(f"Batch LLM mapped '{speaker}' to '{resolved_name}' but couldn't resolve canonical spelling. Treating as new.")
+def llm_aliases(speakers, samples, narrator_context, voice_config, client, model_name, guide=None):
+    """--alias-check: {speaker: the label of the script or the voices that the LLM says is the same person}."""
+    print(f"Running one-shot batch alias resolution for {len(speakers)} candidates...")
+    aliases, remaining_speakers = {}, list(speakers)
+    # Split remaining speakers into chunks of 25 to prevent context/output token exhaustion
+    chunk_size = 25
+    batch_mapping = {}
 
-        progress["aliases"] = resolved_aliases
-        progress["unique_speakers"] = [s for s in remaining_speakers if s not in resolved_aliases]
-        checkpoint()
-    resolved_aliases = progress["aliases"]
-    unique_speakers = progress["unique_speakers"]
+    for idx in range(0, len(remaining_speakers), chunk_size):
+        chunk = remaining_speakers[idx:idx + chunk_size]
+        speakers_info = {}
+        for speaker in chunk:
+            speakers_info[speaker] = {
+                "sample_lines": samples.get(speaker, []),
+                "narrator_context": narrator_context.get(speaker, [])
+            }
+    
+        # Use current configured names plus any previously resolved canonical names as existing references
+        existing_configured = list(voice_config.keys()) + list(batch_mapping.values())
+    
+        print(f"Resolving alias batch {idx//chunk_size + 1} ({len(chunk)} speakers)...")
+        chunk_mapping = _resolve_aliases_batch(client, model_name, speakers_info, existing_configured)
+        batch_mapping.update(chunk_mapping)
 
-    # Apply all resolved aliases to voice_config
-    for speaker, alias_target in resolved_aliases.items():
-        voice_entry = voice_config.get(speaker, {})
-        voice_entry.update({
-            "alias_of": alias_target,
-            "seed": voice_entry.get("seed", -1),
-        })
-        voice_config[speaker] = voice_entry
+    # Build case-insensitive normalized lookup mapping to survive LLM key casing changes
+    normalized_mapping = {}
+    for k, v in batch_mapping.items():
+        if k and v:
+            normalized_mapping[spelling_key(k)] = v
 
-    # Step 3: Generate personas for remaining truly unique speakers
-    print(f"Generating personas for {len(unique_speakers)} unique speakers...")
-
-    failed = 0
-    for speaker in unique_speakers:
-        if speaker in progress["speakers_done"]:
-            continue
-        lines = samples.get(speaker, [])
-        try:
-            print(f"Generating persona for: {speaker} ({len(lines)} lines samples)")
-
-            if narrator_description and speaker in NARRATOR_LABELS:
-                print(f"Using generation.narrator_voice_description for {speaker}")
-                if _save_generated_preview(root, engine, voice_config, speaker,
-                                           narrator_description, pick_ref_text(lines), design_opts, save=checkpoint):
-                    progress["speakers_done"].append(speaker)
-                else:
-                    failed += 1
-                checkpoint()
-                continue
-
-            sample_text = "\n".join(lines[:8])
-            candidates, from_narration = ref_candidates(lines, script, speaker)
-            intro_ctx = narrator_context.get(speaker, [])
-            intro_blob = "\n".join(intro_ctx) if intro_ctx else "(No nearby narrator intro lines found.)"
-            facts = _guide_facts(guide, speaker)
-            if facts:
-                intro_blob = ("Character guide (whole book): "
-                              + json.dumps(facts, ensure_ascii=False) + "\n" + intro_blob)
-
-            user_prompt = persona_user.format(
-                speaker=speaker,
-                narrator_context=intro_blob,
-                sample_lines=sample_text,
-                ref_candidates=format_ref_candidates(candidates, from_narration),
-            )
-
-            response = _chat(
-                client,
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": persona_system},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.3,
-                max_tokens=max_tokens,
-            )
-
-            text = response.choices[0].message.content.strip()
-            parsed = extract_json_object(text)
-            description = ""
-            voice_traits = ""
-            if parsed:
-                description = str(parsed.get("description", "") or "").strip()
-                voice_traits = str(parsed.get("voice_traits", "") or "").strip()
-
-            if not description:
-                print(f"Warning: LLM did not return parseable JSON for {speaker}. Response preview:\n{text[:300]}")
-                # Fallback to compiled fallback persona
-                description, _ = _fallback_compiled_persona({
-                    "name": speaker,
-                    "sample_lines": lines
-                })
-
-            ref_text = chosen_ref_text(parsed, candidates, lines)
-
-            # Generate and save voice preview
-            if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
-                                       voice_traits, save=checkpoint):
-                progress["speakers_done"].append(speaker)
+    owners = _persona_owners(dict.fromkeys([*voice_config, *remaining_speakers]), voice_config, guide)
+    for speaker in remaining_speakers:
+        resolved_name = normalized_mapping.get(spelling_key(speaker), speaker)
+        if resolved_name != speaker:
+            # LLM identified this as an alias!
+            canonical_target, similar = _speaker_of_reply(resolved_name, owners)
+            if similar:
+                print(f"Check: {resolved_name} may be {' or '.join(similar)} (the LLM's name for {speaker}); "
+                      f"{speaker} gets its own voice.")
+            elif canonical_target and canonical_target != speaker:
+                print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
+                aliases[speaker] = canonical_target
             else:
-                failed += 1
-            checkpoint()
-
-            time.sleep(0.5)
-
-        except LLMUnavailableError:
-            raise
-        except Exception as e:
-            failed += 1
-            print(f"Unhandled error for {speaker}: {e}")
-    return failed
-
+                print(f"Batch LLM mapped '{speaker}' to '{resolved_name}' but couldn't resolve canonical spelling. Treating as new.")
+    return aliases
 
 
 def main():
     parser = argparse.ArgumentParser(description="Generate personas for speakers in annotated script")
-    parser.add_argument("--new-only", action="store_true", help="Process only speakers missing from voice_config.json")
+    parser.add_argument("--new-only", action="store_true", help="Process only speakers without a voice that can be used")
     parser.add_argument("--alias-check", action="store_true", help="Use LLM + heuristics to decide alias_of vs truly new character")
     parser.add_argument("--advanced", action="store_true", help="Batch the full script into per-character reference files before compiling voice personas")
     parser.add_argument("--batch-size", type=int, default=40, help="Script entries per advanced discovery batch")
@@ -1501,18 +1334,26 @@ def main():
     engine = TTSEngine(config)
 
     guide = read_or_exit(persona_stages.guide_of, root, config)
-    fingerprint = persona_stages.fingerprint(lines["digest"], guide, config, args.advanced, args.alias_check)
+    narration = read_or_exit(read_narration, root)
+    fingerprint = persona_stages.compile_fingerprint(lines["digest"], guide, config, args.advanced, window)
     progress = read_or_exit(persona_stages.read_progress, root)
     usable_progress = progress.get("fingerprint") == fingerprint
     aliases = dict(progress["voice_aliases"]) if usable_progress else {}
     persona_stages.put_aliases(voice_config, aliases)
 
-    selected_speakers = list(samples.keys())
-    if args.new_only:
-        selected_speakers = [s for s in selected_speakers if s not in voice_config]
-    if args.speakers.strip():
-        allow = {s.strip() for s in args.speakers.split(",") if s.strip()}
-        selected_speakers = [s for s in selected_speakers if s in allow]
+    named = {s.strip() for s in args.speakers.split(",") if s.strip()}
+    speakers = [s for s in samples if not named or s in named]
+    selected_speakers, kept = persona_stages.speakers_to_voice(speakers, voice_config, config, args.new_only)
+    # The speakers that the user named get a new voice, whatever they have; one that got none waits for the next run.
+    renew = progress["renew"] if usable_progress else None
+    if named and not args.new_only:
+        if not (renew and renew["left"] and renew["speakers"] == sorted(speakers)):
+            renew = {"speakers": sorted(speakers), "left": list(speakers)}
+        selected_speakers, kept = [s for s in speakers if s in renew["left"]], {}
+    elif renew and not args.new_only:
+        selected_speakers = [s for s in speakers if s in selected_speakers or s in renew["left"]]
+    for speaker, reason in kept.items():
+        print(f"Check: the voice of {speaker} is your choice and stays, but nothing can render its lines: {reason}")
 
     if selected_speakers:
         if guide:
@@ -1525,48 +1366,33 @@ def main():
         aliases.update({speaker: {key: voice_config[speaker][key] for key in ("alias_of", "alias_source")}
                         for speaker in (*by_guide, *by_spelling)})
 
+    def by_llm(speakers):
+        return [s for s in speakers if not persona_stages.given_description(s, config, narration)]
+
     if args.design_only:
-        stale = persona_stages.stale_reason(progress, lines_current, fingerprint, selected_speakers)
+        stale = persona_stages.stale_reason(progress, lines_current, fingerprint, by_llm(selected_speakers))
         if stale:
             print(f"Error: the compiled personas are stale ({stale}): compile again.")
             sys.exit(1)
-
-    if not selected_speakers:
-        if aliases and stop_after is None:
-            voice_saver.save(voice_config)
-        print("No speakers to process.")
-        return
 
     # CLAUDE CODE: Every speaker needs a designed reference clip, so a missing voice
     # design server stops the run before any LLM work.
     from audiocpp_design import DesignError
     try:
-        if stop_after is None:
+        if stop_after is None and selected_speakers:
             engine.check_voice_design()
     except DesignError as e:
         print(f"ERROR: {e}")
         sys.exit(1)
 
-    max_tokens = config["generation"]["max_tokens"]
-    # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
-    # LLM-written description is vague and voice design varies run to run.
-    narrator_description = config["generation"]["narrator_voice_description"].strip()
-    design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
     progress_path = os.path.join(root, persona_stages.PROGRESS_FILE)
-    # A finished run is no checkpoint: the next one makes the voices again.
-    if (not usable_progress or (progress.get("finished") and not args.design_only)
-            or not set(selected_speakers) <= set(progress["speakers"])
-            or not (progress["discovered"] or progress["batch_size"] == args.batch_size)):
-        if progress and not progress.get("finished"):
-            print("Ignoring persona checkpoint from a different script or persona settings.")
-        progress = _fresh_progress(fingerprint, selected_speakers, args.batch_size)
+    if not usable_progress:
+        if progress:
+            print("The lines, the character guide, the model, the prompts or the language changed since the last run: "
+                  "the personas are compiled again.")
+        # What the reference files are made from can be the same: start_discovery decides it.
+        progress = {**persona_stages.new_progress(fingerprint), "discovery": progress.get("discovery", {})}
     progress["voice_aliases"] = aliases
-    if progress["discovery_batches_done"] or progress["speakers_done"]:
-        print(f"Resuming from checkpoint: {len(progress['speakers_done'])} speaker(s) done, "
-              f"{progress['discovery_batches_done']} discovery batch(es) done, "
-              f"{len(progress['compiled'])} persona(s) compiled")
-    if not lines_current:
-        _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
 
     def checkpoint():
         # CLAUDE CODE: voice_config is written first. If the process dies
@@ -1578,56 +1404,118 @@ def main():
             voice_saver.save(voice_config)
         _atomic_json_write(progress, progress_path)
 
+    if not lines_current and (selected_speakers or stop_after):
+        _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
+    if not selected_speakers:
+        if stop_after:
+            checkpoint()
+        elif aliases:
+            voice_saver.save(voice_config)
+        print("No speakers to process.")
+        return
+
+    # A persona that the LLM gave no description for is good for one voice; then it is asked again.
+    progress["compiled"] = {speaker: persona for speaker, persona in progress["compiled"].items()
+                            if not (persona.get("fallback") and speaker in progress["voiced"])}
+    progress.update(voiced=[], renew=renew)
+    if progress["compiled"]:
+        print(f"{len(progress['compiled'])} persona(s) are compiled already")
+
+    max_tokens = config["generation"]["max_tokens"]
+    design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
+
+    failed = []
     try:
-        if args.advanced:
-            failed = run_advanced_persona_generation(
-                script=script,
-                selected_speakers=selected_speakers,
-                samples=samples,
-                voice_config=voice_config,
-                client=client,
-                model_name=model_name,
-                engine=engine,
-                root=root,
-                args=args,
-                progress=progress,
-                checkpoint=checkpoint,
-                max_tokens=max_tokens,
-                system_prompt=persona_system,
-                advanced_prompt=persona_advanced,
-                narrator_description=narrator_description,
-                design_opts=design_opts,
-                guide=guide,
-                stop_after=stop_after,
-            )
-        else:
-            failed = run_basic_persona_generation(
-                selected_speakers, samples, narrator_context, voice_config, client,
-                model_name, engine, root, args, progress, checkpoint, max_tokens,
-                persona_system, persona_user, narrator_description, design_opts, guide, script,
-            )
+        if args.alias_check and not args.advanced:
+            # CLAUDE CODE: Aliases are decided against the voices as they were before this run. A resumed run
+            # reuses them, because by then voice_config already holds the speakers finished earlier.
+            if not (progress["aliases"] and set(selected_speakers) <= set(progress["aliases"]["checked"])):
+                progress["aliases"] = {"checked": selected_speakers, "found": llm_aliases(
+                    selected_speakers, samples, narrator_context, voice_config, client, model_name, guide)}
+            found = progress["aliases"]["found"]
+            for speaker in [s for s in selected_speakers if s in found]:
+                voice_config[speaker] = {"seed": -1, **(voice_config.get(speaker) or {}), "alias_of": found[speaker]}
+            selected_speakers = [s for s in selected_speakers if s not in found]
+            if renew:
+                renew["left"] = [s for s in renew["left"] if s not in found]
+        progress["speakers"] = selected_speakers
+        checkpoint()
+
+        to_compile = [s for s in by_llm(selected_speakers) if s not in progress["compiled"]]
+        if args.advanced and to_compile:
+            batch_size = max(1, int(args.batch_size or 40))
+            if persona_stages.start_discovery(progress, persona_stages.discovery_fingerprint(lines["digest"], guide, config),
+                                              to_compile, batch_size):
+                discover_characters(script, samples, voice_config, client, model_name, root, progress["discovery"],
+                                    checkpoint, max_tokens, guide)
+                checkpoint()
+        if stop_after == "discovery":
+            print("Discovery done. Run Generate Personas (Advanced) again to compile the personas and design their voices.")
+            return
+
+        for speaker in selected_speakers:
+            lines_of_speaker = samples[speaker]
+            try:
+                if speaker in to_compile:
+                    print(f"Compiling persona for: {speaker} ({len(lines_of_speaker)} lines)")
+                    if args.advanced:
+                        persona = compile_from_reference(speaker, script, lines_of_speaker, client, model_name, root,
+                                                         max_tokens, persona_system, persona_advanced, config["language"], guide)
+                    else:
+                        persona = compile_from_samples(speaker, script, lines_of_speaker, narrator_context[speaker], client,
+                                                       model_name, max_tokens, persona_system, persona_user,
+                                                       config["language"], guide)
+                    progress["compiled"][speaker] = persona
+                    checkpoint()
+                    time.sleep(0.5)
+                if stop_after == "compile":
+                    continue
+                persona = progress["compiled"].get(speaker)
+                description = persona_stages.given_description(speaker, config, narration)
+                if description:
+                    # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
+                    # LLM-written description is vague and voice design varies run to run.
+                    print(f"Using generation.narrator_voice_description for {speaker}")
+                    persona = {"description": description, "voice_traits": "", "ref_text": pick_ref_text(lines_of_speaker)
+                               or _LAST_REF_TEXT[config["language"]].format(speaker=speaker)}
+                asked_for = renew is not None and speaker in renew["left"]
+                if not asked_for and persona_stages.voice_is_current(speaker, voice_config, config, persona):
+                    print(f"The voice of {speaker} is up to date.")
+                else:
+                    made_from = {"ref_designer": persona_stages.designer(config),
+                                 "ref_design": persona_stages.design_fingerprint(persona, config)}
+                    reference = _character_ref_path(os.path.join(root, voice_assets.PERSONA_REFS), speaker)
+                    if args.advanced and os.path.exists(reference):
+                        made_from["persona_ref"] = os.path.relpath(reference, root).replace("\\", "/")
+                    if not _save_generated_preview(root, engine, voice_config, speaker, persona["description"],
+                                                   persona["ref_text"], design_opts, persona["voice_traits"], made_from,
+                                                   save=checkpoint):
+                        failed.append(speaker)
+                        continue
+                    if asked_for:
+                        renew["left"].remove(speaker)
+                progress["voiced"].append(speaker)
+                checkpoint()
+            except (LLMUnavailableError, ProjectFileError, OSError):
+                raise       # the LLM, the voices or the checkpoint: the other speakers would fail too
+            except Exception as e:
+                failed.append(speaker)
+                print(f"Unhandled error for {speaker}: {e}")
     except LLMUnavailableError as e:
         checkpoint()
         print(f"\nError: LLM API unavailable: {e}")
         print("Progress is saved; run Generate Personas again to resume.")
         sys.exit(1)
 
-    if stop_after:
-        checkpoint()
-        if stop_after == "discovery":
-            print("Discovery done. Run Generate Personas (Advanced, same batch size) again to compile "
-                  "the personas and design their voices.")
-        else:
-            print("Personas compiled. Run Generate Personas (Advanced, same batch size) again with the voice "
-                  "design server to design their voices; it needs no LLM.")
-        return
-    progress["finished"] = not failed
-    checkpoint()
-    print(f"Updated voice_config saved to {voice_config_path}")
+    if not stop_after:
+        print(f"Updated voice_config saved to {voice_config_path}")
     if failed:
-        print(f"Error: {failed} speaker(s) did not get a generated voice. "
-              f"Run Generate Personas again to retry only those.")
+        print(f"Error: {len(failed)} speaker(s) did not get a generated voice: {', '.join(failed)}. Nothing of their "
+              "voices changed. Run Generate Personas again to retry only those.")
         sys.exit(1)
+    if stop_after:
+        print("Personas compiled. Run Generate Personas (Advanced) again with the voice design server to design their "
+              "voices; it needs no LLM.")
 
 
 if __name__ == '__main__':

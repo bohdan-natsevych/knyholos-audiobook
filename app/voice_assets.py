@@ -120,6 +120,22 @@ def clip_problems(speaker: str, voice_config: dict, config: dict) -> list[str]:
     return reference_problems(data_path(voice["ref_audio"]), voice.get("ref_text") or "", routing.clone_route(config))
 
 
+def voice_problems(speaker: str, voice_config: dict, config: dict) -> list[str]:
+    """Why nothing renders the lines of `speaker` with these voices, [] when its voice, or that of its alias, can
+    be used."""
+    try:
+        routing.resolve(speaker, voice_config, config)
+        return clip_problems(routing.canonical_speaker(speaker, voice_config), voice_config, config)
+    except routing.RouteError as e:
+        return [e.reason]
+
+
+def forget_design(voice: dict) -> None:
+    """Call it when the user gives a voice another clip: persona generation makes only its own clips again."""
+    for key in ("ref_designer", "ref_design"):
+        voice.pop(key, None)
+
+
 def voice_files(voice: dict | None) -> list[str]:
     """The reference clip of a voice and the files of its open text check, as its settings name them."""
     check = (voice or {}).get("ref_check") or {}

@@ -5563,44 +5563,11 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("АРХИМАНДРИТ", out.getvalue())
         self.assertNotIn("ПЁС ВОЙНЫ", out.getvalue())
 
-    def test_discovery_and_compilation_can_each_run_alone(self):
-        root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root)
-        prompts = []
-
-        def create(**kwargs):
-            prompt = kwargs["messages"][-1]["content"]
-            prompts.append(prompt)
-            content = ('{"description": "A calm man.", "ref_text": "Hello there.", "voice_traits": "calm"}'
-                       if "compiling an audiobook character reference" in prompt
-                       else '{"characters": [{"name": "A", "gender": "male"}]}')
-            return types.SimpleNamespace(choices=[types.SimpleNamespace(
-                message=types.SimpleNamespace(content=content))])
-
-        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
-        script = [{"speaker": "A", "text": "Hello there."}, {"speaker": "NARRATOR", "text": "He said."}]
-        progress = {"discovery_batches_done": 0, "speakers_done": []}
-
-        def run(stop_after):
-            return generate_personas.run_advanced_persona_generation(
-                script, ["A"], {"A": ["Hello there."]}, {}, client, "m", None, root,
-                types.SimpleNamespace(batch_size=40), progress, lambda: None, 100,
-                stop_after=stop_after)
-
-        with mock.patch.object(generate_personas, "_save_generated_preview", return_value=True) as save, \
-                mock.patch.object(generate_personas.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(run("discovery"), 0)
-            self.assertEqual((len(prompts), save.call_count, progress["discovery_batches_done"]), (1, 0, 1))
-            self.assertEqual(run("compile"), 0)
-            # The second run only compiles: discovery is not repeated, no voice is designed.
-            self.assertEqual((len(prompts), save.call_count), (2, 0))
-            self.assertIn("compiling an audiobook character reference", prompts[1])
-            self.assertEqual(progress["compiled"]["A"]["description"], "A calm man.")
-            self.assertEqual(run(None), 0)
-        # The third run designs the voice from the compiled persona, without the LLM.
-        self.assertEqual(len(prompts), 2)
-        self.assertEqual(save.call_args.args[4], "A calm man.")
-        self.assertEqual(progress["speakers_done"], ["A"])
+    @staticmethod
+    def _discovery(speakers, batch_size):
+        progress = persona_stages.new_progress("")
+        persona_stages.start_discovery(progress, "", speakers, batch_size)
+        return progress["discovery"]
 
     def _discover(self, reply, lines, selected=None, voices=None, batches=1, guide=None):
         """({speaker: (features, sample lines)} of the reference files that discovery writes when the LLM
@@ -5613,10 +5580,9 @@ class PersonaTests(unittest.TestCase):
         selected = selected or list(samples)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            generate_personas.run_advanced_persona_generation(
-                script, selected, samples, voices or {}, client, "m", None, root,
-                types.SimpleNamespace(batch_size=len(lines)), {"discovery_batches_done": 0, "speakers_done": []},
-                lambda: None, 100, guide=guide, stop_after="discovery")
+            generate_personas.discover_characters(
+                script, samples, voices or {}, client, "m", root, self._discovery(selected, len(lines)), lambda: None,
+                100, guide)
         found = {}
         for speaker in selected:
             ref = generate_personas._load_character_ref(os.path.join(root, "persona_refs"), speaker)
@@ -5695,20 +5661,14 @@ class PersonaTests(unittest.TestCase):
         """--alias-check: a name of its reply that is only a part of labels gives no alias."""
         speakers = ["MRS. HOLMES", "THE DETECTIVE", "THE COOK"]
         answer = {"mrs. holmes": "MRS. HOLMES", "THE DETECTIVE": "Holmes", "THE COOK": "Mrs. Holmes"}
-        prompts, out, voices = [], io.StringIO(), {}
+        prompts, out = [], io.StringIO()
 
         def reply(messages):
             prompts.append(messages[1]["content"])
-            return json.dumps(answer if len(prompts) == 1 else {"description": "x"}), "stop"
-        with mock.patch.object(generate_personas, "_save_generated_preview", return_value=True) as save, \
-                mock.patch.object(generate_personas.time, "sleep"), contextlib.redirect_stdout(out):
-            generate_personas.run_basic_persona_generation(
-                speakers, {s: ["A line."] for s in speakers}, {}, voices, FakeClient(reply), "m", None, "",
-                types.SimpleNamespace(alias_check=True), {"speakers_done": []}, lambda: None, 100, "",
-                "{speaker}{narrator_context}{sample_lines}{ref_candidates}",
-                design_opts={"route": routing.clone_route(_settings("English"))})
-        self.assertEqual({s: v["alias_of"] for s, v in voices.items() if v.get("alias_of")}, {"THE COOK": "MRS. HOLMES"})
-        self.assertEqual([call.args[3] for call in save.call_args_list], speakers[:2])
+            return json.dumps(answer), "stop"
+        with contextlib.redirect_stdout(out):
+            found = generate_personas.llm_aliases(speakers, {s: ["A line."] for s in speakers}, {}, {}, FakeClient(reply), "m")
+        self.assertEqual(found, {"THE COOK": "MRS. HOLMES"})
         self.assertIn("Check: Holmes may be MRS. HOLMES (", out.getvalue())
         self.assertNotRegex(prompts[0], "(?i)darcy|bennet|lizzy")
 
@@ -5731,11 +5691,9 @@ class PersonaTests(unittest.TestCase):
             {"speaker": "A", "text": "Hello there."},
             {"speaker": "NARRATOR", "text": "He said quietly."},
             {"speaker": "A", "text": "Come in."}]
-        progress = {"discovery_batches_done": 0, "speakers_done": []}
         with contextlib.redirect_stdout(io.StringIO()):
-            generate_personas.run_advanced_persona_generation(
-                script, ["A", "NARRATOR"], {}, {}, client, "m", None, root,
-                types.SimpleNamespace(batch_size=40), progress, lambda: None, 100, stop_after="discovery")
+            generate_personas.discover_characters(script, {}, {}, client, "m", root, self._discovery(["A", "NARRATOR"], 40),
+                                                  lambda: None, 100)
         self.assertIn("[41] A: Hello there.", prompts[1])
         ref = generate_personas._load_character_ref(os.path.join(root, "persona_refs"), "A")
         # Numbers outside the second batch (7) and quotes the batch does not have are dropped; a quote
@@ -11229,7 +11187,6 @@ class ReferenceCheckTests(ProjectAppCase):
 
     def bad_clips(self):
         """{name of a file that no engine can use: what is said about it}."""
-        self.clip("silent.wav")
         sf.write(self.path("silent.wav"), np.full(24000, 20, dtype=np.int16), 24000)
         sf.write(self.path("empty.wav"), np.zeros(0, dtype=np.int16), 24000)
         with open(self.path("text.wav"), "wb") as f:
@@ -11431,6 +11388,9 @@ class PersonaStageTests(ProjectAppCase):
             "prompts": prompts or {},
             "generation": {"character_guide_section_chars": 0, "persona_voice_takes": 1, **generation}})
 
+    # What the LLM says of a speaker's voice.
+    descriptions = {}
+
     def run_personas(self, *arguments, llm=True, design=lambda description: None):
         """A run of generate_personas.py: `code`, `output`, `llm` (what it asked the LLM: "discover" or the
         speaker whose persona it compiled) and `designs` (the description of each take). Without `llm` that server
@@ -11445,9 +11405,10 @@ class PersonaStageTests(ProjectAppCase):
             if "Script batch:" in prompt:
                 run.llm.append("discover")
                 return json.dumps({speaker: {"features": ["calm"]} for speaker, _ in self.LINES}), "stop"
-            speaker = re.search(r'"name": "([^"]+)"|SPEAKER: *(\S+)', prompt)
-            run.llm.append(speaker[1] or speaker[2])
-            return json.dumps({"description": f"The voice of {run.llm[-1]}.", "ref_choice": 1,
+            run.llm.append(next(filter(None, re.search(
+                r'"name": "([^"]+)"|by character \'([^\']+)\'|SPEAKER: (\S+)', prompt).groups())))
+            description = self.descriptions.get(run.llm[-1], f"The voice of {run.llm[-1]}.")
+            return json.dumps({"description": description, "ref_choice": 1,
                                "voice_traits": "Calm."}), "stop"
 
         def take(engine, description, sample_text, **kwargs):
@@ -11532,6 +11493,239 @@ class PersonaStageTests(ProjectAppCase):
                     self.assertEqual(project_files_of(self.root), before)
                 else:
                     self.assertEqual((run.code, run.llm, len(run.designs)), (0, [], 3), run.output)
+
+    SPEAKERS = ["NARRATOR", "ANNA", "BORIS"]
+
+    def voice_of(self, *speakers):
+        """What a run would save for these speakers."""
+        return [f"The voice of {speaker}." for speaker in speakers]
+
+    def clips(self):
+        return {s: v.get("ref_audio") for s, v in self.read("voice_config.json").items()}
+
+    def test_changed_description_redesigns_only_that_reference(self):
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode):
+                self.write("voice_config.json", {})
+                self.settings()
+                self.assertEqual(self.run_personas(*mode).designs, self.voice_of(*self.SPEAKERS))
+                before = self.read("voice_config.json")
+                self.assertEqual(before["ANNA"]["ref_designer"],
+                                 {"provider": "audiocpp:http://127.0.0.1:8036", "model_id": "qwen3-tts-voicedesign"})
+                again = self.run_personas(*mode)
+                self.assertEqual((again.code, again.llm, again.designs), (0, [], []), again.output)
+                self.assertEqual(self.read("voice_config.json"), before)
+                # The LLM is asked again, and it describes one voice differently.
+                self.settings(model="other")
+                with mock.patch.object(self, "descriptions", {"ANNA": "Another voice."}):
+                    run = self.run_personas(*mode)
+                self.assertEqual((sorted(set(run.llm) - {"discover"}), run.designs), (sorted(self.SPEAKERS), ["Another voice."]))
+                after = self.read("voice_config.json")
+                self.assertNotEqual(after.pop("ANNA"), before.pop("ANNA"))
+                self.assertEqual(after, before)
+
+    def test_each_input_change_redoes_only_its_stage(self):
+        own = {"type": "clone", "ref_audio": "clone_voices/mine.wav", "ref_text": "Mine.", "ref_language": "English"}
+        _write_tone(self.path("clone_voices/mine.wav"))
+        prompts = {"persona_advanced_prompt": "SPEAKER: ANNA {character_ref}{ref_candidates}"}
+        everything, compiles, designs = ["discover", "ANNA"], ["ANNA"], self.voice_of("ANNA")
+        for name, change, llm, designed in (
+                ("nothing", {}, [], []),
+                ("model", {"model": "other"}, everything, []),
+                ("max tokens", {"max_tokens": 999}, everything, []),
+                ("prompt", {"prompts": prompts}, compiles, []),
+                ("prompt of the other mode", {"prompts": {"persona_user_prompt": "x"}}, [], []),
+                ("language", {"language": "Russian"}, compiles, designs),
+                ("designer", {"tts": {"voice_design_model": "other"}}, [], designs),
+                ("designer in the app", {"tts": {"voice_design_engine": "pytorch"}}, [], designs),
+                ("address of the designer", {"tts": {"voice_design_url": "http://127.0.0.1:1"}}, [], []),
+                ("takes", {"persona_voice_takes": 2}, [], designs),
+                ("limit of the clip", {"tts": {"clone_engine": "qwen"}}, [], designs),
+                ("line", None, everything, [])):
+            with self.subTest(name):
+                self.settings()
+                self.write("voice_config.json", {"BORIS": own, "NARRATOR": {"type": "custom", "voice": "Ryan"}})
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.path("persona_progress.json"))
+                self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in self.LINES])
+                first = self.run_personas(self.ADVANCED)
+                self.assertEqual((first.code, first.llm, first.designs), (0, everything, designs), first.output)
+                before = self.read("voice_config.json")
+                if change is None:
+                    self.write("annotated_script.json", [{"speaker": s, "text": t.replace("late again", "early"),
+                                                          "instruct": ""} for s, t in self.LINES])
+                else:
+                    self.settings(**change)
+                run = self.run_personas(self.ADVANCED)
+                self.assertEqual((run.code, run.llm, run.designs), (0, llm, designed), run.output)
+                after = self.read("voice_config.json")
+                self.assertEqual((after["BORIS"], after["NARRATOR"]), (before["BORIS"], before["NARRATOR"]))
+                self.assertEqual(after["ANNA"] != before["ANNA"], bool(designed))
+                self.assertEqual("Check: the voice of BORIS is your choice and stays, but nothing can render its lines: the "
+                                 "reference clip of its voice is English" in run.output, name == "language")
+                self.assertTrue(os.path.exists(self.path("clone_voices/mine.wav")))
+
+    def test_failed_design_is_retried_by_new_only(self):
+        lora = {"type": "lora", "adapter_id": "x"}
+
+        def fails(description):
+            if "ANNA" in description:
+                raise RuntimeError("no voice")
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode):
+                self.write("voice_config.json", {"ANNA": lora})
+                self.settings(max_tokens=1000 + len(mode))
+                run = self.run_personas(*mode, design=fails)
+                self.assertEqual((run.code, len(run.designs)), (1, 3))
+                self.assertIn("Error: 1 speaker(s) did not get a generated voice: ANNA.", run.output)
+                before = self.read("voice_config.json")
+                self.assertEqual(before["ANNA"], lora)
+                self.assertEqual(self.status()["stage"], "compiled")
+                run = self.run_personas(*mode, "--new-only")
+                self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("ANNA")), run.output)
+                after = self.read("voice_config.json")
+                self.assertEqual((after.pop("ANNA")["type"], before.pop("ANNA")["type"]), ("clone", "lora"))
+                self.assertEqual(after, before)
+                run = self.run_personas(*mode, "--new-only")
+                self.assertEqual((run.code, run.checks, run.llm, run.designs), (0, 0, [], []))
+
+    def test_new_only_takes_every_speaker_without_a_usable_voice(self):
+        _write_tone(self.path("ref.wav"))
+        clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
+        for name, voices, designed in (
+                ("nothing", {}, True), ("cleared card", {"ANNA": {"type": "custom", "voice": None}}, True),
+                ("only a reference file", {"ANNA": {"persona_ref": "persona_refs/a.json"}}, True),
+                ("preset", {"ANNA": {"type": "custom", "voice": "Ryan"}}, False),
+                ("described", {"ANNA": {"type": "design", "description": "Low."}}, False),
+                ("clip", {"ANNA": clone}, False), ("clip is gone", {"ANNA": {**clone, "ref_audio": "gone.wav"}}, True),
+                ("own clip without a transcript", {"ANNA": {**clone, "ref_text": ""}}, False),
+                ("designed clip without a transcript", {"ANNA": {**clone, "ref_text": "", "ref_designer": {
+                    "provider": "local", "model_id": "m"}}}, True),
+                ("designed clip of another language", {"ANNA": {**clone, "ref_language": "Russian", "ref_designer": {
+                    "provider": "local", "model_id": "m"}}}, True),
+                ("alias", {"ANNA": {"alias_of": "X"}, "X": clone}, False), ("alias of nobody", {"ANNA": {"alias_of": "X"}}, True)):
+            with self.subTest(name):
+                self.write("voice_config.json", voices)
+                run = self.run_personas("--new-only")
+                self.assertEqual("The voice of ANNA." in run.designs, designed, run.output)
+
+    def test_narrator_override_matches_case_and_single_name(self):
+        lines = [("Narrator", "It was late."), ("Vera", "She came in."), ("ANNA", "Good evening."), ("Olga", "Hi.")]
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
+        for narration, single in (({}, None), ({"narrator": "VERA"}, "Vera"),
+                                  ({"narrator": "Vera", "relabelled": "Olga"}, "Olga")):
+            for mode in ((), (self.ADVANCED,)):
+                with self.subTest(single, mode=mode):
+                    self.write("voice_config.json", {})
+                    utils.save_narration(self.root, "multi", **{"narrator": "NARRATOR", **narration})
+                    self.settings(narrator_voice_description=" Deep and calm. ")
+                    run = self.run_personas(*mode)
+                    described = [s for s in ("Vera", "ANNA", "Olga") if s != single]
+                    self.assertEqual(sorted(set(run.llm) - {"discover"}), sorted(described))
+                    voices = {s: v["description"] for s, v in self.read("voice_config.json").items()}
+                    self.assertEqual(voices, {"Narrator": "Deep and calm.", **{s: f"The voice of {s}." for s in described},
+                                              **({single: "Deep and calm."} if single else {})})
+                    self.assertEqual(self.status()["stage"], "designed")
+                    # Another description makes the narrator's voice again, without the LLM.
+                    self.settings(narrator_voice_description="High.")
+                    run = self.run_personas(*mode, llm=False)
+                    self.assertEqual((run.code, run.designs), (0, ["High."] * (2 if single else 1)), run.output)
+
+    def test_a_named_speaker_gets_a_new_voice(self):
+        """Generate Selected: also instead of a voice of the user. A run that was stopped goes on with the rest."""
+        _write_tone(self.path("mine.wav"))
+        self.write("voice_config.json", {"ANNA": {"type": "clone", "ref_audio": "mine.wav", "ref_text": "Mine."}})
+        self.run_personas()
+        before = self.clips()
+        self.assertEqual(before["ANNA"], "mine.wav")
+
+        def fails(description):
+            if "BORIS" in description:
+                raise RuntimeError("no voice")
+        named = ("--speakers", "BORIS,ANNA")
+        run = self.run_personas(*named, design=fails)
+        self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA"], self.voice_of("ANNA", "BORIS")))
+        after = self.clips()
+        self.assertEqual([s for s in before if before[s] != after[s]], ["ANNA"])
+        run = self.run_personas(*named)
+        self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("BORIS")), run.output)
+        self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA", "BORIS"))
+        self.assertEqual(self.run_personas().designs, [])
+
+    def test_a_stop_loses_no_voice(self):
+        """Stopped at every write of a run: the next one makes what is missing, and no voice twice."""
+        for mode in ((), (self.ADVANCED,)):
+            stops = 0
+            while True:
+                for name in ("persona_progress.json", "persona_lines.json"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.path(name))
+                self.write("voice_config.json", {})
+                write, left = utils.atomic_json_write, [stops]
+
+                def stopped(data, path, *args, **kwargs):
+                    if left[0] == 0:
+                        raise KeyboardInterrupt
+                    left[0] -= 1
+                    return write(data, path, *args, **kwargs)
+                try:
+                    with mock.patch.object(generate_personas, "_atomic_json_write", stopped):
+                        self.run_personas(*mode)
+                    break
+                except KeyboardInterrupt:
+                    pass
+                kept = {s: v["ref_audio"] for s, v in self.read("voice_config.json").items()}
+                run = self.run_personas(*mode)
+                self.assertEqual((run.code, len(run.designs)), (0, 3 - len(kept)), run.output)
+                self.assertEqual({s: self.clips()[s] for s in kept}, kept)
+                self.assertEqual(self.status()["stage"], "designed")
+                stops += 1
+            self.assertGreater(stops, 8)
+
+    def test_a_reply_without_a_description_is_asked_for_again(self):
+        with mock.patch.object(self, "descriptions", {"ANNA": ""}):
+            run = self.run_personas(self.ADVANCED, "--compile-only")
+        self.assertIn("did not return a description for ANNA", run.output)
+        self.assertTrue(self.status()["compile_current"])
+        self.assertEqual(self.run_personas(self.ADVANCED, "--design-only").code, 0)
+        run = self.run_personas(self.ADVANCED)
+        self.assertEqual((run.llm, run.designs), (["ANNA"], self.voice_of("ANNA")))
+
+    def test_discovery_goes_on_where_it_stopped(self):
+        discoveries = []
+        real = generate_personas._chat
+
+        def stops_after_two(client, *args, **kwargs):
+            discoveries.append(kwargs["messages"][1]["content"])
+            if len(discoveries) == 3:
+                raise generate_personas.LLMUnavailableError("down")
+            return real(client, *args, **kwargs)
+        with mock.patch.object(generate_personas, "_chat", stops_after_two):
+            self.assertEqual(self.run_personas(self.ADVANCED, "--batch-size", "1").code, 1)
+        run = self.run_personas(self.ADVANCED, "--batch-size", "1", "--discovery-only")
+        self.assertEqual(run.llm, ["discover"] * 1)      # 3 lines in the Editor's grouping
+        # A speaker that is not in it gets a discovery of its own, the others keep theirs.
+        self.write("persona_progress.json", {**(progress := self.read("persona_progress.json")), "discovery": {
+            **progress["discovery"], "done": ["NARRATOR", "ANNA"]}})
+        reference = generate_personas._load_character_ref(self.path("persona_refs"), "ANNA")
+        self.assertEqual(self.run_personas(self.ADVANCED, "--discovery-only").llm, ["discover"])
+        self.assertEqual(generate_personas._load_character_ref(self.path("persona_refs"), "ANNA"), reference)
+        self.assertEqual(self.status()["stage"], "discovered")
+
+    def test_a_clip_that_the_user_gives_a_voice_is_the_users(self):
+        self.run_personas()
+        _write_tone(self.path("mine.wav"))
+        voice = self.read("voice_config.json")["ANNA"]
+        card = {"type": "clone", "ref_text": voice["ref_text"], "seed": "-1", "alias_of": None}
+        self.assertEqual(self.request("POST", "/api/save_voice_config",
+                                      {"ANNA": {**card, "ref_audio": voice["ref_audio"]}}).status_code, 200)
+        self.assertEqual(self.read("voice_config.json")["ANNA"]["ref_design"], voice["ref_design"])
+        self.assertEqual(self.request("POST", "/api/save_voice_config",
+                                      {"ANNA": {**card, "ref_audio": "mine.wav"}}).status_code, 200)
+        self.assertFalse({"ref_design", "ref_designer"} & set(self.read("voice_config.json")["ANNA"]))
+        self.settings(tts={"voice_design_model": "other"})
+        self.assertEqual(self.run_personas().designs, self.voice_of("NARRATOR", "BORIS"))
+        self.assertEqual(self.clips()["ANNA"], "mine.wav")
 
     def test_a_design_only_run_names_the_speakers_without_a_persona(self):
         self.run_personas(self.ADVANCED, "--compile-only", "--speakers", "ANNA")

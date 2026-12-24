@@ -9,11 +9,18 @@ import json
 import os
 
 import config_store
+import persona_prompts
 import project
-from utils import ProjectFileError, project_book, read_json_object
+import routing
+import voice_assets
+from paths import data_path
+from speaker_names import NARRATOR_LABELS
+from utils import ProjectFileError, project_book, read_json_object, read_narration
 
 LINES_FILE = "persona_lines.json"
 PROGRESS_FILE = "persona_progress.json"
+# CLAUDE CODE: Raise it when the requests change in a way that no setting shows (their text, temperature or form).
+REQUESTS_VERSION = 1
 
 
 def _digest(value) -> str:
@@ -62,35 +69,116 @@ def guide_of(root: str, config: dict) -> dict:
     return load_character_guide(root, config["generation"]["character_guide_section_chars"] > 0)
 
 
-def fingerprint(digest: str, guide: dict, config: dict, advanced: bool, alias_check: bool = False) -> str:
-    """What the personas are made from, besides the speakers."""
-    return _digest({
-        "advanced": advanced,
-        "alias_check": alias_check,
-        "lines": digest,
-        "guide": guide,
-        "language": config["language"],
-        "narrator_description": config["generation"]["narrator_voice_description"].strip(),
-        "voice_takes": config["generation"]["persona_voice_takes"],
-    })
+def is_narrator(speaker: str, narration: dict) -> bool:
+    """True for the narrator's label, in any case, and for the name of the one narrator that the book was made with
+    (`narration`: utils.read_narration)."""
+    name = narration.get("relabelled", narration["narrator"])
+    return speaker.upper() in NARRATOR_LABELS or speaker.casefold() == name.strip().casefold()
+
+
+def given_description(speaker: str, config: dict, narration: dict) -> str:
+    """The setting narrator_voice_description for the narrator, else "": the LLM describes the voice."""
+    return config["generation"]["narrator_voice_description"].strip() if is_narrator(speaker, narration) else ""
+
+
+def discovery_fingerprint(digest: str, guide: dict, config: dict) -> str:
+    """What the reference files of the speakers are made from."""
+    return _digest({"version": REQUESTS_VERSION, "lines": digest, "guide": guide, "model": config["llm"]["model_name"],
+                    "max_tokens": config["generation"]["max_tokens"]})
+
+
+def compile_fingerprint(digest: str, guide: dict, config: dict, advanced: bool, narration_window: int = 0) -> str:
+    """What the personas are made from, besides their speaker. `narration_window`: of a run that is not advanced."""
+    system, user, from_reference = config_store.stage_prompts(config, persona_prompts, log=False)
+    return _digest({"discovery": discovery_fingerprint(digest, guide, config), "language": config["language"],
+                    "prompts": [system, from_reference if advanced else user], "advanced": advanced,
+                    "narration_window": 0 if advanced else narration_window})
+
+
+def designer(config: dict) -> dict:
+    """What designs the reference clips now; a voice keeps it as `ref_designer`."""
+    route = routing.design_route(config)
+    return {"provider": route.provider, "model_id": route.model_id}
+
+
+def design_fingerprint(persona: dict, config: dict) -> str:
+    """What the reference clip of `persona` ({"description", "ref_text"}) is made from; a voice keeps it as
+    `ref_design`. The address of the design server is no part of it."""
+    made_by = designer(config)
+    return _digest({"language": config["language"], "designer": [made_by["provider"].split(":")[0], made_by["model_id"]],
+                    "description": persona["description"], "ref_text": persona["ref_text"],
+                    "takes": config["generation"]["persona_voice_takes"],
+                    "max_seconds": routing.clone_route(config).max_ref_seconds})
+
+
+def voice_is_current(speaker: str, voice_config: dict, config: dict, persona: dict) -> bool:
+    """True when the speaker's own voice was designed from `persona` with these settings and can be used."""
+    voice = voice_config.get(speaker) or {}
+    return (voice.get("type") == "clone" and voice.get("ref_design") == design_fingerprint(persona, config)
+            and not voice_assets.clip_problems(speaker, voice_config, config))
+
+
+def speakers_to_voice(speakers, voice_config: dict, config: dict, new_only: bool = False) -> tuple[list, dict]:
+    """(the speakers whose voice a run makes or, when what it was made from has changed, makes again; {speaker: why
+    nothing renders its lines} of those it leaves although their voice has a problem). A run makes a voice for
+    each speaker that has none that can be used, and `new_only` stops there. It never replaces a voice that the
+    user chose: a preset or design voice, an alias, or a clip that no persona run made (no `ref_designer`), also
+    when that clip cannot be used now."""
+    todo, kept = [], {}
+    for speaker in speakers:
+        problems = voice_assets.voice_problems(speaker, voice_config, config)
+        voice = routing.chosen_voice(speaker, voice_config) or {}
+        if not problems:
+            own = not (voice_config.get(speaker) or {}).get("alias_of")
+            if own and not new_only and voice.get("type") == "clone" and voice.get("ref_designer"):
+                todo.append(speaker)
+        elif voice.get("type") == "clone" and not voice.get("ref_designer") and os.path.isfile(data_path(voice["ref_audio"])):
+            kept[speaker] = "; ".join(problems)
+        else:
+            todo.append(speaker)
+    return todo, kept
+
+
+def new_progress(fingerprint: str) -> dict:
+    """The checkpoint of a run that has done nothing yet.
+    "speakers": those of the last run; "voiced": those of them whose voice is made; "compiled": {speaker: persona};
+    "discovery": start_discovery; "renew": {"speakers", "left"} the speakers that the user named to get a new voice
+    and those that have none yet; "aliases": {"checked": the speakers that the LLM was asked about, "found"};
+    "voice_aliases": the aliases by spelling or guide, which voice_config.json gets with the first voice."""
+    return {"fingerprint": fingerprint, "speakers": [], "voiced": [], "compiled": {}, "discovery": {}, "renew": None,
+            "aliases": None, "voice_aliases": {}}
+
+
+def start_discovery(progress: dict, fingerprint: str, speakers, batch_size: int) -> bool:
+    """Prepare progress["discovery"] for the reference files of `speakers`; False when all have theirs.
+    It is {"fingerprint", "done": the speakers that have one, "speakers": those being made, "batch_size",
+    "batches_done"}. One that was stopped goes on with the same speakers and batches."""
+    discovery = progress["discovery"]
+    if discovery.get("fingerprint") != fingerprint:
+        discovery = progress["discovery"] = {"fingerprint": fingerprint, "done": [], "speakers": [],
+                                             "batch_size": batch_size, "batches_done": 0}
+    missing = [speaker for speaker in speakers if speaker not in discovery["done"]]
+    if missing and not (discovery["batches_done"] and discovery["batch_size"] == batch_size
+                        and set(missing) <= set(discovery["speakers"])):
+        discovery.update(speakers=missing, batch_size=batch_size, batches_done=0)
+    return bool(missing)
 
 
 def read_progress(root: str) -> dict:
     """The checkpoint, {} without one of this version. Raises ProjectFileError for a file that cannot be used."""
     progress = read_json_object(os.path.join(root, PROGRESS_FILE))
-    kinds = {"fingerprint": str, "speakers": list, "compiled": dict, "voice_aliases": dict}
-    return progress if all(isinstance(progress.get(key), kind) for key, kind in kinds.items()) else {}
+    return progress if progress.keys() == new_progress("").keys() else {}
 
 
 def stale_reason(progress: dict, lines_current: bool, current_fingerprint: str, speakers) -> str | None:
-    """Why the voices of `speakers` cannot be designed without the LLM, None when they can."""
-    if not progress.get("compiled"):
+    """Why the voices of `speakers`, whose personas the LLM writes, cannot be designed without it; None when they can."""
+    missing = [speaker for speaker in speakers if speaker not in progress.get("compiled", {})]
+    if not progress or (missing and not progress["compiled"]):
         return "no persona is compiled"
     if not lines_current:
         return "the lines changed since"
     if progress["fingerprint"] != current_fingerprint:
         return "the settings or the character guide changed since"
-    missing = [speaker for speaker in speakers if speaker not in progress["compiled"]]
     return f"there is none for {', '.join(missing[:5])}{' and others' if len(missing) > 5 else ''}" if missing else None
 
 
@@ -110,16 +198,20 @@ def status(root: str, config: dict) -> dict:
     progress = read_progress(root)
     lines, lines_current = run_lines(root, config)
     voices = read_json_object(os.path.join(root, "voice_config.json"))
-    guide = guide_of(root, config)
+    guide, narration = guide_of(root, config), read_narration(root)
     if not progress:
         return {"stage": "none", "speakers": [], "lines_current": lines_current, "compile_current": False}
     put_aliases(voices, progress["voice_aliases"])
-    speakers = {line["speaker"] for line in lines["lines"] if line["speaker"]}
-    unaliased = [s for s in sorted(speakers) if not ((voices.get(s) or {}).get("alias_of")
-                                                     and voices[s].get("alias_source"))]
-    reason = stale_reason(progress, lines_current, fingerprint(lines["digest"], guide, config, advanced=True), unaliased)
+    todo, _ = speakers_to_voice(sorted({line["speaker"] for line in lines["lines"] if line["speaker"]}), voices, config)
+
+    def by_llm(speakers):
+        return [speaker for speaker in speakers if not given_description(speaker, config, narration)]
+    aliased = {speaker for speaker in todo if voices.get(speaker, {}).get("alias_of") and voices[speaker].get("alias_source")}
+    reason = stale_reason(progress, lines_current, compile_fingerprint(lines["digest"], guide, config, advanced=True),
+                          by_llm(speaker for speaker in todo if speaker not in aliased))
     ran = progress["speakers"]
-    stage = ("designed" if ran and all(s in progress["speakers_done"] for s in ran)
-             else "compiled" if ran and all(s in progress["compiled"] for s in ran)
-             else "discovered" if progress.get("discovered") else "none")
+    stage = ("none" if not ran
+             else "designed" if set(ran) <= set(progress["voiced"])
+             else "compiled" if set(by_llm(ran)) <= set(progress["compiled"])
+             else "discovered" if set(by_llm(ran)) <= set(progress["discovery"].get("done", [])) else "none")
     return {"stage": stage, "speakers": ran, "lines_current": lines_current, "compile_current": reason is None}
