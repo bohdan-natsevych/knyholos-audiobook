@@ -4,14 +4,13 @@ The server owns sampling, text chunking and context settings (the notebook write
 its config); this client only sends the line, the reference clip and the seed.
 """
 
+import os
 import random
 import re
 import threading
 
 import audiocpp_http
 
-# CLAUDE CODE: Fish Audio recommends 10-30 s of reference audio.
-MAX_REF_SECONDS = 30.0
 REQUEST_TIMEOUT_SECONDS = 1800
 
 # CLAUDE CODE: The server runs one request per model at a time and answers a
@@ -19,9 +18,18 @@ REQUEST_TIMEOUT_SECONDS = 1800
 # process (parallel render workers, Editor auditions) queues here instead.
 _REQUEST_LOCK = threading.Lock()
 
+# The references that a server has read: {(url, model): {(path, size, mtime), ...}}. A server that stops
+# answering may be another one when it answers again.
+_read_references = {}
+_PROBE_TEXT = "OK."
+
 
 class Drama3Error(RuntimeError):
     pass
+
+
+class Drama3NoAnswer(Drama3Error):
+    """The server did not deal with the request: it is not reachable, too slow or busy."""
 
 
 def _direction_part(text):
@@ -52,8 +60,23 @@ class Drama3Client:
         self.timeout = timeout
 
     def synthesize(self, tts_input, ref_audio_path, ref_text, seed, output_path):
-        """Render tts_input in the voice of ref_audio_path and write the WAV to output_path."""
+        """Render tts_input in the voice of ref_audio_path and write the WAV to output_path (None: throw it away)."""
         body = {"model": self.model, "input": tts_input, "voice_ref": ref_audio_path,
                 "reference_text": ref_text, "seed": seed}
-        audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, Drama3Error,
-                                  "Drama 3", "Step 11", output_path)
+        try:
+            audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, Drama3Error,
+                                      "Drama 3", "Step 11", output_path, Drama3NoAnswer)
+        except Drama3NoAnswer:
+            _read_references.pop((self.url, self.model), None)
+            raise
+
+    def probe_reference(self, path, text):
+        """Raise Drama3Error when the server cannot read the reference clip `path` with its transcript, and
+        Drama3NoAnswer when it does not say. It costs one short request for each clip and server session, with a
+        seed of its own, whose audio is thrown away."""
+        stat = os.stat(path)
+        clip = (path, stat.st_size, stat.st_mtime_ns)
+        if clip in _read_references.get((self.url, self.model), ()):
+            return
+        self.synthesize(_PROBE_TEXT, path, text, 0, None)
+        _read_references.setdefault((self.url, self.model), set()).add(clip)

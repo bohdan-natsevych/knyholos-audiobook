@@ -1326,6 +1326,9 @@ class ProjectManager:
             lines = _LineRoutes(voice_config, config)
             canonical_speaker, route = lines.voice(chunk)
             render_sig = lines.signature(chunk)
+            problem = engine.reference_error(canonical_speaker, voice_config)
+            if problem:
+                raise routing.RouteError(get_speaker(chunk), problem)
 
             speaker = chunk["speaker"]
             if canonical_speaker != speaker:
@@ -1367,6 +1370,27 @@ class ProjectManager:
     def _failed_fields(reason):
         """Chunk fields for a line that could not be rendered; its old clip stays."""
         return {"status": "error", "error": str(reason)}
+
+    @staticmethod
+    def _reference_errors(indices, chunks, engine, voice_config, config, cancel_check=None):
+        """{index: why its voice's reference clip cannot be rendered with} of the lines `indices`; asks the
+        engine once for each voice, before the first line."""
+        lines, found, errors = _LineRoutes(voice_config, config), {}, {}
+        for idx in indices:
+            speaker = get_speaker(chunks[idx])
+            try:
+                canonical, _ = lines.voice(chunks[idx])
+                if canonical not in found:
+                    if cancel_check and cancel_check():
+                        break
+                    found[canonical] = engine.reference_error(canonical, voice_config)
+            except routing.RouteError:
+                continue    # the render reports it
+            except drama3_tts.Drama3NoAnswer:
+                break       # each line says it
+            if found[canonical]:
+                errors[idx] = str(routing.RouteError(speaker, found[canonical]))
+        return errors
 
     # --- Merge and export ----------------------------------------------------
 
@@ -1698,6 +1722,23 @@ class ProjectManager:
 
         print(f"Starting parallel generation of {total} chunks with {max_workers} workers...")
 
+        unusable = {}
+        try:
+            voice_config = self._load_voice_config()
+            engine, config = self.engine_and_settings()
+            if engine:
+                unusable = self._reference_errors(indices, chunks, engine, voice_config, config, cancel_check)
+        except (ProjectFileError, OSError):
+            pass    # each line says it
+        if unusable:
+            self._update_chunks_by_uid({uid_by_index[idx]: self._failed_fields(e) for idx, e in unusable.items()})
+            for idx, error in unusable.items():
+                print(f"Chunk {idx} was not rendered: {error}")
+                results["failed"].append((idx, error))
+            if progress_callback:
+                progress_callback(0, len(unusable), total)
+            indices = [idx for idx in indices if idx not in unusable]
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(self.generate_chunk_audio, uid_by_index[idx]): idx
@@ -1822,6 +1863,7 @@ class ProjectManager:
         if group_by_type:
             indices = self._group_indices_by_route(
                 indices, chunks, _LineRoutes(voice_config, config))
+        unusable = self._reference_errors(indices, chunks, engine, voice_config, config, cancel_check)
 
         # Split indices into batches
         batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
@@ -1838,11 +1880,14 @@ class ProjectManager:
             # Build batch request data
             batch_chunks = []
             routed = {}  # idx -> (canonical speaker, route, render signature)
-            unrouted = []  # (idx, the RouteError)
+            unrouted = []  # (idx, why its voice cannot render it)
             halves = {}  # idx -> the request keys of its two halves
             lines = _LineRoutes(voice_config, config)
             for idx in batch_indices:
                 chunk = chunk_by_index[idx]
+                if idx in unusable:
+                    unrouted.append((idx, unusable[idx]))
+                    continue
                 try:
                     canonical, route = lines.voice(chunk)
                 except routing.RouteError as e:

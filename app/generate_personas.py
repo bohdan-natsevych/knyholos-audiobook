@@ -14,6 +14,7 @@ import soundfile as sf
 import config_store
 import persona_prompts
 import persona_stages
+import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
 from persona_stages import load_character_guide
@@ -867,13 +868,13 @@ def _remove_files(paths):
             pass
 
 
-def _design_reference(engine, description, ref_text, takes=1, language=None):
+def _design_reference(engine, description, ref_text, route, takes=1):
     """Design up to `takes` reference clips and return (wav_path, ref_text, check) of the best.
 
-    The text, in `language` (a name in config_store.LANGUAGE_CODES; without it Whisper
-    detects the language), is cut to REF_TEXT_MAX_CHARS. Each take is trimmed of silent edges
-    and must fit the clone reference limit (a too-long take shortens the text for
-    the next one). Takes are transcribed; one without speech is dropped. The take
+    `route` is that of clone voices (routing.clone_route). The text, in its language, is cut to
+    REF_TEXT_MAX_CHARS. Each take is trimmed of silent edges and must be a clip that the
+    route's engine can use (a too-long take shortens the text for the next one). Takes
+    are transcribed; one without speech is dropped. The take
     whose transcript matches its text best wins, then the one closest to
     REF_TARGET_SECONDS.
 
@@ -882,10 +883,10 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     "text"}, ...]} with every take that has speech, best first; their files are
     kept for the Fix window.
     """
-    from ref_check import text_match, transcribe, trim_silent_edges
+    from ref_check import reference_problems, text_match, transcribe, trim_silent_edges
     from utils import audio_duration_seconds
 
-    max_seconds = engine.max_clone_ref_seconds()
+    max_seconds, language = route.max_ref_seconds, route.language
     ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
     candidates, rejected, too_long = [], [], 0
     for take in range(1, max(1, int(takes)) + 1):
@@ -898,7 +899,12 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
             too_long += 1
             ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
             continue
-        heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES.get(language)) or "").split())
+        problems = reference_problems(wav_path, ref_text, route)
+        if problems:
+            print(f"Take {take}: {'; '.join(problems)}.")
+            rejected.append(wav_path)
+            continue
+        heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
         if not heard:
             print(f"Take {take}: {seconds:.1f}s, no speech heard.")
             rejected.append(wav_path)
@@ -1009,7 +1015,7 @@ def _working_clone_reference(root, voice_entry):
         return False
 
 
-def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts=None,
+def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
                             voice_traits="", *, save):
     """Design a reference clip for `speaker` and make it the speaker's clone voice.
 
@@ -1022,16 +1028,13 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     Qwen clones add to every line's instruct, gets only the stable voice_traits,
     so a mood in the description does not compete with each line's own emotion.
     """
-    language = (design_opts or {}).get("language")
+    language = design_opts["route"].language
     voice_entry = voice_config.get(speaker) or {}
     made, takes = [], []
     try:
-        wav_path, ref_text, check = _design_reference(engine, description, ref_text, **(design_opts or {}))
+        wav_path, ref_text, check = _design_reference(engine, description, ref_text, **design_opts)
         clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), wav_path)
         made.append(clip)
-        clip_path = os.path.join(root, clip)
-        if sf.info(clip_path).frames == 0:
-            raise RuntimeError(f"copied reference clip {clip_path} is empty")
         for take in check["takes"] if check else ():
             audio = voice_assets.add_clip(root, f"{voice_assets.DESIGNED}/{REF_TAKES_DIR}", sanitize_filename(speaker),
                                           take["path"])
@@ -1074,7 +1077,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
         print(f"Warning: the voice of {speaker} is not in the library of designed voices: {e}")
     for path in released:
         voice_assets.delete_if_unused(root, path)
-    print(f"Persona generated and preview saved for {speaker}: {clip_path}")
+    print(f"Persona generated and preview saved for {speaker}: {os.path.join(root, clip)}")
     return True
 
 
@@ -1223,7 +1226,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         if not ref_text:
             ref_text = chosen_ref_text(parsed, candidates, lines)
         if not ref_text:
-            ref_text = _LAST_REF_TEXT[design_opts["language"]].format(speaker=speaker)
+            ref_text = _LAST_REF_TEXT[design_opts["route"].language].format(speaker=speaker)
         if not description:
             print(f"Warning: Empty compiled description for {speaker}, skipping")
             continue
@@ -1548,7 +1551,7 @@ def main():
     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
     # LLM-written description is vague and voice design varies run to run.
     narrator_description = config["generation"]["narrator_voice_description"].strip()
-    design_opts = {"takes": config["generation"]["persona_voice_takes"], "language": config["language"]}
+    design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
     progress_path = os.path.join(root, persona_stages.PROGRESS_FILE)
     # A finished run is no checkpoint: the next one makes the voices again.
     if (not usable_progress or (progress.get("finished") and not args.design_only)

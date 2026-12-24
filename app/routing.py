@@ -14,6 +14,8 @@ from paths import data_path
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 QWEN_CUSTOM_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 QWEN_DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+# CLAUDE CODE: Fish Audio recommends 10-30 s of reference audio.
+DRAMA3_MAX_REF_SECONDS = 30.0
 NO_SPEAKER = "(no speaker)"
 
 
@@ -25,6 +27,7 @@ class Route:
     max_input_chars: int | None                 # one generation pass of the engine; None: no limit of its own
     check: Literal["whole_line", "ending"]      # what the clip check hears (clip_check.py)
     model_id: str
+    max_ref_seconds: float | None = None        # the longest reference clip of a clone voice; None: no limit
 
 
 class RouteError(Exception):
@@ -108,7 +111,7 @@ def clone_route(config: dict) -> Route:
     tts = config["tts"]
     if tts["clone_engine"] == "drama3":
         return Route("drama3", f"audiocpp:{tts['drama3_url']}", config["language"], tts["drama3_max_input_chars"],
-                     "whole_line", tts["drama3_model"])
+                     "whole_line", tts["drama3_model"], DRAMA3_MAX_REF_SECONDS)
     return Route("qwen_base", "local", config["language"], None, "ending", QWEN_BASE_MODEL)
 
 

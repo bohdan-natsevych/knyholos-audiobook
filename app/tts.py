@@ -11,15 +11,13 @@ import audiocpp_design
 import drama3_tts
 import routing
 from paths import data_dir, data_path
+from ref_check import reference_problems
 
 
 def sanitize_filename(name):
     """Make a string safe for use in filenames"""
     name = re.sub(r'[^\w\-]', '_', name)
     return name.lower()
-
-
-CLONE_ENGINE_LABELS = {"drama3": "Drama 3", "qwen_base": "Qwen"}
 
 
 # CLAUDE CODE: Qwen3-TTS 12Hz models emit about 12.5 codec tokens per second
@@ -59,7 +57,6 @@ class TTSEngine:
 
         # Language setting (passed to Qwen3-TTS)
         self._language = config["language"]
-        self._clone_route = routing.clone_route(config)
         self._design_route = routing.design_route(config)
         self._clone_instruct_mode = tts_config["clone_instruct_mode"]
         # Ceiling on generated codec tokens per line (local Qwen custom, clone and LoRA voices).
@@ -97,15 +94,23 @@ class TTSEngine:
         self._voice_design_model = tts_config["voice_design_model"]
         self._design_client = None
 
-    def clone_engine_label(self):
-        """Display name of the engine that renders clone voices."""
-        return CLONE_ENGINE_LABELS[self._clone_route.engine]
-
-    def max_clone_ref_seconds(self):
-        """Longest usable reference clip for clone voices, or None for no limit."""
-        if self._clone_route.engine == "drama3":
-            return drama3_tts.MAX_REF_SECONDS
-        return None
+    def reference_error(self, speaker, voice_config):
+        """Why the reference clip of `speaker` (not an alias) cannot be rendered with, None when it can or the
+        voice has none. For Drama 3 its server tells too, which costs a short request the first time it gets the
+        clip. Raises RouteError, and drama3_tts.Drama3NoAnswer when that server does not answer."""
+        route = routing.resolve(speaker, voice_config, self.config)
+        if voice_config[speaker]["type"] != "clone":
+            return None
+        path, transcript = self._clone_refs(speaker, voice_config)
+        problems = reference_problems(path, transcript, route)
+        if not problems and route.engine == "drama3":
+            try:
+                self._drama3_client().probe_reference(path, transcript)
+            except drama3_tts.Drama3NoAnswer:
+                raise
+            except drama3_tts.Drama3Error as e:
+                problems = [f"a test request with its reference clip failed: {e}"]
+        return "; ".join(problems) or None
 
     def _drama3_client(self):
         if self._drama3 is None:

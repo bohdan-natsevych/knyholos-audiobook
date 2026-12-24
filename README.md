@@ -324,6 +324,7 @@ Aliases resolve transitively (A → B → C uses C's config). Only a speaker tha
 **Clone Voice Mode:**
 - Select a designed voice or enter a custom reference audio path
 - Provide the exact transcript of the reference
+- A clip that cannot work is refused with the reason: a file that is no audio, a silent one, one without its transcript, or one over 30 s for Drama 3. A voice that has such a clip already keeps it, and its card says what is wrong; its lines fail before the render starts. Drama 3 also gets one short test request for each new clip then, so a clip that its server cannot read fails only the lines of that voice
 - Local Qwen and Drama 3 clone voices receive each line's instruct and, if selected, the character style (see **Clone Voice Instructions** in Setup)
 
 **Voice Design Mode:**
@@ -715,6 +716,7 @@ curl -X POST http://127.0.0.1:4200/api/voice_design/preview \
 
 # Save a preview as a designed voice (preview_file: the file name in the preview's audio_url;
 # or copy_of: the id of a designed voice to copy)
+# (422 with the reason for a preview that clone voices cannot use, as for an upload or a voice in the Voices tab)
 curl -X POST http://127.0.0.1:4200/api/voice_design/save \
   -H "Content-Type: application/json" \
   -d '{"name": "warm_narrator", "description": "A warm, deep male voice", "sample_text": "Hello world.", "preview_file": "preview_file_here.wav"}'
@@ -887,7 +889,7 @@ For script generation, non-thinking models work best:
 - Check the Pinokio terminal for model loading errors
 - Ensure sufficient VRAM (16+ GB recommended for bfloat16)
 - Check voice_config.json has valid settings for all speakers
-- For clone voices, verify reference audio exists and transcript is accurate
+- For clone voices, the voice card names a reference clip that cannot be used; check that the transcript is accurate
 
 ### Slow batch generation
 - Enable **Compile Codec** in Setup (adds warmup time but 3-4x faster after)

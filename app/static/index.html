@@ -1899,10 +1899,21 @@
                 `<option value="${escapeHtml(v.name)}"${v.name === current ? ' selected' : ''}${v.has_voice ? '' : ' disabled'}>${escapeHtml(v.name)}${v.has_voice ? '' : ' (no voice yet)'}</option>`).join('');
         }
 
-        // CLAUDE CODE: After a save, which can give a speaker a voice or take it away. The cards stay as
-        // they are, since the user may be typing in one.
-        async function refreshAliasLists() {
-            const saved = new Map((await API.get('/api/voices')).map(v => [v.name, v.has_voice]));
+        // What is wrong with the saved reference clip of a voice: its lines cannot be rendered.
+        function voiceProblems(voice) {
+            return voice.problems.length
+                ? `<div class="alert alert-warning py-2 mb-2">Its lines cannot be rendered: ${escapeHtml(voice.problems.join('; '))}</div>` : '';
+        }
+
+        // CLAUDE CODE: After a save, which can give a speaker a voice, take it away or mend its clip. The
+        // fields of the cards stay as they are, since the user may be typing in one.
+        async function refreshVoiceStates() {
+            const voices = await API.get('/api/voices');
+            const saved = new Map(voices.map(v => [v.name, v.has_voice]));
+            document.querySelectorAll('.voice-card').forEach(card => {
+                const voice = voices.find(v => v.name === card.dataset.voice);
+                if (voice) card.querySelector('.voice-problems').innerHTML = voiceProblems(voice);
+            });
             const changed = (window._voicesData || []).filter(v => saved.has(v.name) && saved.get(v.name) !== v.has_voice);
             if (!changed.length) return;
             changed.forEach(v => { v.has_voice = saved.get(v.name); });
@@ -1932,6 +1943,7 @@
                             </div>
                             <div class="col-md-9">
                                 ${config.type && !offered(config.type) ? `<div class="alert alert-warning py-2 mb-2 voice-type-refused" data-type="${escapeHtml(config.type)}">${escapeHtml(refusedTypeText(config.type, config.alias_of))}</div>` : ''}
+                                <div class="voice-problems">${voiceProblems(voice)}</div>
                                 <div class="mb-2">
                                     ${capabilities.voice_types.map(type => `<div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="${type}" ${voiceType === type ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -2161,6 +2173,19 @@
             return config;
         }
 
+        // CLAUDE CODE: The first speaker whose card got a clip that has no transcript yet, such as an uploaded one.
+        // The server refuses it, so the cards are saved when the text is there.
+        function clipWithoutText() {
+            const card = [...document.querySelectorAll('.voice-card')].find(card => {
+                const audio = card.querySelector('.ref-audio').value;
+                if (card.querySelector('.voice-type:checked')?.value !== 'clone' || !audio
+                    || card.querySelector('.ref-text').value.trim()) return false;
+                const before = (window._voicesData || []).find(v => v.name === card.dataset.voice)?.config || {};
+                return before.type !== 'clone' || before.ref_audio !== audio || !!before.ref_text;
+            });
+            return card ? card.dataset.voice : null;
+        }
+
         let _voiceSaveTimer = null;
         // CLAUDE CODE: The number of the last change of the voice cards, and of the last one saved.
         let voiceChange = 0;
@@ -2170,6 +2195,11 @@
             const statusEl = document.getElementById('voice-save-status');
             statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
+            const speaker = clipWithoutText();
+            if (speaker) {
+                statusEl.innerHTML += escapeHtml(`: write what the clip of ${speaker} says as its Reference Text`);
+                return;
+            }
             _voiceSaveTimer = setTimeout(() => {
                 savePendingVoices().catch(e => showToast('Voice settings were not saved: ' + e.message, 'error'));
             }, 800);
@@ -2195,7 +2225,7 @@
                 statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
                 setTimeout(() => { if (savedVoiceChange === voiceChange) statusEl.innerHTML = ''; }, 2000);
             }
-            try { await refreshAliasLists(); } catch (e) { /* the voices are saved; the tab loads the lists again */ }
+            try { await refreshVoiceStates(); } catch (e) { /* the voices are saved; the tab loads the lists again */ }
         }
 
         function updatePersonaPickCount() {
@@ -4245,6 +4275,7 @@
                     refAudio.readOnly = true;
                     if (playBtn) playBtn.style.display = 'inline-block';
                     if (deleteBtn) deleteBtn.style.display = 'inline-block';
+                    refText.focus();
                 }
             } else if (val.startsWith('design:')) {
                 const voiceId = val.substring(7);

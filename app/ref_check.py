@@ -1,4 +1,4 @@
-"""Checks for designed reference clips: trim silent edges, hear what was said.
+"""Checks for reference clips: whether an engine can use one, trim silent edges, hear what was said.
 
 CLAUDE CODE: A clone voice copies its reference clip and assumes the clip says
 exactly ref_text. VoiceDesign sometimes drops, repeats or changes words, so
@@ -7,6 +7,8 @@ recognition transcript matches ref_text best.
 """
 
 import difflib
+import functools
+import os
 import re
 import threading
 
@@ -238,23 +240,64 @@ def contains_text(haystack_lines, text):
     return bool(needle) and needle in _normalize(" ".join(haystack_lines))
 
 
-def trim_silent_edges(wav_path, threshold_db=-42.0, keep_seconds=0.1):
-    """Cut leading and trailing silence in place, keeping keep_seconds of it on each side."""
+def _loud_range(audio, sr, threshold_db=-42.0):
+    """(start, end) in samples of what is between the silent edges, None for a clip that is silent."""
     import numpy as np
-    import soundfile as sf
 
-    audio, sr = sf.read(wav_path, dtype="float32")
     mono = audio.mean(axis=1) if audio.ndim > 1 else audio
     frame = max(1, int(sr * 0.01))
     frames = len(mono) // frame
     if frames == 0:
-        return
+        return None
     rms = np.sqrt(np.mean(mono[:frames * frame].reshape(frames, frame) ** 2, axis=1) + 1e-12)
     loud = np.nonzero(20 * np.log10(rms) > threshold_db)[0]
-    if len(loud) == 0:
+    return (loud[0] * frame, (loud[-1] + 1) * frame) if len(loud) else None
+
+
+@functools.lru_cache(maxsize=1024)
+def _clip_facts(path, size, mtime_ns):
+    """(seconds, whether it has any sound) of an audio file; its size and time keep the cache right.
+    Raises what soundfile raises for a file it cannot decode."""
+    import soundfile as sf
+
+    audio, sr = sf.read(path, dtype="float32")
+    return len(audio) / sr, _loud_range(audio, sr) is not None
+
+
+def reference_problems(path, transcript, route):
+    """Why the audio file `path` cannot be the reference clip of a clone voice whose engine is `route`
+    (routing.clone_route), [] when it can. `transcript` is what the clip says, None when that is not known yet.
+    The one check of every way a clip gets to a voice, and of every render. It changes nothing and hears no
+    words. The language of a clip is no part of it: routing.resolve refuses the lines."""
+    problems = []
+    try:
+        stat = os.stat(path)
+        seconds, has_sound = _clip_facts(path, stat.st_size, stat.st_mtime_ns)
+    except FileNotFoundError:
+        problems.append("the reference clip is missing")
+    except (OSError, RuntimeError) as e:    # soundfile's errors are RuntimeErrors
+        problems.append(f"the reference clip cannot be read as audio ({getattr(e, 'error_string', e)})")
+    else:
+        if not has_sound:
+            problems.append("the reference clip has no speech: it is silent")
+        if route.max_ref_seconds is not None and seconds > route.max_ref_seconds:
+            problems.append(f"the reference clip is {seconds:.2f} s long, and the engine of clone voices takes at most "
+                            f"{route.max_ref_seconds:.0f} s")
+    if transcript is not None and not transcript.strip():
+        problems.append("the reference clip has no transcript: write what it says as its reference text")
+    return problems
+
+
+def trim_silent_edges(wav_path, keep_seconds=0.1):
+    """Cut leading and trailing silence in place, keeping keep_seconds of it on each side."""
+    import soundfile as sf
+
+    audio, sr = sf.read(wav_path, dtype="float32")
+    loud = _loud_range(audio, sr)
+    if loud is None:
         return
     keep = int(sr * keep_seconds)
-    start = max(0, loud[0] * frame - keep)
-    end = min(len(mono), (loud[-1] + 1) * frame + keep)
-    if start > 0 or end < len(mono):
+    start = max(0, loud[0] - keep)
+    end = min(len(audio), loud[1] + keep)
+    if start > 0 or end < len(audio):
         sf.write(wav_path, audio[start:end], sr)

@@ -2040,7 +2040,7 @@ def test_routes_endpoint():
     assert_status(routes, 200)
     language = get("/api/config").json()["language"]
     expected = {"engine": "qwen_custom", "provider": "local", "language": language, "max_input_chars": None,
-                "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
+                "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None}
     speakers = [v["name"] for v in get("/api/voices").json()]
     if routes.json() != {speaker: expected for speaker in speakers}:
         raise TestFailure(f"Unexpected routes of {speakers}: {routes.json()}")
@@ -2122,7 +2122,8 @@ def test_one_narrator_renders_without_llm_and_designer():
                 ok(post("/api/save_voice_config", json={"Olga": {
                     "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
                 line = rendered_line()
-                if line["status"] != "done" or asked != ["/v1/audio/speech"]:
+                # The line, after a test request with the clip.
+                if line["status"] != "done" or asked != ["/v1/audio/speech"] * 2:
                     raise TestFailure(f"The clone voice has no clip: {line}, asked for {asked}")
         finally:
             BASE_URL = shared_url
@@ -2874,6 +2875,34 @@ def test_voice_design_save_and_delete():
 
 # ── Section 9b: Clone Voices ────────────────────────────────
 
+def test_clips_that_no_engine_can_use_are_refused():
+    require_chunks()
+    import numpy as np
+    import soundfile as sf
+    silent = io.BytesIO()
+    sf.write(silent, np.zeros(24000, dtype=np.int16), 24000, format="WAV")
+    speaker = get("/api/voices").json()[0]["name"]
+    before = get("/api/voices").json()
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = os.path.join(tmp, "voice.wav")
+        write_wav(clip)
+        for request, reason in (
+                (lambda: post("/api/clone_voices/upload", files={"file": ("a.wav", silent.getvalue(), "audio/wav")}), "silent"),
+                (lambda: post("/api/clone_voices/upload", files={"file": ("a.wav", b"no audio", "audio/wav")}), "cannot be read"),
+                (lambda: save_clip(speaker, clip, ""), "no transcript"),
+                (lambda: save_clip(speaker, clip + ".gone", "Lorem."), "missing")):
+            r = request()
+            assert_status(r, 422)
+            if reason not in r.json()["detail"]:
+                raise TestFailure(f"The refusal does not say why: {r.text}")
+    if get("/api/voices").json() != before or before[0]["problems"]:
+        raise TestFailure("A refused clip changed the voices")
+
+
+def save_clip(speaker, path, text):
+    return post("/api/save_voice_config", json={speaker: {"type": "clone", "ref_audio": path, "ref_text": text}})
+
+
 def test_clone_voices_list():
     r = get("/api/clone_voices/list")
     assert_status(r, 200)
@@ -2894,16 +2923,10 @@ def test_clone_voices_delete_404():
 
 
 def test_clone_voices_upload_and_delete():
-    # Create a minimal WAV file (44-byte header + silence)
-    import struct
-    sample_rate = 16000
-    num_samples = 16000  # 1 second
-    data_size = num_samples * 2
-    wav_header = struct.pack('<4sI4s4sIHHIIHH4sI',
-        b'RIFF', 36 + data_size, b'WAVE',
-        b'fmt ', 16, 1, 1, sample_rate, sample_rate * 2, 2, 16,
-        b'data', data_size)
-    wav_bytes = wav_header + b'\x00' * data_size
+    with tempfile.TemporaryDirectory() as tmp:
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            wav_bytes = f.read()
 
     files = {"file": (f"{TEST_PREFIX}clone_test.wav", wav_bytes, "audio/wav")}
     r = requests.post(f"{BASE_URL}/api/clone_voices/upload", files=files)
@@ -2933,7 +2956,12 @@ def test_clone_voices_upload_and_delete():
 
 def test_same_name_uploads_keep_their_bytes():
     uploads = {}
-    for content in (b"the first voice", b"the second voice"):
+    import numpy as np
+    import soundfile as sf
+    for level in (1000, 2000):
+        buffer = io.BytesIO()
+        sf.write(buffer, np.full(2400, level, dtype=np.int16), 24000, format="WAV")
+        content = buffer.getvalue()
         r = post("/api/clone_voices/upload", files={"file": ("same.wav", io.BytesIO(content), "audio/wav")})
         assert_status(r, 200)
         uploads[r.json()["voice_id"]] = content
@@ -3294,6 +3322,7 @@ def run_all_tests():
     section("Clone Voices")
     run_test("clone_voices_list", test_clone_voices_list)
     run_test("clone_voices_upload_bad_format", test_clone_voices_upload_bad_format)
+    run_test("clips_that_no_engine_can_use_are_refused", test_clips_that_no_engine_can_use_are_refused)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
     run_test("same_name_uploads_keep_their_bytes", test_same_name_uploads_keep_their_bytes)

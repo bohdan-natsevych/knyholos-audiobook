@@ -40,6 +40,7 @@ import routing
 import text_integrity
 import voice_assets
 from character_guide import load_for
+from ref_check import reference_problems
 from speaker_names import similar_speakers
 
 # Import ProjectManager
@@ -1459,6 +1460,10 @@ async def get_voices():
     # Combine with config
     voice_config = read_json_object(VOICE_CONFIG_PATH)
     similar = similar_speakers([name for name in voices_list if not (voice_config.get(name) or {}).get("alias_of")])
+    try:
+        settings = config_store.effective(CONFIG_PATH)
+    except ProjectFileError:
+        settings = None     # the page reports it; the voices can be read all the same
 
     missing_speakers = {voice_name for voice_name in voices_list if voice_name not in voice_config}
 
@@ -1470,6 +1475,8 @@ async def get_voices():
             "config": config,
             "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
             "has_voice": routing.chosen_voice(voice_name, voice_config) is not None,
+            "problems": [] if settings is None or config.get("alias_of")
+                        else voice_assets.clip_problems(voice_name, voice_config, settings),
             "persona_pending": voice_name in missing_speakers
         })
     return result
@@ -1566,6 +1573,15 @@ def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
     return next((entry.get("language") for entry in voice_assets.read_library(DATA_DIR, folder)
                  if voice_assets.clip_key(DATA_DIR, voice_assets.library_clip(folder, entry)) == clip), None)
 
+def _refuse_clip(problems: List[str], start: str = "") -> None:
+    """422 when a reference clip has problems (ref_check.reference_problems)."""
+    if problems:
+        text = "; ".join(problems)
+        raise HTTPException(status_code=422, detail=start + text if start else text[:1].upper() + text[1:])
+
+def _clone_route() -> routing.Route:
+    return routing.clone_route(config_store.effective(CONFIG_PATH))
+
 def _require_alias_voice(speaker: str, voices: dict) -> None:
     """422 when the alias of `speaker` leads to no voice."""
     try:
@@ -1587,23 +1603,30 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     # they display, so a full replace would wipe fields written by persona
     # generation (e.g. ref_text of a design voice). A field sent as null is
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
-    new_aliases = []
+    new_aliases, new_clips = [], []
     for voice_name, config in config_data.items():
         voice_name = voice_name.strip()
         if not voice_name:
             raise HTTPException(status_code=422, detail="A voice needs a speaker name.")
         entry = dict(current_config.get(voice_name) or {})
         sent = config.model_dump(exclude_unset=True)
+        if any((sent[key] or "") != (entry.get(key) or "") for key in ("type", "ref_audio", "ref_text") if key in sent):
+            new_clips.append(voice_name)
         if "ref_audio" in sent and sent["ref_audio"] != entry.get("ref_audio"):
             entry["ref_language"] = _reference_language(sent["ref_audio"])
         if sent.get("alias_of") and sent["alias_of"] != entry.get("alias_of"):
             new_aliases.append(voice_name)
         entry.update(sent)
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}
-    # CLAUDE CODE: Only of the aliases that this save sets. The Voices tab sends all its cards, and an
-    # alias that lost its voice since must not stop the others; the route of its lines names it.
+    # CLAUDE CODE: Only of the aliases and clips that this save sets. The Voices tab sends all its cards, and an
+    # alias that lost its voice or a clip that cannot be used since must not stop the others; the route of its
+    # lines, or its card and the render, name it.
     for voice_name in new_aliases:
         _require_alias_voice(voice_name, current_config)
+    if new_clips:
+        settings = config_store.effective(CONFIG_PATH)
+        for voice_name in new_clips:
+            _refuse_clip(voice_assets.clip_problems(voice_name, current_config, settings), f"{voice_name}: ")
 
     atomic_json_write(current_config, VOICE_CONFIG_PATH)
 
@@ -2311,16 +2334,14 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
         result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
-        # CLAUDE CODE: A saved preview becomes the reference of a clone voice, whose engine can
-        # have a length limit, so the UI warns before saving.
         from utils import audio_duration_seconds
         result["duration"] = round(audio_duration_seconds(wav_path), 2)
-        max_seconds = engine.max_clone_ref_seconds()
-        if max_seconds is not None and result["duration"] > max_seconds:
-            result["warning"] = (
-                f"The preview is {result['duration']:.1f}s. Clone voices "
-                f"({engine.clone_engine_label()}) only accept references up to {max_seconds:.0f}s. Use a shorter sample text before saving."
-            )
+        # CLAUDE CODE: A saved preview becomes the reference of a clone voice, so the page warns before that
+        # is refused.
+        problems = reference_problems(wav_path, request.sample_text, _clone_route())
+        if problems:
+            result["warning"] = (f"This preview cannot be saved as a voice: {'; '.join(problems)}. "
+                                 "Change the sample text or the description and generate another one.")
         return result
     except Exception as e:
         logger.error(f"Voice design preview failed: {e}")
@@ -2362,6 +2383,7 @@ async def voice_design_save(request: VoiceDesignSaveRequest):
         language = original.get("language")
         if not os.path.isfile(source):
             raise HTTPException(status_code=404, detail="The audio of this voice is missing: generate a preview")
+    _refuse_clip(reference_problems(source, request.sample_text, _clone_route()))
     entry = voice_assets.add_voice(DATA_DIR, voice_assets.DESIGNED, clip_name, source, name=request.name,
                                    description=request.description, sample_text=request.sample_text, language=language)
     logger.info(f"Designed voice saved: '{request.name}' as {entry['filename']}")
@@ -2380,6 +2402,7 @@ async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
     moved, backup, new_clip, released = [], None, None, []
     if request.preview_file is not None:
         preview_path = _preview_path(request.preview_file)
+        _refuse_clip(reference_problems(preview_path, request.text, _clone_route()))
         changes["language"] = request.language or config_store.load(CONFIG_PATH).language
         old_clip = voice_assets.library_clip(voice_assets.DESIGNED, entry)
         released = [old_clip]
@@ -2440,7 +2463,8 @@ async def clone_voices_list():
 
 @app.post("/api/clone_voices/upload")
 async def clone_voices_upload(file: UploadFile = File(...)):
-    """Upload an audio file for voice cloning; it is recorded as speech in the book's language."""
+    """Upload an audio file for voice cloning; it is recorded as speech in the book's language. One that the
+    engine of clone voices cannot use is refused; what it says is asked for when a voice gets it."""
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in ALLOWED_AUDIO_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported format. Use: {', '.join(ALLOWED_AUDIO_EXTS)}")
@@ -2458,6 +2482,7 @@ async def clone_voices_upload(file: UploadFile = File(...)):
         os.makedirs(os.path.dirname(received), exist_ok=True)
         async with aiofiles.open(received, "wb") as out_file:
             await out_file.write(await file.read())
+        _refuse_clip(reference_problems(received, None, _clone_route()))
         entry = voice_assets.add_voice(DATA_DIR, voice_assets.UPLOADED, safe_name, received, name=base_name,
                                        language=language)
     finally:

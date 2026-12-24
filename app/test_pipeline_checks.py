@@ -9,6 +9,7 @@ import test_support  # noqa: F401  (first: points the data root at a temp folder
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import errno
 import functools
 import hashlib
@@ -104,11 +105,17 @@ def _custom_voices(*speakers):
     return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
 
 
-def _write_tone(path, level=1000):
-    """A short WAV; each level makes other bytes."""
+def _write_tone(path, level=0, seconds=0.1):
+    """A WAV with sound; each level makes other bytes."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    sf.write(path, np.full(2400, level, dtype=np.int16), 24000)
+    sf.write(path, np.full(round(24000 * seconds), 1000 + level, dtype=np.int16), 24000)
     return path
+
+
+def _tone_bytes(level=0):
+    """The file of _write_tone."""
+    with tempfile.TemporaryDirectory() as folder, open(_write_tone(os.path.join(folder, "t.wav"), level), "rb") as f:
+        return f.read()
 
 
 def _design_persona(root, voices, speaker, wav, text="Hello there.", check=None, save=None, language=None):
@@ -116,7 +123,7 @@ def _design_persona(root, voices, speaker, wav, text="Hello there.", check=None,
     with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (wav, text, check)), \
             contextlib.redirect_stdout(io.StringIO()):
         return generate_personas._save_generated_preview(
-            root, None, voices, speaker, "Calm.", text, {"takes": 1, "language": language},
+            root, None, voices, speaker, "Calm.", text, {"takes": 1, "route": types.SimpleNamespace(language=language)},
             save=save or _voices_saver(root, voices))
 
 
@@ -5177,7 +5184,7 @@ class ConfigStoreTests(unittest.TestCase):
                 config = config_store.effective(self.path)
                 self.assertEqual(config, defaults.model_dump())
                 engine = tts.TTSEngine(config)
-                self.assertEqual((engine._language, engine.clone_engine_label()), ("Russian", "Drama 3"))
+                self.assertEqual((engine._language, routing.clone_route(engine.config).engine), ("Russian", "drama3"))
                 with mock.patch.object(app, "CONFIG_PATH", self.path):
                     shown = asyncio.run(app.get_config())
                 self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation")},
@@ -5698,7 +5705,8 @@ class PersonaTests(unittest.TestCase):
             generate_personas.run_basic_persona_generation(
                 speakers, {s: ["A line."] for s in speakers}, {}, voices, FakeClient(reply), "m", None, "",
                 types.SimpleNamespace(alias_check=True), {"speakers_done": []}, lambda: None, 100, "",
-                "{speaker}{narrator_context}{sample_lines}{ref_candidates}", design_opts={"language": "English"})
+                "{speaker}{narrator_context}{sample_lines}{ref_candidates}",
+                design_opts={"route": routing.clone_route(_settings("English"))})
         self.assertEqual({s: v["alias_of"] for s, v in voices.items() if v.get("alias_of")}, {"THE COOK": "MRS. HOLMES"})
         self.assertEqual([call.args[3] for call in save.call_args_list], speakers[:2])
         self.assertIn("Check: Holmes may be MRS. HOLMES (", out.getvalue())
@@ -5756,7 +5764,7 @@ class PersonaTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             ok = generate_personas._save_generated_preview(
                 root, None, voice_config, "ANNA", "Female, 30, warm. Usually anxious and fearful.",
-                "Hello there.", voice_traits="Female, about 30, warm mid pitch.",
+                "Hello there.", {"route": routing.clone_route(_settings())}, voice_traits="Female, about 30, warm mid pitch.",
                 save=_voices_saver(root, voice_config))
         self.assertTrue(ok)
         self.assertEqual(voice_config["ANNA"]["character_style"], "Female, about 30, warm mid pitch.")
@@ -5764,7 +5772,7 @@ class PersonaTests(unittest.TestCase):
 
     def _design(self, heard_texts, max_seconds=30.0, ref_text="Зъясьте, мама! Укъяю козю.", chars_per_second=None):
         """Run _design_reference with at most one fake take per item of heard_texts, what Whisper
-        hears in the takes it gets, for an engine whose reference limit is max_seconds. A take lasts
+        hears in the takes it gets, for a route whose reference limit is max_seconds. A take lasts
         1 s, or as long as its text at chars_per_second. Returns ((wav_path, ref_text, check),
         paths of the takes made); self.design_texts gets the text of each take."""
         root = tempfile.mkdtemp()
@@ -5774,9 +5782,6 @@ class PersonaTests(unittest.TestCase):
         test = self
 
         class Engine:
-            def max_clone_ref_seconds(self):
-                return max_seconds
-
             def generate_voice_design(self, description, sample_text):
                 test.design_texts.append(sample_text)
                 path = os.path.join(root, f"take{len(made)}.wav")
@@ -5790,7 +5795,9 @@ class PersonaTests(unittest.TestCase):
                 mock.patch.object(ref_check, "trim_silent_edges", lambda path: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             return generate_personas._design_reference(Engine(), "Girl, 6.", ref_text,
-                                                       takes=len(heard_texts), language="Russian"), made
+                                                       dataclasses.replace(routing.clone_route(_settings()),
+                                                                           max_ref_seconds=max_seconds),
+                                                       takes=len(heard_texts)), made
 
     SENTENCE = "Мы пойдём туда завтра утром, когда рассветёт."   # 45 characters, about 4 s
 
@@ -6405,6 +6412,7 @@ class _FakeDrama3Server:
     def __init__(self):
         self.bodies, self.active, self.max_active = [], 0, 0
         self.status, self.reply = 200, None
+        self.refuse = lambda body: False    # the requests that get HTTP 400
         self._lock = threading.Lock()
         buf = io.BytesIO()
         sf.write(buf, np.zeros(2400, dtype=np.float32), 24000, format="WAV")
@@ -6427,9 +6435,12 @@ class _FakeDrama3Server:
                 with fake._lock:
                     fake.active -= 1
                 data = fake.wav if fake.reply is None else fake.reply
+                status = fake.status
+                if fake.refuse(body):
+                    status, data = 400, b"cannot read the reference"
                 try:
-                    self.send_response(fake.status)
-                    self.send_header("Content-Type", "audio/wav" if fake.status == 200 else "text/plain")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "audio/wav" if status == 200 else "text/plain")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -6518,6 +6529,36 @@ class Drama3ClientTests(unittest.TestCase):
             t.join()
         self.assertEqual(len(self.server.bodies), 3)
         self.assertEqual(self.server.max_active, 1)
+
+    def test_a_reference_is_probed_once_for_each_server_session(self):
+        random.seed(5)
+        expected = random.random()
+        random.seed(5)
+        before = os.listdir(self.dir)
+        for client in (self.client, self.client, drama3_tts.Drama3Client(self.server.url + "/", "drama-3")):
+            client.probe_reference(self.ref, "Текст.")
+        self.assertEqual([(b["voice_ref"], b["reference_text"]) for b in self.server.bodies], [(self.ref, "Текст.")])
+        # The audio is thrown away, and the seeds of the lines are those of a render without a probe.
+        self.assertEqual((os.listdir(self.dir), random.random()), (before, expected))
+        _write_tone(self.ref)
+        self.client.probe_reference(self.ref, "Текст.")
+        self.assertEqual(len(self.server.bodies), 2)
+        # A server that did not answer may be another one afterwards.
+        self.server.status, self.server.reply = 503, b"busy"
+        with self.assertRaises(drama3_tts.Drama3NoAnswer):
+            self.client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+        self.server.status, self.server.reply = 200, None
+        self.client.probe_reference(self.ref, "Текст.")
+        self.assertEqual(len(self.server.bodies), 4)
+
+    def test_a_refused_reference_is_probed_again(self):
+        for status, reply in ((400, b"cannot open"), (500, b"boom"), (200, b"no audio")):
+            self.server.status, self.server.reply = status, reply
+            with self.subTest(status), self.assertRaises(drama3_tts.Drama3Error) as caught:
+                self.client.probe_reference(self.ref, "Текст.")
+            self.assertNotIsInstance(caught.exception, drama3_tts.Drama3NoAnswer)
+        self.server.status, self.server.reply = 200, None
+        self.client.probe_reference(self.ref, "Текст.")
 
     def test_resolve_seed(self):
         self.assertEqual(drama3_tts.resolve_seed(5), 5)
@@ -6654,10 +6695,6 @@ class TTSSettingsTests(unittest.TestCase):
             result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
         self.assertEqual(result["completed"], [0, 2])
         self.assertEqual(result["failed"], [(1, "disk full")])
-
-    def test_drama3_reference_limit(self):
-        self.assertEqual(self._engine(clone_engine="drama3").max_clone_ref_seconds(), 30.0)
-        self.assertIsNone(self._engine().max_clone_ref_seconds())
 
     def _design(self, engine):
         """Run generate_voice_design; returns (wav_path, sample_rate) and deletes the preview afterwards."""
@@ -7082,6 +7119,9 @@ class _Engine:
         self.line_by_line = False
         self.after_item = lambda index: None
 
+    def reference_error(self, speaker, voice_config):
+        return None
+
     def generate_voice(self, text, instruct, speaker, voice_config, output_path):
         sf.write(output_path, np.full(2400, 1000, dtype=np.int16), 24000)
         return True
@@ -7153,7 +7193,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_four_routes(self):
         drama3 = dict(engine="drama3", provider="audiocpp:http://127.0.0.1:8035", max_input_chars=300,
-                      check="whole_line", model_id="drama-3")
+                      check="whole_line", model_id="drama-3", max_ref_seconds=30.0)
         qwen = dict(engine="qwen_base", provider="local", max_input_chars=None, check="ending",
                     model_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
         for language in ("English", "Russian"):
@@ -7368,6 +7408,7 @@ class RoutingTests(unittest.TestCase):
     def test_a_failed_render_keeps_its_reason(self):
         for name in ("line", "batch"):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as log:
+                _write_tone(os.path.join(self.root, "ref.wav"))
                 pm = self.project(["CLONE"], drama3_url="http://127.0.0.1:1")
                 pm.engine = None
                 with mock.patch.object(tts.TTSEngine, "_load_model", side_effect=AssertionError("a Qwen model was loaded")):
@@ -7585,15 +7626,15 @@ class LanguageProfileTests(unittest.TestCase):
         def transcribe(wav_path, language=None, **kwargs):
             heard.append(language)
             return "This is line number one."
-        engine = types.SimpleNamespace(max_clone_ref_seconds=lambda: 30.0,
-                                       generate_voice_design=lambda description, sample_text: (path, 24000))
+        engine = types.SimpleNamespace(generate_voice_design=lambda description, sample_text: (path, 24000))
         with mock.patch.object(ref_check, "transcribe", transcribe), contextlib.redirect_stdout(io.StringIO()):
             for language, code in self.CODES.items():
                 heard.clear()
                 self.assertEqual(config_store.LANGUAGE_CODES[language], code)
                 for whole in (False, True):
                     self.assertTrue(clip_check.check_clip(path, "This is line number one.", language, whole=whole)[0])
-                generate_personas._design_reference(engine, "Calm.", "This is line number one.", language=language)
+                generate_personas._design_reference(engine, "Calm.", "This is line number one.",
+                                                    routing.clone_route(_settings(language)))
                 # The check of a rendered line.
                 config_store.save(self.config, {"language": language})
                 utils.atomic_json_write(_custom_voices("A"), self.path("voice_config.json"))
@@ -8893,12 +8934,12 @@ class ProjectAppCase(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
         return caught.exception.detail
 
-    def request(self, method, url, body=None):
+    def request(self, method, url, body=None, files=None):
         """The reply to an HTTP request, after the work that it started has ended."""
         async def send():
             transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
             async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
-                return await client.request(method, url, json=body)
+                return await client.request(method, url, json=body, files=files)
         return asyncio.run(send())
 
     def saved_chunks(self, name):
@@ -9676,7 +9717,7 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write({"A": {"alias_of": "B"}, "B": {"type": "custom", "voice": "Ryan"}, "OTHER": {}},
                                 app.VOICE_CONFIG_PATH)
         custom = {"engine": "qwen_custom", "provider": "local", "language": "Russian", "max_input_chars": None,
-                  "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
+                  "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None}
         self.assertEqual(asyncio.run(app.get_routes()), {"A": custom, "B": custom})
         utils.atomic_json_write({"B": {"type": "lora"}}, app.VOICE_CONFIG_PATH)
         routes = asyncio.run(app.get_routes())
@@ -11058,22 +11099,21 @@ class VoiceAssetTests(ProjectAppCase):
 
     def test_same_name_uploads_keep_their_bytes(self):
         with mock.patch.object(self.app.time, "time", return_value=1e9):
-            entries = [self.upload_clip(content) for content in (b"one", b"two")]
+            entries = [self.upload_clip(_tone_bytes(level)) for level in (1, 2)]
         self.assertEqual([(e["name"], self.content(f"clone_voices/{e['filename']}")) for e in entries],
-                         [("a", b"one"), ("a", b"two")])
+                         [("a", _tone_bytes(1)), ("a", _tone_bytes(2))])
         self.assertEqual(self.library("clone_voices"), entries)
-        self.assertRegex(self.upload_clip(b"x", f"{'Long name ' * 20}.MP3")["filename"], r"^long_name.{0,31}_[0-9a-f]{8}\.mp3$")
+        self.assertRegex(self.upload_clip(_tone_bytes(), f"{'Long name ' * 20}.MP3")["filename"], r"^long_name.{0,31}_[0-9a-f]{8}\.mp3$")
 
     def test_a_failed_upload_leaves_nothing(self):
-        self.upload_clip(b"one")
+        self.upload_clip(_tone_bytes(1))
         before = project_files_of(self.root)
 
         async def broken():
             raise OSError(errno.EIO, "the connection broke")
-        upload = self.app.UploadFile(io.BytesIO(b"two"), filename="a.wav")
-        for failure in (mock.patch.object(upload, "read", broken),
-                        mock.patch.object(voice_assets, "atomic_json_write", side_effect=OSError(errno.ENOSPC, "No space"))):
-            with failure, self.assertRaises(OSError):
+        for name, failure in (("read", broken), ("atomic_json_write", mock.Mock(side_effect=OSError(errno.ENOSPC, "No space")))):
+            upload = self.app.UploadFile(io.BytesIO(_tone_bytes(2)), filename="a.wav")
+            with mock.patch.object(upload if name == "read" else voice_assets, name, failure), self.assertRaises(OSError):
                 asyncio.run(self.app.clone_voices_upload(upload))
             self.assertEqual(project_files_of(self.root), before)
 
@@ -11116,6 +11156,7 @@ class VoiceAssetTests(ProjectAppCase):
                 self.assertIn(f"{rel} is unreadable", reply.json()["detail"])
             self.assertEqual(project_files_of(self.root), before)
             # A clip of no library has no language on record, so the list does not matter.
+            self.clip("mine.wav")
             self.assertEqual(self.request("POST", "/api/save_voice_config", {"A": self.clone("mine.wav")}).status_code, 200)
 
     def test_simultaneous_previews_do_not_collide(self):
@@ -11150,7 +11191,7 @@ class VoiceAssetTests(ProjectAppCase):
         self.assertEqual(sorted(os.listdir(previews)), sorted(os.path.basename(path) for path in made.values()))
         for text, path in made.items():
             self.assertRegex(os.path.basename(path), r"^[0-9a-f]{32}\.wav$")
-            self.assertEqual(sf.read(path, dtype="int16")[0][0], len(text) * 100 + ord(text[0]))
+            self.assertEqual(sf.read(path, dtype="int16")[0][0], 1000 + len(text) * 100 + ord(text[0]))
 
     def test_a_damaged_library_refuses_personas_before_any_work(self):
         for rel in self.damaged("designed_voices/manifest.json"):
@@ -11161,6 +11202,204 @@ class VoiceAssetTests(ProjectAppCase):
             self.assertEqual(run.returncode, 1, run.stderr.decode("utf-8", "replace"))
             self.assertIn("designed_voices/manifest.json is unreadable", run.stdout.decode("utf-8"))
         self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
+
+
+class ReferenceCheckTests(ProjectAppCase):
+    """ref_check.reference_problems and all that ask it: a clip that the engine cannot use gets to no voice, and
+    the lines of a voice that has one are not rendered."""
+    LINES = [("A", "One."), ("B", "Two."), ("A", "Three."), ("C", "Four.")]
+
+    def setUp(self):
+        super().setUp()
+        self.server = _FakeDrama3Server()
+        self.addCleanup(self.server.close)
+        self.settings("drama3")
+        utils.atomic_json_write([{"uid": f"u{i}", "speaker": s, "text": t, "instruct": "", "status": "pending",
+                                  "audio_path": None} for i, (s, t) in enumerate(self.LINES)], self.app.CHUNKS_PATH)
+
+    def settings(self, clone_engine):
+        utils.atomic_json_write({"language": "English", "tts": {
+            "clone_engine": clone_engine, "drama3_url": self.server.url, "check_clips": False}}, self.app.CONFIG_PATH)
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def clip(self, name, seconds=1.0, **kwargs):
+        return _write_tone(self.path(name), seconds=seconds, **kwargs)
+
+    def bad_clips(self):
+        """{name of a file that no engine can use: what is said about it}."""
+        self.clip("silent.wav")
+        sf.write(self.path("silent.wav"), np.full(24000, 20, dtype=np.int16), 24000)
+        sf.write(self.path("empty.wav"), np.zeros(0, dtype=np.int16), 24000)
+        with open(self.path("text.wav"), "wb") as f:
+            f.write(b"no audio")
+        return {"silent.wav": "no speech: it is silent", "empty.wav": "no speech: it is silent",
+                "text.wav": "cannot be read as audio"}
+
+    def voices(self, **clips):
+        """Voices with these clips, as they were saved before."""
+        utils.atomic_json_write({s: {"type": "clone", "ref_audio": clip, "ref_text": "Ref."} for s, clip in clips.items()},
+                                self.app.VOICE_CONFIG_PATH)
+
+    def refused(self, reply, *reasons):
+        self.assertEqual(reply.status_code, 422, reply.text)
+        for reason in reasons:
+            self.assertIn(reason, reply.json()["detail"])
+
+    def test_duration_limit_follows_the_route(self):
+        for clone_engine, limited in (("drama3", True), ("qwen", False)):
+            route = routing.clone_route(_settings(clone_engine=clone_engine))
+            for seconds, over in ((30.0, False), (30.05, True)):
+                with self.subTest(clone_engine, seconds=seconds):
+                    problems = ref_check.reference_problems(self.clip("long.wav", seconds), "Ref.", route)
+                    self.assertEqual(problems, [
+                        "the reference clip is 30.05 s long, and the engine of clone voices takes at most 30 s"]
+                        if limited and over else [])
+
+    def test_silent_missing_transcript_and_invalid_wav_are_refused(self):
+        route = routing.clone_route(_settings())
+        clips = {**self.bad_clips(), "gone.wav": "the reference clip is missing"}
+        before = project_files_of(self.root)
+        for name, reason in clips.items():
+            [problem] = ref_check.reference_problems(self.path(name), "Ref.", route)
+            self.assertIn(reason, problem)
+        self.assertEqual(project_files_of(self.root), before)
+        good = self.clip("good.wav")
+        self.assertEqual(ref_check.reference_problems(good, "Ref.", route), [])
+        self.assertEqual(ref_check.reference_problems(good, None, route), [])
+        for text in ("", " \n"):
+            [problem] = ref_check.reference_problems(good, text, route)
+            self.assertIn("has no transcript", problem)
+        # The answer is that of the file as it is now.
+        shutil.copy(self.path("text.wav"), good)
+        self.assertEqual(len(ref_check.reference_problems(good, "Ref.", route)), 1)
+
+    def test_uploads(self):
+        def upload(name):
+            with open(self.path(name), "rb") as f:
+                return self.request("POST", "/api/clone_voices/upload", files={"file": (name, f.read())})
+        folder = self.path(voice_assets.UPLOADED)
+        self.clip("long.wav", 31)
+        for name, reason in {**self.bad_clips(), "long.wav": "31.00 s long"}.items():
+            with self.subTest(name):
+                self.refused(upload(name), "The reference clip", reason)
+                self.assertEqual([f for f in os.listdir(folder) if f != "manifest.json"], [])
+        for name in ("a.wav", "a.flac", "a.ogg", "a.mp3"):
+            with self.subTest(name):
+                sf.write(self.path(name), np.sin(np.arange(24000) / 20) / 2, 24000)
+                self.assertEqual(upload(name).status_code, 200)
+
+    def test_saves_of_the_designer(self):
+        for name, reason in self.bad_clips().items():
+            os.makedirs(self.path("designed_voices/previews"), exist_ok=True)
+            shutil.move(self.path(name), self.path(f"designed_voices/previews/{name}"))
+            with self.subTest(name):
+                self.refused(self.save_design("X", name), reason)
+        _write_tone(self.path("designed_voices/previews/good.wav"))
+        self.refused(self.save_design("X", "good.wav", " "), "has no transcript")
+        saved = self.save_design("X", "good.wav")
+        self.assertEqual(saved.status_code, 200)
+        library = voice_assets.read_library(self.root, voice_assets.DESIGNED)
+        self.refused(self.request("PUT", f"/api/voice_design/{saved.json()['voice_id']}", {
+            "name": "X", "description": "Calm.", "text": "Hi.", "preview_file": "text.wav"}), "cannot be read as audio")
+        self.assertEqual(voice_assets.read_library(self.root, voice_assets.DESIGNED), library)
+
+    def save_design(self, name, preview, text="Hi."):
+        return self.request("POST", "/api/voice_design/save", {
+            "name": name, "description": "Calm.", "sample_text": text, "preview_file": preview})
+
+    def test_a_preview_names_what_is_wrong_with_it(self):
+        def preview(seconds):
+            engine = types.SimpleNamespace(generate_voice_design=lambda **kwargs: (self.clip(
+                "designed_voices/previews/p.wav", seconds), 24000))
+            with mock.patch.object(self.pm, "get_engine", lambda: engine):
+                return self.request("POST", "/api/voice_design/preview",
+                                    {"description": "Calm.", "sample_text": "Hi."}).json()
+        self.assertNotIn("warning", preview(30))
+        self.assertIn("cannot be saved as a voice: the reference clip is 31.00 s long", preview(31)["warning"])
+        self.settings("qwen")
+        self.assertNotIn("warning", preview(31))
+
+    def test_a_save_refuses_only_the_clips_it_changes(self):
+        """The Voices tab sends all its cards."""
+        self.bad_clips()
+        self.clip("good.wav")
+        self.voices(A="silent.wav", B="good.wav")
+
+        def save(**voices):
+            return self.request("POST", "/api/save_voice_config", voices)
+
+        def clone(audio, text="Ref."):
+            return {"type": "clone", "ref_audio": audio, "ref_text": text, "seed": "-1", "alias_of": None}
+        card = {v["name"]: v["problems"] for v in self.request("GET", "/api/voices").json()}
+        self.assertEqual((len(card["A"]), card["B"], card["C"]), (1, [], []))
+        old = clone("silent.wav")
+        self.assertEqual(save(A=old, B=clone("good.wav", "Other.")).status_code, 200)
+        before = project_files_of(self.root)
+        for name, voice, reason in (("text", clone("text.wav"), "cannot be read"), ("gone", clone("gone.wav"), "missing"),
+                                    ("transcript", clone("good.wav", ""), "no transcript")):
+            with self.subTest(name):
+                self.refused(save(A=old, B=voice), "B: the reference clip", reason)
+                self.refused(save(A=old, C=voice), "C: the reference clip", reason)
+        self.assertEqual(project_files_of(self.root), before)
+        self.refused(save(A=clone("silent.wav", "Other.")), "A: the reference clip")
+        # A clone voice without a clip yet, and another voice instead of one with a problem.
+        self.assertEqual(save(A={"type": "custom", "voice": "Ryan"}, C=clone("", "")).status_code, 200)
+        self.refused(save(A={"type": "clone"}), "A: the reference clip")
+
+    def render(self, how):
+        run = {"batch": lambda i: self.pm.generate_chunks_batch(i, 7, 2),
+               "parallel": lambda i: self.pm.generate_chunks_parallel(i, 2),
+               "lines": lambda i: [self.pm.generate_chunk_audio(f"u{n}") for n in i]}[how]
+        self.pm.engine = None       # not the fake one: one made from the settings
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(range(len(self.LINES)))
+        return [(c["status"], c.get("error") or "") for c in self.pm.load_chunks()]
+
+    def test_unreadable_reference_for_the_server_fails_before_rendering(self):
+        for name in "abc":
+            self.clip(f"{name}.wav")
+        self.voices(A="a.wav", B="b.wav", C="c.wav")
+        refused = os.path.normcase(self.path("b.wav"))
+        self.server.refuse = lambda body: os.path.normcase(os.path.abspath(body["voice_ref"])) == refused
+        for how in ("batch", "parallel", "lines"):
+            with self.subTest(how):
+                drama3_tts._read_references.clear()
+                self.server.bodies.clear()
+                rendered = self.render(how)
+                self.assertEqual([status for status, _ in rendered], ["done", "error", "done", "done"])
+                self.assertEqual(rendered[1][1], "B: a test request with its reference clip failed: Drama 3 server "
+                                                 "returned HTTP 400: cannot read the reference")
+                texts = [body["input"] for body in self.server.bodies]
+                self.assertEqual(sorted(texts), ["Four.", "OK.", "OK.", "OK.", "One.", "Three."])
+                if how != "lines":      # before the first line of any voice
+                    self.assertEqual(texts[:3], ["OK."] * 3)
+        # The next render asks only for the clip that the server could not read.
+        self.server.bodies.clear()
+        self.render("batch")
+        self.assertEqual([b["input"] for b in self.server.bodies].count("OK."), 1)
+
+    def test_a_clip_with_a_problem_fails_its_lines_before_any_request(self):
+        self.bad_clips()
+        self.clip("good.wav")
+        self.voices(A="silent.wav", B="good.wav", C="good.wav")
+        for how in ("batch", "parallel", "lines"):
+            with self.subTest(how):
+                self.server.bodies.clear()
+                rendered = self.render(how)
+                self.assertEqual([status for status, _ in rendered], ["error", "done", "error", "done"])
+                self.assertEqual(rendered[0][1], "A: the reference clip has no speech: it is silent")
+                self.assertFalse([b for b in self.server.bodies if b["voice_ref"].endswith("silent.wav")])
+
+    def test_a_server_that_is_down_gives_its_own_error(self):
+        for name in "ab":
+            self.clip(f"{name}.wav")
+        self.voices(A="a.wav", B="b.wav", C="a.wav")
+        self.server.status, self.server.reply = 503, b"busy"
+        for how in ("batch", "parallel", "lines"):
+            with self.subTest(how):
+                self.assertEqual(set(self.render(how)), {("error", "Drama 3 server returned HTTP 503: busy")})
 
 
 class PersonaStageTests(ProjectAppCase):

@@ -11,6 +11,8 @@ import threading
 import uuid
 
 import routing
+from paths import data_path
+from ref_check import reference_problems
 from utils import ProjectFileError, atomic_copy, atomic_json_write, read_json_list, read_json_object
 
 DESIGNED = "designed_voices"
@@ -107,6 +109,15 @@ def add_voice(data_dir: str, folder: str, clip_name: str, source: str, **fields)
         os.remove(os.path.join(data_dir, clip))
         raise
     return entry
+
+
+def clip_problems(speaker: str, voice_config: dict, config: dict) -> list[str]:
+    """Why the reference clip of `speaker`'s own clone voice cannot be used (ref_check.reference_problems); []
+    when it can, and for a voice without a clip."""
+    voice = voice_config.get(speaker) or {}
+    if voice.get("type") != "clone" or not voice.get("ref_audio"):
+        return []
+    return reference_problems(data_path(voice["ref_audio"]), voice.get("ref_text") or "", routing.clone_route(config))
 
 
 def voice_files(voice: dict | None) -> list[str]:
