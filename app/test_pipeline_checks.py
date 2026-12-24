@@ -3623,6 +3623,7 @@ class GuideOfTheBookTests(unittest.TestCase):
                 module.main()
             except SystemExit as e:
                 self.fail(f"exit {e.code}: {out.getvalue()}")
+        self.aliases = dict(re.findall(r"^Alias: (.+) -> (.+) \(", out.getvalue(), re.M))
         return prompts
 
     def outcome(self):
@@ -3632,8 +3633,7 @@ class GuideOfTheBookTests(unittest.TestCase):
         flags = [(f["index"], f["kind"], f["speaker"]) for f in project.ProjectManager(self.root).speaker_checks()]
         os.remove(self.path("chunks.json"))
         personas = self.run_stage(generate_personas, "--advanced", "--compile-only")
-        found = utils.read_json(self.path("persona_progress.json"))["voice_aliases"]
-        aliases = {speaker: voice["alias_of"] for speaker, voice in found.items()}
+        aliases = self.aliases
         os.remove(self.path("persona_progress.json"))
         review = self.run_stage(review_script)
         with open(self.path("annotated_script.json"), encoding="utf-8") as f:
@@ -3664,13 +3664,14 @@ class GuideOfTheBookTests(unittest.TestCase):
                 self.save_script()
                 prompts = self.run_stage(generate_personas, "--advanced", "--compile-only")
                 self.assertEqual(any("Keeps an inn." in p for p in prompts), facts)
-                found = utils.read_json(self.path("persona_progress.json"))["voice_aliases"]
-                self.assertEqual({s: v["alias_of"] for s, v in found.items()}, aliases)
+                self.assertEqual(self.aliases, aliases)
 
     def test_an_alias_of_the_guide_is_kept_without_the_guide(self):
         self.LINES_B = [*self.LINES_B[:4], ("ВЕРА ИЛЬИНА", "Поздно,"), self.LINES_B[5]]
-        for source, compiled in (("guide", ["ВЕРА ИЛЬИНА", "NARRATOR", "ХОЗЯЙКА"]),
-                                 (None, ["ВЕРА", "NARRATOR", "ХОЗЯЙКА", "ВЕРА ИЛЬИНА"])):
+        compiled = ["ВЕРА ИЛЬИНА", "NARRATOR", "ХОЗЯЙКА"]
+        # What the LLM says about ВЕРА goes to the speaker whose name it is a form of; an alias that the user set
+        # can be somebody else with the same voice.
+        for source, features in (("guide", ["calm"]), (None, [])):
             with self.subTest(alias_source=source):
                 self.save_script()
                 utils.atomic_json_write({"ВЕРА": {"alias_of": "ВЕРА ИЛЬИНА", **({"alias_source": source} if source else {})}},
@@ -3678,9 +3679,8 @@ class GuideOfTheBookTests(unittest.TestCase):
                 self.run_stage(generate_personas, "--advanced", "--compile-only")
                 progress = utils.read_json(self.path("persona_progress.json"))
                 self.assertEqual(set(progress["compiled"]), set(compiled))
-                # What the LLM says about ВЕРА goes to the speaker whose name it is a form of.
                 ref = generate_personas._load_character_ref(self.path("persona_refs"), compiled[0])
-                self.assertEqual(ref["features"], ["calm"])
+                self.assertEqual(ref["features"], features)
                 os.remove(self.path("persona_progress.json"))
 
     def test_a_script_run_builds_the_guide_of_its_own_book(self):
@@ -3723,7 +3723,7 @@ class GuideOfTheBookTests(unittest.TestCase):
         self.save_guide(self.b)
         self.save_script()
         os.remove(self.b)
-        self.assertEqual(generate_personas.load_character_guide(self.root, True), {})
+        self.assertEqual(persona_stages.load_character_guide(self.root, True), {})
         self.assertEqual(speaker_checks.load_inputs(self.root, True), ("", [], {}))
 
     def test_a_damaged_guide_is_an_error_where_it_is_read(self):
@@ -5444,7 +5444,7 @@ class PersonaTests(unittest.TestCase):
     def test_guide_names_are_flagged_not_merged(self):
         guide = {"KENNETH": {"label": "KENNETH", "also_called": ["lieutenant"]},
                  "VEL": {"label": "VEL", "also_called": ["sergeant", "lieutenant"]}}
-        found = generate_personas.same_person_candidates(["LIEUTENANT", "SERGEANT", "KENNETH", "NARRATOR"], guide)
+        found = persona_stages.same_person_candidates(["LIEUTENANT", "SERGEANT", "KENNETH", "NARRATOR"], guide)
         self.assertEqual(found, {"LIEUTENANT": ["KENNETH", "VEL"], "SERGEANT": ["VEL"]})
 
     def test_short_form_of_a_speaking_full_label_becomes_an_alias(self):
@@ -5455,7 +5455,7 @@ class PersonaTests(unittest.TestCase):
                  "ИЛЬМАРИЙ НОВ": {"label": "ИЛЬМАРИЙ НОВ", "also_called": ["Нов"]}}
         script_speakers = {"КОНСТАНТИН ВАЛЬДОР": [], "ВАЛЬДОР": [], "КУСТОДИЙ": [], "ИЕРОНИМА": [],
                            "АРХИМАНДРИТ": [], "KRRJ-1211 (F)": [], "НОВ": []}
-        aliases = generate_personas.guide_aliases(list(script_speakers), script_speakers, guide)
+        aliases = persona_stages.guide_aliases(list(script_speakers), script_speakers, guide)
         # A role word, an ambiguous name and a non-speaking target stay separate.
         self.assertEqual(aliases, {"ВАЛЬДОР": "КОНСТАНТИН ВАЛЬДОР"})
 
@@ -5463,7 +5463,7 @@ class PersonaTests(unittest.TestCase):
         names = ["ДЖАЯ Д'АРК", "MR. HOLMES", "КОНСТАНТИН ВАЛЬДОР", "ДЖАЯ Д’АРК", "ДАРК", "MRS. HOLMES", "ВАЛЬДОР"]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            aliases = generate_personas.same_spelling_aliases(names[3:], names)
+            aliases = persona_stages.same_spelling_aliases(names[3:], names)
         self.assertEqual(aliases, {"ДЖАЯ Д’АРК": "ДЖАЯ Д'АРК"})
         # ДАРК is a boy, not the baroness, so the user decides; MRS. HOLMES cannot be MR. HOLMES.
         self.assertEqual([line.split(" (")[0] for line in out.getvalue().splitlines() if "Check:" in line],
@@ -5471,7 +5471,7 @@ class PersonaTests(unittest.TestCase):
 
     def test_two_spellings_of_one_label_do_not_alias_each_other(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            aliases = generate_personas.same_spelling_aliases(["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"],
+            aliases = persona_stages.same_spelling_aliases(["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"],
                                                               ["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"])
         self.assertEqual(aliases, {"ДЖАЯ Д'АРК": "ДЖАЯ Д’АРК"})
 
@@ -5480,7 +5480,7 @@ class PersonaTests(unittest.TestCase):
                         "ДЖАЯ Д'АРК": {}, "ДАРК": {}}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            generate_personas.apply_same_spelling_aliases(
+            persona_stages.apply_same_spelling_aliases(
                 ["КОНСТАНТИН ВАЛЬДОР", "ДЖАЯ Д'АРК", "ДАРК"], list(voice_config), voice_config)
         self.assertEqual(out.getvalue().count("Check:"), 1)
         self.assertIn("ДАРК", out.getvalue())
@@ -5569,7 +5569,7 @@ class PersonaTests(unittest.TestCase):
         voice_config = {"ДЖАЯ Д'АРК": {}, "ДЖАЯ Д’АРК": {"type": "clone", "alias_source": "spelling"},
                         "ЛЭНД.": {}}
         with contextlib.redirect_stdout(io.StringIO()):
-            remaining, aliased = generate_personas.apply_same_spelling_aliases(
+            remaining, aliased = persona_stages.apply_same_spelling_aliases(
                 ["ДЖАЯ Д’АРК", "ЛЭНД"], list(voice_config) + ["ЛЭНД"], voice_config)
         self.assertEqual((remaining, aliased), (["ДЖАЯ Д’АРК"], {"ЛЭНД": "ЛЭНД."}))
         self.assertEqual(voice_config["ЛЭНД"], {"alias_of": "ЛЭНД.", "alias_source": "spelling"})
@@ -5582,7 +5582,7 @@ class PersonaTests(unittest.TestCase):
         voice_config = {"КЕРИЯ": {"type": "clone", "alias_source": "guide"},
                         "ВАЛЬДОР": {"alias_of": "КЕРИЯ КАСРИН", "alias_source": "guide"}}
         with contextlib.redirect_stdout(io.StringIO()):
-            remaining, aliased = generate_personas.apply_guide_aliases(
+            remaining, aliased = persona_stages.apply_guide_aliases(
                 list(speakers), {s: [] for s in speakers}, voice_config, guide)
         self.assertEqual(aliased, {"ЛЭНД": "АРХАН ЛЭНД"})
         self.assertEqual(voice_config["ЛЭНД"], {"alias_of": "АРХАН ЛЭНД", "alias_source": "guide"})
@@ -5596,7 +5596,7 @@ class PersonaTests(unittest.TestCase):
         script_speakers = {"ИЕРОНИМА": [], "АРХИМАНДРИТ": [], "ПЁС ВОЙНЫ": []}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            generate_personas.report_same_person_candidates(list(script_speakers), script_speakers, guide)
+            persona_stages.report_same_person_candidates(list(script_speakers), script_speakers, guide)
         self.assertIn("АРХИМАНДРИТ", out.getvalue())
         self.assertNotIn("ПЁС ВОЙНЫ", out.getvalue())
 
@@ -5686,12 +5686,12 @@ class PersonaTests(unittest.TestCase):
         guide = {"MR. HOLMES": {"label": "MR. HOLMES", "also_called": ["Holmes"]},
                  "MRS. HOLMES": {"label": "MRS. HOLMES", "also_called": ["the landlady"]}}
         speakers = ["MRS. HOLMES", "HOLMES", "MR. HOLMES", "MISS HOLMES"]
-        self.assertEqual(generate_personas.guide_aliases(speakers, speakers, guide), {"HOLMES": "MR. HOLMES"})
+        self.assertEqual(persona_stages.guide_aliases(speakers, speakers, guide), {"HOLMES": "MR. HOLMES"})
         guide["MRS. HOLMES"]["also_called"].append("Holmes")
-        self.assertEqual(generate_personas.guide_aliases(speakers, speakers, guide), {})
+        self.assertEqual(persona_stages.guide_aliases(speakers, speakers, guide), {})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            generate_personas.report_same_person_candidates(speakers, speakers, guide)
+            persona_stages.report_same_person_candidates(speakers, speakers, guide)
         self.assertIn("Check: HOLMES may be MR. HOLMES or MRS. HOLMES", out.getvalue())
 
     def test_the_llm_aliases_a_speaker_only_to_a_label(self):
@@ -11438,6 +11438,7 @@ class PersonaStageTests(ProjectAppCase):
         def reply(messages):
             prompt = messages[1]["content"]
             if not llm:
+                run.llm.append("no answer")
                 raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
             if "Script batch:" in prompt:
                 run.llm.append("discover")
@@ -11640,7 +11641,7 @@ class PersonaStageTests(ProjectAppCase):
                     "provider": "local", "model_id": "m"}}}, True),
                 ("designed clip of another language", {"ANNA": {**clone, "ref_language": "Russian", "ref_designer": {
                     "provider": "local", "model_id": "m"}}}, True),
-                ("alias", {"ANNA": {"alias_of": "X"}, "X": clone}, False), ("alias of nobody", {"ANNA": {"alias_of": "X"}}, True)):
+                ("alias", {"ANNA": {"alias_of": "X"}, "X": clone}, False)):
             with self.subTest(name):
                 self.write("voice_config.json", voices)
                 run = self.run_personas("--new-only")
@@ -11681,12 +11682,15 @@ class PersonaStageTests(ProjectAppCase):
                 raise RuntimeError("no voice")
         named = ("--speakers", "BORIS,ANNA")
         run = self.run_personas(*named, design=fails)
-        self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA"], self.voice_of("ANNA", "BORIS")))
+        self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
         after = self.clips()
         self.assertEqual([s for s in before if before[s] != after[s]], ["ANNA"])
         run = self.run_personas(*named)
         self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("BORIS")), run.output)
-        self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA", "BORIS"))
+        # Both have voices of these personas now: the LLM describes them anew.
+        with mock.patch.object(self, "descriptions", {"ANNA": "Another voice."}):
+            run = self.run_personas(*named)
+        self.assertEqual((run.llm, run.designs), (["ANNA", "BORIS"], ["Another voice.", *self.voice_of("BORIS")]))
         self.assertEqual(self.run_personas().designs, [])
         # One of them is an alias and gets no voice: that is no reason to skip the other the next time.
         self.write("voice_config.json", {**self.read("voice_config.json"),
@@ -11694,15 +11698,138 @@ class PersonaStageTests(ProjectAppCase):
         for _ in range(2):
             self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA"))
 
+    def test_a_named_speaker_gets_the_persona_that_no_voice_has(self):
+        self.run_personas(self.ADVANCED, "--compile-only")
+        run = self.run_personas(self.ADVANCED, "--speakers", "ANNA", llm=False)
+        self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("ANNA")), run.output)
+        before = project_files_of(self.root)
+        run = self.run_personas(self.ADVANCED, "--speakers", "ANNA", "--design-only", llm=False)
+        self.assertEqual((run.code, run.llm, run.designs), (1, [], []))
+        self.assertIn("stale (there is none for ANNA): compile again", run.output)
+        self.assertEqual(project_files_of(self.root), before)
+        run = self.run_personas(self.ADVANCED, "--speakers", "ANNA", "--compile-only")
+        self.assertEqual((run.code, run.llm), (0, ["ANNA"]))
+        self.assertTrue(self.status()["compile_current"])
+        run = self.run_personas(self.ADVANCED, "--speakers", "ANNA", "--design-only", llm=False)
+        self.assertEqual((run.code, run.llm, run.designs), (0, [], self.voice_of("ANNA")), run.output)
+
+    def test_a_voice_chosen_after_generate_selected_stays(self):
+        """The run for the named speakers left ANNA without a new voice, then the user chose one."""
+        _write_tone(self.path("mine.wav"))
+        _write_tone(self.path("other.wav"))
+        mine = {"type": "clone", "ref_audio": "mine.wav", "ref_text": "Mine."}
+
+        def fails(description):
+            raise RuntimeError("no voice")
+        for stop in ({"design": fails}, {"flag": "--compile-only"}):
+            for name, choice in (("nothing", None), ("saved again", {**mine, "seed": -1}),
+                                 ("preset", {"type": "custom", "voice": "Ryan"}),
+                                 ("clip", {**mine, "ref_audio": "other.wav"}), ("alias", {**mine, "alias_of": "BORIS"})):
+                with self.subTest(stop, choice=name):
+                    self.settings()
+                    self.write("voice_config.json", {"ANNA": mine})
+                    self.assertEqual(self.run_personas(self.ADVANCED).code, 0)
+                    self.run_personas(self.ADVANCED, "--speakers", "ANNA", *filter(None, [stop.get("flag")]),
+                                      design=stop.get("design", lambda description: None))
+                    self.assertEqual(self.clips()["ANNA"], "mine.wav")
+                    voices = self.read("voice_config.json")
+                    self.write("voice_config.json", {**voices, "ANNA": choice or mine})
+                    self.assertTrue(self.status()["compile_current"])
+                    run = self.run_personas(self.ADVANCED, "--design-only", llm=False)
+                    kept = name in ("preset", "clip", "alias")
+                    self.assertEqual((run.code, run.llm, run.designs), (0, [], [] if kept else self.voice_of("ANNA")), run.output)
+                    if kept:
+                        self.assertEqual(self.read("voice_config.json")["ANNA"], choice)
+                        # Named again, it gets a voice all the same, except an alias.
+                        run = self.run_personas(self.ADVANCED, "--speakers", "ANNA")
+                        self.assertEqual(len(run.designs), 0 if name == "alias" else 1, run.output)
+
+    def test_an_alias_whose_voice_cannot_be_used_is_left_alone(self):
+        """The user's alias: what is missing is the voice of the other speaker."""
+        gone = {"type": "clone", "ref_audio": "gone.wav", "ref_text": "Gone."}
+        for name, voices, reason in (
+                ("not in the lines", {"ANNA": {"alias_of": "X"}, "X": gone}, "Check: ANNA uses the voice of X, and "),
+                ("in no list", {"ANNA": {"alias_of": "X"}}, "Check: ANNA uses the voice of X, and "),
+                ("a circle", {"ANNA": {"alias_of": "X"}, "X": {"alias_of": "ANNA"}}, "in a circle"),
+                ("gets one now", {"ANNA": {"alias_of": "BORIS"}}, None)):
+            for flags in ((), ("--speakers", "ANNA,BORIS"), ("--new-only",)):
+                with self.subTest(name, flags=flags):
+                    self.settings()
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.path("persona_progress.json"))
+                    self.write("voice_config.json", voices)
+                    run = self.run_personas(*flags)
+                    self.assertEqual(run.code, 0)
+                    self.assertNotIn("ANNA", run.llm)
+                    self.assertIn("The voice of BORIS.", run.designs)
+                    self.assertEqual(self.read("voice_config.json")["ANNA"], voices["ANNA"])
+                    self.assertEqual([line for line in run.output.splitlines() if "ANNA" in line and "Check:" in line] != [],
+                                     reason is not None, run.output)
+                    self.assertIn(reason or "", run.output)
+
+    def test_the_compiled_personas_stay_until_the_llm_answers(self):
+        def other_model():
+            self.settings(model="mistyped", **described)
+
+        def edited():
+            self.write("annotated_script.json", [{"speaker": s, "text": t.replace("late again", "early"), "instruct": ""}
+                                                 for s, t in self.LINES])
+
+        def state():
+            return {name: data for name, data in project_files_of(self.root).items()
+                    if name.startswith("persona_")}
+        for described in ({}, {"narrator_voice_description": "Deep."}):
+            for mode in ((), (self.ADVANCED,), (self.ADVANCED, "--discovery-only")):
+                for change in (other_model, edited):
+                    with self.subTest(described, mode=mode, change=change.__name__):
+                        self.write("voice_config.json", {})
+                        for name in ("persona_progress.json", "persona_lines.json"):
+                            with contextlib.suppress(FileNotFoundError):
+                                os.remove(self.path(name))
+                        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in self.LINES])
+                        self.settings(**described)
+
+                        def fails(description):
+                            raise RuntimeError("no voice")
+                        # The personas are there, the voices are not.
+                        self.assertEqual(self.run_personas(*mode[:1], design=fails).code, 1)
+                        before = state()
+                        self.assertIn("persona_progress.json", before)
+                        change()
+                        run = self.run_personas(*mode, llm=False)
+                        self.assertEqual(run.code, 1)
+                        self.assertIn("no answer", run.llm)
+                        self.assertEqual(state(), before)
+                        self.assertIn("The personas of the last run are kept", run.output)
+                        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in self.LINES])
+                        self.settings(**described)
+                        run = self.run_personas(*mode[:1], llm=False)
+                        self.assertEqual((run.code, run.llm), (0, []), run.output)
+                        self.assertEqual(sorted(self.read("voice_config.json")), sorted(self.SPEAKERS))
+                        # An answer of the LLM is the first of the new run: from there on a stop goes on with that one.
+                        change()
+                        self.assertEqual(self.run_personas(*mode).code, 0)
+                        self.assertNotEqual(state(), before)
+                        run = self.run_personas(*mode, llm=False)
+                        self.assertEqual((run.code, run.llm), (0, []), run.output)
+
     def test_a_stop_loses_no_voice(self):
-        """Stopped at every write of a run: the next one makes what is missing, and no voice twice."""
-        for mode in ((), (self.ADVANCED,)):
+        """Stopped at every write of a run: the next one makes what is missing, and no voice twice. The files of an
+        earlier run with another model go together."""
+        def made(names=("persona_progress.json", "persona_refs/")):
+            return {name: data for name, data in project_files_of(self.root).items() if name.startswith(names)}
+        for mode, earlier in (((), False), ((self.ADVANCED,), False), ((), True), ((self.ADVANCED,), True)):
             stops = 0
             while True:
                 for name in ("persona_progress.json", "persona_lines.json"):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(self.path(name))
                 self.write("voice_config.json", {})
+                if earlier:
+                    self.settings(model="earlier")
+                    self.run_personas(self.ADVANCED, "--compile-only")
+                    self.settings()
+                before = made()
                 write, left = utils.atomic_json_write, [stops]
 
                 def stopped(data, path, *args, **kwargs):
@@ -11716,6 +11843,8 @@ class PersonaStageTests(ProjectAppCase):
                     break
                 except KeyboardInterrupt:
                     pass
+                if earlier and made("persona_progress.json").items() <= before.items():
+                    self.assertEqual(made(), before)
                 kept = {s: v["ref_audio"] for s, v in self.read("voice_config.json").items()}
                 run = self.run_personas(*mode)
                 self.assertEqual((run.code, len(run.designs)), (0, 3 - len(kept)), run.output)
@@ -11729,7 +11858,11 @@ class PersonaStageTests(ProjectAppCase):
             run = self.run_personas(self.ADVANCED, "--compile-only")
         self.assertIn("did not return a description for ANNA", run.output)
         self.assertTrue(self.status()["compile_current"])
-        self.assertEqual(self.run_personas(self.ADVANCED, "--design-only").code, 0)
+        self.assertEqual(self.run_personas(self.ADVANCED, "--design-only", llm=False).code, 0)
+        # It is good for one voice.
+        self.assertFalse(self.status()["compile_current"])
+        run = self.run_personas(self.ADVANCED, "--design-only", llm=False)
+        self.assertEqual((run.code, run.llm, run.designs), (1, [], []))
         run = self.run_personas(self.ADVANCED)
         self.assertEqual((run.llm, run.designs), (["ANNA"], self.voice_of("ANNA")))
 
@@ -11785,9 +11918,15 @@ class PersonaStageTests(ProjectAppCase):
         for flag in ("--discovery-only", "--compile-only"):
             self.assertEqual(self.run_personas(self.ADVANCED, flag).code, 0)
             self.assertEqual(self.read("voice_config.json"), _custom_voices("X"))
-            self.assertEqual(self.read("persona_progress.json")["voice_aliases"],
-                             {"ANNA": {"alias_of": "Anna.", "alias_source": "spelling"}})
+            self.assertNotIn("ANNA", self.read("persona_progress.json")["speakers"])
         self.assertTrue(self.status()["compile_current"])
+        # Only for a speaker that got no voice since.
+        self.write("voice_config.json", _custom_voices("X", "ANNA"))
+        with self.subTest("a voice since"):
+            run = self.run_personas(self.ADVANCED, "--design-only", llm=False)
+            self.assertEqual(run.code, 0, run.output)
+            self.assertEqual(self.read("voice_config.json")["ANNA"], _custom_voices("ANNA")["ANNA"])
+        self.write("voice_config.json", _custom_voices("X"))
         run = self.run_personas(self.ADVANCED, "--design-only")
         self.assertEqual((run.code, run.llm), (0, []), run.output)
         voices = self.read("voice_config.json")

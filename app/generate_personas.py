@@ -4,6 +4,7 @@ import json
 import time
 import re
 import argparse
+import contextlib
 import copy
 import filecmp
 import tempfile
@@ -17,11 +18,10 @@ import persona_stages
 import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
-from persona_stages import load_character_guide
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, multi_voice_or_exit,
                    read_json_object, read_narration, read_or_exit)
 from script_check import words as _text_words
-from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, similar_speakers, spelling_key
+from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from paths import config_path, data_dir
 
 class LLMUnavailableError(Exception):
@@ -74,12 +74,6 @@ def extract_json_object(text):
         return json.loads(obj_text)
     except Exception:
         return None
-
-
-def _report_similar(name, labels, reason):
-    """The user decides in the Voices tab whether `name` is one of `labels`: nothing is merged."""
-    print(f"Check: {name} may be {' or '.join(labels)} ({reason}). If so, choose that speaker under "
-          f"\"Alias of\" on {name}'s card in the Voices tab, so that both use one voice.")
 
 
 def _collect_narrator_context(script, speaker, window=4):
@@ -542,109 +536,6 @@ def _guide_facts(guide, speaker):
     return {k: entry[k] for k in ("gender", "also_called", "about") if entry.get(k)}
 
 
-def same_person_candidates(speakers, guide):
-    """{speaker: [guide labels]} for script speakers that are not guide characters
-    but are listed as another name of one or more of them (e.g. a rank such as
-    "ЛЕЙТЕНАНТ" listed for КЕННЕТ). Several labels mean the name is ambiguous."""
-    from script_check import words
-    found = {}
-    for speaker in speakers:
-        if speaker in guide or speaker.upper() in NARRATOR_LABELS:
-            continue
-        key = words(speaker)
-        matches = [label for label, entry in guide.items()
-                   if key and any(words(name) == key for name in entry.get("also_called", []))]
-        if matches:
-            found[speaker] = matches
-    return found
-
-
-def guide_aliases(speakers, script_speakers, guide):
-    """{speaker: guide label} for speakers that are another form of a guide
-    character's name (character_guide.guide_label_for, e.g. ВАЛЬДОР for
-    КОНСТАНТИН ВАЛЬДОР) when that label speaks in the script too. Scripts
-    written or reviewed since generate_script and review_script apply the
-    same rule have none."""
-    from character_guide import guide_label_for
-    entries = list(guide.values())
-    aliases = {}
-    for speaker in speakers:
-        if speaker.upper() in NARRATOR_LABELS:
-            continue
-        label = guide_label_for(speaker, entries)
-        if label and label in script_speakers:
-            aliases[speaker] = label
-    return aliases
-
-
-def apply_guide_aliases(selected_speakers, script_speakers, voice_config, guide):
-    """Set alias_of for selected speakers that are another form of a speaking
-    guide character's name (guide_aliases), in voice_config.
-
-    Returns (speakers that still need a persona, {speaker: label} newly aliased).
-    alias_source marks such an alias and stays when the Voices tab clears or
-    changes alias_of, so later runs keep that choice: no persona while an alias
-    is set, a persona once it is cleared."""
-    decided = {s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "guide"}
-    auto_aliases = guide_aliases([s for s in selected_speakers if s not in decided], script_speakers, guide)
-    for speaker, label in auto_aliases.items():
-        voice_config[speaker] = dict(voice_config.get(speaker, {}), alias_of=label, alias_source="guide")
-        print(f"Alias: {speaker} -> {label} (the character guide lists '{speaker.lower()}' "
-              f"among {label}'s names).")
-    remaining = [s for s in selected_speakers if s not in auto_aliases
-                 and not (s in decided and voice_config[s].get("alias_of"))]
-    return remaining, auto_aliases
-
-
-def same_spelling_aliases(speakers, names):
-    """{speaker: name} for speakers that are another name of `names` spelled the same apart
-    from case, punctuation and spaces (ДЖАЯ Д’АРК / ДЖАЯ Д'АРК). Each pair is aliased one way only.
-
-    Similar names are only reported ("Check: ..."): a name inside a longer label
-    (ДАРК in ДЖАЯ Д'АРК) can be another person."""
-    aliases = {}
-    for speaker in speakers:
-        if speaker.upper() in NARRATOR_LABELS:
-            continue
-        key = spelling_key(speaker)
-        same = next((n for n in names if n != speaker and n not in aliases and spelling_key(n) == key), None)
-        if same:
-            print(f"Alias: {speaker} -> {same} (the same label spelled differently).")
-            aliases[speaker] = same
-    for name, labels in similar_speakers([n for n in names if n not in aliases]).items():
-        if name in speakers:
-            _report_similar(name, labels, "similar names")
-    return aliases
-
-
-def apply_same_spelling_aliases(selected_speakers, names, voice_config):
-    """Set alias_of for selected speakers that same_spelling_aliases matches, in voice_config.
-
-    Returns (speakers that still need a persona, {speaker: name} newly aliased). Like
-    apply_guide_aliases, alias_source marks the alias so a later run keeps the user's
-    choice once the Voices tab clears or changes it."""
-    decided = [s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "spelling"]
-    # A speaker that already has an alias uses that voice and is no candidate.
-    names = [n for n in names if not voice_config.get(n, {}).get("alias_of")]
-    aliases = same_spelling_aliases([s for s in selected_speakers if s not in decided], names)
-    for speaker, name in aliases.items():
-        voice_config[speaker] = dict(voice_config.get(speaker, {}), alias_of=name, alias_source="spelling")
-    remaining = [s for s in selected_speakers if s not in aliases
-                 and not (s in decided and voice_config[s].get("alias_of"))]
-    return remaining, aliases
-
-
-def report_same_person_candidates(speakers, script_speakers, guide):
-    """Print speakers that may be another speaking character under a second label.
-
-    These are not merged: a rank or role can name different people in different
-    scenes. Short forms of a full name are merged before this (guide_aliases)."""
-    for speaker, labels in same_person_candidates(speakers, guide).items():
-        if any(label in script_speakers for label in labels):
-            _report_similar(speaker, labels, "the character guide lists that name for "
-                                             + ("them" if len(labels) > 1 else "this character"))
-
-
 def _persona_owners(labels, voice_config, guide):
     """{label: the speaker whose persona gets what the script tells of `label`}: itself, or the speaker
     it is an alias of as another spelling or form of that name (same_spelling_aliases, guide_aliases).
@@ -1070,14 +961,6 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
     ref_dir = os.path.join(root, voice_assets.PERSONA_REFS)
     os.makedirs(ref_dir, exist_ok=True)
 
-    # CLAUDE CODE: Discovery appends to the reference files batch by batch, so a
-    # run that starts from batch 1 must not build on files from an earlier run.
-    if discovery["batches_done"] == 0:
-        for speaker in selected_speakers:
-            stale_ref = _character_ref_path(ref_dir, speaker)
-            if os.path.exists(stale_ref):
-                os.remove(stale_ref)
-
     owners = _persona_owners(dict.fromkeys([*samples, *selected_speakers]), voice_config, guide)
     left_out = set()
     batches = list(_batch_entries(script, discovery["batch_size"]))
@@ -1122,6 +1005,15 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
         except Exception as e:
             print(f"Warning: discovery batch {batch_number} failed: {e}; using speaker fallback.")
             characters = _fallback_batch_characters(batch_start, batch)
+
+        # CLAUDE CODE: Discovery appends to the reference files batch by batch, so a run that starts from batch 1
+        # must not build on those of an earlier run. They go only when the LLM has answered, and after the
+        # checkpoint that names them as done.
+        if batch_number == 1:
+            checkpoint()
+            for speaker in selected_speakers:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(_character_ref_path(ref_dir, speaker))
 
         for character in characters:
             if not isinstance(character, dict):
@@ -1338,41 +1230,18 @@ def main():
     fingerprint = persona_stages.compile_fingerprint(lines["digest"], guide, config, args.advanced, window)
     progress = read_or_exit(persona_stages.read_progress, root)
     usable_progress = progress.get("fingerprint") == fingerprint
-    aliases = dict(progress["voice_aliases"]) if usable_progress else {}
-    persona_stages.put_aliases(voice_config, aliases)
-
     named = {s.strip() for s in args.speakers.split(",") if s.strip()}
-    speakers = [s for s in samples if not named or s in named]
-    selected_speakers, kept = persona_stages.speakers_to_voice(speakers, voice_config, config, args.new_only)
-    # The speakers that the user named get a new voice, whatever they have; one that got none waits for the next run.
-    renew = progress["renew"] if usable_progress else None
-    if named and not args.new_only:
-        if not (renew and renew["left"] and renew["speakers"] == sorted(speakers)):
-            renew = {"speakers": sorted(speakers), "left": list(speakers)}
-        selected_speakers, kept = [s for s in speakers if s in renew["left"]], {}
-    elif renew and not args.new_only:
-        selected_speakers = [s for s in speakers if s in selected_speakers or s in renew["left"]]
-    for speaker, reason in kept.items():
-        print(f"Check: the voice of {speaker} is your choice and stays, but nothing can render its lines: {reason}")
-
-    if selected_speakers:
-        if guide:
-            print(f"Using the character guide ({len(guide)} characters) for persona facts.")
-        # CLAUDE CODE: Also without a guide: the aliases it gave before hold.
-        selected_speakers, by_guide = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
-        report_same_person_candidates(selected_speakers, samples, guide)
-        names = list(dict.fromkeys(list(voice_config) + list(samples)))
-        selected_speakers, by_spelling = apply_same_spelling_aliases(selected_speakers, names, voice_config)
-        aliases.update({speaker: {key: voice_config[speaker][key] for key in ("alias_of", "alias_source")}
-                        for speaker in (*by_guide, *by_spelling)})
-    if renew and not args.new_only:
-        renew["left"] = [s for s in renew["left"] if s in selected_speakers]    # an alias gets no voice
+    aliased = {s for s, voice in voice_config.items() if voice.get("alias_of")}
+    selected_speakers, renew = persona_stages.select_speakers(
+        list(samples), voice_config, config, guide, progress["renew"] if usable_progress else None, named, args.new_only)
+    new_aliases = {s for s, voice in voice_config.items() if voice.get("alias_of")} - aliased
+    personas = persona_stages.ready_personas(progress, renew)
 
     def by_llm(speakers):
         return [s for s in speakers if not persona_stages.given_description(s, config, narration)]
 
     if args.design_only:
-        stale = persona_stages.stale_reason(progress, lines_current, fingerprint, by_llm(selected_speakers))
+        stale = persona_stages.stale_reason(progress, personas, lines_current, fingerprint, by_llm(selected_speakers))
         if stale:
             print(f"Error: the compiled personas are stale ({stale}): compile again.")
             sys.exit(1)
@@ -1388,40 +1257,46 @@ def main():
         sys.exit(1)
 
     progress_path = os.path.join(root, persona_stages.PROGRESS_FILE)
+    # CLAUDE CODE: What an earlier run made with other settings or lines stays until this run has something of its
+    # own, so a mistyped model name, a stopped LLM server or an edit that is undone does not lose it.
+    replaces = bool(progress) and not usable_progress
     if not usable_progress:
         if progress:
             print("The lines, the character guide, the model, the prompts or the language changed since the last run: "
                   "the personas are compiled again.")
         # What the reference files are made from can be the same: start_discovery decides it.
         progress = {**persona_stages.new_progress(fingerprint), "discovery": progress.get("discovery", {})}
-    progress["voice_aliases"] = aliases
+        personas = {}
+    lines_saved = lines_current
 
-    def checkpoint():
+    def checkpoint(done=True):
+        """`done`: this run has the first answer of the LLM, or a voice that needed none."""
+        nonlocal replaces, lines_saved
         # CLAUDE CODE: voice_config is written first. If the process dies
         # between the two writes, the checkpoint lags behind and that speaker
         # is redone; it can never claim a speaker whose voice was not saved.
-        # A run that designs no voices has no backup, so it leaves the voices alone; the
-        # aliases it found wait in the checkpoint.
+        # A run that designs no voices has no backup, so it leaves the voices and their aliases alone.
         if stop_after is None:
             voice_saver.save(voice_config)
+        if replaces and not done:
+            return
+        replaces = False
+        if not lines_saved:
+            _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
+            lines_saved = True
         _atomic_json_write(progress, progress_path)
 
-    if not lines_current and (selected_speakers or stop_after):
-        _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
     if not selected_speakers:
         if stop_after:
-            checkpoint()
-        elif aliases:
+            checkpoint(done=False)
+        elif new_aliases:
             voice_saver.save(voice_config)
         print("No speakers to process.")
         return
 
-    # A persona that the LLM gave no description for is good for one voice; then it is asked again.
-    progress["compiled"] = {speaker: persona for speaker, persona in progress["compiled"].items()
-                            if not (persona.get("fallback") and speaker in progress["voiced"])}
-    progress.update(voiced=[], renew=renew)
-    if progress["compiled"]:
-        print(f"{len(progress['compiled'])} persona(s) are compiled already")
+    progress.update(voiced=[], renew=renew, compiled=personas)
+    if personas:
+        print(f"{len(personas)} persona(s) are compiled already")
 
     max_tokens = config["generation"]["max_tokens"]
     design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
@@ -1434,6 +1309,7 @@ def main():
             if not (progress["aliases"] and set(selected_speakers) <= set(progress["aliases"]["checked"])):
                 progress["aliases"] = {"checked": selected_speakers, "found": llm_aliases(
                     selected_speakers, samples, narrator_context, voice_config, client, model_name, guide)}
+                checkpoint()
             found = progress["aliases"]["found"]
             for speaker in [s for s in selected_speakers if s in found]:
                 voice_config[speaker] = {"seed": -1, **(voice_config.get(speaker) or {}), "alias_of": found[speaker]}
@@ -1441,9 +1317,9 @@ def main():
             if renew:
                 renew["left"] = [s for s in renew["left"] if s not in found]
         progress["speakers"] = selected_speakers
-        checkpoint()
-
         to_compile = [s for s in by_llm(selected_speakers) if s not in progress["compiled"]]
+        checkpoint(done=False)
+
         if args.advanced and to_compile:
             batch_size = max(1, int(args.batch_size or 40))
             if persona_stages.start_discovery(progress, persona_stages.discovery_fingerprint(lines["digest"], guide, config),
@@ -1491,22 +1367,25 @@ def main():
                         made_from["persona_ref"] = os.path.relpath(reference, root).replace("\\", "/")
                     if not _save_generated_preview(root, engine, voice_config, speaker, persona["description"],
                                                    persona["ref_text"], design_opts, persona["voice_traits"], made_from,
-                                                   save=checkpoint):
+                                                   save=lambda: checkpoint(done=not to_compile)):
                         failed.append(speaker)
                         continue
                     if asked_for:
-                        renew["left"].remove(speaker)
+                        persona_stages.mark_renewed(renew, speaker, voice_config)
+                if speaker in progress["compiled"]:
+                    progress["compiled"][speaker]["used"] = True
                 progress["voiced"].append(speaker)
-                checkpoint()
+                checkpoint(done=not to_compile)
             except (LLMUnavailableError, ProjectFileError, OSError):
                 raise       # the LLM, the voices or the checkpoint: the other speakers would fail too
             except Exception as e:
                 failed.append(speaker)
                 print(f"Unhandled error for {speaker}: {e}")
     except LLMUnavailableError as e:
-        checkpoint()
+        checkpoint(done=False)
         print(f"\nError: LLM API unavailable: {e}")
-        print("Progress is saved; run Generate Personas again to resume.")
+        print("The personas of the last run are kept: with its settings and lines the next run goes on with them." if replaces
+              else "Progress is saved; run Generate Personas again to resume.")
         sys.exit(1)
 
     if not stop_after:
