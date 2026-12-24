@@ -171,7 +171,7 @@
                                     <option value="audiocpp">Qwen3-TTS VoiceDesign on the audio.cpp server</option>
                                     <option value="pytorch">Qwen3-TTS VoiceDesign in Alexandria (PyTorch)</option>
                                 </select>
-                                <div class="form-text">Runs persona reference clips, the Designer and Voice Design voices. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 8); PyTorch loads the model into Alexandria.</div>
+                                <div class="form-text">Runs persona reference clips and the Designer's previews. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 8); PyTorch loads the model into Alexandria.</div>
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Voice Design Server URL</label>
@@ -1726,7 +1726,10 @@
                 const res = await request;
                 showBackup(res);
                 showProjectStatus();
-                if (res.voice_revision) loadVoices(false);  // another book: no speaker has a voice any more
+                if (res.voice_revision) {   // another book: no speaker has a voice any more
+                    clearDesignAlias();
+                    loadVoices(false);
+                }
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
@@ -4210,7 +4213,24 @@
         // Ends the editing of a library entry. The player and Save Voice stay only for a preview that is not saved yet.
         function closeEditedDesign() {
             setEditedDesign(null);
+            clearDesignAlias();
             if (!window._currentPreviewFile) document.getElementById('design-preview-container').style.display = 'none';
+        }
+
+        // CLAUDE CODE: The speaker of the card that a chosen "Alias of" goes to, and the alias it had when the list was
+        // filled (data-shown): only another one is the user's choice, since the card can have a newer alias by now.
+        function setDesignAlias(speaker, alias) {
+            const select = document.getElementById('design-alias-select');
+            document.getElementById('design-source-name').value = speaker;
+            select.innerHTML = aliasOptions(speaker, alias);
+            select.dataset.shown = select.value;
+        }
+
+        function clearDesignAlias() {
+            const select = document.getElementById('design-alias-select');
+            document.getElementById('design-source-name').value = '';
+            select.innerHTML = '<option value="">-- None --</option>';
+            select.dataset.shown = '';
         }
 
         async function loadDesignedVoices() {
@@ -4249,10 +4269,9 @@
 
         function resetDesignerForm() {
             document.getElementById('design-voice-name').value = '';
-            document.getElementById('design-source-name').value = '';
             document.getElementById('design-description').value = '';
             document.getElementById('design-sample-text').value = '';
-            document.getElementById('design-alias-select').innerHTML = '<option value="">-- None --</option>';
+            clearDesignAlias();
             document.getElementById('design-preview-container').style.display = 'none';
             document.getElementById('design-status').innerHTML = '';
             setEditedDesign(null);
@@ -4314,6 +4333,9 @@
             const description = document.getElementById('design-description').value.trim();
             const text = document.getElementById('design-sample-text').value.trim();
             const preview = window._currentPreviewFile;
+            const source = document.getElementById('design-source-name').value;
+            const aliasSelect = document.getElementById('design-alias-select');
+            const alias = aliasSelect.value, aliasChosen = source !== '' && alias !== aliasSelect.dataset.shown;
             if (!name) { showToast('Please enter a name for the voice.', 'warning'); return; }
             if (!text) { showToast('Please enter sample text.', 'warning'); return; }
             if (!preview && !edited) { showToast('Generate a preview first.', 'warning'); return; }
@@ -4355,15 +4377,13 @@
                     closeEditedDesign();
                 }
                 loadDesignedVoices();
-                // If we're editing a generated persona, propagate alias choice to voice card and trigger save
-                const source = document.getElementById('design-source-name').value;
-                const selectedAlias = document.getElementById('design-alias-select').value;
-                if (source) {
-                    const card = document.querySelector(`.voice-card[data-voice="${source}"]`);
+                if (aliasChosen) {
+                    if (update) aliasSelect.dataset.shown = alias;
+                    const card = voiceCards().find(card => card.dataset.voice === source);
                     if (card) {
                         const aliasSel = card.querySelector('.alias-select');
-                        if (aliasSel && aliasSel.value !== selectedAlias) {
-                            aliasSel.value = selectedAlias || '';
+                        if (aliasSel.value !== alias) {
+                            aliasSel.value = alias;
                             updateAliasTexts(card);
                             // Trigger save via existing auto-save debounce
                             debouncedSaveVoices();
@@ -4404,18 +4424,16 @@
 
                 // Populate fields
                 document.getElementById('design-voice-name').value = voice.name || '';
-                document.getElementById('design-source-name').value = voice.name || '';
                 document.getElementById('design-description').value = voice.description || '';
                 document.getElementById('design-sample-text').value = voice.sample_text || '';
 
                 // Populate alias dropdown
-                const aliasSelect = document.getElementById('design-alias-select');
                 let alias = '';
                 try {
                     const entry = (await API.get('/api/voices')).find(v => v.name === voice.name);
                     alias = entry?.config.alias_of || '';
                 } catch (e) { /* no alias is chosen */ }
-                aliasSelect.innerHTML = aliasOptions(voice.name, alias);
+                setDesignAlias(voice.name || '', alias);
 
                 // Update preview audio and current preview file
                 const audio = document.getElementById('design-preview-audio');
