@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import speaker_names
-from generate_personas import same_spelling_aliases
+from persona_stages import same_spelling_aliases
 from speaker_names import name_matches, normalize_speaker_name, same_spelling, similar_speakers
 
 
