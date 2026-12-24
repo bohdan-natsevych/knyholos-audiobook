@@ -1258,7 +1258,7 @@ def test_save_voice_config():
             "type": "custom",
             "voice": "Ryan",
             "character_style": "",
-            "seed": "-1"
+            "seed": -1
         }
     })
     assert_status(r, 200)

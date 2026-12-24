@@ -8377,11 +8377,11 @@ class ProjectTests(unittest.TestCase):
         self.pm._apply_check_result(job, True, "one", None)
         self.pm._unsaved_clips["other"] = {"status": "done"}
         version, _ = self.pm.chunk_list_changes(self.pm.load_chunks())
-        timer, tag = self.pm._check_save_timer, self.pm.chunks_tag()
+        timer, tag = self.pm._save_timer, self.pm.chunks_tag()
         self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
 
         self.pm.reset_after_open()
-        self.assertEqual((self.pm._unsaved_clips, self.pm._unsaved_checks, self.pm._check_save_timer, self.pm.engine),
+        self.assertEqual((self.pm._unsaved_clips, self.pm._unsaved_checks, self.pm._save_timer, self.pm.engine),
                          ({}, {}, None, None))
         self.assertTrue(timer.finished.is_set())
         self.assertEqual(self.pm.load_chunks()[0]["status"], "checking")
@@ -9153,7 +9153,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(busy, ["a line is rendering"])
         self.assertIsNone(self.app._project_busy())
 
-    def test_failed_batch_leaves_no_line_generating(self):
+    def test_a_failed_write_or_batch_leaves_no_line_generating(self):
         app, real = self.app, project.atomic_json_write
         utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1}}, self.config)
 
@@ -9170,11 +9170,12 @@ class ProjectApiTests(ProjectAppCase):
             return mock.patch.object(project, "atomic_json_write", write)
 
         # Write 1 marks both lines, 2 and 3 store their clips; each line is a batch.
-        for name, failure, statuses in (
-                ("first clip", locked_from(2, 2), ["pending", "pending"]),
-                ("second clip", locked_from(3, 3), ["done", "pending"]),
-                ("engine", mock.patch.object(self.pm.engine, "generate_batch", side_effect=MemoryError("in use")),
-                 ["pending", "pending"])):
+        # A clip whose write fails is kept in memory, and the batch goes on.
+        for name, failure, error, statuses in (
+                ("first clip", locked_from(2, 2), None, ["done", "done"]),
+                ("second clip", locked_from(3, 3), None, ["done", "done"]),
+                ("engine", mock.patch.object(self.pm.engine, "generate_batch", side_effect=MemoryError("no memory")),
+                 "no memory", ["pending", "pending"])):
             with self.subTest(name):
                 self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
                 tasks = app.BackgroundTasks()
@@ -9183,11 +9184,148 @@ class ProjectApiTests(ProjectAppCase):
                 with failure, contextlib.redirect_stdout(io.StringIO()):
                     asyncio.run(tasks())
                 job = self.pm.jobs.latest("audio")
-                self.assertRegex(job.logs[-1], "^Error: .*in use")
-                self.assertEqual(job.state, "failed")
-                self.assertRegex(job.error, "in use")
+                self.assertEqual((job.state, job.error), ("failed" if error else "succeeded", error))
+                if error:
+                    self.assertEqual(job.logs[-1], f"Error: {error}")
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], statuses)
                 self.assertIsNone(app._project_busy())
+
+    def locked(self, from_write=1):
+        """From this write on, chunks.json cannot be written, until the returned function is called."""
+        real, writes = project.atomic_json_write, []
+
+        def write(data, path, *args, **kwargs):
+            if path == self.pm.chunks_path:
+                writes.append(path)
+                if len(writes) >= from_write:
+                    raise PermissionError(13, "in use")
+            return real(data, path, *args, **kwargs)
+        patcher = mock.patch.object(project, "atomic_json_write", write)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patcher.stop
+
+    def statuses(self):
+        return [c["status"] for c in self.pm.load_chunks()]
+
+    def test_a_line_whose_end_cannot_be_written_is_not_left_generating(self):
+        uid = uid_at(self.pm, 0)
+        for name, failure, status, state in (
+                ("rendered", contextlib.nullcontext(), "done", "succeeded"),
+                ("failed", mock.patch.object(self.pm.engine, "generate_voice", side_effect=MemoryError("no memory")),
+                 "error", "failed")):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.pm._update_chunks_by_uid({uid: {"status": "pending", "error": None}})
+                tag, unlock = self.pm.chunks_tag(), self.locked(from_write=2)     # the first one marks the line
+                asyncio.run(self.app.generate_chunk_endpoint(uid, self.render_request(), tasks := self.app.BackgroundTasks()))
+                with failure:
+                    asyncio.run(tasks())
+                self.assertEqual(self.pm.jobs.latest("line").state, state)
+                self.assertEqual(json.loads(self.read("chunks.json"))[0]["status"], "generating")
+                self.assertEqual(self.statuses()[0], status)
+                self.assertNotEqual(self.pm.chunks_tag(), tag)
+                self.pm._save_unsaved()     # the timer: still locked, so it is set again
+                self.assertIsNotNone(self.pm._save_timer)
+                unlock()
+                self.pm.save_check_results()    # as before a backup, or a moment later
+                line = json.loads(self.read("chunks.json"))[0]
+                self.assertEqual((line["status"], line.get("error")), (status, "no memory" if state == "failed" else None))
+        # What waited belongs to that render: it does not end a later one.
+        self.pm._update_chunks_by_uid({uid: {"status": "generating"}})
+        self.assertEqual(self.statuses()[0], "generating")
+
+    def test_a_batch_whose_ends_cannot_be_written_does_not_leave_its_lines_generating(self):
+        no_memory = {"side_effect": MemoryError("no memory")}
+        for name, failure, status, error in (
+                ("rendered", contextlib.nullcontext(), "done", None),
+                ("engine error", mock.patch.object(self.pm.engine, "generate_batch", **no_memory), "pending", "no memory"),
+                ("before the first batch", mock.patch.object(self.pm, "_reference_errors", **no_memory),
+                 "pending", "no memory")):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                asyncio.run(self.app.generate_batch_fast_endpoint(self.batch([0, 1]), tasks := self.app.BackgroundTasks()))
+                unlock = self.locked(from_write=2)
+                logging.disable(logging.ERROR)
+                with failure:
+                    asyncio.run(tasks())
+                self.assertEqual(self.pm.jobs.latest("audio").error, error)
+                self.assertEqual({c["status"] for c in json.loads(self.read("chunks.json"))}, {"generating"})
+                self.assertEqual(self.statuses(), [status] * 2)
+                unlock()
+                self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 5})
+                self.assertEqual([c["status"] for c in json.loads(self.read("chunks.json"))], [status] * 2)
+
+    def test_a_model_that_cannot_be_loaded_ends_each_line_with_the_reason(self):
+        for name in ("generate_batch_endpoint", "generate_batch_fast_endpoint"):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(self.pm, "engine_and_settings", lambda: (None, config_store.effective(self.config))):
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending", "error": None} for c in self.pm.load_chunks()})
+                tasks = self.app.BackgroundTasks()
+                asyncio.run(getattr(self.app, name)(self.batch([0, 1]), tasks))
+                asyncio.run(tasks())
+                self.assertEqual([(c["status"], c["error"]) for c in self.pm.load_chunks()],
+                                 [("error", "TTS engine not initialized")] * 2)
+                job = self.pm.jobs.latest("audio")
+                self.assertEqual((job.state, job.error), ("failed", "2 of 2 line(s) were not rendered."))
+
+    def test_an_app_killed_in_a_batch_leaves_only_the_unrendered_lines_pending(self):
+        self.pm.insert_chunk(uid_at(self.pm, 1))
+        self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Two again."})
+        code = ("import os, project, test_pipeline_checks as t\n"
+                "pm = project.ProjectManager(os.environ['ROOT'])\n"
+                "pm.engine = t._Engine()\n"
+                "real = pm.engine.generate_batch\n"
+                "def generate_batch(chunks, *args, **kwargs):\n"
+                "    if chunks[0]['index'] == 1: os._exit(9)\n"
+                "    return real(chunks, *args, **kwargs)\n"
+                "pm.engine.generate_batch = generate_batch\n"
+                "pm._load_config = lambda: {**t.config_store.AppConfig().model_dump(), 'tts': {"
+                "**t.config_store.AppConfig().model_dump()['tts'], 'check_clips': False}}\n"
+                "pm.engine_and_settings = lambda: (pm.engine, pm._load_config())\n"
+                "pm.render_with_checks([0, 1, 2], lambda idx: pm.generate_chunks_batch(idx, -1, 1), 1)\n")
+        run = subprocess.run([sys.executable, "-B", "-c", code], cwd=paths.APP_DIR, capture_output=True, timeout=120,
+                             env={**paths.child_env(), "ROOT": self.root})
+        self.assertEqual(run.returncode, 9, run.stderr.decode("utf-8", "replace"))
+        self.assertEqual(self.statuses(), ["done", "generating", "generating"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app._resume_lines("Startup")
+        self.assertEqual(self.statuses(), ["done", "pending", "pending"])
+        self.assertTrue(os.path.exists(os.path.join(self.root, self.pm.load_chunks()[0]["audio_path"])))
+
+    def test_seeds_and_batch_limits_are_checked_before_any_work(self):
+        lines, voices = self.read("chunks.json"), self.read("voice_config.json")
+        for seed in ("abc", "-1", -2, 2 ** 31, 1.5, True):
+            with self.subTest(voice_seed=seed):
+                reply = self.save_voices({"A": {"seed": 5}, "B": {"seed": seed}})
+                self.assertEqual(reply.status_code, 422, reply.text)
+                self.assertEqual([e["loc"] for e in reply.json()["detail"]], [["body", "voices", "B", "seed"]])
+        for seed in ("abc", -2, 2 ** 31):
+            with self.subTest(batch_seed=seed):
+                reply = self.request("POST", "/api/config", {"tts": {"batch_seed": seed}})
+                self.assertEqual(reply.status_code, 422, reply.text)
+                self.assertIn("batch_seed", reply.text)
+        for url, body in (("/api/generate_batch", {**dict(self.batch([])), "indices": [-1]}),
+                          ("/api/check_clips", {"indices": [-1]}),
+                          ("/api/review_script_contextual", {"window_size": 0}),
+                          ("/api/review_script_contextual", {"window_size": 13}),
+                          ("/api/generate_personas", {"advanced": True, "batch_size": 201})):
+            with self.subTest(url, body=body):
+                reply = self.request("POST", url, body)
+                self.assertEqual(reply.status_code, 422, reply.text)
+        self.assertEqual((self.read("chunks.json"), self.read("voice_config.json")), (lines, voices))
+        self.assertIsNone(self.pm.jobs.latest("audio"))
+        self.assertEqual(self.save_voices({"B": {"seed": 5}}).status_code, 200)
+        self.assertEqual(json.loads(self.read("voice_config.json"))["B"]["seed"], 5)
+
+    def test_a_saved_seed_that_is_no_number_is_named_before_any_line_is_marked(self):
+        voices = json.loads(self.read("voice_config.json"))
+        voices["B"]["seed"] = "abc"
+        utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+        before = self.read("chunks.json")
+        reply = self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
+        self.assertEqual((reply.status_code, reply.json()["route_errors"]), (409, {
+            "B": "the seed of its voice is no whole number from -1 to 2147483647: save its voice again"}))
+        self.assertEqual((self.read("chunks.json"), self.pm.jobs.latest("audio")), (before, None))
 
     def test_failed_batch_reports_its_error_when_its_lines_cannot_be_released(self):
         real = project.atomic_json_write
@@ -10346,7 +10484,7 @@ class ProjectApiTests(ProjectAppCase):
     def test_design_voice_type_is_refused(self):
         """The save, the card, the route and the render say the same."""
         reason = "Design a reference and save it as a clone voice."
-        old = {"type": "design", "description": "Low.", "seed": "-1"}
+        old = {"type": "design", "description": "Low.", "seed": -1}
         stored = {**_custom_voices("A"), "B": old}
         utils.atomic_json_write(stored, self.app.VOICE_CONFIG_PATH)
         reply = self.save_voices({"A": {"type": "custom", "voice": "Serena"}, "B": {"type": "design", "description": "High."}})
@@ -10936,7 +11074,7 @@ class ProjectApiTests(ProjectAppCase):
     ALIASED = {"B": {"type": "clone", "ref_audio": "b.wav", "ref_text": "Two."}, "NARRATOR": {"alias_of": "B"},
                "A": {"type": "custom", "voice": "Ryan", "alias_of": "B", "alias_source": "guide"},
                "C": {"alias_of": "B", "alias_source": "spelling"}, "D": {"alias_of": "B", "seed": -1},
-               "E": {"type": "custom", "character_style": "", "seed": "-1", "alias_of": "B", "alias_source": "guide"},
+               "E": {"type": "custom", "character_style": "", "seed": -1, "alias_of": "B", "alias_source": "guide"},
                "F": {"type": "design", "description": "Old.", "alias_source": "guide"},
                "G": {"type": "custom", "character_style": "Calm.", "alias_of": "B"}}
 
@@ -11092,7 +11230,7 @@ class ProjectApiTests(ProjectAppCase):
             job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
             self.pm._apply_check_result(job, True, "one", None)
             self.assertEqual([c["status"] for c in self.saved_chunks(save())], ["done", "pending"])
-            self.assertIsNone(self.pm._check_save_timer)
+            self.assertIsNone(self.pm._save_timer)
 
     def test_unsaved_check_results_do_not_stop_the_recovery_from_unreadable_chunks(self):
         self.save()
@@ -11921,7 +12059,7 @@ class ReferenceCheckTests(ProjectAppCase):
             return self.save_voices(voices)
 
         def clone(audio, text="Ref."):
-            return {"type": "clone", "ref_audio": audio, "ref_text": text, "seed": "-1", "alias_of": None}
+            return {"type": "clone", "ref_audio": audio, "ref_text": text, "seed": -1, "alias_of": None}
         card = {v["name"]: v["problems"] for v in self.request("GET", "/api/voices").json()}
         self.assertEqual((len(card["A"]), card["B"], card["C"]), (1, [], []))
         old = clone("silent.wav")
@@ -12588,7 +12726,7 @@ class PersonaStageTests(ProjectAppCase):
         self.run_personas()
         _write_tone(self.path("mine.wav"))
         voice = self.read("voice_config.json")["ANNA"]
-        card = {"type": "clone", "ref_text": voice["ref_text"], "seed": "-1", "alias_of": None}
+        card = {"type": "clone", "ref_text": voice["ref_text"], "seed": -1, "alias_of": None}
         self.assertEqual(self.save_voices({"ANNA": {**card, "ref_audio": voice["ref_audio"]}}).status_code, 200)
         self.assertEqual(self.read("voice_config.json")["ANNA"]["ref_design"], voice["ref_design"])
         self.assertEqual(self.save_voices({"ANNA": {**card, "ref_audio": "mine.wav"}}).status_code, 200)
@@ -13737,7 +13875,7 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.assertEqual(write.call_count, 1)
         with open(self.pm.chunks_path, encoding="utf-8") as f:
             self.assertEqual([c["status"] for c in json.load(f)], ["done"] * 3)
-        self.assertEqual((self.pm._unsaved_checks, self.pm._check_save_timer), ({}, None))
+        self.assertEqual((self.pm._unsaved_checks, self.pm._save_timer), ({}, None))
 
     def test_checks_run_on_the_configured_cpu_threads(self):
         for threads, expected in ((0, []), (2, [2, 2, 2])):

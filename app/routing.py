@@ -74,6 +74,13 @@ def refused_type(voice_type) -> str | None:
             or config_store.not_available(f"voice type {voice_type}") + ": choose another voice")
 
 
+def _is_seed(seed) -> bool:
+    try:
+        return -1 <= int(str(seed)) <= config_store.MAX_SEED
+    except ValueError:
+        return False
+
+
 def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     """The route of `speaker`'s lines for these voice settings (voice_config.json) and settings
     (config_store.effective). Raises RouteError when nothing can render them: no other engine or
@@ -87,6 +94,9 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
 
     if reason := refused_type(voice_type):
         raise RouteError(speaker, reason)
+    if voice_type and not _is_seed(voice.get("seed", -1)):
+        raise RouteError(speaker, f"the seed of its voice is no whole number from -1 to {config_store.MAX_SEED}: "
+                                  "save its voice again")
     if voice_type == "clone":
         reference = voice.get("ref_audio")
         if not reference or not voice.get("ref_text"):

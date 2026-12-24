@@ -432,7 +432,7 @@ class VoiceConfigItem(BaseModel):
     voice: Optional[str] = None
     character_style: Optional[str] = ""
     default_style: Optional[str] = ""  # backward compat, prefer character_style
-    seed: Optional[str] = "-1"
+    seed: Optional[int] = Field(default=-1, strict=True, ge=-1, le=config_store.MAX_SEED)
     ref_audio: Optional[str] = None
     ref_text: Optional[str] = None
     adapter_id: Optional[str] = None
@@ -451,14 +451,16 @@ class SaveVoicesRequest(BaseModel):
     revision: str       # voice_assets.voices_revision of the voices that these settings change
     voices: Dict[str, VoiceConfigItem]
 
+RowIndex = Annotated[int, Field(ge=0)]     # the place of a line in the list
+
 class RenderRequest(BaseModel):
     voice_revision: str     # of the voices that the lines are to be rendered with
 
 class BatchGenerateRequest(RenderRequest):
-    indices: List[int]
+    indices: List[RowIndex]
 
 class CheckClipsRequest(BaseModel):
-    indices: Optional[List[int]] = None  # None = every line
+    indices: Optional[List[RowIndex]] = None  # None = every line
 
 class VoiceDesignPreviewRequest(BaseModel):
     description: str
@@ -548,11 +550,11 @@ class DatasetBuilderUpdateRowsRequest(BaseModel):
     rows: List[dict]  # [{emotion, text, seed}]
 
 class ContextualReviewRequest(BaseModel):
-    window_size: int = 4
+    window_size: int = Field(default=4, ge=1, le=12)     # entries shown on each side of a batch
 
 class GeneratePersonasRequest(BaseModel):
     advanced: bool = False
-    batch_size: int = 40
+    batch_size: int = Field(default=40, ge=1, le=200)   # script entries in one discovery request
     speakers: List[str] = []  # CLAUDE CODE: only these speakers; empty = every speaker
     new_only: bool = False  # CLAUDE CODE: only speakers without a voice that can be used (--new-only)
     discovery_only: bool = False  # CLAUDE CODE: advanced discovery only (generate_personas --discovery-only)
@@ -1437,7 +1439,6 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     _require_lines_of_this_book()
     _require_no_waiting_answers()
 
-    window_size = max(1, min(int(request.window_size or 4), 12))
     script_entries = []
     try:
         with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
@@ -1451,13 +1452,13 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     backup = _backup_before("before reviewing the script")
     job = _start_stage(background_tasks, "review",
-                       [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)])
+                       [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)])
     return {
         "status": "started",
         "job_id": job.id,
         "backup": backup,
         "mode": "contextual",
-        "window_size": window_size,
+        "window_size": request.window_size,
         "batch_size": review_batch_size,
         "total_entries": total_entries,
         "estimated_calls": estimated_calls,
@@ -1600,8 +1601,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
 
     command = [sys.executable, "-u", "generate_personas.py"]
     if request.advanced:
-        batch_size = max(1, min(int(request.batch_size or 40), 200))
-        command.extend(["--advanced", "--batch-size", str(batch_size)])
+        command.extend(["--advanced", "--batch-size", str(request.batch_size)])
         command.extend("--" + name.replace("_", "-") for name in stages)
     if request.speakers:
         command.extend(["--speakers", ",".join(request.speakers)])

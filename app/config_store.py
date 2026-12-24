@@ -27,6 +27,7 @@ CAPABILITIES = {
 }
 # The codes of the languages, as Whisper and num2words take them.
 LANGUAGE_CODES = {"English": "en", "Russian": "ru"}
+MAX_SEED = 2**31 - 1    # of a batch and of a voice; the smallest is -1: a new seed for each render
 
 
 # What to do instead of a value that this release does not offer: the whole reason why it is refused.
@@ -86,7 +87,7 @@ class TTSConfig(_Settings):
     voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
     voice_design_model: str = Field(default="qwen3-tts-voicedesign", min_length=1)
     parallel_workers: int = Field(default=16, ge=1)  # concurrent TTS workers
-    batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
+    batch_seed: Optional[int] = Field(default=None, strict=True, ge=-1, le=MAX_SEED)  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
     sub_batch_enabled: bool = True  # split batch by text length to reduce padding waste
     sub_batch_min_size: int = Field(default=4, ge=1)  # minimum chunks per sub-batch before allowing a split

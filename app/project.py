@@ -346,6 +346,10 @@ class _LinesLock:
         finally:
             self._thread_lock.release()
 
+    def in_process(self):
+        """For what this process keeps in memory about the lines, when the file cannot be had."""
+        return self._thread_lock
+
 
 class ProjectManager:
     def __init__(self, root_dir):
@@ -375,8 +379,12 @@ class ProjectManager:
         # after the first one (save_check_results), instead of a ~5 MB write per result. Results
         # lost in a crash leave their lines "checking", and resume_interrupted_checks checks them again.
         self._unsaved_checks = {}
-        self._unsaved_checks_version = 0   # part of chunks_tag
-        self._check_save_timer = None
+        # CLAUDE CODE: {uid: chunk fields} of the lines whose render ended while chunks.json could not be
+        # written. They reach readers and the file as _unsaved_checks do; in the file such a line is
+        # "generating" until then.
+        self._unsaved_ends = {}
+        self._unsaved_version = 0   # part of chunks_tag: counts what was added to these two
+        self._save_timer = None
         # CLAUDE CODE: {uid: clip_version} of the clips an earlier run left unchecked whose check cannot
         # be queued while config.json or voice_config.json is damaged; refresh_stale queues them once
         # both can be read (guarded by _chunks_lock).
@@ -494,15 +502,48 @@ class ProjectManager:
             if not os.path.exists(self.chunks_path):
                 return
             self._unsaved_checks[job["uid"]] = [job, ok, heard, error, reason, False]
-            self._unsaved_checks_version += 1
-            if self._check_save_timer is None:
-                self._check_save_timer = threading.Timer(CHECK_RESULT_SAVE_SECONDS, self.save_check_results)
-                self._check_save_timer.daemon = True
-                self._check_save_timer.start()
+            self._unsaved_version += 1
+            self._save_later()
 
-    def _merge_unsaved_checks(self, chunks):
-        """Apply _unsaved_checks to `chunks` (just read from chunks.json); caller holds _chunks_lock."""
+    def _save_later(self):
+        """Have _unsaved_checks and _unsaved_ends written to chunks.json soon; caller holds _chunks_lock
+        or its in_process()."""
+        if self._save_timer is None:
+            self._save_timer = threading.Timer(CHECK_RESULT_SAVE_SECONDS, self._save_unsaved)
+            self._save_timer.daemon = True
+            self._save_timer.start()
+
+    def _save_unsaved(self):
+        with self._chunks_lock.in_process():
+            self._save_timer = None
+        try:
+            self.save_check_results()
+        except OSError as e:
+            print(f"The ends of renders and clip checks are not saved yet: {e}")
+            with self._chunks_lock.in_process():
+                self._save_later()
+
+    def _end_renders(self, updates, unsaved=()):
+        """_update_chunks_by_uid for lines whose render has ended: while chunks.json cannot be
+        written, their fields wait in _unsaved_ends."""
+        try:
+            return self._update_chunks_by_uid(updates, unsaved)
+        except OSError as e:
+            print(f"The ends of {len(updates) + len(unsaved)} render(s) are not saved yet: {e}")
+            with self._chunks_lock.in_process():
+                clips = {uid: self._unsaved_clips.pop(uid) for uid in unsaved if uid in self._unsaved_clips}
+                self._unsaved_ends.update({**updates, **clips})
+                self._unsaved_version += 1
+                self._save_later()
+            return set()
+
+    def _merge_unsaved(self, chunks):
+        """Apply _unsaved_ends and _unsaved_checks to `chunks` (just read from chunks.json); caller
+        holds _chunks_lock."""
         by_uid = {c.get("uid"): c for c in chunks}
+        for uid, fields in self._unsaved_ends.items():
+            if uid in by_uid and by_uid[uid].get("status") == "generating":
+                by_uid[uid].update(fields)
         for uid, entry in self._unsaved_checks.items():
             job, ok, heard, error, reason, reported = entry
             chunk = by_uid.get(uid)
@@ -513,20 +554,24 @@ class ProjectManager:
             entry[5] = True
 
     def save_check_results(self):
-        """Write the check results that wait in memory (_unsaved_checks) to chunks.json now:
+        """Write what waits in memory (_unsaved_checks, _unsaved_ends) to chunks.json now:
         call it before the file is copied. An unreadable chunks.json has no lines to write
         them to; they stay in memory in case the file is repaired."""
         with self._chunks_lock:
-            if self._check_save_timer is not None:
-                self._check_save_timer.cancel()
-                self._check_save_timer = None
-            if self._unsaved_checks and os.path.exists(self.chunks_path):
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            if (self._unsaved_checks or self._unsaved_ends) and os.path.exists(self.chunks_path):
                 try:
                     atomic_json_write(self._read_chunks(), self.chunks_path)
                 except ProjectFileError as e:
                     print(f"Clip check results are not saved: {e}")
                     return
+                except OSError:
+                    self._save_later()
+                    raise
             self._unsaved_checks.clear()
+            self._unsaved_ends.clear()
 
     @staticmethod
     def _is_checked_clip(fields, job):
@@ -642,12 +687,13 @@ class ProjectManager:
         """Forget what is in memory about the project that was open: call it after
         project_store.open_revision, while nothing renders and no clip is being checked."""
         with self._chunks_lock:
-            if self._check_save_timer is not None:
-                self._check_save_timer.cancel()
-                self._check_save_timer = None
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
             self._unsaved_clips.clear()
             self._unsaved_checks.clear()
-            self._unsaved_checks_version += 1
+            self._unsaved_ends.clear()
+            self._unsaved_version += 1
             self._waiting_checks = {}
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
@@ -929,7 +975,7 @@ class ProjectManager:
             seen.add(chunk["uid"])
         if changed:
             atomic_json_write(chunks, self.chunks_path)
-        self._merge_unsaved_checks(chunks)
+        self._merge_unsaved(chunks)
         return chunks
 
     def load_chunks(self):
@@ -1056,11 +1102,11 @@ class ProjectManager:
         receive another row's result. Returns the uids that no longer exist.
         """
         with self._chunks_lock:
-            updates = dict(updates)
-            for uid in unsaved:
-                if uid in self._unsaved_clips:
-                    updates[uid] = self._unsaved_clips.pop(uid)
+            clips = {uid: self._unsaved_clips[uid] for uid in unsaved if uid in self._unsaved_clips}
+            updates = {**updates, **clips}
             if not os.path.exists(self.chunks_path):
+                for uid in clips:
+                    del self._unsaved_clips[uid]
                 return set(updates)
             chunks = self._read_chunks()
             by_uid = {c["uid"]: c for c in chunks}
@@ -1071,6 +1117,11 @@ class ProjectManager:
                 else:
                     missing.add(uid)
             atomic_json_write(chunks, self.chunks_path)
+            for uid in clips:
+                del self._unsaved_clips[uid]
+            for uid, fields in updates.items():
+                if fields.get("status") == "generating":
+                    self._unsaved_ends.pop(uid, None)    # the end of an earlier render
             return missing
 
     def insert_chunk(self, after_uid):
@@ -1279,7 +1330,7 @@ class ProjectManager:
         with self._chunks_lock:
             # CLAUDE CODE: Not _read_chunks, which writes the uids it adds.
             chunks = read_json_list(self.chunks_path)
-            self._merge_unsaved_checks(chunks)
+            self._merge_unsaved(chunks)
         for chunk in chunks:
             path = chunk.get("audio_path")
             if (chunk.get("status") in ("done", "error") and path
@@ -1292,7 +1343,7 @@ class ProjectManager:
 
     def chunks_tag(self):
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
-        code, chunks.json and the check results not written to it yet, the script that gives the
+        code, chunks.json and what is not written to it yet, the script that gives the
         rows while there is no chunks.json, the voice settings and every voice's reference
         files, and config.json, from their file stats. Taken before
         refresh_stale, an equal tag later means an equal result; a file changed in
@@ -1315,7 +1366,7 @@ class ProjectManager:
                 if path:
                     stats.append(stat(paths.data_path(path)))
         stats += [stat(p) for p in (self.chunks_path, self.script_path, self.config_path)]
-        payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
+        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def chunk_list_changes(self, chunks, since=None):
@@ -1369,6 +1420,7 @@ class ProjectManager:
                 chunks, index = self._find_line(uid)
                 chunks[index]["status"] = "generating"
                 atomic_json_write(chunks, self.chunks_path)
+                self._unsaved_ends.pop(uid, None)    # the end of an earlier render
             return self._render_line(index, chunks[index], engine, voice_config, config)
         except LineGone as e:
             print(f"Line {uid} was not rendered: {e}")
@@ -1411,7 +1463,7 @@ class ProjectManager:
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
             fields, check = self._clip_fields(text, audio_path, render_sig, config)
-            missing = self._update_chunks_by_uid({uid: fields})
+            missing = self._end_renders({uid: fields})
             if missing:
                 return False, "Chunk was deleted while it was rendered"
             if check:
@@ -1421,7 +1473,7 @@ class ProjectManager:
         except Exception as e:
             print(f"Chunk {index} was not rendered: {e}")
             try:
-                self._update_chunks_by_uid({uid: self._failed_fields(e)})
+                self._end_renders({uid: self._failed_fields(e)})
             except Exception as update_err:
                 print(f"Warning: Failed to update chunk {index} status to error: {update_err}")
             return False, str(e)
@@ -1905,8 +1957,9 @@ class ProjectManager:
               f"group_by_type={group_by_type})...")
 
         if not engine:
-            for idx in indices:
-                results["failed"].append((idx, "TTS engine not initialized"))
+            error = "TTS engine not initialized"
+            results["failed"] = [(idx, error) for idx in indices]
+            self._update_chunks_by_uid({chunks[idx]["uid"]: self._failed_fields(error) for idx in indices})
             return results
 
         # Chunks are identified by uid from here on: rows inserted or deleted
@@ -2003,7 +2056,7 @@ class ProjectManager:
                 batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed,
                                                       on_item=on_item)
             except BaseException:
-                self._update_chunks_by_uid({}, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
+                self._end_renders({}, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
                 raise
             if halves:
                 batch_results = self._join_halves(batch_results, halves)
@@ -2050,7 +2103,7 @@ class ProjectManager:
                     results["failed"].append((idx, error))
                     updates[uid_by_index[idx]] = self._failed_fields(error)
 
-            deleted = self._update_chunks_by_uid(
+            deleted = self._end_renders(
                 updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
             for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
@@ -2136,7 +2189,13 @@ class ProjectManager:
                     atomic_json_write(chunks, self.chunks_path, max_retries=8)
         except Exception as e:
             # CLAUDE CODE: Must not hide the error that ended the render.
-            print(f"Lines that were not rendered still show as generating: {e}")
+            print(f"Lines that were not rendered are not saved as pending yet: {e}")
+            with self._chunks_lock.in_process():
+                for uid in uids:
+                    if uid not in self._rendering:
+                        self._unsaved_ends.setdefault(uid, {"status": "pending"})
+                self._unsaved_version += 1
+                self._save_later()
 
     def _render_and_retry(self, uids, indices, first_pass, batch_size, progress_callback, cancel_check, log):
         """render_with_checks for the lines `uids`."""
