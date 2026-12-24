@@ -1302,6 +1302,8 @@ def main():
     design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
 
     failed = []
+    # Generate Personas can leave out a named speaker whose old voice can still be used (--new-only).
+    again = f"{'use Generate Selected' if named else 'run Generate Personas'} again"
     try:
         if args.alias_check and not args.advanced:
             # CLAUDE CODE: Aliases are decided against the voices as they were before this run. A resumed run
@@ -1385,14 +1387,14 @@ def main():
         checkpoint(done=False)
         print(f"\nError: LLM API unavailable: {e}")
         print("The personas of the last run are kept: with its settings and lines the next run goes on with them." if replaces
-              else "Progress is saved; run Generate Personas again to resume.")
+              else f"Progress is saved; {again} to resume.")
         sys.exit(1)
 
     if not stop_after:
         print(f"Updated voice_config saved to {voice_config_path}")
     if failed:
         print(f"Error: {len(failed)} speaker(s) did not get a generated voice: {', '.join(failed)}. Nothing of their "
-              "voices changed. Run Generate Personas again to retry only those.")
+              f"voices changed. {again[0].upper()}{again[1:]} to retry only those.")
         sys.exit(1)
     if stop_after:
         print("Personas compiled. Run Generate Personas (Advanced) again with the voice design server to design their "

@@ -11648,7 +11648,7 @@ class PersonaStageTests(ProjectAppCase):
                 self.settings(max_tokens=1000 + len(mode))
                 run = self.run_personas(*mode, design=fails)
                 self.assertEqual((run.code, len(run.designs)), (1, 3))
-                self.assertIn("Error: 1 speaker(s) did not get a generated voice: ANNA.", run.output)
+                self.assertRegex(run.output, r"Error: 1 speaker\(s\) did not get a generated voice: ANNA\..*Run Generate Personas again")
                 before = self.read("voice_config.json")
                 self.assertEqual(before["ANNA"], lora)
                 self.assertEqual(self.status()["stage"], "compiled")
@@ -11716,6 +11716,8 @@ class PersonaStageTests(ProjectAppCase):
         named = ("--speakers", "BORIS,ANNA")
         run = self.run_personas(*named, design=fails)
         self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
+        # Generate Personas would leave out BORIS, who has a voice, with "Only speakers without a voice".
+        self.assertRegex(run.output, r"did not get a generated voice: BORIS\..*Use Generate Selected again")
         after = self.clips()
         self.assertEqual([s for s in before if before[s] != after[s]], ["ANNA"])
         run = self.run_personas(*named)
@@ -11730,6 +11732,7 @@ class PersonaStageTests(ProjectAppCase):
                                          "BORIS": {"alias_of": "ANNA", "alias_source": "spelling"}})
         for _ in range(2):
             self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA"))
+        self.assertIn("; use Generate Selected again to resume", self.run_personas(*named, llm=False).output)
 
     def test_a_named_speaker_gets_the_persona_that_no_voice_has(self):
         self.run_personas(self.ADVANCED, "--compile-only")
