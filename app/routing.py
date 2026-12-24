@@ -53,7 +53,7 @@ def canonical_speaker(speaker: str, voice_config: dict) -> str:
         chain.append(alias)
 
 
-_VOICE_CHOICE = {"custom": "voice", "clone": "ref_audio", "design": "description"}
+_VOICE_CHOICE = {"custom": "voice", "clone": "ref_audio"}
 
 
 def chosen_voice(speaker: str, voice_config: dict) -> dict | None:
@@ -64,6 +64,14 @@ def chosen_voice(speaker: str, voice_config: dict) -> dict | None:
     except RouteError:
         return None
     return voice if voice.get(_VOICE_CHOICE.get(voice.get("type"), "type")) else None
+
+
+def refused_type(voice_type) -> str | None:
+    """Why no voice of this type is rendered, None for a type that this release offers and for no type."""
+    if voice_type is None or voice_type in config_store.CAPABILITIES["voice_types"]:
+        return None
+    return (config_store.instead_of("voice_types", voice_type)
+            or config_store.not_available(f"voice type {voice_type}") + ": choose another voice")
 
 
 def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
@@ -77,8 +85,8 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     voice = voice_config.get(canonical) or {}
     voice_type = voice.get("type")
 
-    if voice_type is not None and voice_type not in config_store.CAPABILITIES["voice_types"]:
-        raise RouteError(speaker, config_store.not_available(f"voice type {voice_type}") + ": choose another voice")
+    if reason := refused_type(voice_type):
+        raise RouteError(speaker, reason)
     if voice_type == "clone":
         reference = voice.get("ref_audio")
         if not reference or not voice.get("ref_text"):
@@ -93,10 +101,6 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
         return clone_route(config)
     if voice_type == "custom" and voice.get("voice"):
         return custom_route(config)
-    if voice_type == "design":
-        if not (voice.get("description") or "").strip():
-            raise RouteError(speaker, "its designed voice has no description: write one in the Voices tab")
-        return design_route(config)
     raise RouteError(speaker, "no voice: choose one in the Voices tab" if canonical == speaker
                      else f"no voice: it is an alias of {canonical}, which has none")
 
@@ -116,8 +120,7 @@ def clone_route(config: dict) -> Route:
 
 
 def design_route(config: dict) -> Route:
-    """The route of voice design: the lines of design voices, the reference clips of personas and
-    the Designer."""
+    """The route of voice design: the reference clips of personas and the Designer. No line has it."""
     tts = config["tts"]
     if tts["voice_design_engine"] == "audiocpp":
         return Route("qwen_design", f"audiocpp:{tts['voice_design_url']}", config["language"], None, "ending",
@@ -127,5 +130,5 @@ def design_route(config: dict) -> Route:
 
 def common_check(config: dict) -> str | None:
     """Route.check of every voice with these settings; None when it depends on the voice."""
-    checks = {route(config).check for route in (custom_route, clone_route, design_route)}
+    checks = {route(config).check for route in (custom_route, clone_route)}
     return checks.pop() if len(checks) == 1 else None

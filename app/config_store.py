@@ -22,15 +22,24 @@ from utils import ProjectFileError, atomic_json_write, read_config
 CAPABILITIES = {
     "languages": ["English", "Russian"],
     "clone_engines": ["drama3", "qwen"],
-    "voice_types": ["custom", "clone", "design"],
+    "voice_types": ["custom", "clone"],
     "tts_modes": ["local"],
 }
 # The codes of the languages, as Whisper and num2words take them.
 LANGUAGE_CODES = {"English": "en", "Russian": "ru"}
 
 
+# What to do instead of a value that this release does not offer: the whole reason why it is refused.
+_INSTEAD = {"voice_types": {"design": "Design a reference and save it as a clone voice."}}
+
+
 def not_available(feature: str) -> str:
     return f"{feature} is not available in this release"
+
+
+def instead_of(capability: str, value) -> str | None:
+    """The reason to give for this refused value, None when there is none better than not_available()."""
+    return _INSTEAD.get(capability, {}).get(str(value))
 
 
 _KEEP_DEFAULTS = "keep defaults that are not offered"   # validation context of _usable_part
@@ -41,7 +50,8 @@ def offered(capability: str) -> AfterValidator:
     def check(value: str, info: ValidationInfo) -> str:
         if value not in CAPABILITIES[capability] and info.context != _KEEP_DEFAULTS:
             shown = value if len(value) <= 60 else value[:60] + "..."
-            raise PydanticCustomError("not_available", "{problem}", {"problem": not_available(shown or '""')})
+            raise PydanticCustomError("not_available", "{problem}", {
+                "problem": instead_of(capability, value) or not_available(shown or '""')})
         return value
     return AfterValidator(check)
 

@@ -123,7 +123,7 @@ def speakers_to_voice(speakers, voice_config: dict, config: dict, new_only: bool
     """(the speakers whose voice a run makes or, when what it was made from has changed, makes again; {speaker: why
     nothing renders its lines} of those it leaves although their voice has a problem). A run makes a voice for
     each speaker that has none that can be used, and `new_only` stops there. It never replaces a voice that the
-    user chose: a preset or design voice, an alias, or a clip that no persona run made (no `ref_designer`), also
+    user chose: a preset voice, an alias, or a clip that no persona run made (no `ref_designer`), also
     when that clip, or the voice of the other speaker, cannot be used now."""
     todo, kept = [], {}
     for speaker in speakers:
@@ -253,8 +253,7 @@ def _own_voice(speaker: str, voice_config: dict) -> str:
     """Another value when the user, or a run, gave `speaker` another voice, clip, transcript or alias."""
     entry = voice_config.get(speaker) or {}
     voice = routing.chosen_voice(speaker, {speaker: {**entry, "alias_of": None, "alias": None}}) or {}
-    kind = voice.get("type")
-    return _digest([entry.get("alias_of") or "", kind, voice.get("description") if kind == "design" else None,
+    return _digest([entry.get("alias_of") or "", voice.get("type"),
                     *((voice.get(key) or "").strip() for key in ("voice", "ref_audio", "ref_text"))])
 
 

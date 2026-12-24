@@ -403,7 +403,7 @@ class VoiceConfigItem(BaseModel):
     ref_text: Optional[str] = None
     adapter_id: Optional[str] = None
     adapter_path: Optional[str] = None
-    description: Optional[str] = ""  # voice description (for design type)
+    description: Optional[str] = ""  # what the clip was designed from
     alias_of: Optional[str] = None  # speaker whose voice this speaker reuses
     persona_ref: Optional[str] = None  # per-character reference file from advanced persona generation
 
@@ -1506,6 +1506,7 @@ async def get_voices(response: Response):
             "config": config,
             "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
             "has_voice": routing.chosen_voice(voice_name, voice_config) is not None,
+            "type_refused": routing.refused_type(config.get("type")),
             "problems": [] if settings is None or config.get("alias_of")
                         else voice_assets.clip_problems(voice_name, voice_config, settings),
             "persona_pending": voice_name in missing_speakers
@@ -1648,7 +1649,7 @@ def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]
     """Put the sent settings into the voices and return their speakers; 422 for one that cannot be saved."""
     # CLAUDE CODE: Merge instead of replace. Voice cards only send the fields
     # they display, so a full replace would wipe fields written by persona
-    # generation (e.g. ref_text of a design voice). A field sent as null is
+    # generation (e.g. ref_check). A field sent as null is
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
     new_aliases, new_clips, names = [], [], []
     for voice_name, config in config_data.items():

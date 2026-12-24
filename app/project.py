@@ -41,7 +41,7 @@ HALF_CUT_WORD_LETTERS = 4
 
 # Voice config fields that change how a clip sounds; part of each clip's render signature.
 _VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
-                           "ref_text", "adapter_id", "adapter_path", "description")
+                           "ref_text", "adapter_id", "adapter_path")
 
 
 def _is_structural_text(text):
@@ -1798,7 +1798,7 @@ class ProjectManager:
     @staticmethod
     def _group_indices_by_route(indices, chunks, lines):
         """Reorder indices so that the lines which one model call can render are contiguous: those of
-        one clone voice, all CustomVoice lines, all voice design lines. Within each group, the
+        one clone voice, all CustomVoice lines. Within each group, the
         original order is preserved. `lines`: _LineRoutes."""
         groups = {}
         for idx in indices:

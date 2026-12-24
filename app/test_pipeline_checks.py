@@ -5230,7 +5230,7 @@ class ConfigStoreTests(unittest.TestCase):
     def test_capabilities_are_exactly_the_core_set(self):
         self.assertEqual(config_store.CAPABILITIES, {
             "languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
-            "voice_types": ["custom", "clone", "design"], "tts_modes": ["local"]})
+            "voice_types": ["custom", "clone"], "tts_modes": ["local"]})
 
     def test_a_value_outside_the_release_is_refused(self):
         self._write({"language": "English"})
@@ -7159,8 +7159,7 @@ class RoutingTests(unittest.TestCase):
         with open(os.path.join(self.root, "ref.wav"), "wb") as f:
             f.write(b"x")
         self.voices = {"CLONE": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."},
-                       "CUSTOM": {"type": "custom", "voice": "Ryan"},
-                       "DESIGN": {"type": "design", "description": "Male, low."}}
+                       "CUSTOM": {"type": "custom", "voice": "Ryan"}}
 
     def refused(self, speaker, voices, **tts_cfg):
         """The RouteError for `speaker`, which must name it."""
@@ -7218,9 +7217,11 @@ class RoutingTests(unittest.TestCase):
             custom = routing.resolve("CUSTOM", self.voices, _settings(clone_engine=clone_engine))
             self.assertEqual(custom, routing.Route("qwen_custom", "local", "Russian", None, "ending",
                                                    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"))
-        self.assertEqual(routing.resolve("DESIGN", self.voices, _settings("English")), routing.Route(
+
+    def test_route_of_voice_design(self):
+        self.assertEqual(routing.design_route(_settings("English")), routing.Route(
             "qwen_design", "audiocpp:http://127.0.0.1:8036", "English", None, "ending", "qwen3-tts-voicedesign"))
-        self.assertEqual(routing.resolve("DESIGN", self.voices, _settings(voice_design_engine="pytorch")), routing.Route(
+        self.assertEqual(routing.design_route(_settings(voice_design_engine="pytorch")), routing.Route(
             "qwen_design", "local", "Russian", None, "ending", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"))
 
     def test_deferred_voice_type_is_refused(self):
@@ -7232,13 +7233,8 @@ class RoutingTests(unittest.TestCase):
                        {"A": {"voice": "Ryan"}}):
             with self.subTest(voices=voices):
                 self.assertIn("no voice", self.refused("A", voices))
-        with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
-            self.assertIn("design is not available in this release", self.refused("DESIGN", self.voices))
-
-    def test_a_designed_voice_without_a_description_is_refused(self):
-        for description in (None, "", " "):
-            with self.subTest(description=description):
-                self.assertIn("no description", self.refused("A", {"A": {"type": "design", "description": description}}))
+        self.assertEqual(self.refused("A", {"A": {"type": "design", "description": "Male, low."}}),
+                         "Design a reference and save it as a clone voice.")
 
     def test_missing_reference_is_refused(self):
         whole = self.voices["CLONE"]
@@ -7293,12 +7289,11 @@ class RoutingTests(unittest.TestCase):
                     != pm.render_signature(c, self.voices, _settings(**tts_cfg))]
         self.assertEqual(changed(drama3_url="http://x:1", voice_design_url="http://x:2", drama3_max_input_chars=100,
                                  check_clips=False, max_chunk_chars=100, parallel_workers=2), [])
-        self.assertEqual(changed(language="English"), ["CLONE", "CUSTOM", "DESIGN"])
+        self.assertEqual(changed(voice_design_model="other", voice_design_engine="pytorch"), [])
+        self.assertEqual(changed(language="English"), ["CLONE", "CUSTOM"])
         self.assertEqual(changed(clone_engine="qwen"), ["CLONE"])
         self.assertEqual(changed(drama3_model="other"), ["CLONE"])
         self.assertEqual(changed(clone_instruct_mode="reference_only"), ["CLONE"])
-        self.assertEqual(changed(voice_design_model="other"), ["DESIGN"])
-        self.assertEqual(changed(voice_design_engine="pytorch"), ["DESIGN"])
 
     def test_a_label_with_outer_spaces_has_the_signature_of_its_speaker(self):
         pm = self.project()
@@ -7321,10 +7316,10 @@ class RoutingTests(unittest.TestCase):
     def test_language_change_makes_clips_stale(self):
         pm = self.project(self.voices, check_clips=False)
         with contextlib.redirect_stdout(io.StringIO()):
-            pm.generate_chunks_batch([0, 1, 2], -1, 3)
-        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["done"] * 3)
+            pm.generate_chunks_batch([0, 1], -1, 2)
+        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["done"] * 2)
         config_store.save(self.config, {"language": "English"})
-        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["pending"] * 3)
+        self.assertEqual([c["status"] for c in pm.refresh_stale()], ["pending"] * 2)
 
     def test_a_clip_without_a_route_is_not_current(self):
         for name, change in (("voice", {"type": "lora"}), ("reference", {"ref_audio": "gone.wav"})):
@@ -7418,7 +7413,8 @@ class RoutingTests(unittest.TestCase):
                 os.remove(pm.chunks_path)
 
     def test_engine_renders_each_line_by_its_route(self):
-        voices = {**self.voices, "LORA": {"type": "lora", "adapter_path": "x"}}
+        voices = {**self.voices, "LORA": {"type": "lora", "adapter_path": "x"},
+                  "DESIGN": {"type": "design", "description": "Male, low."}}
         engine = tts.TTSEngine(_settings())
         used = []
 
@@ -7429,15 +7425,15 @@ class RoutingTests(unittest.TestCase):
               mock.patch.object(engine, "_drama3_batch_clone", batch("drama3")),
               mock.patch.object(engine, "_local_batch_clone", batch("base")),
               mock.patch.object(engine, "_local_batch_lora", batch("lora")),
-              mock.patch.object(engine, "generate_design_voice",
-                                lambda text, *args: used.append(("design", [text]))),
+              mock.patch.object(engine, "generate_voice_design", lambda *args, **kwargs: used.append(("design", args))),
               contextlib.redirect_stdout(io.StringIO())):
             result = engine.generate_batch([{"index": n, "speaker": s, "text": s, "instruct": ""}
                                             for n, s in enumerate([*voices, "NOBODY"])], voices, self.root)
-        self.assertEqual(sorted(used), [("custom", ["CUSTOM"]), ("design", ["DESIGN"]), ("drama3", ["CLONE"])])
-        self.assertEqual(sorted(result["completed"]), [0, 1, 2])
-        self.assertEqual([i for i, _ in result["failed"]], [3, 4])
-        self.assertIn("NOBODY: no voice", result["failed"][1][1])
+        self.assertEqual(sorted(used), [("custom", ["CUSTOM"]), ("drama3", ["CLONE"])])
+        self.assertEqual(sorted(result["completed"]), [0, 1])
+        self.assertEqual([i for i, _ in result["failed"]], [2, 3, 4])
+        self.assertEqual(result["failed"][1][1], "DESIGN: Design a reference and save it as a clone voice.")
+        self.assertIn("NOBODY: no voice", result["failed"][2][1])
         for speaker in ("LORA", "NOBODY"):
             with self.assertRaises(routing.RouteError):
                 engine.generate_voice("x", "", speaker, voices, os.path.join(self.root, "x.wav"))
@@ -7977,7 +7973,8 @@ class ProjectTests(unittest.TestCase):
         ref = os.path.join(self.root, "ref.wav")
         with open(ref, "wb") as f:
             f.write(b"x")
-        voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "seed": 3}
+        voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "seed": 3,
+                 "description": "What the clip was designed from."}
         for name, engine, model in (("drama3", "drama3", "drama-3"),
                                     ("qwen", "qwen_base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")):
             with self.subTest(engine=name), mock.patch("hashlib.sha256", wraps=hashlib.sha256) as sha256:
@@ -7986,8 +7983,7 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(json.loads(sha256.call_args.args[0]), {
                     "text": "За́мок.", "instruct": "Sad.", "speaker": "A",
                     "voice": {"type": "clone", "voice": None, "character_style": None, "default_style": None,
-                              "ref_audio": "ref.wav", "ref_text": "Ref.", "adapter_id": None, "adapter_path": None,
-                              "description": None},
+                              "ref_audio": "ref.wav", "ref_text": "Ref.", "adapter_id": None, "adapter_path": None},
                     "files": {"ref_audio": [stat.st_mtime_ns, stat.st_size]},
                     "engine": {"mode": "local", "language": "Russian", "clone_engine": engine, "drama3_model": model,
                                "clone_instruct_mode": "line_only"}})
@@ -9993,12 +9989,33 @@ class ProjectApiTests(ProjectAppCase):
             self.assertEqual(json.loads(asyncio.run(app.get_config()).body)["problems"],
                              ["language: French is not available in this release",
                               "tts.check_threads: Input should be less than or equal to 64 (value: 99)"])
-        with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom", "clone"]):
-            with self.assertRaisesRegex(ValueError, "design is not available in this release"):
-                app.VoiceConfigItem(type="design")
-        app.VoiceConfigItem(type="design")
+        with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom"]):
+            with self.assertRaisesRegex(ValueError, "clone is not available in this release"):
+                app.VoiceConfigItem(type="clone")
+        app.VoiceConfigItem(type="clone")
         with self.assertRaisesRegex(ValueError, "Auto is not available in this release"):
             app.VoiceDesignPreviewRequest(description="x", sample_text="x", language="Auto")
+
+    def test_design_voice_type_is_refused(self):
+        """The save, the card, the route and the render say the same."""
+        reason = "Design a reference and save it as a clone voice."
+        old = {"type": "design", "description": "Low.", "seed": "-1"}
+        stored = {**_custom_voices("A"), "B": old}
+        utils.atomic_json_write(stored, self.app.VOICE_CONFIG_PATH)
+        reply = self.save_voices({"A": {"type": "custom", "voice": "Serena"}, "B": {"type": "design", "description": "High."}})
+        self.assertEqual(reply.status_code, 422)
+        self.assertEqual([(e["loc"], e["msg"]) for e in reply.json()["detail"]], [(["body", "voices", "B", "type"], reason)])
+        self.assertEqual(self.voices(), stored)
+        self.assertEqual({v["name"]: v["type_refused"] for v in self.request("GET", "/api/voices").json()},
+                         {"A": None, "B": reason})
+        self.assertEqual(self.request("GET", "/api/routes").json()["B"], {"error": reason})
+        for indices in ([1], [0, 1]):
+            reply = self.request("POST", "/api/generate_batch", self.batch(indices).model_dump())
+            self.assertEqual((reply.status_code, reply.json()["route_errors"]), (409, {"B": reason}))
+        # The card saves only what the user changes; an alias gives the lines a voice.
+        self.assertEqual(self.save_voices({"B": {"alias_of": "A"}}).status_code, 200)
+        self.assertEqual(self.voices(), {**stored, "B": {**old, "alias_of": "A"}})
+        self.assertEqual(self.request("GET", "/api/routes").json()["B"]["engine"], "qwen_custom")
 
     def test_a_deferred_voice_stays_as_it_is(self):
         app = self.app
@@ -10061,10 +10078,11 @@ class ProjectApiTests(ProjectAppCase):
         app = self.app
         voices = {"RYAN": {"type": "custom", "voice": "Ryan"}, "EMPTY": {"type": "custom"}, "NONE": {},
                   "ALIAS": {"alias_of": "RYAN"}, "TO NONE": {"alias_of": "EMPTY"}, "ONE": {"alias_of": "TWO"},
-                  "TWO": {"alias_of": "ONE"}, "LOST": {"alias_of": "GONE"}, "DESIGN": {"type": "design", "description": "Low."}}
+                  "TWO": {"alias_of": "ONE"}, "LOST": {"alias_of": "GONE"},
+                  "CLONE": {"type": "clone", "ref_audio": "a.wav", "ref_text": "A."}}
         utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in [*voices, "NEW"]], app.CHUNKS_PATH)
         utils.atomic_json_write(voices, app.VOICE_CONFIG_PATH)
-        self.assertEqual({v["name"] for v in asyncio.run(app.get_voices(self.app.Response())) if v["has_voice"]}, {"RYAN", "ALIAS", "DESIGN"})
+        self.assertEqual({v["name"] for v in asyncio.run(app.get_voices(self.app.Response())) if v["has_voice"]}, {"RYAN", "ALIAS", "CLONE"})
 
     def test_a_project_with_deferred_voices_and_settings_opens(self):
         app = self.app
@@ -11821,7 +11839,7 @@ class PersonaStageTests(ProjectAppCase):
                 ("nothing", {}, True), ("cleared card", {"ANNA": {"type": "custom", "voice": None}}, True),
                 ("only a reference file", {"ANNA": {"persona_ref": "persona_refs/a.json"}}, True),
                 ("preset", {"ANNA": {"type": "custom", "voice": "Ryan"}}, False),
-                ("described", {"ANNA": {"type": "design", "description": "Low."}}, False),
+                ("a type that is not available", {"ANNA": {"type": "design", "description": "Low."}}, True),
                 ("clip", {"ANNA": clone}, False), ("clip is gone", {"ANNA": {**clone, "ref_audio": "gone.wav"}}, True),
                 ("own clip without a transcript", {"ANNA": {**clone, "ref_text": ""}}, False),
                 ("designed clip without a transcript", {"ANNA": {**clone, "ref_text": "", "ref_designer": {
@@ -13189,7 +13207,8 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
 
     def test_retries_batch_the_lines_as_the_settings_say(self):
-        utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "design", "description": "Male."}},
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "B."}},
                                 self.pm.voice_config_path)
         first, second, third = self.LINES
         for grouped, order in ((True, [first, third, second]), (False, [first, second, third])):

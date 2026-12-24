@@ -37,7 +37,7 @@ def effective_seed(batch_seed, voice_data):
 class TTSEngine:
     """Renders lines and designs voices with the settings `config` (config_store.effective).
 
-    routing.resolve picks the engine of each voice:
+    routing.resolve picks the engine of each voice, routing.design_route that of voice design:
       - "drama3": Fish Audio Drama 3 on the audio.cpp server (drama3_tts.py), one request at a
         time, reading plain text with the line's instruct as a leading "[direction]".
       - "qwen_base", "qwen_custom": the Qwen3-TTS model in this process. Clones receive each
@@ -791,8 +791,6 @@ class TTSEngine:
             self._drama3_generate_clone(text, speaker, voice_config, output_path, instruct_text)
         elif engine == "qwen_base":
             self._local_generate_clone(text, speaker, voice_config, output_path, instruct_text)
-        elif engine == "qwen_design":
-            self.generate_design_voice(text, instruct_text, voice_config[speaker], output_path)
         else:
             self._local_generate_custom(text, instruct_text, speaker, voice_config, output_path)
 
@@ -895,22 +893,6 @@ class TTSEngine:
         audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]
         self._save_wav(audio, sr, wav_path)
         return sr, len(audio) / sr
-
-    def generate_design_voice(self, text, instruct_text, voice_data, output_path):
-        """Generate audio using VoiceDesign model with combined description + instruct.
-
-        The voice_data 'description' field provides the base voice identity,
-        and the per-line instruct_text is appended for delivery/emotion direction.
-        """
-        import shutil
-
-        description = voice_data["description"].strip()
-        instruct = (instruct_text or "").strip()
-        if instruct:
-            description = f"{description}, {instruct}"
-
-        wav_path, sr = self.generate_voice_design(description=description, sample_text=text)
-        shutil.copy2(wav_path, output_path)
 
     # ── LoRA voice generation ────────────────────────────────────
 
@@ -1058,7 +1040,7 @@ class TTSEngine:
         if self._compile_codec_enabled:
             self._reset_compile_cache()
 
-        by_engine = {"qwen_custom": [], "drama3": [], "qwen_base": [], "qwen_design": []}
+        by_engine = {"qwen_custom": [], "drama3": [], "qwen_base": []}
         for chunk in chunks:
             try:
                 by_engine[routing.resolve(chunk["speaker"], voice_config, self.config).engine].append(chunk)
@@ -1074,16 +1056,6 @@ class TTSEngine:
                 results["completed"].extend(batch_results["completed"])
                 results["failed"].extend(batch_results["failed"])
                 self._clear_gpu_cache()
-
-        # Design voices one by one: each line has its own description.
-        for chunk in by_engine["qwen_design"]:
-            idx = chunk["index"]
-            try:
-                self.generate_design_voice(chunk["text"], chunk.get("instruct", ""), voice_config[chunk["speaker"]],
-                                           os.path.join(output_dir, f"temp_batch_{idx}.wav"))
-                results["completed"].append(idx)
-            except Exception as e:
-                results["failed"].append((idx, str(e)))
 
         return results
 

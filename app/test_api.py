@@ -719,7 +719,7 @@ def test_capabilities_are_exactly_the_core_set():
     r = get("/api/capabilities")
     assert_status(r, 200)
     if r.json() != {"languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
-                    "voice_types": ["custom", "clone", "design"], "tts_modes": ["local"]}:
+                    "voice_types": ["custom", "clone"], "tts_modes": ["local"]}:
         raise TestFailure(f"Unexpected capabilities: {r.text}")
 
 
@@ -759,10 +759,11 @@ def test_deferred_voice_types_are_rejected():
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(stored, f)
-        for voice_type in ("lora", "builtin_lora", "external"):
-            r = post_voices({"ELENA": RYAN, "MARCUS": {"type": voice_type}})
+        for voice_type, reason in (*((name, f"{name} is not available in this release") for name in ("lora", "builtin_lora", "external")),
+                                   ("design", "Design a reference and save it as a clone voice.")):
+            r = post_voices({"ELENA": RYAN, "MARCUS": {"type": voice_type, "description": "Low."}})
             assert_status(r, 422)
-            if "MARCUS" not in r.text or f"{voice_type} is not available in this release" not in r.text:
+            if "MARCUS" not in r.text or reason not in r.text:
                 raise TestFailure(f"The refusal does not name the speaker and the type: {r.text}")
         if json.loads(read(path)) != stored:
             raise TestFailure(f"A refused save changed the voices: {read(path)}")
@@ -2189,6 +2190,61 @@ def test_one_narrator_renders_without_llm_and_designer():
             remove_data_root(root)
 
 
+def test_a_designed_narrator_is_rendered_from_one_saved_clip():
+    """On a server of its own: the voice is designed once and saved as a clone voice, the voice design server
+    stops, and every line of the book is rendered from that clip."""
+    global BASE_URL
+    shared_url, said, spoken = BASE_URL, "The rain fell on the old mill.", []
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = os.path.join(tmp, "voice.wav")
+        write_wav(wav)
+
+        def speak(request):
+            spoken.append(json.loads(request))
+            return read(wav)
+
+        with mock.patch.dict(os.environ, {"HF_HOME": tmp, "HF_HUB_OFFLINE": "1"}):
+            process, BASE_URL, root = start_test_server(None)
+        try:
+            with answering_server(200, "audio/wav", speak) as (drama3_url, _):
+                with answering_server(200, "audio/wav", read(wav)) as (design_url, designs):
+                    ok(post("/api/config", json={"language": "English", "tts": {
+                        "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False,
+                        "voice_design_engine": "audiocpp", "voice_design_url": design_url}}))
+                    ok(upload_text(f"{TEST_PREFIX}designed.txt", "\n\n".join(
+                        f"Chapter {n}\n\n" + "The rain fell all day, and nobody came. " * 12 for n in (1, 2, 3)).encode()))
+                    generate_with_one_narrator("Olga")
+                    preview = ok(post("/api/voice_design/preview", json={"description": "Low, calm.", "sample_text": said}))
+                    voice_id = ok(post("/api/voice_design/save", json={
+                        "name": f"{TEST_PREFIX}narrator", "description": "Low, calm.", "sample_text": said,
+                        "preview_file": preview["audio_url"].rsplit("/", 1)[-1]}))["voice_id"]
+                clip = "designed_voices/" + next(v["filename"] for v in ok(get("/api/voice_design/list")) if v["id"] == voice_id)
+                ok(post_voices({"Olga": {"type": "clone", "ref_audio": clip, "ref_text": said}}))
+                lines = ok(get("/api/chunks"))
+                ok(post("/api/generate_batch", json=with_voices(indices=[line["id"] for line in lines])))
+                if not wait_for_task("audio", 120, poll_interval=0.2):
+                    raise TestFailure("The render did not end within 120s")
+                lines = ok(get("/api/chunks"))
+            if len(lines) < 6 or [line["status"] for line in lines] != ["done"] * len(lines) or len(designs) != 1:
+                raise TestFailure(f"Expected one design and a clip for every line: {len(designs)} designs, {lines}")
+            clips = {(os.path.normcase(os.path.realpath(r["voice_ref"])), r["reference_text"]) for r in spoken}
+            if clips != {(os.path.normcase(os.path.realpath(os.path.join(root, clip))), said)} or len(spoken) <= len(lines):
+                raise TestFailure(f"Lines were rendered from other clips: {clips}, {len(spoken)} requests")
+            # The render_sig of every line names this clip: with another one in its place all are out of date.
+            os.utime(os.path.join(root, clip), (1, 1))
+            if {line["status"] for line in ok(get("/api/chunks"))} != {"pending"}:
+                raise TestFailure("A line does not depend on the narrator's clip")
+        finally:
+            BASE_URL = shared_url
+            stop_server(process)
+            remove_data_root(root)
+
+
 def test_generate_script_again_asks_only_for_the_failed_lines():
     """On a server of its own, with an LLM that cannot script one paragraph at first."""
     global BASE_URL
@@ -3347,6 +3403,7 @@ def run_all_tests():
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
     run_test("render_with_a_stale_voice_revision_is_refused", test_render_with_a_stale_voice_revision_is_refused)
     run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
+    run_test("a_designed_narrator_is_rendered_from_one_saved_clip", test_a_designed_narrator_is_rendered_from_one_saved_clip)
     run_test("generate_script_again_asks_only_for_the_failed_lines",
              test_generate_script_again_asks_only_for_the_failed_lines)
     run_test("unreachable_drama3_fails_the_line", test_unreachable_drama3_fails_the_line)

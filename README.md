@@ -53,7 +53,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Natural Pauses** - Configurable silence between speakers (default 500ms), same-speaker segments (default 250ms) and scene breaks (default 1500ms)
 
 ### Not Available in This Release
-Other languages (Auto included), an external Gradio TTS server, LoRA voices and their training, the dataset builder and the dataset preparer. The page does not offer them, and the API refuses them:
+Other languages (Auto included), an external Gradio TTS server, LoRA voices and their training, voices designed anew for every line (`design`), the dataset builder and the dataset preparer. The page does not offer them, and the API refuses them:
 - A `config.json` that names one of them is reported as invalid; check the settings and click **Save Configuration**
 - A voice of such a type stays in the project as it is and its card says so. Its lines are not rendered until you choose another type or an alias
 - Datasets and adapters that are already on disk are kept
@@ -221,7 +221,7 @@ Configure your LLM connection and TTS engine. At minimum you need:
 
 **Step 3 — Voices**
 Each character detected in the script gets a voice card. For each speaker:
-- Choose a voice type: Custom Voice (easiest), Voice Clone, or Voice Design
+- Choose a voice type: Custom Voice (easiest) or Voice Clone. For a voice from a description, design a reference in the Voice Designer, save it and pick it under Voice Clone
 - For Custom Voice, pick from 9 presets (Ryan, Serena, Aiden, etc.) and optionally set a character style (e.g., "Heavy Scottish accent")
 - A speaker without a voice is not rendered: no other voice stands in, and rendering its lines is refused with the reason
 - **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters. Another click keeps the voices that you chose. With **Only speakers without a voice** (ticked by default once a speaker has a voice) it keeps every other voice too; without it, changed lines, prompts or settings give the generated voices anew
@@ -262,7 +262,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
 - **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
-- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips, the Designer and Voice Design voices: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
+- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
 - **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in two halves). On by default
@@ -334,10 +334,7 @@ Aliases resolve transitively (A → B → C uses C's config). Only a speaker tha
 - A clip that cannot work is refused with the reason: a file that is no audio, a silent one, one without its transcript, or one over 30 s for Drama 3. A voice that has such a clip already keeps it, and its card says what is wrong; its lines fail before the render starts. Drama 3 also gets one short test request for each new clip then, so a clip that its server cannot read fails only the lines of that voice
 - Local Qwen and Drama 3 clone voices receive each line's instruct and, if selected, the character style (see **Clone Voice Instructions** in Setup)
 
-**Voice Design Mode:**
-- Set a base voice description (e.g., "Young strong soldier")
-- Each line's instruct is appended as delivery/emotion direction
-- Generates voice on-the-fly using the VoiceDesign model — ideal for minor characters
+**A designed voice** is designed once, also for a single narrator: describe it in the Voice Designer, listen to the preview and save it, then select it here under **Voice Clone**. Every line is rendered from that one clip, so the voice stays the same through the book, and the voice design server is not needed any more. Designing each line anew from a description (voice type `design`) is not available: a voice of that type stays in the project, and its card says what to do.
 
 ### Voice Designer Tab
 Create new voices from text descriptions without needing reference audio.
@@ -378,7 +375,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 - **3-6x real-time throughput** - With codec compilation enabled, batches of 20-60 chunks process at 3-6x real-time speed
 - **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
 - **Seeds** - All voices share the `Batch Seed` from config when it is set; otherwise each voice uses its own seed (empty or -1 = random)
-- **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones and Voice Design are sequential
+- **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones are sequential
 - **Parallel Workers** setting controls batch size (higher values use more VRAM)
 
 ### Result Tab

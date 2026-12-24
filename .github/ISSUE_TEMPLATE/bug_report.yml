@@ -83,7 +83,6 @@ body:
       options:
         - Custom Voice
         - Voice Clone
-        - Voice Design
         - Not applicable
     validations:
       required: false
