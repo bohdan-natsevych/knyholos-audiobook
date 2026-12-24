@@ -6429,9 +6429,10 @@ class _FakeDrama3Server:
                 time.sleep(0.2)
                 with fake._lock:
                     fake.active -= 1
+                refused = fake.refuse(body)
                 data = fake.wav if fake.reply is None else fake.reply
                 status = fake.status
-                if fake.refuse(body):
+                if refused:
                     status, data = 400, b"cannot read the reference"
                 try:
                     self.send_response(status)
@@ -6547,11 +6548,13 @@ class Drama3ClientTests(unittest.TestCase):
         self.assertEqual(len(self.server.bodies), 4)
 
     def test_a_refused_reference_is_probed_again(self):
-        for status, reply in ((400, b"cannot open"), (500, b"boom"), (200, b"no audio")):
+        for status, reply, of_the_clip in ((400, b"cannot open", True), (422, b"bad clip", True), (500, b"boom", False),
+                                           (502, b"", False), (200, b"no audio", False)):
             self.server.status, self.server.reply = status, reply
-            with self.subTest(status), self.assertRaises(drama3_tts.Drama3Error) as caught:
-                self.client.probe_reference(self.ref, "Текст.")
-            self.assertNotIsInstance(caught.exception, drama3_tts.Drama3NoAnswer)
+            with self.subTest(status):
+                with self.assertRaises(drama3_tts.Drama3Error) as caught:
+                    self.client.probe_reference(self.ref, "Текст.")
+                self.assertEqual(not isinstance(caught.exception, drama3_tts.Drama3NoAnswer), of_the_clip)
         self.server.status, self.server.reply = 200, None
         self.client.probe_reference(self.ref, "Текст.")
 
@@ -11385,6 +11388,26 @@ class ReferenceCheckTests(ProjectAppCase):
                 self.assertEqual([status for status, _ in rendered], ["error", "done", "error", "done"])
                 self.assertEqual(rendered[0][1], "A: the reference clip has no speech: it is silent")
                 self.assertFalse([b for b in self.server.bodies if b["voice_ref"].endswith("silent.wav")])
+
+    def test_a_failed_test_request_costs_one_line_at_most(self):
+        """An error of the server says nothing about the clip."""
+        self.clip("a.wav")
+        self.voices(A="a.wav", B="a.wav", C="a.wav")
+        for how in ("batch", "parallel", "lines"):
+            with self.subTest(how):
+                drama3_tts._read_references.clear()
+                self.server.status, first = 500, threading.Event()
+
+                def recovers(body):
+                    self.server.status = 500 if not first.is_set() else 200
+                    first.set()
+                    return False
+                self.server.refuse = recovers
+                rendered = self.render(how)
+                self.assertTrue(first.is_set())
+                failed = [error for status, error in rendered if status != "done"]
+                self.assertLessEqual(len(failed), 1, rendered)
+                self.assertFalse([error for error in failed if "reference clip" in error])
 
     def test_a_server_that_is_down_gives_its_own_error(self):
         for name in "ab":

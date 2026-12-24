@@ -29,7 +29,7 @@ class Drama3Error(RuntimeError):
 
 
 class Drama3NoAnswer(Drama3Error):
-    """The server did not deal with the request: it is not reachable, too slow or busy."""
+    """The server did not deal with the request: it is not reachable, too slow or busy, or has an error of its own."""
 
 
 def _direction_part(text):

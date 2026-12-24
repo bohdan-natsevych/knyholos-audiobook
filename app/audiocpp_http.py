@@ -7,9 +7,10 @@ import urllib.request
 
 def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, output_path, no_answer_cls=None):
     """POST body to {url}/v1/audio/speech while holding lock and write the returned WAV
-    to output_path (None: throw it away). Every failure raises error_cls, and no_answer_cls when
-    the server did not deal with the request: it is not reachable, too slow or busy. server_name
-    ("Drama 3") and start_step ("Step 11") name the server and the notebook step that starts it."""
+    to output_path (None: throw it away). A request that the server refuses (HTTP 4xx) raises
+    error_cls, every other failure no_answer_cls, since it says nothing about the request: the server is
+    not reachable, too slow or busy, or has an error of its own. server_name ("Drama 3") and start_step
+    ("Step 11") name the server and the notebook step that starts it."""
     no_answer_cls = no_answer_cls or error_cls
     request = urllib.request.Request(f"{url}/v1/audio/speech", method="POST",
                                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -20,8 +21,8 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
                 audio = response.read()
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")
-            refused = no_answer_cls if e.code == 503 else error_cls
-            raise refused(f"{server_name} server returned HTTP {e.code}: {detail[:300]}") from e
+            refused = 400 <= e.code < 500
+            raise (error_cls if refused else no_answer_cls)(f"{server_name} server returned HTTP {e.code}: {detail[:300]}") from e
         except (urllib.error.URLError, ConnectionRefusedError) as e:
             raise no_answer_cls(
                 f"{server_name} server is not reachable at {url}: start it (notebook {start_step})") from e
@@ -30,7 +31,7 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
         except OSError as e:
             raise no_answer_cls(f"{server_name} request to {url} failed: {e}") from e
     if not audio.startswith(b"RIFF"):
-        raise error_cls(f"{server_name} server did not return WAV audio: {audio[:200]!r}")
+        raise no_answer_cls(f"{server_name} server did not return WAV audio: {audio[:200]!r}")
     if output_path is not None:
         with open(output_path, "wb") as f:
             f.write(audio)
