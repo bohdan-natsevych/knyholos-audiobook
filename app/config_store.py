@@ -56,7 +56,7 @@ class _Settings(BaseModel):
 class LLMConfig(_Settings):
     base_url: str = "http://127.0.0.1:8080/v1"
     api_key: str = "local"
-    model_name: str = "qwen3.6-35b-a3b"
+    model_name: str = "qwen4-35b-a3b"
 
 
 class TTSConfig(_Settings):
