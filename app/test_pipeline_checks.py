@@ -1365,6 +1365,53 @@ class SpeakerCheckTests(unittest.TestCase):
                     flags = _flags(lines, before + line + after, self.DASH_GUIDE)
                     self.assertEqual([flag for flag in flags if flag[0] == len(lines) - 1], [])
 
+    # Олег tells a story aloud, and its paragraphs have no dash.
+    TOLD = ("Вечером все собрались у печи.", "– Ты ведь знал мельника? – спросила Вера.", "– Знал. Дело было так.",
+            "Мельник держал лодку. Мой отец плавал с ним за солью.", "Весной лодка утонула, и мельник уехал к сестре.",
+            "Олег подбросил дров и замолчал.", "– Жаль его, – сказала Вера.", "Она поставила фонарь на стол.")
+
+    def flagged_as_narration(self, paragraphs, speaker, **kwargs):
+        """The numbers of the `paragraphs` without a dash that are flagged as narration when `speaker` has them all."""
+        lines = _lines(*(("NARRATOR" if p.startswith("–") else speaker, p) for p in paragraphs))
+        return [i for i, kind in _flags(lines, "\n\n".join(paragraphs), self.DASH_GUIDE, **kwargs)
+                if kind == "narration_as_character"]
+
+    def test_a_story_told_over_paragraphs_without_a_dash_is_no_sure_narration(self):
+        # Where the paragraph names Олег, it is not he who tells it.
+        self.assertEqual(self.flagged_as_narration(self.TOLD, "ОЛЕГ"), [0, 5, 7])
+        self.assertEqual(self.flagged_as_narration(self.TOLD, "РАССКАЗЧИК", aliases={"РАССКАЗЧИК": "ОЛЕГ"}), [0, 5, 7])
+        self.assertEqual(self.flagged_as_narration(self.TOLD, "ВЕРА"), [0, 7])
+        self.assertEqual(_flags(_lines(*(("NARRATOR", p) for p in self.TOLD if p[0] != "–")), "\n\n".join(self.TOLD)), [])
+
+    def test_what_shows_that_a_story_goes_on(self):
+        opening, asked, begun, *_ = self.TOLD
+        plain, mine = "Мельник держал лодку и возил соль.", "Мой отец его знал."
+        yours = "Вы таких лодок не видели."
+        for paragraphs, flagged in (
+                ((opening, asked, begun, plain), [0, 3]),
+                ((opening, asked, begun, plain, mine), [0]),
+                ((opening, asked, begun, plain, plain, mine), [0, 3, 4, 5]),
+                ((opening, asked, "– Так слушайте:", plain, plain), [0]),
+                ((opening, asked, "– Знал, – сказал Олег и начал так:", plain), [0, 3]),
+                ((opening, asked, begun, mine, "Глава 2", plain), [0, 5]),
+                ((opening, asked, begun, mine, "***", plain), [0, 5]),
+                # The one who tells this book says "я" himself.
+                (("Я жил тогда у моря.", asked, begun, mine, plain), [0, 3, 4]),
+                (("Я жил тогда у моря.", asked, begun, yours, plain), [0]),
+                # A teller can say his own name, and a word that is no name can be anybody.
+                ((opening, asked, begun, "Нас было двое: я, Олег, и мельник.", plain), [0])):
+            with self.subTest(paragraphs=paragraphs):
+                found = self.flagged_as_narration(paragraphs, "ОЛЕГ")
+                self.assertEqual([i for i in found if paragraphs[i] not in ("Глава 2", "***")], flagged)
+        self.assertEqual(self.flagged_as_narration((opening, asked, begun, mine, "Старый мельник его боялся."), "МЕЛЬНИК"), [0])
+
+    def test_a_story_does_not_go_back_as_narration(self):
+        book = "\n\n".join(self.TOLD)
+        paragraphs = [mark for mark in dict.fromkeys(script_check.book_marks(book, "Russian")) if mark is not None]
+        self.assertEqual([book.split("\n")[n] for n in paragraphs],
+                         [self.TOLD[0], self.TOLD[1], self.TOLD[6], self.TOLD[7]])
+        self.assertIsNone(speaker_checks.undecided_note(book, "Russian"))
+
     def test_the_log_names_a_book_whose_marks_do_not_tell_the_speakers(self):
         dashes = "– Пора, – сказал Олег.\n\nДождь перестал.\n\n" * 4 + "Стемнело. – Олег стоял у ворот и ждал."
         quotes = "“It is time,” said Oleg.\n\nThe rain had stopped.\n\n" * 4 + "“The boat ‘waits."

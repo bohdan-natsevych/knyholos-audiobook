@@ -21,7 +21,8 @@ from script_check import _DASHES, _in_open_quotations, _paragraphs, _plain_chars
 from utils import project_book, read_book, read_json_object
 
 NARRATOR = "NARRATOR"
-NARRATION, SPEECH, QUOTE = 0, 1, 2
+# STORY: narration, or a story that a character tells aloud (_mark_stories).
+NARRATION, SPEECH, QUOTE, STORY = 0, 1, 2, 3
 
 # Every long dash, and a hyphen between spaces or before one behind a punctuation mark ("Да,- сказал он").
 _DASH = re.compile(r"[‒–—―−⸺⸻﹘─]|(?:(?<!\S)|(?<=[,.!?…:;»”\"]))-{1,2}(?=\s)")
@@ -90,6 +91,9 @@ _UNDASHED = re.compile(r"(?<=[,!?…])\s+([а-яё]+)\s+([А-Яа-яЁё]+)((?=\
 _PRONOUN_GENDER = {"он": "male", "она": "female", "he": "male", "she": "female"}
 _FIRST_PERSON = re.compile(r"\bя\s+([а-яё]{2,}л(а?))\b", re.I)
 _ATTRIBUTION_WORDS = 5
+# CLAUDE CODE: One of so many first paragraphs of a story has to show that a character tells it. Of 1532 paragraphs of
+# sure narration behind dialogue in a novel, 12 count as a story with 2, and 76 with 8.
+_STORY_BEGINNING = 2
 # Lines are aligned with the book in blocks of this many words.
 _ALIGN_BLOCK = 400
 
@@ -246,7 +250,7 @@ def _told(text, start, end, kind, quotes=()):
 
 def speech_codes(text):
     """One code per character of `text`, a part of a Russian book: SPEECH, NARRATION, or QUOTE where the marks do
-    not tell (english_speech_codes: those of an English one).
+    not tell (english_speech_codes: those of an English one), or STORY where a character may go on telling.
 
     A paragraph that starts with a dash is dialogue: speech up to a dash behind a punctuation mark with the
     narrator's words after it, and speech again behind the next one (_told). In other paragraphs a dash behind the
@@ -274,7 +278,37 @@ def speech_codes(text):
         _mark_code_and_telepathy(text, codes, first, start, end)
         if n in quoted_before or _UNKNOWN_IN_RUSSIAN.search(line):
             codes[start:end] = codes[start:end].replace(bytes([NARRATION]), bytes([QUOTE]))
+    _mark_stories(text, codes)
     return codes
+
+
+def _mark_stories(text, codes):
+    """Codes STORY for the narration that can be a story told by a character: speech that goes on in paragraphs
+    without a dash, up to the next one with a dash, heading or scene break. It is one when speech that ends with a
+    colon announces it ("– Так слушайте:"), or when one of its first paragraphs has an "я" or a "вы". The teller of the
+    book can be an "я" too: when most paragraphs in front of the first dialogue of a part have one, only "вы" counts."""
+    openings, dialogues, dialogue = [], [], None
+    for m in _PARAGRAPH.finditer(text):
+        paragraph = m.group().strip()
+        if is_scene_break(paragraph) or heading_text(paragraph, "Russian") is not None:
+            dialogue = None
+        elif _OPENING_DASH.match(paragraph):
+            dialogue = [m]
+            dialogues.append(dialogue)
+        elif paragraph:
+            (openings if dialogue is None else dialogue).append(m)
+
+    def says(m, persons):
+        return any(codes[w.start()] == NARRATION and w.group().lower() in persons for w in _WORD.finditer(text, *m.span()))
+
+    told_by_me = 2 * sum(says(m, _FIRST_PERSON_WORDS) for m in openings) > len(openings)
+    persons = _SECOND_PERSON if told_by_me else _SECOND_PERSON | _FIRST_PERSON_WORDS
+    for spoken, *story in dialogues:
+        last = spoken.start() + len(spoken.group().rstrip()) - 1
+        announced = text[last] == ":" and codes[last] == SPEECH
+        if story and (announced or any(says(m, persons) for m in story[:_STORY_BEGINNING])):
+            start, end = story[0].start(), story[-1].end()
+            codes[start:end] = codes[start:end].replace(bytes([NARRATION]), bytes([STORY]))
 
 
 def _mark_code_and_telepathy(text, codes, first, start, end):
@@ -681,11 +715,23 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
     guide_words = {tuple(name) for name, _ in names}
     book_word_list = sorted(set(book_words))
 
-    def code(book_index):
-        return codes[book_spans[book_index][0]]
-
     def paragraph(book_index):
         return bisect.bisect_right(para_starts, book_spans[book_index][0]) - 1
+
+    no_names = {word for word, (start, _) in zip(book_words, book_spans) if plain[start].islower()}
+    story_words = {}   # {paragraph: its words that can be a story}
+    for b, (start, _) in enumerate(book_spans):
+        if codes[start] == STORY:
+            story_words.setdefault(paragraph(b), set()).add(book_words[b])
+
+    def code(book_index, names=frozenset()):
+        """The code of a word for a line of the character called `names`. What can be a story is narration where it
+        names its teller without an "я", else as undecided as a QUOTE."""
+        found = codes[book_spans[book_index][0]]
+        if found != STORY:
+            return found
+        told = story_words[paragraph(book_index)]
+        return NARRATION if names & told and not told & _FIRST_PERSON_WORDS else QUOTE
 
     flags, position = [], 0
     for i, line in enumerate(lines):
@@ -696,10 +742,11 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
         if not any(b is not None for b in located):
             continue
         character = speaker != NARRATOR and speaker not in unnamed
+        own_names = {*words(speaker), *words(_resolve(speaker, aliases))} - no_names if character else frozenset()
         kinds, last = [], None
         for b in located:
             if b is not None:
-                c = code(b)
+                c = code(b, own_names)
                 last = c == SPEECH or (character and c == QUOTE)
             kinds.append(last)
         first_known = next(k for k in kinds if k is not None)
@@ -713,7 +760,7 @@ def check_lines(lines, book_text, guide=None, aliases=None, *, language, unnamed
             flags.append({"index": i, "kind": kind, "reason": reason, "speaker": suggested, "parts": parts,
                           "paragraph_speakers": []})
 
-        if speaker != NARRATOR and all(b is None or code(b) == NARRATION for b in located):
+        if speaker != NARRATOR and all(b is None or code(b, own_names) == NARRATION for b in located):
             flag("narration_as_character", "the book has no speech marker here: narration?", NARRATOR)
         elif character and not all(kinds):
             flag("mixed_line", "part of the line is narration in the book",
