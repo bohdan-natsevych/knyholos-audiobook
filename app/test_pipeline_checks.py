@@ -5839,6 +5839,10 @@ class PersonaTests(unittest.TestCase):
         Returns (root, voice_config)."""
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
+        book = os.path.join(root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("Здрасте, мама!")
+        utils.atomic_json_write({"input_file_path": book}, os.path.join(root, "state.json"))
         takes = [_write_tone(os.path.join(root, f"t{level}.wav"), level) for level in (1000, 2000)]
         check = {"takes": [{"path": takes[0], "match": 0.78, "heard": "Здрасте, мама!", "text": "Зъясьте, мама!"},
                            {"path": takes[1], "match": 0.7, "heard": "Здесь мама!", "text": "Зъясьте, мама!"}]}
@@ -7688,6 +7692,10 @@ class LanguageProfileTests(unittest.TestCase):
         self.assertEqual((lost["loses_route"], list(lost["route_errors"])), (["ANNA"], ["ANNA"]))
 
     def test_designed_references_have_the_language_of_the_book(self):
+        book = self.path("book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("Hello.")
+        utils.atomic_json_write({"input_file_path": book}, self.path("state.json"))
         take = _write_tone(self.path("take.wav"))
         voices = {"ANNA": {"type": "clone", "ref_language": "Russian"}}
         for language in self.CODES:
@@ -11040,7 +11048,7 @@ class VoiceAssetTests(ProjectAppCase):
 
     def test_a_clip_that_was_picked_for_another_voice_during_the_run_stays(self):
         clip = self.clip("designed_voices/old.wav", 7)
-        self.set_library({"id": "old", "name": "JACK", "filename": "old.wav", "persona": "JACK"})
+        self.set_library({"id": "old", "name": "JACK", "filename": "old.wav", "persona": "JACK", "source_id": self.source_id})
         self.set_voices({"JACK": self.clone(clip)})
         saver = generate_personas.VoiceConfigSaver(self.app.VOICE_CONFIG_PATH)
         voices = saver.load()
@@ -11299,29 +11307,42 @@ class VoiceAssetTests(ProjectAppCase):
             self.clip("mine.wav")
             self.assertEqual(self.save_voices({"A": self.clone("mine.wav")}).status_code, 200)
 
-    def test_the_personas_of_another_book_replace_none_of_the_book_before(self):
-        voices = {}
-        self.assertTrue(_design_persona(self.root, voices, "NARRATOR", self.take(1)))
-        self.set_voices(voices)
-        old, clip = voices["NARRATOR"]["ref_audio"], self.path(voices["NARRATOR"]["ref_audio"])
-        [entry] = voice_assets.read_library(self.root, "designed_voices")
-        for _ in self.damaged("designed_voices/manifest.json"):
-            before = project_files_of(self.root)
-            with self.assertRaises(voice_assets.LibraryError):
-                self.upload()
-            self.assertEqual((project_files_of(self.root), self.revisions()), (before, []))
-        self.assertEqual(self.upload(b"One. Two.", "again.txt")["voice_revision"], None)
-        self.assertEqual(voice_assets.read_library(self.root, "designed_voices"), [entry])
-        self.upload()
-        kept = {key: value for key, value in entry.items() if key != "persona"}
-        self.assertEqual(voice_assets.read_library(self.root, "designed_voices"), [kept])
-        voices = self.voices()
-        self.assertEqual(voices, {})
-        self.assertTrue(_design_persona(self.root, voices, "NARRATOR", self.take(2)))
-        self.assertTrue(os.path.exists(clip))
-        library = voice_assets.read_library(self.root, "designed_voices")
-        self.assertEqual((library[0], len(library), library[1]["persona"]), (kept, 2, "NARRATOR"))
-        self.assertNotEqual(voices["NARRATOR"]["ref_audio"], old)
+    def test_a_new_persona_replaces_only_those_of_its_own_book(self):
+        """The library is shared by all projects. After an upload and after an open of another book the persona of
+        an equal name leaves the entry and the clip of the other one; that of the same book replaces its own."""
+        def new_narrator(level):
+            voices = self.voices()
+            self.assertTrue(_design_persona(self.root, voices, "NARRATOR", self.take(level)))
+            return voices["NARRATOR"]["ref_audio"]
+
+        def library():
+            return {f"designed_voices/{e['filename']}": e.get("source_id") for e in self.library()}
+        books = [self.source_id]
+        self.set_voices({})
+        clips = [new_narrator(1)]
+        self.save("a")
+        books.append(self.upload()["source_id"])
+        self.assertEqual((self.voices(), library()), ({}, {clips[0]: books[0]}))
+        clips.append(new_narrator(2))
+        self.assertEqual(library(), dict(zip(clips, books)))
+        self.open("a")
+        self.assertEqual(self.voices()["NARRATOR"]["ref_audio"], clips[0])
+        clips.append(new_narrator(3))
+        self.assertEqual(library(), {clips[1]: books[1], clips[2]: books[0]})
+        self.assertEqual([os.path.exists(self.path(clip)) for clip in clips], [False, True, True])
+
+    def test_a_persona_entry_without_a_book_is_the_users(self):
+        for book in (True, False):
+            with self.subTest(book=book):
+                clip = self.clip("designed_voices/old.wav", 7)
+                self.set_library({"id": "old", "name": "JACK", "filename": "old.wav", "persona": "JACK"})
+                voices = self.set_voices({"JACK": self.clone(clip)})
+                if not book:
+                    os.remove(self.path("state.json"))
+                for level in (1, 2):
+                    self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(level)))
+                self.assertEqual((self.library()[0]["id"], len(self.library()), os.path.exists(self.path(clip))),
+                                 ("old", 2 if book else 3, True))
 
     def test_every_change_of_the_voices_names_the_new_ones(self):
         self.set_voices({"Olga": {"type": "custom", "voice": "Ryan"}})

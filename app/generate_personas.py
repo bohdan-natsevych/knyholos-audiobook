@@ -821,19 +821,21 @@ def _design_reference(engine, description, ref_text, route, takes=1):
 
 def _put_in_library(root, speaker, clip, **fields):
     """Give the speaker's new persona clip its entry in the library of designed voices, instead of the entries
-    that persona generation made for the speaker before and whose clip no voice has any more. An entry that the
-    user saved in the Designer has no "persona" and stays, also under the speaker's name. Returns the clips of
-    the entries that went. Call it when the voice is saved."""
+    that persona generation made for this speaker of this book before and whose clip no voice has any more. The
+    other entries stay, also under the speaker's name: those that the user saved in the Designer have no mark, and
+    all projects share the library, so that of another book's NARRATOR can be here too. Returns the clips of the
+    entries that went. Call it when the voice is saved."""
+    mark = voice_assets.persona_mark(root, speaker)
     with voice_assets.changed_library(root, voice_assets.DESIGNED) as library:
         users = voice_assets.references(root)
 
         def replaced(entry):
             path = voice_assets.clip_key(root, voice_assets.library_clip(voice_assets.DESIGNED, entry))
-            return entry.get("persona") == speaker and not any(user.startswith("voice:") for user in users.get(path, ()))
+            return voice_assets.has_mark(entry, mark) and not any(user.startswith("voice:") for user in users.get(path, ()))
 
         gone = [entry for entry in library if replaced(entry)]
         library[:] = [entry for entry in library if entry not in gone]
-        library.append(voice_assets.library_entry(clip, **{**fields, "persona": speaker}))
+        library.append(voice_assets.library_entry(clip, **{**fields, **mark}))
     return [voice_assets.library_clip(voice_assets.DESIGNED, entry) for entry in gone]
 
 
@@ -857,7 +859,7 @@ def resolve_ref_check(root, voice_config, speaker, take, use, save):
     if use not in ("script", "heard"):
         raise ValueError('use must be "script" or "heard"')
     # Before any change: a library that cannot be used refuses the fix.
-    listed = next((e for e in voice_assets.read_library(root, voice_assets.DESIGNED) if e.get("persona")
+    listed = next((e for e in voice_assets.read_library(root, voice_assets.DESIGNED) if e.get("persona") and e.get("source_id")
                    and voice_assets.clip_key(root, voice_assets.library_clip(voice_assets.DESIGNED, e))
                    == voice_assets.clip_key(root, old_clip)), None)
     chosen = takes[take]
@@ -881,10 +883,10 @@ def resolve_ref_check(root, voice_config, speaker, take, use, save):
             voice_assets.delete_if_unused(root, new_clip)
         raise
     if listed and new_clip:
-        own = listed["persona"] == speaker
+        own = voice_assets.has_mark(listed, voice_assets.persona_mark(root, speaker))
         released += _put_in_library(root, speaker, new_clip,
                                     **{**listed, "name": listed.get("name") if own else speaker, "sample_text": text})
-    elif listed and listed["persona"] == speaker:
+    elif listed and voice_assets.has_mark(listed, voice_assets.persona_mark(root, speaker)):
         with voice_assets.changed_library(root, voice_assets.DESIGNED) as library:
             next(e for e in library if e["id"] == listed["id"])["sample_text"] = text
     for path in released:

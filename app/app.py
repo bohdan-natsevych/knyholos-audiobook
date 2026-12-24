@@ -1291,12 +1291,8 @@ def _convert_upload(upload_path: str) -> str:
 
 def _clear_voices():
     """Another book: none of its speakers has a voice before the user, or persona generation, gives it one, also
-    when its name is that of a speaker of the book before. The clips and their library entries stay; without the
-    mark `persona` no new persona of an equal name replaces them. Call it only after the backup."""
-    if any("persona" in entry for entry in voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)):
-        with voice_assets.changed_library(DATA_DIR, voice_assets.DESIGNED) as library:
-            for entry in library:
-                entry.pop("persona", None)
+    when its name is that of a speaker of the book before. The clips and their library entries stay. Call it only
+    after the backup."""
     if read_json_object(VOICE_CONFIG_PATH):
         atomic_json_write({}, VOICE_CONFIG_PATH)
 
@@ -1335,7 +1331,6 @@ async def upload_file(file: UploadFile = File(...)):
                                        current and current[1])
         if another_book:    # what _clear_voices reads: 409 before anything changes
             read_json_object(VOICE_CONFIG_PATH)
-            voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)
         if current is None or current[1] != book_id:
             backup = _backup_before(f"before uploading {name}")
         # CLAUDE CODE: A folder per content id: a new text never overwrites another book,

@@ -15,7 +15,7 @@ import uuid
 import routing
 from paths import data_path
 from ref_check import reference_problems
-from utils import ProjectFileError, atomic_copy, atomic_json_write, read_json_list, read_json_object
+from utils import ProjectFileError, atomic_copy, atomic_json_write, project_book, read_json_list, read_json_object
 
 DESIGNED = "designed_voices"
 UPLOADED = "clone_voices"
@@ -104,6 +104,17 @@ def library_entry(clip: str, **fields) -> dict:
     """The library entry of a new clip (its path from add_clip)."""
     filename = os.path.basename(clip)
     return {**fields, "id": os.path.splitext(filename)[0], "filename": filename}
+
+
+def persona_mark(data_dir: str, speaker: str) -> dict:
+    """The fields that mark the library entry of a clip which persona generation made for this speaker of the
+    project's book; {} without a book, so that nothing ever takes the entry for one of these."""
+    book = project_book(data_dir)
+    return {"persona": speaker, "source_id": book[1]} if book else {}
+
+
+def has_mark(entry: dict, mark: dict) -> bool:
+    return bool(mark) and all(entry.get(key) == value for key, value in mark.items())
 
 
 def add_voice(data_dir: str, folder: str, clip_name: str, source: str, **fields) -> dict:
