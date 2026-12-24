@@ -190,7 +190,9 @@ def salvage_json_entries(json_text):
 
 
 def split_into_chunks(text, max_size):
-    """Split text into chunks at paragraph/sentence boundaries."""
+    """Split text into chunks of at most max_size characters at paragraph/sentence boundaries. A block without
+    blank lines that is longer is split between sentences and keeps its own whitespace: single line breaks can be
+    the book's paragraphs. Only a sentence longer than max_size makes a longer chunk."""
     paragraphs = re.split(r'\n\s*\n', text)
 
     chunks = []
@@ -207,14 +209,15 @@ def split_into_chunks(text, max_size):
                 current_chunk = ""
 
             if len(para) > max_size:
-                sentences = re.split(r'(?<=[.!?])\s+', para)
-                for sentence in sentences:
-                    if len(current_chunk) + len(sentence) + 1 > max_size:
+                # The sentences, and at the odd places the whitespace between them.
+                parts = re.split(r'((?<=[.!?])\s+)', para)
+                for space, sentence in zip(["", *parts[1::2]], parts[::2]):
+                    if len(current_chunk) + len(space) + len(sentence) > max_size:
                         if current_chunk:
                             chunks.append(current_chunk.strip())
                         current_chunk = sentence
                     else:
-                        current_chunk += " " + sentence if current_chunk else sentence
+                        current_chunk += space + sentence if current_chunk else sentence
             else:
                 current_chunk = para
         else:
@@ -237,7 +240,7 @@ class ChunkRejected(Exception):
 # CLAUDE CODE: A chunk whose replies are all rejected is retried as two halves,
 # down to this many levels (at most 2**3 = 8 parts per chunk).
 MAX_SPLIT_DEPTH = 3
-SCRIPT_FORMAT_VERSION = "script-v6"
+SCRIPT_FORMAT_VERSION = "script-v7"
 # CLAUDE CODE: Source text before a chunk (and, for a failed part of one, behind it) that the LLM
 # sees as context, so a dialogue that crosses the boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
@@ -539,8 +542,7 @@ def book_items(book_content, chunk_size, language):
 
 def chunk_marks(book_content, items, language):
     """For each text chunk of `items` (book_items of book_content in `language`), the script_check.book_marks
-    of its non-space characters, judged in the book's paragraphs: split_into_chunks joins the
-    sentences of a long block with spaces."""
+    of its non-space characters, judged in the book's paragraphs: a chunk can start or end inside one."""
     from script_check import book_marks
 
     if language == "English":

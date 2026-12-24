@@ -298,7 +298,7 @@ def speaker_flags(entries, book_text, guide, aliases, language, unnamed=frozense
     """{entry index: [speaker_checks flag]} for the script lines (structure records left
     out), checked against `book_text`; {} without it. `unnamed`: labels that name no
     speaker (speaker_checks.unnamed_labels). The saved source chunks cannot
-    stand in for the book: they lose most paragraph breaks, which mark the dialogue."""
+    stand in for the book: one can start or end inside a paragraph, whose start marks the dialogue."""
     if not book_text:
         return {}
     index = [i for i, e in enumerate(entries) if not is_structure(e)]

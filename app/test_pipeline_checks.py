@@ -1756,6 +1756,28 @@ class ScriptGenerationTests(unittest.TestCase):
                                                       _entries("Before."), guide) for n in (1, 2, 3)]
         self.assertIn("- КЕННЕТ (male); also called: Кеннет — captain", os.path.commonprefix(prompts))
 
+    def test_chunks_have_the_text_as_the_book_prints_it(self):
+        lines = [f"– Кто там, номер {n}? – спросил сторож.\u00a0 Никто не ответил." for n in range(40)]
+        for gap in ("\n", "\n" + " " * 30, " \n\t"):
+            with self.subTest(gap=gap):
+                block = gap.join(lines)
+                book = "Начало.\n\n" + block + "\n\nКонец."
+                chunks = generate_script.split_into_chunks(book, 300)
+                self.assertLessEqual(max(map(len, chunks)), 300)
+                end = 0
+                for chunk in chunks:
+                    start = book.index(chunk, end)
+                    self.assertEqual(book[end:start].strip(), "")
+                    end = start + len(chunk)
+                self.assertEqual(end, len(book))
+                # Only the breaks between two chunks are in none of them.
+                self.assertGreater(sum(chunk.count("\n") for chunk in chunks), len(lines) / 2)
+
+    def test_chunks_of_a_book_with_blank_lines(self):
+        book = "Один два.\n \n\n  Три\nчетыре.\n\nПять шесть семь. Восемь девять! Десять?\n\nКонец."
+        self.assertEqual(generate_script.split_into_chunks(book, 32),
+                         ["Один два.\n\nТри\nчетыре.", "Пять шесть семь. Восемь девять!", "Десять?\n\nКонец."])
+
     def test_rejected_chunk_is_retried_in_halves(self):
         chunk = "\n\n".join(f"Paragraph {i} has several words in it." for i in range(4))
 
@@ -1821,21 +1843,25 @@ class ScriptGenerationTests(unittest.TestCase):
         _, output = self.script_run(FakeClient(lambda m: (json.dumps(_entries("Beta two.")), "stop")), items)
         self.assertEqual(self.stats(output), {**first, "replies": 4, "accepted_first_try": 1})
 
-    def test_checkpoint_of_the_old_check_is_ignored(self):
+    def test_checkpoint_of_an_old_version_is_ignored(self):
         arguments = ("Alpha one.", 100, "m", "s", "u", SAMPLING, None, "Russian")
         self.assertNotEqual(generate_script._script_fingerprint(*arguments),
                             generate_script._script_fingerprint(*arguments[:-1], "English"))
-        old = hashlib.sha256(json.dumps({
-            "format": generate_script.SCRIPT_FORMAT_VERSION, "chunk_size": 100, "model": "m", "system_prompt": "s",
-            "user_prompt": "u", "sampling": SAMPLING, "guide": [], "book": "Alpha one.",
-        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        with open(self.progress_path, "w", encoding="utf-8") as f:
-            json.dump({"fingerprint": old, "completed_items": 1, "entries": _entries("Stale entry.")}, f)
-        client = FakeClient(lambda m: (json.dumps(_entries("Alpha one.")), "stop"))
-        entries, output = self.script_run(client, [("text", "Alpha one.")],
-                                          generate_script._script_fingerprint(*arguments))
-        self.assertIn("Ignoring script checkpoint", output)
-        self.assertEqual((client.calls, [e["text"] for e in entries]), (1, ["Alpha one."]))
+        for name, of_old in (("no check", {"format": generate_script.SCRIPT_FORMAT_VERSION}),
+                             ("chunks without line breaks", {"format": "script-v6", "check": script_check.CHECK_VERSION,
+                                                             "language": "Russian"})):
+            with self.subTest(name):
+                old = hashlib.sha256(json.dumps({
+                    **of_old, "chunk_size": 100, "model": "m", "system_prompt": "s",
+                    "user_prompt": "u", "sampling": SAMPLING, "guide": [], "book": "Alpha one.",
+                }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                with open(self.progress_path, "w", encoding="utf-8") as f:
+                    json.dump({"fingerprint": old, "completed_items": 1, "entries": _entries("Stale entry.")}, f)
+                client = FakeClient(lambda m: (json.dumps(_entries("Alpha one.")), "stop"))
+                entries, output = self.script_run(client, [("text", "Alpha one.")],
+                                                  generate_script._script_fingerprint(*arguments))
+                self.assertIn("Ignoring script checkpoint", output)
+                self.assertEqual((client.calls, [e["text"] for e in entries]), (1, ["Alpha one."]))
 
     def test_counts_of_halves_that_are_thrown_away_are_not_repeated(self):
         attributed = "– Пора, – сказал он тихо."
@@ -2085,7 +2111,8 @@ class ScriptGenerationTests(unittest.TestCase):
         sentences = {"English": ("Chapter 2", "The mill turned slowly while the rain went on.", "Nobody came."),
                      "Russian": ("Глава 2", "Мельница медленно вертелась, а дождь всё шёл.", "Никто не пришёл.")}
         for language, (heading, sentence, end) in sentences.items():
-            book = "\n\n".join([heading, " ".join([sentence] * 90), sentence, "***", heading, end])
+            gap = " " if language == "English" else "\n" + " " * 20
+            book = "\n\n".join([heading, gap.join([sentence] * 90), sentence, "***", heading, end])
             for arguments, narrator in (((), "Narrator"), (("--speaker-name", " Ольга\u00a0"), "Ольга"),
                                         (("--speaker-name", "narrator"), "narrator"), (("--speaker-name", " "), "Narrator")):
                 with self.subTest(language, narrator=narrator, arguments=arguments):
@@ -2812,8 +2839,7 @@ class ScriptRetryTests(unittest.TestCase):
 
 
 class BookMarkTests(unittest.TestCase):
-    """Missing text is judged by the book's paragraphs, which a chunk of a book with single
-    line breaks has lost."""
+    """Missing text is judged by the book's paragraphs; a chunk can start or end inside one."""
 
     CHUNK_SIZE = 200
     BOOK = "\n".join([
@@ -2830,7 +2856,7 @@ class BookMarkTests(unittest.TestCase):
         ("a speech line", "– Погиб.", []),
         ("a speech sentence after the author's words", "– Отвечай!", []),
         ("an attribution", "сразу спросил Вальдор.", ["сразу спросил Вальдор."]),
-        ("narration paragraphs", "Над крышами медленно поднимался дым. Город спал.",
+        ("narration paragraphs", "Над крышами медленно поднимался дым.\nГород спал.",
          ["Над крышами медленно поднимался дым.", "Город спал."]),
     )
 
@@ -2840,7 +2866,6 @@ class BookMarkTests(unittest.TestCase):
     def first_chunk(self):
         items = generate_script.book_items(self.BOOK, self.CHUNK_SIZE, "Russian")
         chunk = items[0][1]
-        self.assertNotIn("\n", chunk)
         return chunk, generate_script.chunk_marks(self.BOOK, items, "Russian")[0]
 
     def dropping(self, dropped, rejected=None):
@@ -2873,11 +2898,21 @@ class BookMarkTests(unittest.TestCase):
                     if halves:
                         self.assertGreater(client.calls, 1)
 
+    def test_a_chunk_that_starts_inside_speech_is_judged_by_the_book(self):
+        speech = "– " + " ".join(["Город спал, и никто не стоял у ворот."] * 6) + " Потом пришёл сторож."
+        book = speech + "\nСторож поднял фонарь."
+        items = generate_script.book_items(book, self.CHUNK_SIZE, "Russian")
+        [_, (_, chunk)], [_, marks] = items, generate_script.chunk_marks(book, items, "Russian")
+        self.assertTrue(chunk.startswith("Город спал"), chunk)
+        for dropped, restored in (("Потом пришёл сторож.", []), ("Сторож поднял фонарь.", ["Сторож поднял фонарь."])):
+            with self.subTest(dropped):
+                reply = _entries(*[t for t in chunk.split(dropped) if script_check.words(t)])
+                self.assertEqual(script_check.restore_missing_text(chunk, reply, "Russian", marks=marks)[1], restored)
+
     def test_changed_words_are_judged_by_the_book(self):
         book = self.BOOK + "\nОни долго шли вдоль реки и молчали." * 10
         items = generate_script.book_items(book, 600, "Russian")
         chunk, marks = items[0][1], generate_script.chunk_marks(book, items, "Russian")[0]
-        self.assertNotIn("\n", chunk)
         for name, words, others, put_back in (
                 ("narration", "медленно поднимался", "быстро поднялся", True),
                 ("a dropped attribution and as many added words", "– сразу спросил Вальдор.", "Говори мне быстро.", False)):
@@ -2888,7 +2923,9 @@ class BookMarkTests(unittest.TestCase):
                 entries = generate_script.generate_chunk_entries(
                     client, "m", chunk, 1, 1, language="Russian", marks=marks, max_retries=0, **SAMPLING)
                 failed = [e["text"] for e in entries if e.get("_script_failed")]
-                self.assertEqual([words in text for text in failed], [] if put_back else [True])
+                self.assertEqual([text for text in failed if words in text],
+                                 [] if put_back else ["– Где Ясарик? – сразу спросил Вальдор."])
+                self.assertEqual(bool(failed), not put_back)
 
     def test_the_script_stage_judges_by_the_book(self):
         book_path = os.path.join(self.tmp, "book.txt")
