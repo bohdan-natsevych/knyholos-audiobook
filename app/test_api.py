@@ -2840,6 +2840,33 @@ def test_clone_voices_upload_and_delete():
         raise TestFailure(f"Deleted voice {voice_id} still in list")
 
 
+def test_deleted_upload_keeps_playing_for_its_voice():
+    require_chunks()
+    with tempfile.TemporaryDirectory() as tmp:
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            sound = f.read()
+    uploads = []
+    for name in ("used.wav", "free.wav"):
+        r = post("/api/clone_voices/upload", files={"file": (name, io.BytesIO(sound), "audio/wav")})
+        assert_status(r, 200)
+        uploads.append(r.json())
+    used, free = uploads
+    try:
+        save_voices({"type": "clone", "ref_audio": f"clone_voices/{used['filename']}", "ref_text": "Lorem."})
+        for upload in uploads:
+            assert_status(delete(f"/api/clone_voices/{upload['voice_id']}"), 200)
+        r = get(f"/clone_voices/{used['filename']}")
+        if r.status_code != 200 or r.content != sound:
+            raise TestFailure(f"The clip of a voice went with its library entry: {r.status_code}")
+        assert_status(get(f"/clone_voices/{free['filename']}"), 404, "the clip that no voice uses")
+        route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
+        if "error" in route:
+            raise TestFailure(f"The voice has no route any more: {route}")
+    finally:
+        save_voices(RYAN)
+
+
 # ── Section 13: Persona Generation ──────────────────────────
 
 def test_cancel_persona_not_running():
@@ -3129,6 +3156,7 @@ def run_all_tests():
     run_test("clone_voices_upload_bad_format", test_clone_voices_upload_bad_format)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
+    run_test("deleted_upload_keeps_playing_for_its_voice", test_deleted_upload_keeps_playing_for_its_voice)
 
     section("Persona Generation")
     run_test("cancel_persona_not_running", test_cancel_persona_not_running)

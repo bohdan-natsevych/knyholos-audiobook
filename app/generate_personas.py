@@ -6,7 +6,6 @@ import re
 import argparse
 import copy
 import filecmp
-import shutil
 import tempfile
 import hashlib
 import openai
@@ -15,6 +14,7 @@ import soundfile as sf
 
 import config_store
 import persona_prompts
+import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, get_speaker, load_speaker_lines,
                    multi_voice_or_exit, project_book, read_json_object, read_or_exit)
@@ -947,77 +947,81 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     return best["path"], best["text"], check
 
 
-def _clear_ref_check(root, voice_config, speaker):
-    """Close the speaker's text check and delete the takes that no other voice keeps."""
-    check = voice_config.get(speaker, {}).pop("ref_check", None) or {}
-    kept = {take.get("audio") for voice in voice_config.values()
-            for take in ((voice or {}).get("ref_check") or {}).get("takes") or []}
-    _remove_files(os.path.join(root, take["audio"]) for take in check.get("takes") or []
-                  if take.get("audio") and take["audio"] not in kept)
+def _put_in_library(root, speaker, clip, **fields):
+    """Give the speaker's new persona clip its entry in the library of designed voices, instead of the entries
+    that persona generation made for the speaker before and whose clip no voice has any more. An entry that the
+    user saved in the Designer has no "persona" and stays, also under the speaker's name. Returns the clips of
+    the entries that went. Call it when the voice is saved."""
+    with voice_assets.changed_library(root, voice_assets.DESIGNED) as library:
+        users = voice_assets.references(root)
+
+        def replaced(entry):
+            path = voice_assets.clip_key(root, voice_assets.library_clip(voice_assets.DESIGNED, entry))
+            return entry.get("persona") == speaker and not any(user.startswith("voice:") for user in users.get(path, ()))
+
+        gone = [entry for entry in library if replaced(entry)]
+        library[:] = [entry for entry in library if entry not in gone]
+        library.append(voice_assets.library_entry(clip, **{**fields, "persona": speaker}))
+    return [voice_assets.library_clip(voice_assets.DESIGNED, entry) for entry in gone]
 
 
-def _set_designed_voice_text(root, filename, text):
-    """Store text as the sample text of the designed voice saved as designed_voices/filename."""
-    dest_dir = os.path.join(root, "designed_voices")
-    manifest_path = os.path.join(dest_dir, "manifest.json")
-    try:
-        with open(manifest_path, encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (OSError, ValueError):
-        return
-    for entry in manifest:
-        if entry.get("filename") == filename:
-            entry["sample_text"] = text
-            meta_path = os.path.join(dest_dir, f"{entry.get('id')}_meta.json")
-            try:
-                with open(meta_path, encoding="utf-8") as f:
-                    meta = json.load(f)
-                meta["ref_text"] = text
-                _atomic_json_write(meta, meta_path)
-            except (OSError, ValueError):
-                pass
-    _atomic_json_write(manifest, manifest_path)
-
-
-def resolve_ref_check(root, voice_config, speaker, take, use):
+def resolve_ref_check(root, voice_config, speaker, take, use, save):
     """Apply the choice made in the Fix window: take (index into the check's takes)
     becomes the speaker's reference clip, with its script text (use="script") or
-    what Whisper heard (use="heard") as the reference text. Raises ValueError when
-    the speaker has no open check, its clip changed since, or the choice is invalid."""
+    what Whisper heard (use="heard") as the reference text. Other voices with the old
+    clip keep it, with their text and their check. save() writes voice_config. Raises
+    ValueError when the speaker has no open check, its clip changed since, or the
+    choice is invalid."""
     entry = voice_config.get(speaker) or {}
     check = entry.get("ref_check")
     if not check:
         raise ValueError(f"{speaker} has no text check to fix")
-    if os.path.normpath(entry.get("ref_audio") or "") != os.path.normpath(check.get("ref_audio") or ""):
+    old_clip = entry.get("ref_audio") or ""
+    if voice_assets.clip_key(root, old_clip) != voice_assets.clip_key(root, check.get("ref_audio") or ""):
         raise ValueError(f"{speaker} uses another clip now; its text check no longer applies")
     takes = check.get("takes") or []
     if not 0 <= take < len(takes):
         raise ValueError(f"take {take + 1} does not exist")
     if use not in ("script", "heard"):
         raise ValueError('use must be "script" or "heard"')
+    # Before any change: a library that cannot be used refuses the fix.
+    listed = next((e for e in voice_assets.read_library(root, voice_assets.DESIGNED) if e.get("persona")
+                   and voice_assets.clip_key(root, voice_assets.library_clip(voice_assets.DESIGNED, e))
+                   == voice_assets.clip_key(root, old_clip)), None)
     chosen = takes[take]
     text = chosen["text"] if use == "script" else chosen["heard"]
-    ref_path = os.path.join(root, entry["ref_audio"])
+    released = voice_assets.voice_files(entry)
+    ref_path = os.path.join(root, old_clip)
     take_path = os.path.join(root, chosen["audio"])
-    # CLAUDE CODE: The clip's modification time is part of each rendered line's
-    # render_sig: copying another take makes those lines pending; the take already
-    # in use (the same audio) is not copied, so they stay done.
-    fixed = [speaker]
+    # CLAUDE CODE: The clip's path and modification time are part of each rendered line's
+    # render_sig: another take makes those lines pending; the take already in use (the
+    # same audio) is not copied, so they stay done.
+    new_clip = None
     if not (os.path.exists(ref_path) and filecmp.cmp(take_path, ref_path, shallow=False)):
-        shutil.copyfile(take_path, ref_path)
-        # CLAUDE CODE: Every voice with this clip says the new text now: the narration of a converted
-        # book has the clip of its former narrator.
-        fixed = [name for name, voice in voice_config.items()
-                 if os.path.normpath((voice or {}).get("ref_audio") or "") == os.path.normpath(entry["ref_audio"])]
-    for name in fixed:
-        voice_config[name]["ref_text"] = text
-        _clear_ref_check(root, voice_config, name)
-    _set_designed_voice_text(root, os.path.basename(ref_path), text)
+        new_clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), take_path)
+        entry["ref_audio"] = new_clip
+    entry["ref_text"] = text
+    del entry["ref_check"]
+    try:
+        save()
+    except Exception:
+        if new_clip:
+            voice_assets.delete_if_unused(root, new_clip)
+        raise
+    if listed and new_clip:
+        own = listed["persona"] == speaker
+        released += _put_in_library(root, speaker, new_clip,
+                                    **{**listed, "name": listed.get("name") if own else speaker, "sample_text": text})
+    elif listed and listed["persona"] == speaker:
+        with voice_assets.changed_library(root, voice_assets.DESIGNED) as library:
+            next(e for e in library if e["id"] == listed["id"])["sample_text"] = text
+    for path in released:
+        voice_assets.delete_if_unused(root, path)
 
 
 def _working_clone_reference(root, voice_entry):
     """True if voice_entry is a clone voice whose reference clip exists and can be read."""
-    ref = (voice_entry or {}).get("ref_audio")
+    ref = voice_entry.get("ref_audio")
     if voice_entry.get("type") != "clone" or not ref:
         return False
     try:
@@ -1027,112 +1031,69 @@ def _working_clone_reference(root, voice_entry):
 
 
 def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts=None,
-                            voice_traits=""):
+                            voice_traits="", *, save):
     """Design a reference clip for `speaker` and make it the speaker's clone voice.
 
-    The clip is copied to designed_voices/ and checked before the voice,
-    manifest or checkpoint change. Returns False when no usable clip was made;
-    a previous working clone reference is then kept.
+    The clip gets a file of its own and is checked before the voice changes.
+    save() writes voice_config; only then the library of designed voices changes
+    and the old clip goes, when nothing else uses it. Returns False when no usable
+    clip was made; a previous working clone reference is then kept.
 
     The full description only designs the clip. character_style, which local
     Qwen clones add to every line's instruct, gets only the stable voice_traits,
     so a mood in the description does not compete with each line's own emotion.
     """
     language = (design_opts or {}).get("language")
+    voice_entry = voice_config.get(speaker) or {}
+    made, takes = [], []
     try:
         wav_path, ref_text, check = _design_reference(engine, description, ref_text, **(design_opts or {}))
-        dest_dir = os.path.join(root, "designed_voices")
-        os.makedirs(dest_dir, exist_ok=True)
-        safe = sanitize_filename(speaker)
-        voice_id = f"{safe}_{int(time.time_ns())}"
-        dest_filename = f"{voice_id}_preview.wav"
-        dest_path = os.path.join(dest_dir, dest_filename)
-        shutil.copy2(wav_path, dest_path)
-        if sf.info(dest_path).frames == 0:
-            os.remove(dest_path)
-            raise RuntimeError(f"copied reference clip {dest_path} is empty")
-
-        voice_entry = voice_config.get(speaker, {})
-        _clear_ref_check(root, voice_config, speaker)
-        voice_entry.update({
-            "type": "clone",
-            "ref_audio": os.path.relpath(dest_path, root).replace('\\\\', '/'),
-            "ref_text": ref_text,
-            "ref_language": language,
-            "description": description,
-            "character_style": voice_traits,
-            "seed": -1
-        })
-        if check:
-            takes_dir = os.path.join(dest_dir, REF_TAKES_DIR)
-            os.makedirs(takes_dir, exist_ok=True)
-            kept = []
-            for n, take in enumerate(check["takes"], 1):
-                take_path = os.path.join(takes_dir, f"{voice_id}_take{n}.wav")
-                shutil.move(take["path"], take_path)
-                kept.append({"audio": os.path.relpath(take_path, root).replace("\\", "/"),
-                             "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
-            voice_entry["ref_check"] = {"ref_audio": voice_entry["ref_audio"], "takes": kept}
-        voice_config[speaker] = voice_entry
-
-        meta_path = os.path.join(dest_dir, f"{voice_id}_meta.json")
-        _atomic_json_write({"description": description, "ref_text": ref_text, "preview": os.path.relpath(dest_path, root)}, meta_path)
-
-        try:
-            manifest_path = os.path.join(dest_dir, 'manifest.json')
-            manifest = []
-            if os.path.exists(manifest_path):
-                try:
-                    with open(manifest_path, 'r', encoding='utf-8') as mf:
-                        manifest = json.load(mf)
-                except Exception:
-                    manifest = []
-
-            in_use = {os.path.basename((voice or {}).get("ref_audio") or "") for voice in voice_config.values()}
-            stale_entries = [entry for entry in manifest
-                             if entry.get("name") == speaker and entry.get("filename") not in in_use]
-            manifest = [entry for entry in manifest if entry not in stale_entries]
-            for stale in stale_entries:
-                stale_filename = stale.get("filename") or ""
-                if stale_filename:
-                    stale_path = os.path.join(dest_dir, stale_filename)
-                    if os.path.exists(stale_path) and os.path.abspath(stale_path) != os.path.abspath(dest_path):
-                        try:
-                            os.remove(stale_path)
-                        except OSError:
-                            pass
-                stale_meta = stale.get("id")
-                if stale_meta:
-                    stale_meta_path = os.path.join(dest_dir, f"{stale_meta}_meta.json")
-                    if os.path.exists(stale_meta_path):
-                        try:
-                            os.remove(stale_meta_path)
-                        except OSError:
-                            pass
-
-            manifest.append({
-                "id": voice_id,
-                "name": speaker,
-                "description": description,
-                "sample_text": ref_text,
-                "language": language,
-                "filename": os.path.basename(dest_path)
-            })
-            _atomic_json_write(manifest, manifest_path)
-        except Exception as e:
-            print(f"Warning: could not update manifest for {speaker}: {e}")
-
-        print(f"Persona generated and preview saved for {speaker}: {dest_path}")
-        return True
+        clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), wav_path)
+        made.append(clip)
+        clip_path = os.path.join(root, clip)
+        if sf.info(clip_path).frames == 0:
+            raise RuntimeError(f"copied reference clip {clip_path} is empty")
+        for take in check["takes"] if check else ():
+            audio = voice_assets.add_clip(root, f"{voice_assets.DESIGNED}/{REF_TAKES_DIR}", sanitize_filename(speaker),
+                                          take["path"])
+            made.append(audio)
+            takes.append({"audio": audio, "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
+        _remove_files(take["path"] for take in (check["takes"] if check else ()))
     except Exception as e:
         print(f"Error generating voice preview for {speaker}: {e}")
-        voice_entry = voice_config.get(speaker, {})
+        for path in made:
+            voice_assets.delete_if_unused(root, path)
         if _working_clone_reference(root, voice_entry):
             print(f"Keeping the previous reference clip for {speaker}: {voice_entry['ref_audio']}")
         else:
             voice_entry.update({"type": "design", "description": description, "ref_text": ref_text})
             voice_config[speaker] = voice_entry
         return False
+
+    released = voice_assets.voice_files(voice_entry)
+    voice_entry.pop("ref_check", None)
+    voice_entry.update({
+        "type": "clone",
+        "ref_audio": clip,
+        "ref_text": ref_text,
+        "ref_language": language,
+        "description": description,
+        "character_style": voice_traits,
+        "seed": -1
+    })
+    if takes:
+        voice_entry["ref_check"] = {"ref_audio": clip, "takes": takes}
+    voice_config[speaker] = voice_entry
+    save()
+    try:
+        released += _put_in_library(root, speaker, clip, name=speaker, description=description, sample_text=ref_text,
+                                    language=language)
+    except (ProjectFileError, OSError) as e:
+        print(f"Warning: the voice of {speaker} is not in the library of designed voices: {e}")
+    for path in released:
+        voice_assets.delete_if_unused(root, path)
+    print(f"Persona generated and preview saved for {speaker}: {clip_path}")
+    return True
 
 
 def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
@@ -1302,10 +1263,11 @@ def _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, perso
                              checkpoint):
     """Design the voice of a compiled persona; True when its voice was saved."""
     voice_entry = voice_config.get(speaker, {})
-    voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace('\\\\', '/')
+    voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace("\\", "/")
     voice_config[speaker] = voice_entry
     saved = _save_generated_preview(root, engine, voice_config, speaker, persona["description"],
-                                    persona["ref_text"], design_opts, persona.get("voice_traits", ""))
+                                    persona["ref_text"], design_opts, persona.get("voice_traits", ""),
+                                    save=checkpoint)
     if saved:
         progress["speakers_done"].append(speaker)
     checkpoint()
@@ -1406,7 +1368,7 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
             if narrator_description and speaker in NARRATOR_LABELS:
                 print(f"Using generation.narrator_voice_description for {speaker}")
                 if _save_generated_preview(root, engine, voice_config, speaker,
-                                           narrator_description, pick_ref_text(lines), design_opts):
+                                           narrator_description, pick_ref_text(lines), design_opts, save=checkpoint):
                     progress["speakers_done"].append(speaker)
                 else:
                     failed += 1
@@ -1460,7 +1422,7 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
 
             # Generate and save voice preview
             if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
-                                       voice_traits):
+                                       voice_traits, save=checkpoint):
                 progress["speakers_done"].append(speaker)
             else:
                 failed += 1
@@ -1510,6 +1472,7 @@ def main():
     voice_config_path = os.path.join(root, "voice_config.json")
     config = read_or_exit(config_store.effective, config_path())
     read_or_exit(read_json_object, voice_config_path)
+    read_or_exit(voice_assets.read_library, root, voice_assets.DESIGNED)
     multi_voice_or_exit(root)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.

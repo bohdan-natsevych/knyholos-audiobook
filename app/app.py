@@ -37,6 +37,7 @@ import paths
 import project_store
 import routing
 import text_integrity
+import voice_assets
 from character_guide import load_for
 from speaker_names import similar_speakers
 
@@ -1491,6 +1492,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if unknown:
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
     _require_settings()
+    voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)      # 409 before the backup: the run writes it
 
     # CLAUDE CODE: Only a run that designs voices replaces the speakers' old ones and their clips.
     partial = request.discovery_only or request.compile_only
@@ -1597,14 +1599,15 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
     from generate_personas import resolve_ref_check
 
     _require_project_ready()
+    _require_project_idle()     # a batch render uses the clips that the voices had at its start
     voice_config = read_json_object(VOICE_CONFIG_PATH)
     if speaker not in voice_config:
         raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
     try:
-        resolve_ref_check(DATA_DIR, voice_config, speaker, choice.take, choice.use)
+        resolve_ref_check(DATA_DIR, voice_config, speaker, choice.take, choice.use,
+                          save=lambda: atomic_json_write(voice_config, VOICE_CONFIG_PATH))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    atomic_json_write(voice_config, VOICE_CONFIG_PATH)
     return {"status": "ok", "ref_text": voice_config[speaker]["ref_text"]}
 
 
@@ -2267,6 +2270,19 @@ def _save_manifest(path, manifest):
     """Write a JSON manifest file."""
     atomic_json_write(manifest, path)
 
+def _delete_library_voice(folder: str, voice_id: str):
+    """Take a voice out of a library; its clip stays while a voice of the project has it.
+    CLAUDE CODE: A batch render uses the clips that the voices had at its start, so not while one works."""
+    _require_project_ready()
+    _require_project_idle()
+    read_json_object(VOICE_CONFIG_PATH)     # 409: without it nobody knows whether the clip is in use
+    with voice_assets.changed_library(DATA_DIR, folder) as library:
+        entry = next((v for v in library if v["id"] == voice_id), None)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Voice not found")
+        library.remove(entry)
+    voice_assets.delete_if_unused(DATA_DIR, voice_assets.library_clip(folder, entry))
+
 @app.post("/api/voice_design/preview")
 async def voice_design_preview(request: VoiceDesignPreviewRequest):
     """Generate a preview voice from a text description."""
@@ -2344,20 +2360,7 @@ async def voice_design_list():
 @app.delete("/api/voice_design/{voice_id}")
 async def voice_design_delete(voice_id: str):
     """Delete a saved designed voice."""
-    manifest = _load_manifest(DESIGNED_VOICES_MANIFEST)
-    entry = next((v for v in manifest if v["id"] == voice_id), None)
-    if not entry:
-        raise HTTPException(status_code=404, detail="Voice not found")
-
-    # Delete WAV file
-    wav_path = os.path.join(DESIGNED_VOICES_DIR, entry["filename"])
-    if os.path.exists(wav_path):
-        os.remove(wav_path)
-
-    # Remove from manifest
-    manifest = [v for v in manifest if v["id"] != voice_id]
-    _save_manifest(DESIGNED_VOICES_MANIFEST, manifest)
-
+    _delete_library_voice(voice_assets.DESIGNED, voice_id)
     logger.info(f"Designed voice deleted: {voice_id}")
     return {"status": "deleted", "voice_id": voice_id}
 
@@ -2407,18 +2410,7 @@ async def clone_voices_upload(file: UploadFile = File(...)):
 @app.delete("/api/clone_voices/{voice_id}")
 async def clone_voices_delete(voice_id: str):
     """Delete an uploaded clone voice."""
-    manifest = _load_manifest(CLONE_VOICES_MANIFEST)
-    entry = next((v for v in manifest if v["id"] == voice_id), None)
-    if not entry:
-        raise HTTPException(status_code=404, detail="Clone voice not found")
-
-    wav_path = os.path.join(CLONE_VOICES_DIR, entry["filename"])
-    if os.path.exists(wav_path):
-        os.remove(wav_path)
-
-    manifest = [v for v in manifest if v["id"] != voice_id]
-    _save_manifest(CLONE_VOICES_MANIFEST, manifest)
-
+    _delete_library_voice(voice_assets.UPLOADED, voice_id)
     logger.info(f"Clone voice deleted: {voice_id}")
     return {"status": "deleted", "voice_id": voice_id}
 

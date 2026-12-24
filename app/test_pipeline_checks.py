@@ -15,7 +15,6 @@ import hashlib
 import http.server
 import inspect
 import io
-import itertools
 import json
 import logging
 import os
@@ -63,6 +62,7 @@ import speaker_checks
 import text_integrity
 import tts
 import utils
+import voice_assets
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
 import script_check
 from script_check import BookPassage, carry_field, entry_problems, locate_passage, text_problems
@@ -101,6 +101,26 @@ def _settings(language="Russian", **tts):
 def _custom_voices(*speakers):
     """voice_config.json with a CustomVoice voice for each of these speakers."""
     return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
+
+
+def _write_tone(path, level=1000):
+    """A short WAV; each level makes other bytes."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sf.write(path, np.full(2400, level, dtype=np.int16), 24000)
+    return path
+
+
+def _design_persona(root, voices, speaker, wav, text="Hello there.", check=None, save=None, language=None):
+    """Give `speaker` a persona voice whose best take is `wav`; `save` stands in for the run's checkpoint."""
+    with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (wav, text, check)), \
+            contextlib.redirect_stdout(io.StringIO()):
+        return generate_personas._save_generated_preview(
+            root, None, voices, speaker, "Calm.", text, {"takes": 1, "language": language},
+            save=save or _voices_saver(root, voices))
+
+
+def _voices_saver(root, voices):
+    return lambda: utils.atomic_json_write(voices, os.path.join(root, "voice_config.json"))
 
 
 def uid_at(pm, index):
@@ -5731,13 +5751,14 @@ class PersonaTests(unittest.TestCase):
     def test_only_stable_traits_become_the_character_style(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
-        take = os.path.join(root, "take.wav")
-        sf.write(take, np.full(2400, 1000, dtype=np.int16), 24000)
+        take = _write_tone(os.path.join(root, "take.wav"))
         voice_config = {}
-        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello there.", None)):
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello there.", None)), \
+                contextlib.redirect_stdout(io.StringIO()):
             ok = generate_personas._save_generated_preview(
                 root, None, voice_config, "ANNA", "Female, 30, warm. Usually anxious and fearful.",
-                "Hello there.", voice_traits="Female, about 30, warm mid pitch.")
+                "Hello there.", voice_traits="Female, about 30, warm mid pitch.",
+                save=_voices_saver(root, voice_config))
         self.assertTrue(ok)
         self.assertEqual(voice_config["ANNA"]["character_style"], "Female, about 30, warm mid pitch.")
         self.assertIn("fearful", voice_config["ANNA"]["description"])
@@ -5817,20 +5838,15 @@ class PersonaTests(unittest.TestCase):
         Returns (root, voice_config)."""
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
-        takes = []
-        for n, level in enumerate((1000, 2000)):
-            path = os.path.join(root, f"t{n}.wav")
-            sf.write(path, np.full(2400, level, dtype=np.int16), 24000)
-            takes.append(path)
+        takes = [_write_tone(os.path.join(root, f"t{level}.wav"), level) for level in (1000, 2000)]
         check = {"takes": [{"path": takes[0], "match": 0.78, "heard": "Здрасте, мама!", "text": "Зъясьте, мама!"},
                            {"path": takes[1], "match": 0.7, "heard": "Здесь мама!", "text": "Зъясьте, мама!"}]}
         voice_config = {}
-        with mock.patch.object(generate_personas, "_design_reference",
-                               lambda *a, **k: (takes[0], "Зъясьте, мама!", check)), \
-                contextlib.redirect_stdout(io.StringIO()):
-            self.assertTrue(generate_personas._save_generated_preview(
-                root, None, voice_config, "МЕЕХАЛА", "Girl, 6.", "Зъясьте, мама!"))
+        self.assertTrue(_design_persona(root, voice_config, "МЕЕХАЛА", takes[0], "Зъясьте, мама!", check))
         return root, voice_config
+
+    def _fix(self, root, voice_config, speaker, take, use):
+        generate_personas.resolve_ref_check(root, voice_config, speaker, take, use, _voices_saver(root, voice_config))
 
     def test_a_low_match_voice_keeps_its_takes_for_the_fix_window(self):
         root, voice_config = self._saved_low_match_voice()
@@ -5845,11 +5861,7 @@ class PersonaTests(unittest.TestCase):
     def test_a_matching_new_clip_clears_an_open_check(self):
         root, voice_config = self._saved_low_match_voice()
         old_takes = [os.path.join(root, t["audio"]) for t in voice_config["МЕЕХАЛА"]["ref_check"]["takes"]]
-        good = os.path.join(root, "good.wav")
-        sf.write(good, np.full(2400, 500, dtype=np.int16), 24000)
-        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (good, "Зъясьте!", None)), \
-                contextlib.redirect_stdout(io.StringIO()):
-            generate_personas._save_generated_preview(root, None, voice_config, "МЕЕХАЛА", "Girl, 6.", "Зъясьте!")
+        _design_persona(root, voice_config, "МЕЕХАЛА", _write_tone(os.path.join(root, "good.wav"), 500), "Зъясьте!")
         self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
         self.assertFalse(any(os.path.exists(p) for p in old_takes))
 
@@ -5858,7 +5870,7 @@ class PersonaTests(unittest.TestCase):
         entry = voice_config["МЕЕХАЛА"]
         take_files = [os.path.join(root, t["audio"]) for t in entry["ref_check"]["takes"]]
         second = sf.read(take_files[1], dtype="int16")[0]
-        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=1, use="heard")
+        self._fix(root, voice_config, "МЕЕХАЛА", take=1, use="heard")
         self.assertEqual(entry["ref_text"], "Здесь мама!")
         self.assertNotIn("ref_check", entry)
         self.assertTrue(np.array_equal(sf.read(os.path.join(root, entry["ref_audio"]), dtype="int16")[0], second))
@@ -5868,7 +5880,7 @@ class PersonaTests(unittest.TestCase):
 
     def test_fix_with_the_script_text(self):
         root, voice_config = self._saved_low_match_voice()
-        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+        self._fix(root, voice_config, "МЕЕХАЛА", take=0, use="script")
         self.assertEqual(voice_config["МЕЕХАЛА"]["ref_text"], "Зъясьте, мама!")
 
     def test_fix_with_the_clip_in_use_leaves_the_clip_file_alone(self):
@@ -5877,57 +5889,56 @@ class PersonaTests(unittest.TestCase):
         entry = voice_config["МЕЕХАЛА"]
         ref = os.path.join(root, entry["ref_audio"])
         os.utime(ref, ns=(1_000_000_000, 1_000_000_000))
-        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+        self._fix(root, voice_config, "МЕЕХАЛА", take=0, use="script")
         self.assertEqual(os.stat(ref).st_mtime_ns, 1_000_000_000)
         self.assertNotIn("ref_check", entry)
 
-    def test_a_fix_reaches_every_voice_with_the_clip(self):
-        root, voice_config = self._saved_low_match_voice()
-        voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
-        voice_config["B"] = {"type": "clone", "ref_audio": "clone_voices/b.wav", "ref_text": "Б."}
-        generate_personas.resolve_ref_check(root, voice_config, "NARRATOR", take=1, use="heard")
-        self.assertEqual(voice_config["NARRATOR"], voice_config["МЕЕХАЛА"])
-        self.assertEqual((voice_config["NARRATOR"]["ref_text"], voice_config["B"]["ref_text"]), ("Здесь мама!", "Б."))
-        self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
+    def test_a_fix_changes_only_the_voice_it_was_opened_for(self):
+        for take, use, text in ((0, "heard", "Здрасте, мама!"), (1, "script", "Зъясьте, мама!")):
+            with self.subTest(take=take):
+                root, voice_config = self._saved_low_match_voice()
+                shared = voice_config["МЕЕХАЛА"]
+                voice_config["NARRATOR"] = json.loads(json.dumps(shared))
+                voice_config["B"] = {"type": "clone", "ref_audio": shared["ref_audio"], "ref_text": "Напечатано."}
+                voice_config["C"] = None
+                others = {name: json.loads(json.dumps(voice_config[name])) for name in ("МЕЕХАЛА", "B", "C")}
+                files = {rel: utils.file_sha256(os.path.join(root, rel)) for rel in voice_assets.voice_files(shared)}
+                self._fix(root, voice_config, "NARRATOR", take=take, use=use)
+                self.assertEqual(voice_config["NARRATOR"]["ref_text"], text)
+                self.assertNotIn("ref_check", voice_config["NARRATOR"])
+                self.assertEqual({name: voice_config[name] for name in others}, others)
+                self.assertEqual({rel: utils.file_sha256(os.path.join(root, rel)) for rel in files}, files)
+                # The clip that the others have keeps its library entry and its text.
+                entries = voice_assets.read_library(root, voice_assets.DESIGNED)
+                self.assertEqual([e["id"] for e in entries], [os.path.splitext(e["filename"])[0] for e in entries])
+                clips = {f"designed_voices/{e['filename']}": (e["persona"], e["sample_text"]) for e in entries}
+                self.assertEqual(clips, {shared["ref_audio"]: ("МЕЕХАЛА", "Зъясьте, мама!"), **(
+                    {voice_config["NARRATOR"]["ref_audio"]: ("NARRATOR", text)} if take else {})})
 
-    def test_a_fix_that_keeps_the_clip_leaves_the_other_voices(self):
+    def test_a_fix_that_cannot_be_saved_changes_no_file(self):
         root, voice_config = self._saved_low_match_voice()
-        shared = voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
-        voice_config["B"] = {"type": "clone", "ref_audio": shared["ref_audio"], "ref_text": "Напечатано."}
-        voice_config["C"] = None
-        before = json.loads(json.dumps(voice_config))
-        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="heard")
-        self.assertEqual(voice_config["МЕЕХАЛА"]["ref_text"], "Здрасте, мама!")
-        self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
-        self.assertEqual({name: voice_config[name] for name in "NARRATOR B C".split()},
-                         {name: before[name] for name in "NARRATOR B C".split()})
-        # The open check of NARRATOR still has its takes; one of them replaces the clip of all.
-        generate_personas.resolve_ref_check(root, voice_config, "NARRATOR", take=1, use="script")
-        self.assertEqual({name: voice["ref_text"] for name, voice in voice_config.items() if voice},
-                         dict.fromkeys(("МЕЕХАЛА", "NARRATOR", "B"), "Зъясьте, мама!"))
+        before = project_files_of(root)
+
+        def full():
+            raise OSError(errno.ENOSPC, "No space")
+        with self.assertRaises(OSError):
+            generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", 1, "heard", full)
+        self.assertEqual(project_files_of(root), before)
 
     def test_a_new_persona_leaves_the_clip_that_another_voice_uses(self):
-        # Clips are named by their time, which the clock of Windows can give twice.
-        patcher = mock.patch.object(generate_personas.time, "time_ns", side_effect=itertools.count(1))
-        patcher.start()
-        self.addCleanup(patcher.stop)
         root, voice_config = self._saved_low_match_voice()
         shared = voice_config["NARRATOR"] = json.loads(json.dumps(voice_config["МЕЕХАЛА"]))
-        kept = [shared["ref_audio"], *(take["audio"] for take in shared["ref_check"]["takes"])]
+        kept = voice_assets.voice_files(shared)
 
         def redesign(speaker):
-            good = os.path.join(root, "good.wav")
-            sf.write(good, np.full(2400, 500, dtype=np.int16), 24000)
-            with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (good, "Новый текст.", None)), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(generate_personas._save_generated_preview(
-                    root, None, voice_config, speaker, "Girl, 6.", "Новый текст."))
+            self.assertTrue(_design_persona(root, voice_config, speaker,
+                                            _write_tone(os.path.join(root, "good.wav"), 500), "Новый текст."))
         redesign("МЕЕХАЛА")
         self.assertNotEqual(voice_config["МЕЕХАЛА"]["ref_audio"], shared["ref_audio"])
         self.assertEqual([path for path in kept if not os.path.isfile(os.path.join(root, path))], [])
         # The library still has the clip, so its card in the Voices tab can show it.
-        with open(os.path.join(root, "designed_voices", "manifest.json"), encoding="utf-8") as f:
-            self.assertIn(os.path.basename(shared["ref_audio"]), [voice["filename"] for voice in json.load(f)])
+        self.assertIn(os.path.basename(shared["ref_audio"]),
+                      [voice["filename"] for voice in voice_assets.read_library(root, voice_assets.DESIGNED)])
         voice_config["C"] = None
         redesign("NARRATOR")
         redesign("МЕЕХАЛА")
@@ -5936,12 +5947,12 @@ class PersonaTests(unittest.TestCase):
     def test_fix_is_refused_without_an_open_check_or_after_the_clip_changed(self):
         root, voice_config = self._saved_low_match_voice()
         with self.assertRaisesRegex(ValueError, "take"):
-            generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=5, use="script")
+            self._fix(root, voice_config, "МЕЕХАЛА", take=5, use="script")
         voice_config["МЕЕХАЛА"]["ref_audio"] = "clone_voices/other.wav"
         with self.assertRaisesRegex(ValueError, "another clip"):
-            generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+            self._fix(root, voice_config, "МЕЕХАЛА", take=0, use="script")
         with self.assertRaisesRegex(ValueError, "no text check"):
-            generate_personas.resolve_ref_check(root, {"A": {"type": "clone"}}, "A", take=0, use="script")
+            self._fix(root, {"A": {"type": "clone"}}, "A", take=0, use="script")
 
 
     def test_pick_ref_text_prefers_one_long_line(self):
@@ -7643,16 +7654,10 @@ class LanguageProfileTests(unittest.TestCase):
         self.assertEqual((lost["loses_route"], list(lost["route_errors"])), (["ANNA"], ["ANNA"]))
 
     def test_designed_references_have_the_language_of_the_book(self):
-        take = self.path("take.wav")
-        sf.write(take, np.full(2400, 1000, dtype=np.int16), 24000)
+        take = _write_tone(self.path("take.wav"))
         voices = {"ANNA": {"type": "clone", "ref_language": "Russian"}}
-        clock = itertools.count(1)      # the clips are named by the time, and the clock can stand still for 15 ms
         for language in self.CODES:
-            with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello.", None)), \
-                    mock.patch.object(generate_personas.time, "time_ns", lambda: next(clock)), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(generate_personas._save_generated_preview(
-                    self.root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 1, "language": language}))
+            self.assertTrue(_design_persona(self.root, voices, "ANNA", take, "Hello.", language=language))
             self.assertEqual(voices["ANNA"]["ref_language"], language)
             with open(self.path("designed_voices/manifest.json"), encoding="utf-8") as f:
                 self.assertEqual([entry["language"] for entry in json.load(f)], [language])
@@ -8821,8 +8826,8 @@ def project_files_of(root):
     return files
 
 
-class ProjectApiTests(unittest.TestCase):
-    """The endpoints that save, open or replace the project, called as the event loop calls them:
+class ProjectAppCase(unittest.TestCase):
+    """A small project of its own with the app. Endpoints are called as the event loop calls them:
     a started task stays in `tasks` and has not run yet."""
 
     def setUp(self):
@@ -8899,6 +8904,10 @@ class ProjectApiTests(unittest.TestCase):
     def saved_chunks(self, name):
         with open(os.path.join(self.root, "projects", name, "files", "chunks.json"), encoding="utf-8") as f:
             return json.load(f)
+
+
+class ProjectApiTests(ProjectAppCase):
+    """The endpoints that save, open or replace the project."""
 
     def test_a_prompt_file_that_cannot_be_used_is_named(self):
         with open(self.config, encoding="utf-8") as f:
@@ -10223,9 +10232,7 @@ class ProjectApiTests(unittest.TestCase):
     def test_voices_can_be_changed_during_a_script_run(self):
         utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
         self.app.process_state["script"]["running"] = True
-        changes = self.voice_changes()
-        self.assertEqual(changes["voices"](), {"status": "saved"})
-        self.assertNotIn("interrupted", self.refused(400, changes["ref check"]))
+        self.assertEqual(self.voice_changes()["voices"](), {"status": "saved"})
 
     def test_nothing_changes_while_an_open_is_interrupted(self):
         utils.atomic_json_write({"A": {"type": "clone"}}, self.app.VOICE_CONFIG_PATH)
@@ -10662,6 +10669,266 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
         self.assertRegex(run.stdout.decode("utf-8"), r"Startup: .*\ba\b")
         self.assertEqual(self.revisions(), ["a"])
+
+
+class VoiceAssetTests(ProjectAppCase):
+    """The files of the voices: who uses them, when they are deleted, and the two voice libraries."""
+
+    def path(self, rel):
+        return os.path.join(self.root, *rel.split("/"))
+
+    def content(self, rel):
+        with open(self.path(rel), "rb") as f:
+            return f.read()
+
+    def clip(self, rel, level=1000):
+        _write_tone(self.path(rel), level)
+        return rel
+
+    def take(self, level):
+        """The WAV of a new take, as voice design leaves it."""
+        return _write_tone(self.path(f"designed_voices/previews/take{level}.wav"), level)
+
+    def library(self, folder="designed_voices"):
+        return voice_assets.read_library(self.root, folder)
+
+    def set_library(self, *entries, folder="designed_voices"):
+        os.makedirs(self.path(folder), exist_ok=True)
+        utils.atomic_json_write(list(entries), self.path(f"{folder}/manifest.json"))
+
+    def set_voices(self, voices):
+        utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+        return voices
+
+    def voices(self):
+        return utils.read_json_object(self.app.VOICE_CONFIG_PATH)
+
+    @staticmethod
+    def clone(clip, text="Hello."):
+        return {"type": "clone", "ref_audio": clip, "ref_text": text}
+
+    def damaged(self, *files):
+        """Damage each of these files in every way, one at a time, for the body of a loop; it must stay as it is."""
+        for rel in files:
+            path = self.path(rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            before = self.content(rel) if os.path.exists(path) else None
+            for content in (b'[{"id": "a", ', b'{"a": 1}' if rel.endswith("manifest.json") else b"[1]", b'[{"id": "a"}]'):
+                with open(path, "wb") as f:
+                    f.write(content)
+                yield rel
+                self.assertEqual(self.content(rel), content)
+            os.remove(path)
+            if before is not None:
+                with open(path, "wb") as f:
+                    f.write(before)
+
+    def test_every_user_of_a_file_is_known(self):
+        outside = os.path.join(tempfile.gettempdir(), "elsewhere.wav")
+        self.set_voices({
+            "JACK": {**self.clone("designed_voices\\Jack.wav"), "persona_ref": "persona_refs\\Jack.json", "ref_check": {
+                "ref_audio": "designed_voices/Jack.wav", "takes": [{"audio": "designed_voices/takes/t1.wav"},
+                                                                    {"audio": "designed_voices/takes/t2.wav"}]}},
+            "JILL": self.clone(self.path("designed_voices/Jack.wav")),
+            "CUSTOM": {"type": "custom", "voice": "Ryan", "ref_audio": "clone_voices/./up.wav"},
+            "JOHN": {"alias_of": "JACKIE"}, "JACKIE": {"alias_of": "JACK"},
+            "X": {"alias_of": "Y"}, "Y": {**self.clone(outside), "alias_of": "X"}, "NOBODY": None, "EMPTY": {"ref_audio": ""}})
+        self.set_library({"id": "d1", "name": "Jack", "filename": "Jack.wav"})
+        self.set_library({"id": "u1", "name": "up", "filename": "up.wav"}, folder="clone_voices")
+        users = {path: sorted(names) for path, names in voice_assets.references(self.root).items()}
+        expected = {
+            "designed_voices/Jack.wav": ["alias:JACKIE", "alias:JOHN", "designer:d1", "ref_check:JACK", "voice:JACK",
+                                         "voice:JILL"],
+            "designed_voices/takes/t1.wav": ["ref_check:JACK"], "designed_voices/takes/t2.wav": ["ref_check:JACK"],
+            "persona_refs/Jack.json": ["voice:JACK"], "clone_voices/up.wav": ["clone:u1", "voice:CUSTOM"],
+            outside: ["voice:Y"]}
+        self.assertEqual(users, {voice_assets.clip_key(self.root, path): names for path, names in expected.items()})
+
+    def test_only_unused_files_of_the_voices_are_deleted(self):
+        used = self.clip("designed_voices/Used.wav")
+        self.set_voices({"A": self.clone(used.replace("/", "\\"))})
+        self.set_library()
+        kept = [used, self.path(used), "designed_voices/takes/../Used.wav", "designed_voices/manifest.json",
+                "voice_config.json", "designed_voices/../state.json", "designed_voices", "../x.wav",
+                self.clip("voicelines/line.wav"), "clone_voices/gone.wav"]
+        if os.name == "nt":
+            kept.append("Designed_Voices\\USED.WAV")
+        try:
+            os.link(self.path(used), self.path("designed_voices/link.wav"))
+            kept.append("designed_voices/link.wav")     # another name of the same file
+        except OSError:
+            pass
+        before = project_files_of(self.root)
+        for rel in kept:
+            with self.subTest(rel):
+                self.assertFalse(voice_assets.delete_if_unused(self.root, rel))
+        self.assertEqual(project_files_of(self.root), before)
+        for rel in ("designed_voices/free.wav", "designed_voices/takes/free.wav", "clone_voices/free.wav",
+                    "persona_refs/free.json"):
+            self.assertTrue(voice_assets.delete_if_unused(self.root, self.clip(rel) if rel.endswith("wav") else
+                                                          (os.makedirs(self.path("persona_refs")),
+                                                           utils.atomic_json_write({}, self.path(rel)), rel)[2]))
+            self.assertFalse(os.path.exists(self.path(rel)))
+
+    def test_nothing_is_deleted_while_the_users_are_unknown(self):
+        self.set_library()
+        self.set_library(folder="clone_voices")
+        free = self.clip("designed_voices/free.wav")
+        for _ in self.damaged("voice_config.json", "designed_voices/manifest.json", "clone_voices/manifest.json"):
+            self.assertFalse(voice_assets.delete_if_unused(self.root, free))
+            self.assertTrue(os.path.exists(self.path(free)))
+        self.assertTrue(voice_assets.delete_if_unused(self.root, free))
+
+    def test_shared_reference_survives_every_delete(self):
+        voices = self.set_voices({"JACK": None, "JILL": None})
+        self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(1), save=lambda: self.set_voices(voices)))
+        shared = voices["JACK"]["ref_audio"]
+        voices["JILL"] = dict(voices["JACK"])
+        self.set_voices(voices)
+        entry, sound = self.library()[0], self.content(shared)
+        for step, change in (
+                ("a new voice", lambda: _design_persona(self.root, voices, "JACK", self.take(2))),
+                ("a failed one", lambda: _design_persona(self.root, voices, "JACK", self.path("missing.wav"))),
+                ("the entry deleted", lambda: self.request("DELETE", f"/api/voice_design/{entry['id']}"))):
+            with self.subTest(step):
+                change()
+                self.assertEqual((self.voices()["JILL"]["ref_audio"], self.content(shared)), (shared, sound))
+        self.assertNotIn(entry, self.library())
+        self.assertNotEqual(self.content(self.voices()["JACK"]["ref_audio"]), sound)
+        # Without a voice and an entry the clip goes with the next voice of its last user.
+        self.assertTrue(_design_persona(self.root, voices, "JILL", self.take(3)))
+        self.assertFalse(os.path.exists(self.path(shared)))
+
+    def test_failed_regeneration_keeps_the_old_reference(self):
+        voices = self.set_voices({"JACK": None})
+        check = lambda level: {"takes": [{"path": self.take(level), "match": 0.5, "heard": "Hm.", "text": "Hello."}]}
+        self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(1), check=check(1)))
+        shutil.rmtree(self.path("designed_voices/previews"))
+        before = project_files_of(self.root)
+        # The takes cannot be moved after the clip was copied.
+        broken = {"takes": [{**check(2)["takes"][0], "path": self.path("missing.wav")}]}
+        self.assertFalse(_design_persona(self.root, voices, "JACK", self.take(2), check=broken))
+        shutil.rmtree(self.path("designed_voices/previews"))
+        self.assertEqual(project_files_of(self.root), before)
+        self.assertEqual(voices, self.voices())
+
+        def full():
+            raise OSError(errno.ENOSPC, "No space")
+        with self.assertRaises(OSError):
+            _design_persona(self.root, voices, "JACK", self.take(3), save=full)
+        after = project_files_of(self.root)
+        self.assertEqual({rel: after.get(rel) for rel in before}, before)
+
+    def test_revision_keeps_its_copy(self):
+        voices = self.set_voices({"A": None})
+        self.assertTrue(_design_persona(self.root, voices, "A", self.take(1)))
+        clip, voice_id = voices["A"]["ref_audio"], self.library()[0]["id"]
+        sound = self.content(clip)
+        self.save("a")
+        self.set_voices(_custom_voices("A"))
+        self.assertNotIn(voice_assets.clip_key(self.root, "projects/a/files/" + clip), voice_assets.references(self.root))
+        self.assertEqual(self.request("DELETE", f"/api/voice_design/{voice_id}").status_code, 200)
+        self.assertFalse(os.path.exists(self.path(clip)))
+        self.open("a")
+        self.assertEqual((self.voices()["A"]["ref_audio"], self.content(clip)), (clip, sound))
+
+    def test_a_new_persona_replaces_only_the_entry_of_the_old_one(self):
+        mine = self.clip("designed_voices/mine.wav", 7)
+        self.set_library({"id": "mine", "name": "JACK", "filename": "mine.wav"})
+        voices = self.set_voices({"JACK": self.clone(mine)})
+        for level in (1, 2):
+            self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(level)))
+            entries = self.library()
+            self.assertEqual([(e["id"], e.get("persona")) for e in entries], [("mine", None), (entries[1]["id"], "JACK")])
+            clip = entries[1]["filename"]
+            self.assertEqual(voices["JACK"]["ref_audio"], f"designed_voices/{clip}")
+            self.assertRegex(clip, r"^jack_[0-9a-f]{8}\.wav$")
+            self.assertEqual(sorted(name for name in os.listdir(self.path("designed_voices")) if name.endswith(".wav")),
+                             sorted(["mine.wav", clip]))
+
+    def test_a_clip_that_was_picked_for_another_voice_during_the_run_stays(self):
+        clip = self.clip("designed_voices/old.wav", 7)
+        self.set_library({"id": "old", "name": "JACK", "filename": "old.wav", "persona": "JACK"})
+        self.set_voices({"JACK": self.clone(clip)})
+        saver = generate_personas.VoiceConfigSaver(self.app.VOICE_CONFIG_PATH)
+        voices = saver.load()
+        self.set_voices({**self.voices(), "BOB": self.clone(clip)})
+        self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(1), save=lambda: saver.save(voices)))
+        self.assertNotEqual(self.voices()["JACK"]["ref_audio"], clip)
+        self.assertEqual((self.voices()["BOB"]["ref_audio"], os.path.exists(self.path(clip))), (clip, True))
+        self.assertIn("old", [e["id"] for e in self.library()])
+
+    def test_a_voice_is_saved_without_a_usable_library(self):
+        """The library was damaged during the run: the persona counts, and the list stays for a repair."""
+        voices = self.set_voices({"JACK": None})
+        for _ in self.damaged("designed_voices/manifest.json"):
+            self.assertTrue(_design_persona(self.root, voices, "JACK", self.take(1)))
+            self.assertTrue(os.path.isfile(self.path(self.voices()["JACK"]["ref_audio"])))
+
+    def test_a_library_delete_keeps_the_clip_of_a_voice(self):
+        for folder, url in (("designed_voices", "/api/voice_design/v"), ("clone_voices", "/api/clone_voices/v")):
+            clip = self.clip(f"{folder}/v.wav")
+            for voices, stays in (({"A": self.clone(clip.replace("/", "\\"))}, True), ({"A": None}, False)):
+                with self.subTest(folder, used=stays):
+                    self.set_library({"id": "v", "name": "v", "filename": "v.wav"}, {"id": "w", "filename": "w.wav"},
+                                     folder=folder)
+                    self.set_voices(voices)
+                    self.assertEqual(self.request("DELETE", url).status_code, 200)
+                    self.assertEqual([e["id"] for e in self.library(folder)], ["w"])
+                    self.assertEqual(os.path.exists(self.path(clip)), stays)
+                    self.assertEqual(self.request("DELETE", url).status_code, 404)
+
+    def library_changes(self):
+        """{name: request that changes the clip or the entry of a library voice "v"}"""
+        return {"designed": lambda: self.request("DELETE", "/api/voice_design/v"),
+                "uploaded": lambda: self.request("DELETE", "/api/clone_voices/v"),
+                "fix": lambda: self.request("POST", "/api/voices/A/ref_check", {"take": 0, "use": "heard"})}
+
+    def voice_with_a_check(self):
+        for folder in ("designed_voices", "clone_voices"):
+            self.clip(f"{folder}/v.wav")
+            self.set_library({"id": "v", "name": "v", "description": "Calm.", "sample_text": "Hello.",
+                              "filename": "v.wav"}, folder=folder)
+        self.set_voices({"A": {**self.clone("designed_voices/v.wav"), "ref_check": {
+            "ref_audio": "designed_voices/v.wav", "takes": [
+                {"audio": self.clip("designed_voices/takes/t1.wav", 5), "match": 0.5, "heard": "Hm.", "text": "Hello."}]}}})
+
+    def test_the_files_of_the_voices_stay_while_work_uses_them(self):
+        self.voice_with_a_check()
+        before = project_files_of(self.root)
+        for task in ("audio", "persona"):
+            self.app.process_state[task]["running"] = True
+            for name, change in self.library_changes().items():
+                with self.subTest(name, task=task):
+                    reply = change()
+                    self.assertEqual(reply.status_code, 409, reply.text)
+                    self.assertIn("wait until it has finished", reply.json()["detail"])
+            self.app.process_state[task]["running"] = False
+        self.assertEqual(project_files_of(self.root), before)
+        for name, change in self.library_changes().items():
+            self.assertEqual(change().status_code, 200, name)
+
+    def test_a_damaged_library_is_an_error_and_stays(self):
+        self.voice_with_a_check()
+        changes = self.library_changes()
+        for rel in self.damaged("designed_voices/manifest.json", "clone_voices/manifest.json", "voice_config.json"):
+            names = {"designed_voices/manifest.json": ("designed", "fix"), "clone_voices/manifest.json": ("uploaded",),
+                     "voice_config.json": changes}[rel]
+            before = project_files_of(self.root)
+            for name in names:
+                reply = changes[name]()
+                self.assertEqual((reply.status_code, reply.json().get("file")), (409, os.path.basename(rel)), reply.text)
+            self.assertEqual(project_files_of(self.root), before)
+
+    def test_a_damaged_library_refuses_personas_before_any_work(self):
+        for rel in self.damaged("designed_voices/manifest.json"):
+            with self.assertRaisesRegex(voice_assets.LibraryError, "designed_voices/manifest.json is unreadable"):
+                asyncio.run(self.app.generate_personas(self.tasks))
+            run = subprocess.run([sys.executable, "generate_personas.py"], cwd=paths.APP_DIR, env=paths.child_env(),
+                                 capture_output=True, timeout=120)
+            self.assertEqual(run.returncode, 1, run.stderr.decode("utf-8", "replace"))
+            self.assertIn("designed_voices/manifest.json is unreadable", run.stdout.decode("utf-8"))
+        self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
 
 
 class ProjectRevisionTests(unittest.TestCase):

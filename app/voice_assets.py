@@ -1,0 +1,173 @@
+"""The files behind the voices: reference clips, the takes of an open text check, the persona
+reference files, and the two libraries that list the designed and the uploaded clips.
+
+Voices and library entries can share a file. So a new clip always gets a name of its own, and an old one
+is deleted only through delete_if_unused, after the voice and the entry that replace it were saved: a stop
+in between leaves a file too many, never a voice without its file. Loads no engine and no torch.
+"""
+import contextlib
+import os
+import threading
+import uuid
+
+import routing
+from utils import ProjectFileError, atomic_copy, atomic_json_write, read_json_list, read_json_object
+
+DESIGNED = "designed_voices"
+UPLOADED = "clone_voices"
+PERSONA_REFS = "persona_refs"
+# The folders whose files the app made itself and may delete.
+_OWNED = (DESIGNED, UPLOADED, PERSONA_REFS)
+_LIBRARY = "manifest.json"
+_LABELS = {DESIGNED: "designer", UPLOADED: "clone"}
+# CLAUDE CODE: A backup holds the clip under a longer path: with a name that fits only in the library,
+# the project could not be backed up any more.
+_MAX_NAME = 40
+_library_lock = threading.Lock()
+
+
+class LibraryError(ProjectFileError):
+    """The list of a voice library exists but cannot be used. `path` is the list."""
+
+    def __init__(self, path: str, reason: str):
+        folder = os.path.basename(os.path.dirname(path))
+        Exception.__init__(self, f"{folder}/{_LIBRARY} is unreadable ({reason}). It was left as it is: fix the file. "
+                                 "Deleting it empties this voice library, and the clips stay in the folder.")
+        self.path = path
+
+
+def clip_key(data_dir: str, path: str) -> str:
+    """The one spelling of a file's path, to compare paths: relative to the data root (absolute for a file
+    outside of it), with forward slashes, in lower case where the system ignores case."""
+    root = os.path.abspath(data_dir)
+    full = os.path.abspath(os.path.join(root, path.replace("\\", "/")))
+    try:
+        rel = os.path.relpath(full, root)
+    except ValueError:
+        rel = full      # on another drive
+    return os.path.normcase(full if rel.split(os.sep)[0] == os.pardir else rel).replace("\\", "/")
+
+
+def library_clip(folder: str, entry: dict) -> str:
+    """The path of a library entry's clip, relative to the data root."""
+    return f"{folder}/{entry['filename']}"
+
+
+def read_library(data_dir: str, folder: str) -> list[dict]:
+    """The entries of the library `folder` (DESIGNED or UPLOADED), [] without a list. Raises LibraryError
+    when the list cannot be used, and OSError (locked) as utils.read_json does."""
+    path = os.path.join(data_dir, folder, _LIBRARY)
+    try:
+        entries = read_json_list(path)
+    except FileNotFoundError:
+        return []
+    except ProjectFileError as e:
+        raise LibraryError(path, str(e.__cause__ or "not a list")) from e
+    if not all(isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("filename"), str)
+               for entry in entries):
+        raise LibraryError(path, "an entry has no id or no file name")
+    return entries
+
+
+@contextlib.contextmanager
+def changed_library(data_dir: str, folder: str):
+    """The entries of a library, to be changed in place; saved at the end, unless the block raises.
+    CLAUDE CODE: The lock holds within this process. The persona process writes the library of designed
+    voices too, so the app does not write that one while a persona run works."""
+    with _library_lock:
+        entries = read_library(data_dir, folder)
+        yield entries
+        os.makedirs(os.path.join(data_dir, folder), exist_ok=True)
+        atomic_json_write(entries, os.path.join(data_dir, folder, _LIBRARY))
+
+
+def add_clip(data_dir: str, folder: str, name: str, source: str) -> str:
+    """Copy the audio file `source` into `folder` under a new name that starts with `name`, which must be fit
+    for a file name. Returns its path relative to the data root, as voice_config.json names it."""
+    rel = f"{folder}/{name[:_MAX_NAME]}_{uuid.uuid4().hex[:8]}{os.path.splitext(source)[1]}"
+    os.makedirs(os.path.join(data_dir, folder), exist_ok=True)
+    atomic_copy(source, os.path.join(data_dir, rel))
+    return rel
+
+
+def library_entry(clip: str, **fields) -> dict:
+    """The library entry of a new clip (its path from add_clip)."""
+    filename = os.path.basename(clip)
+    return {**fields, "id": os.path.splitext(filename)[0], "filename": filename}
+
+
+def add_voice(data_dir: str, folder: str, clip_name: str, source: str, **fields) -> dict:
+    """Copy the audio file `source` into the library as a new voice and return its entry. A failure leaves nothing."""
+    clip = add_clip(data_dir, folder, clip_name, source)
+    entry = library_entry(clip, **fields)
+    try:
+        with changed_library(data_dir, folder) as library:
+            library.append(entry)
+    except BaseException:
+        os.remove(os.path.join(data_dir, clip))
+        raise
+    return entry
+
+
+def voice_files(voice: dict | None) -> list[str]:
+    """The reference clip of a voice and the files of its open text check, as its settings name them."""
+    check = (voice or {}).get("ref_check") or {}
+    return [path for path in ((voice or {}).get("ref_audio"), check.get("ref_audio"),
+                              *(take.get("audio") for take in check.get("takes") or [])) if path]
+
+
+def references(data_dir: str) -> dict[str, list[str]]:
+    """{clip_key of a file: its users} for every file that the voices and the libraries of the working
+    project name: "voice:<speaker>" (reference clip, persona file), "ref_check:<speaker>" (open text check),
+    "alias:<speaker>" (beside the clip of the voice it leads to), "designer:<id>" and "clone:<id>" (library
+    entries). Saved projects have copies and are no users. Raises ProjectFileError or OSError when one of the
+    lists cannot be used: the users are unknown then."""
+    voices_path = os.path.join(data_dir, "voice_config.json")
+    voices = read_json_object(voices_path)
+    used = {}
+
+    def use(path, user):
+        if path:
+            used.setdefault(clip_key(data_dir, path), []).append(user)
+
+    try:
+        for speaker, voice in voices.items():
+            voice = voice or {}
+            use(voice.get("ref_audio"), f"voice:{speaker}")
+            use(voice.get("persona_ref"), f"voice:{speaker}")
+            for path in voice_files({"ref_check": voice.get("ref_check")}):
+                use(path, f"ref_check:{speaker}")
+            try:
+                owner = routing.canonical_speaker(speaker, voices)
+            except routing.RouteError:
+                continue
+            if owner != speaker.strip():
+                use((voices.get(owner) or {}).get("ref_audio"), f"alias:{speaker}")
+    except (AttributeError, TypeError) as e:
+        raise ProjectFileError(voices_path, f"a voice has settings of the wrong kind: {e}", can_delete=False) from e
+    for folder, label in _LABELS.items():
+        for entry in read_library(data_dir, folder):
+            use(library_clip(folder, entry), f"{label}:{entry['id']}")
+    return used
+
+
+def delete_if_unused(data_dir: str, rel: str) -> bool:
+    """Delete a file of the voices unless something still uses it (references) or that is not known. Never
+    deletes outside the folders of the voices. True when the file was deleted."""
+    parts = clip_key(data_dir, rel).split("/")
+    if len(parts) < 2 or parts[0] not in _OWNED or parts[-1] == _LIBRARY:
+        return False
+    path = os.path.join(data_dir, *parts)
+    try:
+        used = references(data_dir)
+        if "/".join(parts) in used:
+            return False
+        # The same file can have a path that clip_key does not know: a link or a short Windows name.
+        for other in used:
+            other_path = os.path.join(data_dir, other)
+            if os.path.exists(other_path) and os.path.samefile(path, other_path):
+                return False
+        os.remove(path)
+    except (ProjectFileError, OSError):
+        return False
+    return True
