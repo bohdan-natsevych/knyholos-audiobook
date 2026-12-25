@@ -8440,7 +8440,7 @@ class ProjectTests(unittest.TestCase):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         self.assertEqual(project.ProjectManager(root).check_existing_clips([]),
-                         {"checked": 0, "failed": {}, "unchecked": {}, "stopped": False})
+                         {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False})
         self.assertFalse(os.path.exists(os.path.join(root, "chunks.json")))
 
     def test_unreadable_chunks_file_is_kept_and_reported(self):
@@ -9753,7 +9753,7 @@ class ProjectApiTests(ProjectAppCase):
         with mock.patch.object(self.pm.engine, "generate_voice", edit_while_rendering), \
                 contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(self.tasks())
-        self.assertEqual(busy, ["a line is rendering"])
+        self.assertEqual(busy, ["a line is being rendered or checked"])
         self.assertIsNone(self.app._project_busy())
 
     def test_a_failed_write_or_batch_leaves_no_line_generating(self):
@@ -10023,7 +10023,7 @@ class ProjectApiTests(ProjectAppCase):
                 asyncio.run(tasks())
                 self.assertEqual(self.pm.jobs.get(job_ids[0]).state, "cancelled")
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "generating"])
-                self.assertEqual(self.app._project_busy(), "a line is rendering")
+                self.assertEqual(self.app._project_busy(), "a line is being rendered or checked")
                 finish.set()
                 single.join()
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done"])
@@ -10205,6 +10205,10 @@ class ProjectApiTests(ProjectAppCase):
                 ("this one was asked for", {"speakers": ["B"]}, 0, only_a, ("failed", no_voice, ["B"])),
                 ("the process says so", {}, 1, only_a, ("failed", f"The process ended with return code 1. {no_voice}", ["B"])),
                 ("an alias", {}, 0, {"A": both["A"], "B": {"alias_of": "A"}}, ("succeeded", None, [])),
+                ("an alias of a voice that is missing", {"speakers": ["A"]}, 0, {"A": {"alias_of": "B"}, "B": only_a["B"]},
+                 ("failed", "1 speaker(s) have no voice that can be used: A.", ["A"])),
+                ("aliases in a circle", {"speakers": ["A"]}, 0, {"A": {"alias_of": "B"}, "B": {"alias_of": "A"}},
+                 ("failed", "1 speaker(s) have no voice that can be used: A.", ["A"])),
                 ("no voices asked for", {"advanced": True, "compile_only": True}, 0, {}, ("succeeded", None, None))):
             with self.subTest(name):
                 utils.atomic_json_write({}, path)
@@ -10395,7 +10399,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_busy_project_is_not_replaced(self):
         self.save()
-        for kind, text in (("line", "a line is rendering"), ("clip_check", "clips are being checked")):
+        for kind, text in (("line", "a line is being rendered or checked"), ("clip_check", "clips are being checked")):
             for call in (self.generate, self.upload, self.save, self.open,
                          lambda: asyncio.run(self.app.review_script(self.tasks)),
                          lambda: asyncio.run(self.app.review_script_contextual(
@@ -12966,10 +12970,10 @@ class RenderByUidTests(ProjectAppCase):
                     asyncio.run(tasks())
                 self.assert_ended(job, "succeeded", requested=3, invalidated=3, attempts=1, reasons={
                     "u0": project.LINE_EDITED, "u1": project.LINE_DELETED, "u2": project.LINE_EDITED})
-                said = [line for line in job.logs if "no clip from this render" in line]
+                said = [line for line in job.logs if "clip of this render" in line]
                 self.assertEqual(said, [
-                    f"2 line(s) got no clip from this render, because meanwhile {project.LINE_EDITED} (#1, #2)",
-                    f"1 line(s) got no clip from this render, because meanwhile {project.LINE_DELETED}"])
+                    f"2 line(s) have no current clip of this render, because meanwhile {project.LINE_EDITED} (#1, #2)",
+                    f"1 line(s) have no current clip of this render, because meanwhile {project.LINE_DELETED}"])
 
     def render_job(self, url, uids, cancel=False):
         """The ended job of a request to render these lines; with `cancel` it is cancelled before its work starts."""
@@ -13128,9 +13132,9 @@ class RenderByUidTests(ProjectAppCase):
             return True, text, ""
         for name, check, end in (
                 ("one fails", lambda text: (not text.endswith("1."), text, "ends early"),
-                 ("succeeded", None, {"checked": 3, "failed": 1, "unchecked": 0, "reasons": {"u1": "ends early"}})),
+                 ("succeeded", None, {"checked": 3, "failed": 1, "unchecked": 0, "invalidated": 0, "reasons": {"u1": "ends early"}})),
                 ("one is not heard", broken, ("failed", "1 of 3 clip(s) could not be checked: no Whisper", {
-                    "checked": 2, "failed": 0, "unchecked": 1, "reasons": {"u1": "no Whisper"}}))):
+                    "checked": 2, "failed": 0, "unchecked": 1, "invalidated": 0, "reasons": {"u1": "no Whisper"}}))):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 self.whisper(check)
                 utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
@@ -13144,8 +13148,9 @@ class RenderByUidTests(ProjectAppCase):
             raise RuntimeError("no Whisper")
         self.whisper(broken)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1"])
-        self.assert_ended(job, "succeeded", requested=2, done=2, attempts=2)
-        self.assertIn("2 clip(s) could not be checked and count as done (#1, #2): no Whisper", job.logs)
+        why = "its clip was not checked: no Whisper"
+        self.assert_ended(job, "succeeded", requested=2, done=2, attempts=2, reasons={"u0": why, "u1": why})
+        self.assertIn("  2 line(s) are done, but unchecked (#1, #2): no Whisper", job.logs)
 
     def test_a_clip_that_failed_counts_until_the_line_is_changed_or_accepted(self):
         """The first line fails twice with the same words, so it is not rendered again, while the second is."""
@@ -13155,7 +13160,8 @@ class RenderByUidTests(ProjectAppCase):
                 ("edited", lambda: self.pm.update_chunk("u0", {"text": "Something else now."}), ("invalidated", project.LINE_EDITED)),
                 ("deleted", lambda: self.pm.delete_chunk("u0"), ("invalidated", project.LINE_DELETED)),
                 ("accepted", lambda: self.pm.accept_clip("u0"), ("done", None)),
-                ("rendered elsewhere", lambda: self.pm.generate_chunk_audio("u0"), ("invalidated", project.NEWER_CLIP))):
+                ("rendered elsewhere", lambda: self.pm.generate_chunk_audio("u0"),
+                 ("failed", f"ends early; {project.NEWER_CLIP}"))):
             with self.subTest(name):
                 heard, done = collections.Counter(), []
 
@@ -13172,7 +13178,7 @@ class RenderByUidTests(ProjectAppCase):
                 key, why = expected
                 counts = collections.Counter(["done", "done", key])
                 self.assert_ended(job, "failed" if key == "failed" else "succeeded",
-                                  "1 of 3 line(s) failed: ends early" if key == "failed" else None,
+                                  f"1 of 3 line(s) failed: {why}" if key == "failed" else None,
                                   requested=3, attempts=6, reasons={"u0": why} if why else {}, **counts)
 
     def test_the_clip_of_another_render_is_not_counted(self):
@@ -13195,9 +13201,133 @@ class RenderByUidTests(ProjectAppCase):
                 self.engine.during["This is line number 1."] = other
                 job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
                 self.assertEqual(self.engine.texts.count(first), 2)     # no retry of a clip that is not its own
-                self.assert_ended(job, "succeeded", requested=3, attempts=3, **(
-                    {"done": 3} if ok else {"done": 2, "invalidated": 1, "reasons": {"u0": project.NEWER_CLIP}}))
+                why = f"misses words; {project.NEWER_CLIP}"
+                self.assert_ended(job, requested=3, attempts=3, **(dict(state="succeeded", done=3) if ok else dict(
+                    state="failed", error=f"1 of 3 line(s) failed: {why}", done=2, failed=1, reasons={"u0": why})))
+                self.assertFalse([line for line in job.logs if "press Accept" in line])     # it has another clip
                 self.assertEqual(self.pm.load_chunks()[0]["check"]["reason"], "ends early")
+
+    def test_a_retry_leaves_a_line_to_another_render(self):
+        """The first line fails its check. It is rendered on its own while the batch is at another line: before the
+        retry pass, or while it waits for its turn in it. That render is still at work then, or it has failed."""
+        first, second = "This is line number 0.", "This is line number 1."
+        for when in ("before", "in turn"):
+            for how in ("at work", "failed", "ended"):
+                with self.subTest(when, other=how):
+                    at_work, release, ends, takes = threading.Event(), threading.Event(), [], collections.Counter()
+                    self.addCleanup(release.set)
+
+                    def check(text):
+                        takes[text] += 1
+                        # The second line needs its retry only for "in turn", where it comes before the first one.
+                        fails = takes[text] == 1 and (text == first or text == second and when == "in turn")
+                        return not fails, f"take {takes[text]}", "ends early"
+
+                    def hangs():
+                        at_work.set()
+                        release.wait(20)
+                        if how == "failed":
+                            raise RuntimeError("no sound")
+
+                    def other():
+                        self.pm.clip_checker.wait()
+                        self.engine.during[first] = hangs
+                        if how != "at work":
+                            release.set()
+                        thread = threading.Thread(target=lambda: ends.append(self.pm.generate_chunk_audio("u0")))
+                        thread.start()
+                        self.addCleanup(thread.join, 20)
+                        if how == "at work":
+                            at_work.wait(20)
+                        else:
+                            thread.join(20)
+                        threads.append(thread)
+                    threads = []
+                    self.whisper(check)
+
+                    def later():
+                        self.engine.during[second] = other
+                    self.engine.during[second] = later if when == "in turn" else other
+                    results, uids = self.pm.new_results(), ["u0", "u1"] if when == "before" else ["u1", "u0"]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.pm.render_with_checks(uids, lambda uids: self.pm.generate_chunks_batch(
+                            uids, 1, results=results), 1, log=lambda text: None)
+                    counts = self.pm.line_counts(uids, {}, results)
+                    release.set()
+                    threads[0].join(20)
+                    self.assertEqual(self.engine.texts.count(first), 2)     # one by each render
+                    self.assertEqual(ends[0][0], project.FAILED if how == "failed" else project.RENDERED)
+                    self.assertEqual((counts["done"], counts["failed"], counts["reasons"]), (1, 1, {
+                        "u0": "ends early" + (f"; {project.NEWER_CLIP}" if how == "ended" else "")}))
+
+    def test_the_job_of_one_line_ends_after_its_check(self):
+        text = "This is line number 0."
+        for ok, end in ((True, dict(state="succeeded", done=1)),
+                        (False, dict(state="failed", error="ends early", failed=1, reasons={"u0": "ends early"}))):
+            with self.subTest(ok=ok):
+                self.whisper(lambda spoken: (ok, spoken, "ends early"))
+                job = self.render_job("line", ["u0"])
+                self.assert_ended(job, requested=1, attempts=1, **end)
+                self.assertEqual(self.engine.texts, [text])     # it is not rendered again
+                self.assertEqual(any("fail the clip check" in line for line in job.logs), not ok)
+
+    def test_the_job_of_one_line_waits_for_its_own_check_only(self):
+        """A batch has rendered three lines and Whisper is at the first of them."""
+        hear, heard = threading.Semaphore(0), []
+
+        def check(text):
+            hear.acquire(timeout=20)
+            heard.append(text)
+            return True, text, ""
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), contextlib.redirect_stdout(io.StringIO()):
+                heard.clear()
+                self.whisper(check)
+                self.new_lines([f"This is line number {n}." for n in range(5)])
+                self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
+                tasks = self.app.BackgroundTasks()
+                job = self.pm.jobs.get(asyncio.run(self.app.generate_chunk_endpoint("u3", self.render_request(), tasks))["job_id"])
+                work = threading.Thread(target=lambda: asyncio.run(tasks()))
+                work.start()
+                deadline = time.monotonic() + 10
+                while self.pm.clip_checker.pending() < 4 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(job.state, "running")
+                if cancel:
+                    asyncio.run(self.app.cancel_job(job.id))
+                    work.join(20)
+                    self.assert_ended(job, "cancelled", requested=1, done=1, attempts=1,
+                                      reasons={"u3": "its clip was not checked: the check was cancelled"})
+                    self.assertEqual(self.pm.clip_checker.pending(), 3)
+                else:
+                    hear.release(2)     # the clip that Whisper is at, and this one before those that wait
+                    work.join(20)
+                    self.assert_ended(job, "succeeded", requested=1, done=1, attempts=1)
+                    self.assertEqual(heard, ["This is line number 0.", "This is line number 3."])
+                hear.release(5)
+                self.pm.clip_checker.wait()
+                while hear.acquire(blocking=False):
+                    pass
+                self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done"] * 4 + ["pending"])
+
+    def test_check_clips_does_not_fail_for_a_line_that_is_gone(self):
+        def missing(text):
+            raise RuntimeError("no such file")
+        for name, change, why in (("deleted", lambda: self.pm.delete_chunk("u1"), project.LINE_DELETED),
+                                  ("rendered anew", lambda: self.pm.generate_chunk_audio("u1"), project.NEWER_CLIP)):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                done = []
+
+                def check(text):
+                    if text.endswith("0.") and not done:
+                        done.append(change())
+                    return missing(text) if text.endswith("1.") else (True, text, "")
+                self.whisper(check)
+                utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
+                self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
+                job = self.pm.jobs.get(self.request("POST", "/api/check_clips", {}).json()["job_id"])
+                self.assertEqual((job.state, job.error, job.outputs), ("succeeded", None, {
+                    "checked": 2, "failed": 0, "unchecked": 0, "invalidated": 1, "reasons": {"u1": why}}), job.logs)
 
     def test_the_job_of_one_line_has_the_same_outputs(self):
         def no_sound():
@@ -16068,8 +16198,8 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.bad_checks_left = 1
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips(), {
-                "checked": 3, "failed": {uid_at(self.pm, 1): "ends early"}, "unchecked": {}, "stopped": False})
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": {}, "unchecked": {}, "stopped": False})
+                "checked": 3, "failed": {uid_at(self.pm, 1): "ends early"}, "unchecked": {}, "invalidated": {}, "stopped": False})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False})
         self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
 
     def _damage(self, name):
@@ -16187,7 +16317,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                 repairs.append(self._damage("config.json"))
 
         with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": {}, "unchecked": {}, "stopped": False})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False})
         repairs[0]()
         self._assert_all_done()
 

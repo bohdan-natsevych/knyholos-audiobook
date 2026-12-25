@@ -1891,7 +1891,7 @@ def test_check_clips_with_no_lines():
     if r.status_code == 400:
         raise TestFailure("SKIP: audio generation is running")
     job = ended_job(r)
-    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "reasons": {}}:
+    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "invalidated": 0, "reasons": {}}:
         raise TestFailure(f"Unexpected outputs of a clip check of no lines: {job['outputs']}")
 
 
@@ -3354,16 +3354,21 @@ def require_new_clips(before, indices):
         raise TestFailure(f"Lines without a new clip (row, status): {lost}")
 
 
+def require_rendered(job_id, before, indices):
+    """The render job ends with a new clip for each of these lines (require_new_clips)."""
+    job = wait_for_job(job_id, FULL_JOB_SECONDS)
+    outputs = job["outputs"]
+    # `failed` also counts the lines whose clip fails its check, which have a new clip.
+    if (outputs.get("requested"), outputs.get("done", 0) + outputs.get("failed", 0)) != (len(indices), len(indices)):
+        raise TestFailure(f"The render ended as {job['state']} ({job['error']}): {outputs}")
+    require_new_clips(before, indices)
+
+
 def test_generate_chunk():
     lines = lines_with_a_voice()
-    ended_job(post(line_url(0, "/generate"), json=with_voices()), timeout=FULL_JOB_SECONDS)
-    # Its clip is checked by a job of its own.
-    deadline = time.time() + FULL_JOB_SECONDS
-    while get("/api/chunks").json()[0]["status"] == "checking":
-        if time.time() > deadline:
-            raise TestFailure(f"The clip of line 1 was not checked within {FULL_JOB_SECONDS} s")
-        time.sleep(1)
-    require_new_clips(lines, [0])
+    r = post(line_url(0, "/generate"), json=with_voices())
+    assert_status(r, 200)
+    require_rendered(r.json()["job_id"], lines, [0])
 
 
 def render_batch(endpoint, lines, indices):
@@ -3372,12 +3377,7 @@ def render_batch(endpoint, lines, indices):
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    job = wait_for_job(data["job_id"], FULL_JOB_SECONDS)
-    outputs = job["outputs"]
-    # `failed` also counts the lines whose clip fails its check, which have a new clip.
-    if (outputs.get("requested"), outputs.get("done", 0) + outputs.get("failed", 0)) != (len(indices), len(indices)):
-        raise TestFailure(f"The batch ended as {job['state']} ({job['error']}): {outputs}")
-    require_new_clips(lines, indices)
+    require_rendered(data["job_id"], lines, indices)
 
 
 def test_generate_batch():

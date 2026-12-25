@@ -37,7 +37,7 @@ KINDS = {
     "merge": Kind("audio", "merging is running"),
     "audacity_export": Kind("audacity_export", "Audacity export is running"),
     "m4b_export": Kind("m4b_export", "M4B export is running"),
-    "line": Kind("line", "a line is rendering"),                    # its scope is the line's uid
+    "line": Kind("line", "a line is being rendered or checked"),     # its scope is the line's uid
     "clip_check": Kind("clip_check", "clips are being checked"),    # the clips that wait for ClipChecker
     "lora_training": Kind("lora_training", "LoRA training is running"),
 }

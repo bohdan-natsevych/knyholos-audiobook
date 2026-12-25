@@ -3455,9 +3455,14 @@
 
                 const job = await followJob(started.job_id, 1000, () => loadChunks(false));
                 await loadChunks(false);
-                const reason = job.outputs.reasons?.[uid] || job.error;
-                if (job.state !== 'succeeded') showToast(`The line was not rendered: ${reason || job.state}`, 'error');
-                else if (!job.outputs.done) showToast(`The line has no new clip: ${reason}`, 'warning');
+                // The job ends when the clip was checked too.
+                const { done, failed, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
+                const line = cachedChunks.find(c => c.uid === uid);
+                if (failed && line?.status === 'error' && !line.error) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
+                else if (job.state === 'failed') showToast(`The render of the line failed: ${reason}`, 'error');
+                else if (cancelled) showToast('The line was not rendered: cancelled', 'info');
+                else if (!done) showToast(`The line has no current clip of this render: ${reason}`, 'warning');
+                else if (reason) showToast(`The line was rendered, but ${reason}`, 'warning');
             } catch (e) {
                 if (!showLineError('Failed to start generation', e)) loadChunks(true); // Revert UI with full redraw
                 showTextCheckRefusal(e);
@@ -3486,7 +3491,7 @@
             }
             const counts = [`${done} of ${requested} line(s) done`, failed && `${failed} failed`,
                             cancelled && `${cancelled} not rendered`, skipped && `${skipped} skipped`,
-                            invalidated && `${invalidated} changed while the render ran and got no new clip from it`];
+                            invalidated && `${invalidated} changed while the render ran and have no current clip of it`];
             showToast(`${end}: ${counts.filter(Boolean).join(', ')}.` + (job.error ? ` ${job.error}` : ''),
                       job.state === 'failed' ? 'error' : done === requested ? 'success' : 'warning', 8000);
         }
@@ -3686,8 +3691,9 @@
             const job = await followJob(started.job_id, 3000, () => loadChunks(false));
             await loadChunks(false);
             btn.disabled = false;
-            const { checked, failed } = job.outputs;
-            const counts = checked === undefined ? '' : `${checked} clip(s) checked, ${failed} fail the check. `;
+            const { checked, failed, invalidated } = job.outputs;
+            const counts = checked === undefined ? '' : `${checked} clip(s) checked, ${failed} fail the check`
+                + `${invalidated ? `, ${invalidated} replaced or deleted meanwhile` : ''}. `;
             const end = { succeeded: 'Clip check finished', failed: 'Clip check failed', cancelled: 'Clip check cancelled' }[job.state];
             showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed ? 'warning' : 'info', 8000);
         };

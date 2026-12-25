@@ -661,9 +661,16 @@ def _voices_made(speakers):
     """run_process's `check` of a persona run that designs the voices of these speakers: call this before it starts."""
     config = config_store.effective(CONFIG_PATH)
 
+    def lacks_voice(speaker, voices):
+        try:
+            owner = routing.canonical_speaker(speaker, voices)      # nothing makes a voice for an alias
+        except routing.RouteError:
+            return True
+        return bool(persona_stages.speakers_to_voice([owner], voices, config, new_only=True)[0])
+
     def check():
-        without, _ = persona_stages.speakers_to_voice(sorted(speakers), read_json_object(VOICE_CONFIG_PATH), config,
-                                                      new_only=True)
+        voices = read_json_object(VOICE_CONFIG_PATH)
+        without = [speaker for speaker in sorted(speakers) if lacks_voice(speaker, voices)]
         return {"without_voice": without}, (
             f"{len(without)} speaker(s) have no voice that can be used: {', '.join(without)}." if without else None)
     return check
@@ -2058,9 +2065,9 @@ def _skipped_lines(fallback: List[str], empty: List[str]) -> Dict[str, str]:
 
 def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render) -> dict:
     """The work of a job that renders the lines `requested` (uids) but for `skipped` {uid: why}: render(job, results)
-    does it and fills `results` (ProjectManager.new_results). Whatever happens, the job ends with
-    ProjectManager.line_counts as its outputs. It fails when render raises, and when a line has no clip or one that
-    fails its check; lines that were skipped or changed meanwhile are no failure."""
+    does it and fills `results` (ProjectManager.new_results). Whatever happens, the job waits for the checks of its own
+    clips and ends with ProjectManager.line_counts as its outputs. It fails when render raises, and when a line has no
+    clip or one that fails its check; lines that were skipped or changed meanwhile are no failure."""
     results, error = project_manager.new_results(), None
     try:
         render(job, results)
@@ -2068,22 +2075,24 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         logger.error(f"Error in {job.kind}: {e}")
         error = str(e) or type(e).__name__
         job.log(f"Error: {error}")
+    results["stopped"] |= not project_manager.wait_for_checks(results["checks"], job.cancel.is_set)
     outputs = project_manager.line_counts(requested, skipped, results, error)
-    reasons = outputs["reasons"]
-    failed = [uid for uid in reasons if uid not in skipped and uid not in results["invalidated"]]
+    reasons, unchecked = outputs["reasons"], results["unchecked"]
+    failed = [uid for uid in reasons if not any(uid in others for others in (skipped, results["invalidated"], unchecked))]
     row_numbers = project_manager.row_numbers()
     for text in invalidated_texts(results, row_numbers):
         job.log(text)
-    by_reason = collections.defaultdict(list)
+    by_reason, by_why = collections.defaultdict(list), collections.defaultdict(list)
     for uid in failed:
         by_reason[reasons[uid]].append(uid)
+    for uid, why in unchecked.items():
+        by_why[why].append(uid)
     for reason, uids in by_reason.items():
         job.log(f"  {len(uids)} line(s) failed{row_numbers(uids)}: {reason}")
-    if results["check_failed"]:
-        job.log(_failed_clips_text(results["check_failed"], row_numbers))
-    if results["unchecked"]:
-        job.log(f"{len(results['unchecked'])} clip(s) could not be checked and count as done"
-                f"{row_numbers(results['unchecked'])}: {next(iter(results['unchecked'].values()))}")
+    if results["to_review"]:
+        job.log(_failed_clips_text(results["to_review"], row_numbers))
+    for why, uids in by_why.items():
+        job.log(f"  {len(uids)} line(s) are done, but unchecked{row_numbers(uids)}: {why}")
     job.log("{requested} line(s) requested: {done} done, {failed} failed, {cancelled} cancelled, {skipped} skipped, "
             "{invalidated} changed meanwhile; {attempts} render(s)".format(**outputs))
     if error:
@@ -2196,11 +2205,11 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
     def work(job):
         job.log("Checking rendered clips with speech recognition...")
         result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set)
-        checked, failed, unchecked = result["checked"], result["failed"], result["unchecked"]
-        outputs = {"checked": checked, "failed": len(failed), "unchecked": len(unchecked),
-                   "reasons": {**failed, **unchecked}}
-        job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {unchecked} not checked".format(
-            "stopped" if result["stopped"] else "complete", **outputs))
+        checked, failed, unchecked, gone = (result[key] for key in ("checked", "failed", "unchecked", "invalidated"))
+        outputs = {"checked": checked, "failed": len(failed), "unchecked": len(unchecked), "invalidated": len(gone),
+                   "reasons": {**failed, **unchecked, **gone}}
+        job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {unchecked} not checked, "
+                "{invalidated} replaced or deleted meanwhile".format("stopped" if result["stopped"] else "complete", **outputs))
         if failed:
             job.log(_failed_clips_text(failed, project_manager.row_numbers()))
         if result["stopped"]:

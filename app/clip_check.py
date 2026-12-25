@@ -311,9 +311,11 @@ class ClipChecker:
         self._pending = 0
         self._thread = None
 
-    def submit(self, job):
+    def submit(self, job, first=False):
+        """Queue a clip; with `first` before those that were submitted without."""
         with self._cond:
-            self._queue.append(job)
+            ahead = sum(waiting["first"] for waiting in self._queue) if first else len(self._queue)
+            self._queue.insert(ahead, {**job, "first": first})
             self._change_pending(1)
             self._cond.notify_all()
             if self._thread is None or not self._thread.is_alive():
@@ -354,10 +356,11 @@ class ClipChecker:
         with self._cond:
             return self._pending
 
-    def wait(self, cancel_check=None):
-        """Wait until every submitted clip is checked; False when cancel_check() fires first."""
+    def wait(self, cancel_check=None, mine=lambda job: True):
+        """Wait until every submitted clip for whose job mine(job) is true is checked; False when cancel_check() fires
+        first."""
         with self._cond:
-            while self._pending:
+            while self._hearing and mine(self._hearing) or any(map(mine, self._queue)):
                 if cancel_check and cancel_check():
                     return False
                 self._cond.wait(0.5)

@@ -628,7 +628,7 @@ A request about one line names it by its `uid` in the list of chunks, not by its
 
 The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. Lines without text are not rendered: `skipped_empty` in the reply has their uids.
 
-The `outputs` of every render job count each requested line once: `requested` = `done` + `failed` (no clip, or one that failed its check) + `cancelled` (not rendered before the cancel) + `skipped` (without a speaker or without text) + `invalidated` (changed meanwhile). `reasons` says why for each uid that is failed, skipped or invalidated, and `attempts` is the number of renders, retries included. The job is `failed` when a line failed or the render broke off, and `cancelled` when it was stopped; skipped and invalidated lines alone leave it `succeeded`.
+The `outputs` of every render job count each requested line once: `requested` = `done` + `failed` (no clip, or one that failed its check, also when another render gave the line a newer clip since) + `cancelled` (not rendered before the cancel) + `skipped` (without a speaker or without text) + `invalidated` (changed meanwhile). `reasons` says why for each uid that is failed, skipped or invalidated, and for each that is done but whose clip was not checked. The job ends when its own clips are checked, that of a single line too. `attempts` is the number of renders, retries included. The job is `failed` when a line failed or the render broke off, and `cancelled` when it was stopped; skipped and invalidated lines alone leave it `succeeded`.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
@@ -680,7 +680,8 @@ curl -X POST http://127.0.0.1:4200/api/merge \
   -d '{"allow_partial": true}'
 
 # Check rendered clips that were never checked (409 when the project has no lines). The outputs of its job have the
-# number of clips "checked", "failed" and "unchecked"; the job is failed when clips could not be checked
+# number of clips "checked", "failed", "unchecked" and "invalidated" (the line was deleted or got another clip before the
+# check, which is no failure); the job is failed when clips could not be checked
 curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
