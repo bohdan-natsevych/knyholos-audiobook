@@ -103,6 +103,18 @@ def _settings(language="Russian", **tts):
     return config_store.AppConfig(language=language, tts=tts).model_dump()
 
 
+def _files_in_use_once(*endings):
+    """Each file whose name ends so cannot be renamed at the first try: a virus scanner looks at the new file."""
+    replace, refused = os.replace, set()
+
+    def first_refused(source, target):
+        if str(source).endswith(endings) and source not in refused:
+            refused.add(source)
+            raise PermissionError(13, "Access is denied")
+        replace(source, target)
+    return mock.patch.object(os, "replace", first_refused)
+
+
 def _custom_voices(*speakers):
     """voice_config.json with a CustomVoice voice for each of these speakers."""
     return {speaker: {"type": "custom", "voice": "Ryan"} for speaker in speakers}
@@ -7999,6 +8011,93 @@ class CurrentClipTests(unittest.TestCase):
             with mock.patch.object(project.os, "stat", no_answer):
                 self.assertEqual(self.pending(), "")
 
+    def test_an_export_makes_a_clip_that_only_it_finds_pending(self):
+        """A clip was edited through the link of a saved project: the folder still lists its old size."""
+        self.render()
+        rows = self.pm.load_chunks()
+        with open(self.path(rows[1]["audio_path"]), "ab") as f:
+            f.write(b"more")
+        os.remove(self.path(rows[2]["audio_path"]))
+        listed = [types.SimpleNamespace(name=os.path.basename(c["audio_path"]),
+                                        stat=lambda size=c["clip_bytes"]: types.SimpleNamespace(st_size=size)) for c in rows]
+        with mock.patch.object(project.os, "scandir", lambda path: contextlib.nullcontext(listed)):
+            self.assertEqual(self.pending(), "")
+            digest = text_integrity.lines_digest(rows)
+            ok, message = self.pm.merge_audio(digest)
+            self.assertFalse(ok)
+            self.assertIn("2 of 4 lines have no up-to-date audio: #2 (audio file changed), #3 (audio file missing)", message)
+            self.assertEqual([c["status"] for c in utils.read_json_list(self.pm.chunks_path)],
+                             ["done", "pending", "pending", "done"])
+            self.assertNotEqual(self.pm.chunks_tag(), self.tag)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.pm.generate_chunks_batch(["B", "C"], 4)
+            listed[:] = []
+            self.assertEqual(self.pm.export_plan()[1], [])
+
+    def locked_reference(self, times):
+        """Another program holds a.wav, which has new bytes, for so many tries to read it."""
+        _write_tone(self.path("a.wav"), 7, 0.2)
+        left, read = [times], utils.file_sha256
+
+        def digest(path):
+            if os.path.basename(path) == "a.wav" and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "in use")
+            return read(path)
+        return mock.patch.object(project, "file_sha256", digest)
+
+    def test_a_reference_that_is_in_use_for_a_moment(self):
+        self.render()
+        held = []
+        with self.locked_reference(2), mock.patch("time.sleep", lambda s: held.append(self.pm._chunks_lock.in_process().locked())):
+            self.assertEqual(self.pending(), "A A2")
+        self.assertEqual(held, [False, False])      # nobody waits for the lines meanwhile
+
+    def test_a_reference_that_stays_in_use(self):
+        """Nothing is known of the lines of its voices, so they stay as they are; the others go on."""
+        self.render()
+        before = self.pm.load_chunks()
+        with self.locked_reference(10 ** 9), mock.patch("time.sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            self.save(self.edited("B", seed=4))
+            self.assertEqual(self.pending(), "B")
+            self.assertLess(sum(call.args[0] for call in sleep.call_args_list), 1)
+            sleep.reset_mock()
+            self.assertEqual(self.pending(), "B")
+            sleep.assert_not_called()               # each poll would wait for as long again
+            self.assertNotEqual(self.pm.chunks_tag(), self.pm.chunks_tag())     # the next poll asks again
+            self.assertEqual([(c["uid"], why) for c, why in self.pm.export_plan()[1]], [
+                ("A", "the reference clip of its voice cannot be read now"), ("B", "out of date"),
+                ("A2", "the reference clip of its voice cannot be read now")])
+            self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 3, "stale_lines": 0})
+            self.assertEqual(self.pm.update_chunk("A2", {"text": "Другая."})["status"], "pending")
+            self.assertEqual(self.pm.generate_chunk_audio("A")[0], project.FAILED)
+            results = self.pm.generate_chunks_batch(["A2", "C"], 4)
+            self.assertEqual((results["completed"], [uid for uid, _ in results["failed"]]), (["C"], ["A2"]))
+            self.assertIn("the reference clip a.wav cannot be read now", self.pm.load_chunks()[0]["error"])
+            self.assertEqual([c["audio_path"] for c in self.pm.load_chunks()][:2], [c["audio_path"] for c in before][:2])
+        self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["error", "pending", "done", "error"])
+        self.assertEqual(self.pm.chunks_tag(), self.pm.chunks_tag())
+
+    def test_a_render_ends_while_the_reference_is_in_use(self):
+        """Its clip was made with what the render read: it is recorded, and judged when the reference can be read."""
+        self.render()
+        self.pm.update_chunk("A", {"text": "Другая."})
+        generate, locked = self.pm.engine.generate_batch, self.locked_reference
+
+        def render(*args, **kwargs):
+            lock = locked(10 ** 9)
+            lock.start()
+            self.addCleanup(lambda: lock.stop() if lock in mock._patch._active_patches else None)
+            self.lock = lock
+            return generate(*args, **kwargs)
+        with mock.patch.object(self.pm.engine, "generate_batch", render), mock.patch("time.sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pm.generate_chunks_batch(["A"], 4)["completed"], ["A"])
+            self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done"] * 4)
+        self.assertEqual(self.pm._unsaved_ends, [])
+        self.lock.stop()
+        self.assertEqual(self.pending(), "A A2")
+
     def test_a_poll_lists_the_folder_once(self):
         self.render()
         clip = self.path(self.pm.load_chunks()[0]["audio_path"])
@@ -8518,6 +8617,34 @@ class ProjectTests(unittest.TestCase):
         self.pm.engine = _Engine(drop_last=True)
         result = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.assertEqual((len(result["completed"]), len(result["failed"]), result["cancelled"]), (2, 1, 0))
+
+    def test_a_new_output_that_is_in_use_for_a_moment(self):
+        """An export of an hour is not lost to a virus scanner that looks at its file."""
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
+        digest = text_integrity.lines_digest(self.pm.load_chunks())
+        for name, export in (("cloned_audiobook.mp3", self.pm.merge_audio), ("audiobook.m4b", self.pm.merge_m4b),
+                             ("audacity_export.zip", self.pm.export_audacity)):
+            with self.subTest(name), _files_in_use_once(".mp3", ".m4b", ".zip"):
+                self.assertTrue(export(digest)[0])
+                self.assertTrue(os.path.getsize(os.path.join(self.root, name)))
+
+    def test_a_damaged_seed_stops_only_its_voice(self):
+        utils.atomic_json_write({"language": "Russian"}, self.pm.config_path)
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        for seed in ("", "abc", "1.5", None, [1]):
+            with self.subTest(seed=seed):
+                voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "seed": seed}
+                utils.atomic_json_write({**_custom_voices("NARRATOR", "B"), "A": voice}, self.pm.voice_config_path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.pm.chunks_path)
+                self.assertEqual(len(self.pm.load_chunks()), 3)
+                self.assertEqual(len(self.pm.refresh_stale()), 3)
+                self.assertEqual(list(self.pm.route_errors()), ["A"])
+                self.assertIn("save its voice again", self.pm.route_errors()["A"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    results = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
+                self.assertEqual((len(results["completed"]), len(results["failed"])), (2, 1))
 
     def test_export_is_blocked_by_missing_or_stale_audio(self):
         self.pm.load_chunks()
@@ -12122,6 +12249,15 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(self.clips(), sorted([*named, *leftovers]))
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith(("temp_batch_", "temp_chunk_"))], [])
 
+    def test_a_new_clip_that_is_in_use_for_a_moment(self):
+        """A virus scanner looks at the file that the engine has just written."""
+        for path in self.PATHS:
+            with self.subTest(path), _files_in_use_once(".wav"):
+                self.new_lines()
+                results = self.render(path)
+                self.assertEqual((sorted(results["completed"]), results["failed"]), (["u0", "u1", "u2"], []))
+                self.assert_clips_belong_to_their_rows()
+
     def test_insert_during_queue_commits_by_uid(self):
         for path in self.PATHS:
             with self.subTest(path):
@@ -14590,6 +14726,28 @@ class ProjectRevisionTests(unittest.TestCase):
         os.remove(self._saved("a", self.CLIP))
         with self.assertRaises(project_store.RevisionError):
             self._open()
+
+    def test_a_changed_clip_in_a_revision_without_lines(self):
+        """A backup after Generate Script has the clips, and no chunks.json yet."""
+        os.remove(self._path("chunks.json"))
+        self._save(allow_damaged=True)
+        with open(self._path(self.CLIP), "ab") as f:
+            f.write(b"more")
+        opened = self._open()
+        self.assertEqual(opened["changed_clips"], 0)
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertFalse(os.path.exists(self._path("chunks.json")))
+
+    def test_the_lines_of_changed_clips_are_counted_before_anything_is_replaced(self):
+        self._save()
+        with open(self._path(self.CLIP), "ab") as f:
+            f.write(b"more")
+        self._write_json("voice_config.json", {"new": {}})
+        with mock.patch.object(project_store, "_lines_with", side_effect=PermissionError(13, "in use")), \
+                self.assertRaises(PermissionError):
+            self._open()
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual(json.loads(self._read("voice_config.json")), {"new": {}})
 
     def test_every_kind_of_damage_is_named(self):
         self._save()

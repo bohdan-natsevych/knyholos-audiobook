@@ -778,8 +778,9 @@ def _without_empty_lines(uids: List[str]) -> tuple[List[str], List[str]]:
 
 def _require_routes(uids: List[str]):
     """409 while nothing renders the voice of one of the lines `uids` (routing.resolve; all such
-    speakers are named), or the direction of one is too long (all such lines are named). Call it for every render, after _require_text_integrity and
-    _without_fallback_rows, and without an await before the work starts."""
+    speakers are named), or the direction of one is too long (all such lines are named). Call it for
+    every render, after _require_text_integrity and _without_fallback_rows, and without an await
+    before the work starts."""
     asked = set(uids)
     speakers = {get_speaker(chunk) for chunk in project_manager.load_chunks()
                 if chunk["uid"] in asked and chunk.get("text", "").strip()}

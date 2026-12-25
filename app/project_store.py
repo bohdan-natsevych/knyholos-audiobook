@@ -676,6 +676,7 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     manifest, skipped_outputs, changed = _validate(data_dir, name)
     saved = os.path.join(_revision_folder(data_dir, name), "files")
     files = {rel: entry for rel, entry in manifest["files"].items() if rel not in skipped_outputs}
+    changed_clips = _lines_with(data_dir, changed, _path(saved, "chunks.json")) if changed and "chunks.json" in files else 0
     # CLAUDE CODE: After an interrupted open the working project is a mix, so its own
     # backup stays the one to go back to, whatever was saved since.
     backup = (interrupted_open(data_dir) or {}).get("backup") or backup
@@ -725,15 +726,13 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)
     os.remove(journal)
     return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs,
-            "config_damaged": config_damaged, "changed_clips": _lines_with(data_dir, changed)}
+            "config_damaged": config_damaged, "changed_clips": changed_clips}
 
 
-def _lines_with(data_dir, clips):
-    """How many lines of the working project have one of these clips."""
-    if not clips:
-        return 0
+def _lines_with(data_dir, clips, chunks_path):
+    """How many of the lines in this chunks.json have one of these clips."""
     keys = {os.path.normcase(rel) for rel in clips}
-    chunks = utils.read_json_list(_path(data_dir, "chunks.json"))
+    chunks = utils.read_json_list(chunks_path)
     return sum(os.path.normcase(_project_rel(data_dir, str(chunk["audio_path"])) or "") in keys
                for chunk in chunks if isinstance(chunk, dict) and chunk.get("audio_path"))
 

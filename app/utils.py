@@ -124,17 +124,24 @@ class PromptFileError(ProjectFileError):
         self.path = path
 
 
-def read_json(path):
-    """The JSON in `path`. On Windows another process may hold a file for a moment, so a
+def wait_while_in_use(read):
+    """What read() returns. On Windows another process may hold a file for a moment, so a
     PermissionError is raised only when it lasts."""
     for wait in (0.05, 0.1, 0.2, 0.4, None):
         try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
+            return read()
         except PermissionError:
             if wait is None:
                 raise
             time.sleep(wait)
+
+
+def read_json(path):
+    """The JSON in `path` (wait_while_in_use)."""
+    def read():
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return wait_while_in_use(read)
 
 
 def read_json_list(path):

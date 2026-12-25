@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import functools
 import os
 import itertools
@@ -27,7 +28,7 @@ import text_integrity
 import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_sha256, get_speaker, load_speaker_lines,
                    lines_lock, project_book, read_book, read_json_list, read_json_object, read_narration,
-                   replace_with_retries, save_narration, source_id)
+                   replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
@@ -45,6 +46,10 @@ def _digest(path, size, mtime_ns):
     """SHA-256 of a file. CLAUDE CODE: The size and time are only the key of the cache: the page asks for the
     signatures of all lines every few seconds."""
     return file_sha256(path)
+
+
+class ReferenceInUse(OSError):
+    """The reference clip of a voice cannot be read now, so nobody can tell which clips it made."""
 
 
 def _is_structural_text(text):
@@ -146,7 +151,7 @@ class _LineRoutes:
     def __init__(self, voice_config, config):
         self._voice_config, self._config = voice_config, config
         self._voices = {}       # {speaker: (canonical speaker, Route), or why it has none}
-        self._digests = {}      # {ref_audio of a voice: its _digest}
+        self._digests = {}      # {ref_audio of a voice: its _digest, or the OSError of a clip that cannot be read}
 
     def voice(self, chunk):
         """(the speaker whose voice reads the line, its routing.Route). Raises RouteError."""
@@ -165,8 +170,7 @@ class _LineRoutes:
     def signature(self, chunk):
         """Hash of everything that decides how the line's clip sounds: what the engine gets for each part of the
         line, the engine, its model and language, the content of the voice's reference, and the seed that the
-        settings give (a random one is the same whatever was drawn). Raises RouteError, and OSError for a reference
-        that cannot be read now."""
+        settings give (a random one is the same whatever was drawn). Raises RouteError and ReferenceInUse."""
         canonical, route = self.voice(chunk)
         voice = self._voice_config[canonical]
         # CLAUDE CODE: Hashed into every stored render_sig: a renamed key makes the clips of all books stale.
@@ -182,12 +186,15 @@ class _LineRoutes:
         }
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
-    def is_current(self, chunk):
-        """True when the line's clip is what a render would make now."""
+    def is_current(self, chunk, while_in_use=True):
+        """True when the line's clip is what a render would make now; `while_in_use` when nobody can tell
+        (ReferenceInUse)."""
         try:
             return chunk.get("render_sig") == self.signature(chunk)
         except routing.RouteError:
             return False
+        except ReferenceInUse:
+            return while_in_use
 
     def requests(self, chunk, attempt=0, drawn_seed=None, split=False):
         """The render_request.RenderRequest of each part of a line, in their order: one, unless its text is too long
@@ -206,16 +213,54 @@ class _LineRoutes:
         try:
             row.canonical, row.route = self.voice(chunk)
             row.render_sig = self.signature(chunk)
-        except routing.RouteError as e:
+        except (routing.RouteError, ReferenceInUse) as e:
             row.error = str(e)
         return row
 
+    def read_references(self, in_use=()):
+        """Read every reference clip now, and wait a moment for one that another program holds; returns self.
+        Call it before _chunks_lock is taken: nothing waits for a clip after that. Those of `in_use` (references_in_use
+        of an earlier pass) are not waited for again."""
+        wait = True
+        for voice in self._voice_config.values():
+            path = voice.get("ref_audio") if isinstance(voice, dict) and voice.get("type") == "clone" else None
+            if path and path not in self._digests:
+                self._read_reference(path, wait and path not in in_use)
+                wait = wait and not isinstance(self._digests[path], PermissionError)
+        return self
+
+    def references_in_use(self):
+        """The reference clips that could not be read."""
+        return {path for path, digest in self._digests.items() if isinstance(digest, OSError)}
+
+    def in_use(self, chunk):
+        """True when nobody can tell whether the line's clip is current (ReferenceInUse)."""
+        try:
+            self.signature(chunk)
+        except ReferenceInUse:
+            return True
+        except routing.RouteError:
+            pass
+        return False
+
+    def _read_reference(self, path, wait):
+        file = paths.data_path(path)
+
+        def read():
+            st = os.stat(file)
+            return _digest(file, st.st_size, st.st_mtime_ns)
+        try:
+            self._digests[path] = wait_while_in_use(read) if wait else read()
+        except OSError as e:
+            self._digests[path] = e
+
     def _reference_digest(self, path):
         if path not in self._digests:
-            file = paths.data_path(path)
-            st = os.stat(file)
-            self._digests[path] = _digest(file, st.st_size, st.st_mtime_ns)
-        return self._digests[path]
+            self._read_reference(path, wait=False)
+        digest = self._digests[path]
+        if isinstance(digest, OSError):
+            raise ReferenceInUse(f"the reference clip {path} cannot be read now ({digest}): close what uses it and try again")
+        return digest
 
 
 # How the render of a line ended (ProjectManager.generate_chunk_audio).
@@ -275,7 +320,8 @@ def chunk_text_limit(voice_config, config):
             route = lines.voice({"speaker": speaker})[1]
         except routing.RouteError:
             pass
-        budget = text_budget(render_request({"instruct": instruct}, voice, route, None), route)
+        # The seed takes no room, and that of a voice without a route may be no number.
+        budget = text_budget(render_request({"instruct": instruct}, {**voice, "seed": -1}, route, None), route)
         return MAX_CHUNK_CHARS * 100 if budget is None else budget
     return text_limit
 
@@ -383,6 +429,8 @@ class ProjectManager:
         # CLAUDE CODE: (audio_path, clip_bytes) of the lines that were "done" when they were last read or written:
         # chunks_tag looks for damage among these clips.
         self._done_clips = frozenset()
+        # CLAUDE CODE: The reference clips that the last _refresh could not read (_LineRoutes.references_in_use).
+        self._references_in_use = frozenset()
         # CLAUDE CODE: Check results for clips already in chunks.json: {(uid, clip_version): [job, ok, heard,
         # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
@@ -552,14 +600,16 @@ class ProjectManager:
 
     def _outdated(self, chunk, row, lines):
         """Why nothing that a render of `row` (RowSnapshot) made belongs to its line any more, None while it does.
-        `chunk` is the line now (None: deleted), `lines` is _lines_now; while that is None, the voices and
-        settings of the render count. Caller holds _chunks_lock."""
+        `chunk` is the line now (None: deleted), `lines` is _lines_now; while that is None, or the reference of
+        the voice cannot be read, the voices and settings of the render count. Caller holds _chunks_lock."""
         if chunk is None:
             return LINE_DELETED
         try:
             render_sig = (lines or row.lines).signature(chunk)
         except routing.RouteError:
             render_sig = None
+        except ReferenceInUse:
+            return self._outdated(chunk, row, None) if lines else None
         same_content = row.same_content(chunk)
         if render_sig != row.render_sig or (render_sig is None and not same_content):
             return VOICE_CHANGED if same_content else LINE_EDITED
@@ -1357,6 +1407,9 @@ class ProjectManager:
 
     def update_chunk(self, uid, data):
         """Change these fields of the line `uid`. Returns the line. Raises LineGone."""
+        if any(key in data for key in ("text", "instruct", "speaker")):
+            with contextlib.suppress(ProjectFileError, OSError):    # _status_after_edit reports it
+                _LineRoutes(self._load_voice_config(), self._load_config()).read_references(self._references_in_use)
         with self._chunks_lock:
             chunks, index = self._find_line(uid)
             chunk = chunks[index]
@@ -1467,7 +1520,8 @@ class ProjectManager:
         """Those of `clips` ((audio_path, clip_bytes) of lines) that are not _is_intact.
         CLAUDE CODE: One listing of the folder, for a book has thousands of clips and the page asks every few
         seconds. NTFS may list an old size of a file that has more names (saved projects link the clips), so the
-        file itself is asked before its clip counts as damaged."""
+        file itself is asked before its clip counts as damaged. A change that such an old size hides is found by
+        an export, which asks every file (_refresh)."""
         if not clips:
             return set()
         try:
@@ -1478,9 +1532,10 @@ class ProjectManager:
         return {clip for clip in clips - listed if not self._is_intact(*clip)}
 
     def _clip_status(self, chunk, lines):
-        """The status that the clip of a line gives it: "pending" without a current one (_LineRoutes) that is
-        _is_intact, "error" while its clip check failed and was not accepted, else "done"."""
-        if not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes")) or not lines.is_current(chunk):
+        """The status that the clip of a line gives it: "pending" without one that is known to be current
+        (_LineRoutes) and _is_intact, "error" while its clip check failed and was not accepted, else "done"."""
+        if not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes")) \
+                or not lines.is_current(chunk, while_in_use=False):
             return "pending"
         check = chunk.get("check") or {}
         return "error" if check.get("ok") is False and not check.get("accepted") else "done"
@@ -1488,18 +1543,28 @@ class ProjectManager:
     def refresh_stale(self):
         """Mark done chunks whose clip no longer matches their current text,
         voice or route, or is missing or damaged, as pending (the old audio stays until
-        re-rendered). Returns the chunk list."""
+        re-rendered). Lines whose voice has a reference that cannot be read now keep their
+        status. Returns the chunk list."""
+        return self._refresh()[0]
+
+    def _refresh(self, every_clip=False):
+        """refresh_stale: (the lines, the (audio_path, clip_bytes) that were found damaged, the _LineRoutes that
+        judged them; None for lines without chunks.json, which have no clips).
+        With `every_clip` each file is asked for its size, which the folder may list wrong (_damaged_clips)."""
         if not os.path.exists(self.chunks_path):
-            return self.load_chunks()
-        lines = _LineRoutes(self._load_voice_config(), self._load_config())
+            self._references_in_use = frozenset()
+            return self.load_chunks(), set(), None
+        lines = _LineRoutes(self._load_voice_config(), self._load_config()).read_references(self._references_in_use)
+        self._references_in_use = frozenset(lines.references_in_use())
         if self._waiting_checks:
             self._resume_waiting_checks()   # both files can be read again
         with self._chunks_lock:
             # CLAUDE CODE: A script or review process may have removed the file since.
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else None
             if chunks is None:
-                return self._build_chunks()
-            damaged = self._damaged_clips(self._clips_of_done(chunks))
+                return self._build_chunks(), set(), None
+            done = self._clips_of_done(chunks)
+            damaged = {clip for clip in done if not self._is_intact(*clip)} if every_clip else self._damaged_clips(done)
             stale = [c for c in chunks if c.get("status") == "done"
                      and ((c.get("audio_path"), c.get("clip_bytes")) in damaged or not lines.is_current(c))]
             for chunk in stale:
@@ -1507,8 +1572,8 @@ class ProjectManager:
             if stale:
                 self._write_lines(chunks)
             else:
-                self._done_clips = self._clips_of_done(chunks)
-            return chunks
+                self._done_clips = done
+            return chunks, damaged, lines
 
     def lines_made_stale(self, new_config):
         """What saving `new_config` (all settings) would do to the rendered lines: how many
@@ -1520,7 +1585,7 @@ class ProjectManager:
         if not os.path.exists(self.chunks_path):
             return counts
         voice_config = self._load_voice_config()
-        after = _LineRoutes(voice_config, new_config)
+        after = _LineRoutes(voice_config, new_config).read_references(self._references_in_use)
         try:
             now = _LineRoutes(voice_config, self._load_config())
         except config_store.ConfigError as e:
@@ -1549,7 +1614,8 @@ class ProjectManager:
         rows while there is no chunks.json, the voice settings and every voice's reference
         clip, and config.json, from their file stats, and which clips of done lines are
         missing or damaged. Taken before refresh_stale, an equal tag later means an equal
-        result; a file changed in between gives the next call another tag."""
+        result; a file changed in between gives the next call another tag. While a reference
+        clip is in use every call gives another one: no file stat tells when that ends."""
         def stat(path):
             try:
                 st = os.stat(path)
@@ -1568,7 +1634,8 @@ class ProjectManager:
                 stats.append(stat(paths.data_path(path)))
         stats += [stat(p) for p in (self.chunks_path, self.script_path, self.config_path)]
         damaged = sorted(self._damaged_clips(self._done_clips), key=str)
-        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats, damaged])
+        unknown = uuid.uuid4().hex if self._references_in_use else None
+        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats, damaged, unknown])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def chunk_list_changes(self, chunks, since=None):
@@ -1642,7 +1709,7 @@ class ProjectManager:
             # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
             print(f"Line {uid} was not rendered: {e}")
             return FAILED, str(e)
-        lines = _LineRoutes(voice_config, config)
+        lines = _LineRoutes(voice_config, config).read_references(self._references_in_use)
         with self._chunks_lock:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             chunk = next((c for c in chunks if c["uid"] == uid), None)
@@ -1696,8 +1763,7 @@ class ProjectManager:
             parts = [f"{temp_path[:-4]}_{n}.wav" for n in range(len(requests))]
             for request, path in zip(requests, parts):
                 engine.generate_voice(request, row.canonical, voice_config, path)
-            _join_parts(parts, temp_path)
-            return self._rendered_fields(temp_path, row, requests[0], config)
+            return self._rendered_fields(_join_parts(parts, temp_path), row, requests[0], config)
         finally:
             for path in (temp_path, *parts):
                 _remove_unless_in_use(path)
@@ -1738,10 +1804,11 @@ class ProjectManager:
         """(spoken_chunks, problems, lines_digest) for an export.
 
         Spoken chunks are all chunks with text. A problem is (chunk, reason) for
-        a spoken chunk without an up-to-date, existing clip. The digest
-        (text_integrity.lines_digest) is that of all chunks.
+        a spoken chunk without an up-to-date, existing clip. A line whose clip is found
+        missing or changed is "pending" from here on, so that Render Pending renders it.
+        The digest (text_integrity.lines_digest) is that of all chunks.
         """
-        chunks = self.refresh_stale()
+        chunks, damaged, lines = self._refresh(every_clip=True)
         spoken = [c for c in chunks if (c.get("text") or "").strip()]
         problems = []
         for chunk in spoken:
@@ -1750,12 +1817,12 @@ class ProjectManager:
                 problems.append((chunk, chunk["check"].get("reason") or "ends early"))
             elif status == "checking":
                 problems.append((chunk, "not checked yet"))
-            elif status == "done" and self._is_intact(path, chunk.get("clip_bytes")):
-                continue
-            elif status == "done" or (path and status == "pending"):
-                missing = not path or not os.path.exists(os.path.join(self.root_dir, path))
-                problems.append((chunk, "audio file missing" if missing else
-                                 "audio file changed" if status == "done" else "out of date"))
+            elif status == "done":
+                if lines and lines.in_use(chunk):
+                    problems.append((chunk, "the reference clip of its voice cannot be read now"))
+            elif status == "pending" and path:
+                problems.append((chunk, "audio file missing" if not os.path.exists(os.path.join(self.root_dir, path)) else
+                                 "audio file changed" if (path, chunk.get("clip_bytes")) in damaged else "out of date"))
             else:
                 problems.append((chunk, status or "not rendered"))
         return spoken, problems, text_integrity.lines_digest(chunks)
@@ -1882,7 +1949,7 @@ class ProjectManager:
                 problems += decode_problems
                 tmp_mp3 = os.path.join(tmp, "book.mp3")
                 _run_ffmpeg(["-i", wav_path, "-c:a", "libmp3lame", "-b:a", "128k", tmp_mp3], cancel_check)
-                os.replace(tmp_mp3, output_path)
+                replace_with_retries(tmp_mp3, output_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
         return True, output_filename + self._partial_note(problems, total)
@@ -1914,7 +1981,7 @@ class ProjectManager:
                         if cancel_check and cancel_check():
                             raise JobCancelled
                         zf.write(track_files[speaker], f"{sanitize_filename(speaker)}.wav")
-                os.replace(tmp_zip, zip_path)
+                replace_with_retries(tmp_zip, zip_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
         return True, zip_path + self._partial_note(problems, total)
@@ -1980,7 +2047,7 @@ class ProjectManager:
                 tmp_m4b = os.path.join(tmp, "book.m4b")
                 args += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", tmp_m4b]
                 _run_ffmpeg(args, cancel_check)
-                os.replace(tmp_m4b, output_path)
+                replace_with_retries(tmp_m4b, output_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
         return True, "audiobook.m4b" + self._partial_note(problems, total)
@@ -2092,7 +2159,7 @@ class ProjectManager:
             # CLAUDE CODE: The lines keep their status and their clips: nothing is wrong with them.
             results["failed"] = [(uid, str(e)) for uid in uids]
             return results
-        rows = self._take_lines(uids, _LineRoutes(voice_config, config), results)
+        rows = self._take_lines(uids, _LineRoutes(voice_config, config).read_references(), results)
         total = len(rows) + len(results["invalidated"])
         if not rows:
             return results
@@ -2201,7 +2268,7 @@ class ProjectManager:
         t_start = time.time()
         voice_config = self._load_voice_config()
         engine, config = self.engine_and_settings()
-        waiting = self._take_lines(uids, _LineRoutes(voice_config, config), results, mark=True)
+        waiting = self._take_lines(uids, _LineRoutes(voice_config, config).read_references(), results, mark=True)
         total = len(waiting) + len(results["invalidated"])
         group_by_type = config["tts"]["batch_group_by_type"]
         print(f"Starting batch generation of {len(waiting)} chunks (batch_size={batch_size}, "
@@ -2280,8 +2347,8 @@ class ProjectManager:
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
             end = ends[uid]
             try:
-                _join_parts([self._temp_batch_path(part) for part in parts[uid]], self._temp_batch_path(uid))
-                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, requests[uid][0], config)
+                clip = _join_parts([self._temp_batch_path(part) for part in parts[uid]], self._temp_batch_path(uid))
+                end.fields, check = self._rendered_fields(clip, end.row, requests[uid][0], config)
             except Exception as e:
                 end.fields = self._failed_fields(e)
                 return None
@@ -2422,22 +2489,23 @@ def invalidated_texts(results, row_numbers):
 
 
 def _join_parts(parts, path):
-    """Make the WAV files `parts` that an engine wrote one, in their order, PART_JOIN_PAUSE_MS apart; a single one is
-    moved. Raises when one is missing or has no sound: its words would be missing."""
+    """Make the WAV files `parts` that an engine wrote one at `path`, in their order, PART_JOIN_PAUSE_MS apart. Returns
+    where the clip is: a single part stays where it is. Raises when one is missing or has no sound: its words would be
+    missing."""
     for part in parts:
         if not os.path.exists(part) or os.path.getsize(part) == 0:
             raise RuntimeError("The engine wrote no audio file for this line")
         if sf.info(part).frames == 0:
             raise RuntimeError("Generated audio has 0 duration")
     if len(parts) == 1:
-        os.replace(parts[0], path)
-        return
+        return parts[0]
     sounds = [sf.read(part, dtype="float32") for part in parts]
     rate = sounds[0][1]
     if any(sr != rate for _, sr in sounds):
         raise ValueError("the parts of the line have different sample rates")
     gap = np.zeros(rate * PART_JOIN_PAUSE_MS // 1000, dtype=np.float32)
     sf.write(path, np.concatenate([piece for audio, _ in sounds for piece in (gap, audio)][1:]), rate)
+    return path
 
 
 def _remove_unless_in_use(path):
