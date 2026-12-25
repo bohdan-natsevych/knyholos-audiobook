@@ -562,26 +562,32 @@ def _prune(data_dir, keep, protected):
 # --- Validate and open -------------------------------------------------------
 
 _NOT_A_PROJECT_PATH = "not a path of a project file"
+_OTHER_SIZE = "size differs"
 
 
 def validate_revision(data_dir: str, name: str) -> dict:
     """The manifest of a revision that can be opened. Raises FileNotFoundError when there is
     none of that name, and RevisionError listing every problem. A missing or changed merged
-    output is not a problem: it can be made again from the clips. Nor is a config that was
+    output is not a problem: it can be made again from the clips. Nor is a clip of another size:
+    its line can be rendered again. Nor is a config that was
     damaged when it was saved: the lines and clips are good work without it."""
     return _validate(data_dir, name)[0]
 
 
 def _validate(data_dir, name):
-    """(validate_revision's manifest, its merged outputs that cannot be used)."""
+    """(validate_revision's manifest, its merged outputs that cannot be used, its clips that
+    were changed after they were saved)."""
     folder = _revision_folder(data_dir, name)
     manifest = _read_manifest(folder)
     problems = [f"{rel}: saved damaged" for rel in manifest["damaged"] if rel != CONFIG_COPY]
-    unusable_outputs = []
+    unusable_outputs, changed_clips = [], []
     for rel, entry in manifest["files"].items():
         problem = _file_problem(data_dir, folder, rel, entry, rel in manifest["damaged"])
         if problem and rel in LINKED_OUTPUTS and problem != _NOT_A_PROJECT_PATH:
             unusable_outputs.append(rel)
+        elif problem == _OTHER_SIZE and entry["link"]:
+            # CLAUDE CODE: A program that wrote into the working clip wrote into this one too: it is the same file.
+            changed_clips.append(rel)
         elif problem:
             problems.append(f"{rel}: {problem}")
     book = (manifest["state"] or {}).get("input_file_path")
@@ -595,7 +601,7 @@ def _validate(data_dir, name):
     if problems:
         more = f" and {len(problems) - 5} more" if len(problems) > 5 else ""
         raise RevisionError(f'Project "{name}" is damaged: {"; ".join(problems[:5])}{more}.', problems)
-    return manifest, unusable_outputs
+    return manifest, unusable_outputs, changed_clips
 
 
 def _config_problem(path):
@@ -623,7 +629,7 @@ def _file_problem(data_dir, folder, rel, entry, saved_damaged):
         return "missing"
     try:
         if os.path.getsize(path) != entry.get("size"):
-            return "size differs"
+            return _OTHER_SIZE
         if entry["link"]:
             return None
         if utils.file_sha256(path) != entry.get("sha256"):
@@ -661,12 +667,13 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     could not be replaced by its own, and "skipped_outputs": its merged outputs that are
     missing or changed. Those are not restored, and the working files of that name go like
     others the revision lacks. "config_damaged" is True when its config was saved damaged:
-    the working one then stays as it is.
+    the working one then stays as it is. "changed_clips" is the number of its lines whose clip
+    was changed after it was saved: they have to be rendered again.
 
     `backup` is the revision that holds the working project being replaced. Nothing changes
     when the revision is damaged (RevisionError) or unknown (FileNotFoundError). Any error
     after that leaves the journal (interrupted_open): the same call can be repeated."""
-    manifest, skipped_outputs = _validate(data_dir, name)
+    manifest, skipped_outputs, changed = _validate(data_dir, name)
     saved = os.path.join(_revision_folder(data_dir, name), "files")
     files = {rel: entry for rel, entry in manifest["files"].items() if rel not in skipped_outputs}
     # CLAUDE CODE: After an interrupted open the working project is a mix, so its own
@@ -718,7 +725,17 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)
     os.remove(journal)
     return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs,
-            "config_damaged": config_damaged}
+            "config_damaged": config_damaged, "changed_clips": _lines_with(data_dir, changed)}
+
+
+def _lines_with(data_dir, clips):
+    """How many lines of the working project have one of these clips."""
+    if not clips:
+        return 0
+    keys = {os.path.normcase(rel) for rel in clips}
+    chunks = utils.read_json_list(_path(data_dir, "chunks.json"))
+    return sum(os.path.normcase(_project_rel(data_dir, str(chunk["audio_path"])) or "") in keys
+               for chunk in chunks if isinstance(chunk, dict) and chunk.get("audio_path"))
 
 
 def _link_into_place(src: str, dest: str) -> None:

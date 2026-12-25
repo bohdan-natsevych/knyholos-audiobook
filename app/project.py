@@ -1,4 +1,5 @@
 import collections
+import functools
 import os
 import itertools
 import json
@@ -24,13 +25,13 @@ import routing
 import script_check
 import text_integrity
 import voice_assets
-from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_speaker, load_speaker_lines,
+from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_sha256, get_speaker, load_speaker_lines,
                    lines_lock, project_book, read_book, read_json_list, read_json_object, read_narration,
                    replace_with_retries, save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry
-from render_request import (MIN_TEXT_CHARS, DirectionTooLong, draw_seed, render_request, segments_for, split_in_two,
-                            split_long_text, text_budget)
+from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
+                            segments_for, split_in_two, split_long_text, text_budget)
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
@@ -38,9 +39,12 @@ MAX_CHUNK_CHARS = 500
 # CLAUDE CODE: Silence between the parts of a line that is rendered in parts (_LineRoutes.requests).
 PART_JOIN_PAUSE_MS = 300
 
-# Voice config fields that change how a clip sounds; part of each clip's render signature.
-_VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
-                           "ref_text", "adapter_id", "adapter_path")
+
+@functools.lru_cache(maxsize=1024)
+def _digest(path, size, mtime_ns):
+    """SHA-256 of a file. CLAUDE CODE: The size and time are only the key of the cache: the page asks for the
+    signatures of all lines every few seconds."""
+    return file_sha256(path)
 
 
 def _is_structural_text(text):
@@ -137,12 +141,12 @@ logger = logging.getLogger(__name__)
 
 class _LineRoutes:
     """The routes and render signatures of lines for one set of voice settings and settings. Each
-    speaker is resolved once and each reference file read once, so make a new one for every pass."""
+    speaker is resolved once and each reference file looked at once, so make a new one for every pass."""
 
     def __init__(self, voice_config, config):
         self._voice_config, self._config = voice_config, config
         self._voices = {}       # {speaker: (canonical speaker, Route), or why it has none}
-        self._file_stats = {}   # {path: [mtime, size], or None for a missing file}
+        self._digests = {}      # {ref_audio of a voice: its _digest}
 
     def voice(self, chunk):
         """(the speaker whose voice reads the line, its routing.Route). Raises RouteError."""
@@ -159,25 +163,22 @@ class _LineRoutes:
         return found
 
     def signature(self, chunk):
-        """Hash of everything that decides how the line's clip sounds: its text, instruct and
-        canonical speaker, that speaker's voice settings and reference files, and the engine, model
-        and language of its route. Raises RouteError."""
+        """Hash of everything that decides how the line's clip sounds: what the engine gets for each part of the
+        line, the engine, its model and language, the content of the voice's reference, and the seed that the
+        settings give (a random one is the same whatever was drawn). Raises RouteError, and OSError for a reference
+        that cannot be read now."""
         canonical, route = self.voice(chunk)
-        self.requests(chunk)    # raises for a direction that is too long
         voice = self._voice_config[canonical]
-        # CLAUDE CODE: Hashed into every stored render_sig: a renamed key or a changed "mode" makes
-        # the clips of all books stale.
-        engine = {"mode": "local", "language": route.language, "clone_engine": route.engine,
-                  "drama3_model": route.model_id}
-        if voice["type"] == "clone":
-            engine["clone_instruct_mode"] = self._config["tts"]["clone_instruct_mode"]
+        # CLAUDE CODE: Hashed into every stored render_sig: a renamed key makes the clips of all books stale.
         payload = {
-            "text": chunk.get("text", ""),
-            "instruct": chunk.get("instruct", ""),
-            "speaker": canonical,
-            "voice": {k: voice.get(k) for k in _VOICE_SIGNATURE_FIELDS},
-            "files": {key: self._file_stat(voice[key]) for key in ("ref_audio", "adapter_path") if voice.get(key)},
-            "engine": engine,
+            "sent": [engine_input(request, route) for request in self.requests(chunk, drawn_seed=0)],
+            "engine": route.engine,
+            "provider": route.provider.split(":")[0],   # without its address
+            "model": route.model_id,
+            "language": route.language,
+            "voice": {"reference": self._reference_digest(voice["ref_audio"]), "transcript": voice["ref_text"]}
+            if voice["type"] == "clone" else voice["voice"],
+            "seed": configured_seed(voice, self._config["tts"]["batch_seed"])[0],
         }
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
@@ -209,15 +210,12 @@ class _LineRoutes:
             row.error = str(e)
         return row
 
-    def _file_stat(self, path):
-        path = paths.data_path(path)
-        if path not in self._file_stats:
-            try:
-                st = os.stat(path)
-                self._file_stats[path] = [st.st_mtime_ns, st.st_size]
-            except OSError:
-                self._file_stats[path] = None
-        return self._file_stats[path]
+    def _reference_digest(self, path):
+        if path not in self._digests:
+            file = paths.data_path(path)
+            st = os.stat(file)
+            self._digests[path] = _digest(file, st.st_size, st.st_mtime_ns)
+        return self._digests[path]
 
 
 # How the render of a line ended (ProjectManager.generate_chunk_audio).
@@ -382,6 +380,9 @@ class ProjectManager:
         # CLAUDE CODE: Clips that lost their line or never got it, deleted once chunks.json names them no more
         # (_delete_dropped).
         self._dropped_clips = set()
+        # CLAUDE CODE: (audio_path, clip_bytes) of the lines that were "done" when they were last read or written:
+        # chunks_tag looks for damage among these clips.
+        self._done_clips = frozenset()
         # CLAUDE CODE: Check results for clips already in chunks.json: {(uid, clip_version): [job, ok, heard,
         # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
@@ -610,7 +611,8 @@ class ProjectManager:
                     if chunks:
                         self._write_lines(chunks, clean_up=lines is not None)
                     else:
-                        self._delete_dropped(chunks)
+                        # The clips that waited before stay: the file may come back, and names them.
+                        self._delete_dropped(chunks, self._dropped_clips - dropped)
                 except (OSError, ProjectFileError) as e:
                     error, self._dropped_clips = e, dropped
                     self._keep_ends(ends, outdated)
@@ -653,25 +655,33 @@ class ProjectManager:
             self._save_timer = None
         self._unsaved_checks.clear()
         self._unsaved_ends.clear()
+        self._done_clips = self._clips_of_done(chunks)
         if clean_up:
             self._delete_dropped(chunks)
 
-    def _delete_dropped(self, chunks):
-        """Delete the _dropped_clips that neither the lines nor the voices name; `chunks` are the lines that
-        chunks.json has now. A clip that a player holds, or whose users cannot be read, is tried again after the
-        next write. Returns the number deleted.
+    def _delete_dropped(self, chunks, clips=None):
+        """Delete those of the _dropped_clips (or of `clips`, some of them) that neither the lines nor the voices
+        name; `chunks` are the lines that chunks.json has now. A clip that a player holds, or whose users cannot
+        be read, is tried again after the next write. Returns the number deleted.
         CLAUDE CODE: Only files that are directly in voicelines/: a line can name any path as its clip, since a
         request (restore) or a damaged file can."""
-        if not self._dropped_clips:
+        clips = set(self._dropped_clips if clips is None else clips)
+        if not clips:
             return 0
         try:
             used = voice_assets.references(self.root_dir)
         except (ProjectFileError, OSError):
             return 0
         # CLAUDE CODE: By file name only: no two clips have the same one, and clip_key of every line takes too long here.
-        named = {re.split(r"[\\/]", c["audio_path"])[-1].lower() for c in chunks if c.get("audio_path")}
+        def file_name(path):
+            return re.split(r"[\\/]", path)[-1].lower()
+
+        named = {file_name(c["audio_path"]) for c in chunks if c.get("audio_path")}
+        # The real path of a file takes long too, and most clips are those of a line.
+        kept = {clip for clip in clips if file_name(clip) in named}
+        self._dropped_clips -= kept
         deleted, folder = 0, os.path.normcase(os.path.realpath(self.voicelines_dir))
-        for clip in sorted(self._dropped_clips):
+        for clip in sorted(clips - kept):
             path = os.path.realpath(os.path.join(self.root_dir, clip))      # also of a short Windows name
             name = os.path.basename(path)
             if os.path.normcase(os.path.dirname(path)) == folder and os.path.isfile(path) \
@@ -736,11 +746,13 @@ class ProjectManager:
             if not self._unsaved_checks and not self._unsaved_ends:
                 return
             if not os.path.exists(self.chunks_path):
-                self._dropped_clips.update(end.fields["audio_path"] for end in self._unsaved_ends
-                                           if end.fields and end.fields.get("audio_path"))
+                # The other clips that were dropped stay: the file may come back, and names them.
+                clips = {end.fields["audio_path"] for end in self._unsaved_ends
+                         if end.fields and end.fields.get("audio_path")}
+                self._dropped_clips |= clips
                 self._unsaved_checks.clear()
                 self._unsaved_ends.clear()
-                self._delete_dropped([])
+                self._delete_dropped([], clips)
                 return
             try:
                 self._write_lines(self._read_chunks())
@@ -860,6 +872,7 @@ class ProjectManager:
             self._unsaved_ends.clear()
             self._unsaved_version += 1
             self._dropped_clips.clear()
+            self._done_clips = frozenset()
             self._clip_orders.clear()
             self._waiting_checks = {}
         with self._sent_chunk_lists_lock:
@@ -886,8 +899,8 @@ class ProjectManager:
             if not check_failed(chunk):
                 return None, "This line has no failed clip check"
             path = chunk.get("audio_path")
-            if not path or not os.path.exists(os.path.join(self.root_dir, path)):
-                return None, "The line's audio file is missing"
+            if not self._is_intact(path, chunk.get("clip_bytes")):
+                return None, "The line's audio file is missing or was changed"
             chunk["status"] = "done"
             chunk["error"] = None
             chunk["check"]["accepted"] = True
@@ -1103,7 +1116,7 @@ class ProjectManager:
                 check = chunk.get("check") or {}
                 if ((wanted is not None and chunk["uid"] not in wanted)
                         or chunk.get("status") not in ("done", "checking")
-                        or not path or not os.path.exists(os.path.join(self.root_dir, path))
+                        or not self._is_intact(path, chunk.get("clip_bytes"))
                         or not clip_check.needs_check(chunk.get("text", ""))
                         or (chunk["uid"], chunk.get("clip_version")) in waiting
                         or (check.get("audio") == path and "ok" in check)):
@@ -1436,19 +1449,46 @@ class ProjectManager:
             return "pending"
         return self._clip_status(chunk, _LineRoutes(self._load_voice_config(), self._load_config()))
 
+    def _is_intact(self, clip, size):
+        """True for the clip of a line (its audio_path and clip_bytes) that is still the file that was rendered.
+        One that cannot be asked for now counts as intact: nothing says that it is lost."""
+        try:
+            return bool(clip) and os.stat(os.path.join(self.root_dir, clip)).st_size == size
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return False
+        except OSError:
+            return True
+
+    @staticmethod
+    def _clips_of_done(chunks):
+        return frozenset((c.get("audio_path"), c.get("clip_bytes")) for c in chunks if c.get("status") == "done")
+
+    def _damaged_clips(self, clips):
+        """Those of `clips` ((audio_path, clip_bytes) of lines) that are not _is_intact.
+        CLAUDE CODE: One listing of the folder, for a book has thousands of clips and the page asks every few
+        seconds. NTFS may list an old size of a file that has more names (saved projects link the clips), so the
+        file itself is asked before its clip counts as damaged."""
+        if not clips:
+            return set()
+        try:
+            with os.scandir(self.voicelines_dir) as entries:
+                listed = {(f"voicelines/{entry.name}", entry.stat().st_size) for entry in entries}
+        except OSError:
+            listed = set()
+        return {clip for clip in clips - listed if not self._is_intact(*clip)}
+
     def _clip_status(self, chunk, lines):
-        """The status that the clip of a line gives it: "pending" without a current one (_LineRoutes), "error"
-        while its clip check failed and was not accepted, else "done"."""
-        path = chunk.get("audio_path")
-        if not path or not os.path.exists(os.path.join(self.root_dir, path)) or not lines.is_current(chunk):
+        """The status that the clip of a line gives it: "pending" without a current one (_LineRoutes) that is
+        _is_intact, "error" while its clip check failed and was not accepted, else "done"."""
+        if not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes")) or not lines.is_current(chunk):
             return "pending"
         check = chunk.get("check") or {}
         return "error" if check.get("ok") is False and not check.get("accepted") else "done"
 
     def refresh_stale(self):
         """Mark done chunks whose clip no longer matches their current text,
-        voice or route as pending (the old audio stays until re-rendered).
-        Returns the chunk list."""
+        voice or route, or is missing or damaged, as pending (the old audio stays until
+        re-rendered). Returns the chunk list."""
         if not os.path.exists(self.chunks_path):
             return self.load_chunks()
         lines = _LineRoutes(self._load_voice_config(), self._load_config())
@@ -1459,13 +1499,15 @@ class ProjectManager:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else None
             if chunks is None:
                 return self._build_chunks()
-            changed = False
-            for chunk in chunks:
-                if chunk.get("status") == "done" and not lines.is_current(chunk):
-                    chunk["status"] = "pending"
-                    changed = True
-            if changed:
+            damaged = self._damaged_clips(self._clips_of_done(chunks))
+            stale = [c for c in chunks if c.get("status") == "done"
+                     and ((c.get("audio_path"), c.get("clip_bytes")) in damaged or not lines.is_current(c))]
+            for chunk in stale:
+                chunk["status"] = "pending"
+            if stale:
                 self._write_lines(chunks)
+            else:
+                self._done_clips = self._clips_of_done(chunks)
             return chunks
 
     def lines_made_stale(self, new_config):
@@ -1489,10 +1531,12 @@ class ProjectManager:
             # CLAUDE CODE: Not _read_chunks, which writes the uids it adds.
             chunks = read_json_list(self.chunks_path)
             self._merge_unsaved(chunks)
-        for chunk in chunks:
-            path = chunk.get("audio_path")
-            if (chunk.get("status") in ("done", "error") and path
-                    and os.path.exists(os.path.join(self.root_dir, path))
+        rendered = {n: (c["audio_path"], c.get("clip_bytes")) for n, c in enumerate(chunks)
+                    if c.get("status") in ("done", "error") and c.get("audio_path")}
+        damaged = self._damaged_clips(set(rendered.values()))
+        for n, clip in rendered.items():
+            chunk = chunks[n]
+            if (clip not in damaged
                     and (now is None or now.is_current(chunk))):
                 counts["rendered_lines"] += 1
                 if not after.is_current(chunk):
@@ -1503,9 +1547,9 @@ class ProjectManager:
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
         code, chunks.json and what is not written to it yet, the script that gives the
         rows while there is no chunks.json, the voice settings and every voice's reference
-        files, and config.json, from their file stats. Taken before
-        refresh_stale, an equal tag later means an equal result; a file changed in
-        between gives the next call another tag."""
+        clip, and config.json, from their file stats, and which clips of done lines are
+        missing or damaged. Taken before refresh_stale, an equal tag later means an equal
+        result; a file changed in between gives the next call another tag."""
         def stat(path):
             try:
                 st = os.stat(path)
@@ -1519,12 +1563,12 @@ class ProjectManager:
         except (OSError, ProjectFileError):
             voice_config = {}
         for voice in voice_config.values():
-            for key in ("ref_audio", "adapter_path"):
-                path = voice.get(key) if isinstance(voice, dict) else None
-                if path:
-                    stats.append(stat(paths.data_path(path)))
+            path = voice.get("ref_audio") if isinstance(voice, dict) else None
+            if path:
+                stats.append(stat(paths.data_path(path)))
         stats += [stat(p) for p in (self.chunks_path, self.script_path, self.config_path)]
-        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats])
+        damaged = sorted(self._damaged_clips(self._done_clips), key=str)
+        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats, damaged])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def chunk_list_changes(self, chunks, since=None):
@@ -1582,7 +1626,9 @@ class ProjectManager:
     def _rendered_fields(self, temp_path, row, request, config):
         """Move the WAV of a line that `request` made into voicelines/; returns (the line's chunk fields, the job of
         its clip check or None)."""
+        size = os.path.getsize(temp_path)
         fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, request, config)
+        fields["clip_bytes"] = size
         return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
 
     def generate_chunk_audio(self, uid, batch=None, expected=None):
@@ -1699,16 +1745,19 @@ class ProjectManager:
         spoken = [c for c in chunks if (c.get("text") or "").strip()]
         problems = []
         for chunk in spoken:
-            path = chunk.get("audio_path")
+            path, status = chunk.get("audio_path"), chunk.get("status")
             if check_failed(chunk):
                 problems.append((chunk, chunk["check"].get("reason") or "ends early"))
-            elif chunk.get("status") == "checking":
+            elif status == "checking":
                 problems.append((chunk, "not checked yet"))
-            elif chunk.get("status") != "done":
-                problems.append((chunk, "out of date" if path and chunk.get("status") == "pending"
-                                 else chunk.get("status") or "not rendered"))
-            elif not path or not os.path.exists(os.path.join(self.root_dir, path)):
-                problems.append((chunk, "audio file missing"))
+            elif status == "done" and self._is_intact(path, chunk.get("clip_bytes")):
+                continue
+            elif status == "done" or (path and status == "pending"):
+                missing = not path or not os.path.exists(os.path.join(self.root_dir, path))
+                problems.append((chunk, "audio file missing" if missing else
+                                 "audio file changed" if status == "done" else "out of date"))
+            else:
+                problems.append((chunk, status or "not rendered"))
         return spoken, problems, text_integrity.lines_digest(chunks)
 
     @staticmethod

@@ -4,6 +4,7 @@ The server owns sampling, text chunking and context settings (the notebook write
 its config); this client only sends the line, the reference clip and the seed.
 """
 
+import functools
 import os
 import re
 import threading
@@ -31,6 +32,7 @@ class Drama3NoAnswer(Drama3Error):
     """The server did not deal with the request: it is not reachable, too slow or busy, or has an error of its own."""
 
 
+@functools.lru_cache(maxsize=4096)      # a book has few, and the signature of every line needs them
 def _direction_part(text):
     part = re.sub(r"\s+", " ", (text or "").replace("[", " ").replace("]", " ")).strip()
     part = part.rstrip(". ")

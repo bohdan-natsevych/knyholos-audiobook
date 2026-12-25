@@ -4189,13 +4189,16 @@
 
         // CLAUDE CODE: What an open did not restore or replace (config_damaged, skipped_outputs and
         // left_files of its reply).
-        function showOpenNotes({ config_damaged: configDamaged, skipped_outputs: skipped, left_files: left }) {
+        function showOpenNotes({ config_damaged: configDamaged, skipped_outputs: skipped, left_files: left, changed_clips: changedClips }) {
             const names = files => files.slice(0, 5).join(', ') + (files.length > 5 ? ` and ${files.length - 5} more` : '');
             const leftOutputs = left.filter(file => MERGED_OUTPUTS.includes(file));
             const leftClips = left.filter(file => !MERGED_OUTPUTS.includes(file));
             const notes = [];
             if (configDamaged) {
                 notes.push("The settings were not restored, because the backup's copy of config.json is damaged. The settings of the project that was open before stay.");
+            }
+            if (changedClips) {
+                notes.push(`${changedClips} line${changedClips === 1 ? ' has' : 's have'} to be rendered again: ${changedClips === 1 ? 'its clip was' : 'their clips were'} changed after the project was saved.`);
             }
             if (skipped.length) {
                 notes.push(`Not restored, because the saved copy is missing or changed: ${names(skipped)}. Merge or export again to get a new one.`);

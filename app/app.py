@@ -2264,7 +2264,7 @@ async def open_project(name: str):
     logger.info(f"Project '{name}' opened; the previous one is saved as {backup}")
     return {"status": "opened", "name": name, "backup": backup, "skipped_outputs": opened["skipped_outputs"],
             "left_files": opened["left_files"], "config_damaged": opened["config_damaged"],
-            "voice_revision": project_manager.voices_revision()}
+            "changed_clips": opened["changed_clips"], "voice_revision": project_manager.voices_revision()}
 
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):

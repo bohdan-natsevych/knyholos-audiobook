@@ -19,6 +19,11 @@ ASR_MODEL = "openai/whisper-large-v3-turbo"
 # VoiceDesign model and part of the LLM, and during rendering the TTS model.
 ASR_DEVICE = "cpu"
 
+# CLAUDE CODE: The stress marks of a Cyrillic word, which are no letters of it, and the letters that a grave
+# accent makes of "е" and "и" in composed text.
+STRESS = "\u0300\u0301"
+WITHOUT_STRESS = str.maketrans("\u0450\u045d", "еи", STRESS)
+
 _asr = None  # (processor, model, token ids suppressed by default, the same plus every digit token)
 _asr_lock = threading.Lock()
 
@@ -215,7 +220,7 @@ def latin_to_cyrillic(text):
 
 def _normalize(text, language=None):
     text = spell_numbers(text, language) if language else str(text or "")
-    text = text.lower().replace("\u0451", "\u0435").replace("+", "").replace("\u0301", "")
+    text = text.lower().replace("\u0451", "\u0435").replace("+", "").translate(WITHOUT_STRESS)
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
     # "Винде'канна") joins it; Whisper writes such a word as one.
     text = re.sub(r"(?<=\w)['\u2019\u02bc](?=\w)", "", text)

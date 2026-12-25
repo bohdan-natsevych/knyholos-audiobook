@@ -7035,6 +7035,8 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
         # Letters glued to a number beyond an ending are a word; such a number is read as an ordinal.
         self.assertEqual(ref_check._normalize("Глава 23РАССВЕТ", "Russian"), "глава двадцать третий рассвет")
+        for text in ("все\u0300 пи\u0300ре", "всѐ пѝре", "ВСЀ ПЍРЕ", "все́ пи́ре"):
+            self.assertEqual(ref_check._normalize(text, "Russian"), "все пире")
         # Digit groups are one number; leading zeros and the letters of a code are read one by one.
         self.assertEqual(ref_check._normalize("Warhammer 40,000 и 200 000", "Russian"),
                          "вархаммер сорок тысяч и двести тысяч")
@@ -7866,6 +7868,151 @@ class RenderRequestTests(unittest.TestCase):
             self.assertEqual((route.sends_direction, route.sends_traits), (True, True))
 
 
+class CurrentClipTests(unittest.TestCase):
+    """Which lines show as pending when something that made their clips changes."""
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.config = os.path.join(self.root, "config.json")
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env.start()
+        self.addCleanup(env.stop)
+        for n, name in enumerate(("a.wav", "b.wav")):
+            _write_tone(self.path(name), n)
+        clone = {"type": "clone", "ref_text": "Ref.", "character_style": "Low."}
+        self.voices = {"A": {**clone, "ref_audio": "a.wav"}, "B": {**clone, "ref_audio": "b.wav", "seed": 3},
+                       "C": {"type": "custom", "voice": "Ryan"}, "A2": {"alias_of": "A"}}
+        self.pm = project.ProjectManager(self.root)
+        self.pm.engine = _Engine()
+        self.pm.engine.reference_error = lambda *a: None
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def save(self, voices=None, **tts_cfg):
+        utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, **tts_cfg}}, self.config)
+        utils.atomic_json_write(voices or self.voices, self.pm.voice_config_path)
+
+    def render(self, texts=None):
+        """A done line of each speaker, whose uid is that of its speaker."""
+        self.save()
+        self.pm.save_chunks([{"id": n, "uid": s, "speaker": s, "text": (texts or {}).get(s, f"Строка {s}."), "instruct": "Sad.",
+                              "status": "pending", "audio_path": None} for n, s in enumerate(self.voices)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(list(self.voices), 4)
+        self.assertEqual({c["status"] for c in self.pm.refresh_stale()}, {"done"})
+        self.tag = self.pm.chunks_tag()
+
+    def pending(self):
+        """The lines that are not done; the page's next poll has to ask for them."""
+        tag, rows = self.pm.chunks_tag(), self.pm.refresh_stale()
+        self.assertLessEqual({c["status"] for c in rows}, {"done", "pending"})
+        pending = " ".join(c["uid"] for c in rows if c["status"] != "done")
+        self.assertFalse(pending and tag == self.tag)
+        return pending
+
+    def edited(self, speaker, **fields):
+        return {**self.voices, speaker: {**self.voices[speaker], **fields}}
+
+    def test_what_makes_a_clip_stale(self):
+        for name, change, expected in (
+                ("text", lambda: self.pm.update_chunk("A", {"text": "Другая."}), "A"),
+                ("direction", lambda: self.pm.update_chunk("A", {"instruct": "Loud."}), "A"),
+                ("the same direction", lambda: self.pm.update_chunk("A", {"instruct": " sad"}), ""),
+                ("pause", lambda: self.pm.update_chunk("A", {"pause_after": 900}), ""),
+                ("speaker with the same voice", lambda: self.pm.update_chunk("A", {"speaker": "A2"}), ""),
+                ("seed of a voice", lambda: self.save(self.edited("A", seed=4)), "A A2"),
+                ("seed of a voice becomes random", lambda: self.save(self.edited("B", seed=-1)), "B"),
+                ("seed of the batch", lambda: self.save(batch_seed=9), "A C A2"),
+                ("a random seed by another name", lambda: self.save(self.edited("A", seed=-1), batch_seed=-1), ""),
+                ("preset voice", lambda: self.save(self.edited("C", voice="Aiden")), "C"),
+                ("traits of a preset voice", lambda: self.save(self.edited("C", character_style="Old.")), "C"),
+                ("traits that are not sent", lambda: self.save(self.edited("A", character_style="High.")), ""),
+                ("traits are sent", lambda: self.save(clone_instruct_mode="line_and_traits"), "A B A2"),
+                ("description", lambda: self.save(self.edited("A", description="x")), ""),
+                ("transcript", lambda: self.save(self.edited("A", ref_text="Other.")), "A A2"),
+                ("bytes of a reference", lambda: _write_tone(self.path("a.wav"), 7, 0.2), "A A2"),
+                ("reference with other times", lambda: os.utime(self.path("a.wav"), (1, 1)), ""),
+                ("reference with another name", lambda: (shutil.copy(self.path("a.wav"), self.path("c.wav")),
+                                                         self.save(self.edited("A", ref_audio="c.wav"))), ""),
+                ("model", lambda: self.save(drama3_model="drama-4"), "A B A2"),
+                ("engine", lambda: self.save(clone_engine="qwen"), "A B A2"),
+                ("address", lambda: self.save(drama3_url="http://127.0.0.1:9"), ""),
+                ("checks and pauses", lambda: self.save(check_clips=True, check_retry_passes=1, pause_scene_break_ms=9), ""),
+                ("input limit, all lines fit", lambda: self.save(drama3_max_input_chars=100), "")):
+            with self.subTest(name):
+                self.render()
+                change()
+                self.assertEqual(self.pending(), expected)
+                _write_tone(self.path("a.wav"))
+
+    def test_the_input_limit_counts_for_the_lines_that_it_cuts(self):
+        self.render({"A": "Это длинная строка, которую нельзя прочитать за один раз. " * 3})
+        self.save(drama3_max_input_chars=100)
+        self.assertEqual(self.pending(), "A")
+
+    def test_a_model_of_a_preset_voice(self):
+        self.render()
+        with mock.patch.object(routing, "QWEN_CUSTOM_MODEL", "Qwen/other"):
+            self.assertEqual([c["uid"] for c in self.pm.refresh_stale() if c["status"] == "pending"], ["C"])
+
+    def test_a_clip_of_a_drawn_seed_stays_current(self):
+        self.render()
+        self.pm.save_chunks([{**c, "clip_seed": 1, "clip_seed_source": "retry"} for c in self.pm.load_chunks()])
+        self.assertEqual(self.pending(), "")
+
+    def test_missing_and_damaged_clips(self):
+        for name, damage in (("deleted", os.remove), ("without sound", lambda path: sf.write(path, np.zeros(0, dtype=np.int16), 24000)),
+                             ("empty", lambda path: open(path, "wb").close()), ("another one", lambda path: _write_tone(path, 5, 0.3))):
+            with self.subTest(name):
+                self.render()
+                clip = self.path(self.pm.load_chunks()[1]["audio_path"])
+                self.assertEqual(self.pm.load_chunks()[1]["clip_bytes"], os.path.getsize(clip))
+                damage(clip)
+                self.assertEqual(self.pending(), "B")
+                self.assertEqual([c["uid"] for c, _ in self.pm.export_plan()[1]], ["B"])
+                self.assertEqual(self.pm.lines_made_stale(_settings(drama3_model="other")), {"rendered_lines": 3, "stale_lines": 2})
+        self.render()
+        os.remove(self.path(self.pm.load_chunks()[1]["audio_path"]))
+        self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["audio file missing"])
+
+    def test_an_edit_that_is_undone_does_not_bring_a_damaged_clip_back(self):
+        self.render()
+        self.pm.update_chunk("A", {"text": "Другая."})
+        with open(self.path(self.pm.load_chunks()[0]["audio_path"]), "r+b") as f:
+            f.truncate(60)
+        self.assertEqual(self.pm.update_chunk("A", {"text": "Строка A."})["status"], "pending")
+
+    def test_the_listing_of_the_folder_is_not_trusted_against_a_clip(self):
+        """A listing can name an old size for a file with several links; a file that cannot be asked is no damaged one."""
+        self.render()
+        scandir = os.scandir
+
+        @contextlib.contextmanager
+        def old_sizes(path):
+            with scandir(path) as entries:
+                yield [types.SimpleNamespace(name=e.name, stat=lambda: types.SimpleNamespace(st_size=1)) for e in entries]
+        with mock.patch.object(project.os, "scandir", old_sizes):
+            self.assertEqual(self.pending(), "")
+            stat = os.stat
+            no_answer = lambda path, *a, **k: (_ for _ in ()).throw(PermissionError("in use")) if "voiceline_" in str(path) else stat(path, *a, **k)
+            with mock.patch.object(project.os, "stat", no_answer):
+                self.assertEqual(self.pending(), "")
+
+    def test_a_poll_lists_the_folder_once(self):
+        self.render()
+        clip = self.path(self.pm.load_chunks()[0]["audio_path"])
+        with mock.patch.object(project.os, "scandir", wraps=os.scandir) as scandir, \
+                mock.patch.object(sf, "info", side_effect=AssertionError("a clip was opened")):
+            self.pm.chunks_tag()
+            self.assertEqual(scandir.call_count, 1)
+            self.pm.refresh_stale()
+            self.assertEqual(scandir.call_count, 2)
+        tag = self.pm.chunks_tag()
+        os.remove(clip)
+        self.assertNotEqual(self.pm.chunks_tag(), tag)
+
+
 class LanguageProfileTests(unittest.TestCase):
     """The book's language (the `language` setting) alone decides the prompts, the checks, the speech
     recognition and which references can be used."""
@@ -8350,24 +8497,21 @@ class ProjectTests(unittest.TestCase):
     def test_what_the_signature_hashes(self):
         # The stored render_sig of every clip is a hash of exactly this: another name or value makes all
         # clips of that engine stale.
-        chunk = {"speaker": "A2", "text": "За́мок.", "instruct": "Sad."}
+        chunk = {"speaker": "A2", "text": "За́мок [1].", "instruct": "Sad."}
         ref = os.path.join(self.root, "ref.wav")
         with open(ref, "wb") as f:
             f.write(b"x")
         voice = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "seed": 3,
                  "description": "What the clip was designed from."}
-        for name, engine, model in (("drama3", "drama3", "drama-3"),
-                                    ("qwen", "qwen_base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")):
+        digest = hashlib.sha256(b"x").hexdigest()
+        for name, provider, engine, model, sent in (
+                ("drama3", "audiocpp", "drama3", "drama-3", ["[sad] За́мок (1).", ""]),
+                ("qwen", "local", "qwen_base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base", ["За́мок [1].", "Sad."])):
             with self.subTest(engine=name), mock.patch("hashlib.sha256", wraps=hashlib.sha256) as sha256:
                 self.pm.render_signature(chunk, {"A": voice, "A2": {"alias_of": "A"}}, _settings(clone_engine=name))
-                stat = os.stat(ref)
                 self.assertEqual(json.loads(sha256.call_args.args[0]), {
-                    "text": "За́мок.", "instruct": "Sad.", "speaker": "A",
-                    "voice": {"type": "clone", "voice": None, "character_style": None, "default_style": None,
-                              "ref_audio": "ref.wav", "ref_text": "Ref.", "adapter_id": None, "adapter_path": None},
-                    "files": {"ref_audio": [stat.st_mtime_ns, stat.st_size]},
-                    "engine": {"mode": "local", "language": "Russian", "clone_engine": engine, "drama3_model": model,
-                               "clone_instruct_mode": "line_only"}})
+                    "sent": [sent], "engine": engine, "provider": provider, "model": model, "language": "Russian",
+                    "voice": {"reference": digest, "transcript": "Ref."}, "seed": 3})
 
     def test_unreported_batch_item_is_a_failure_not_a_cancel(self):
         self.pm.load_chunks()
@@ -8470,7 +8614,7 @@ class ProjectTests(unittest.TestCase):
         self.pm.set_speaker_ok(uid_at(self.pm, 0), True)
         change_lines(self.pm, {self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
-            json.dump({**_custom_voices("NARRATOR", "A", "B"), "A2": {"type": "custom", "alias_of": "A"}}, f)
+            json.dump({**_custom_voices("NARRATOR", "A"), "B": {"type": "custom", "voice": "Serena"}, "A2": {"type": "custom", "alias_of": "A"}}, f)
 
         self.assertEqual(self.pm.relabel_speaker("NARRATOR", "B"), 2)
         self.assertEqual(self.pm.relabel_speaker("A", "A2"), 1)
@@ -11330,7 +11474,9 @@ class ProjectApiTests(ProjectAppCase):
             return [{k: v for k, v in line.items() if k != "id"} for line in lines]
         for name, request in self.line_requests(uid).items():
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
-                _write_tone(os.path.join(self.root, "voicelines", "two.wav"))
+                clip = os.path.join(self.root, "voicelines", "two.wav")
+                _write_tone(clip)
+                rows[1]["clip_bytes"] = os.path.getsize(clip)
                 self.pm.save_chunks(rows)
                 self.pm.insert_chunk(rows[0]["uid"])
                 before = self.pm.load_chunks()
@@ -11788,13 +11934,24 @@ class ProjectApiTests(ProjectAppCase):
         self.save()
         result = self.open()
         self.assertEqual(result, {"status": "opened", "name": "a", "backup": result["backup"],
-                                  "skipped_outputs": [], "left_files": [], "config_damaged": False,
+                                  "skipped_outputs": [], "left_files": [], "config_damaged": False, "changed_clips": 0,
                                   "voice_revision": self.revision()})
         with mock.patch.object(project_store, "open_revision", return_value={
-                "skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True}):
+                "skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True, "changed_clips": 0}):
             result = self.open()
         self.assertEqual((result["skipped_outputs"], result["left_files"], result["config_damaged"]),
                          (["audiobook.m4b"], ["voicelines/x.wav"], True))
+
+    def test_a_clip_that_was_edited_in_place_makes_its_line_pending(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)
+        self.pm.clip_checker.wait()
+        self.save()
+        with open(os.path.join(self.root, self.pm.load_chunks()[1]["audio_path"]), "r+b") as f:
+            f.truncate(60)
+        reply = self.request("POST", "/api/projects/a/open")
+        self.assertEqual((reply.status_code, reply.json()["changed_clips"]), (200, 1), reply.text)
+        self.assertEqual([c["status"] for c in self.request("GET", "/api/chunks").json()], ["done", "pending"])
 
     def test_backup_before_open_protects_the_opened_revision(self):
         self.save()
@@ -12257,6 +12414,38 @@ class RenderByUidTests(ProjectAppCase):
                 unlock[0]()
                 self.pm.save_check_results()
                 self.assert_clips_belong_to_their_rows()
+
+    def test_clips_of_lines_that_cannot_be_read_stay(self):
+        """chunks.json is moved away while the end of a render waits, and put back: it names the clip of before."""
+        self.render("batch")
+        old, unlock = self.rows()["u1"]["audio_path"], []
+        self.engine.during["Two."] = lambda: unlock.append(self.locked())
+        self.render("batch", ["u1"])
+        self.pm.load_chunks()       # a poll applies the end that waits
+        unlock[0]()
+        away = lambda: os.rename(self.pm.chunks_path, self.pm.chunks_path + ".away")
+        away()
+        self.pm.save_check_results()
+        os.rename(self.pm.chunks_path + ".away", self.pm.chunks_path)
+        self.assertIn(old, self.clips())
+        # The same for a render that ends without the file, while the old clip waits to be deleted.
+        self.engine.during["Two."] = lambda: (self.pm._dropped_clips.add(old), away())
+        self.render("batch", ["u1"])
+        os.rename(self.pm.chunks_path + ".away", self.pm.chunks_path)
+        self.assertIn(old, self.clips())
+        self.assertEqual(json.loads(self.read("chunks.json"))[1]["audio_path"], old)
+        self.assertEqual(len(self.clips()), 3)      # the clip that no line will have is gone
+
+    def test_the_cleanup_asks_only_for_files_that_no_line_names(self):
+        self.render("batch")
+        self.pm._dropped_clips.add("voicelines/voiceline_u1_a_old.wav")
+        with open(os.path.join(self.pm.voicelines_dir, "voiceline_u1_a_old.wav"), "wb") as f:
+            f.write(b"x")
+        with mock.patch.object(project.os.path, "realpath", wraps=os.path.realpath) as realpath:
+            self.assertEqual(self.pm.remove_render_leftovers(), 1)
+        self.assertEqual([os.path.basename(call.args[0]) for call in realpath.call_args_list if "voicelines" in call.args[0]],
+                         ["voicelines", "voiceline_u1_a_old.wav"])
+        self.assertEqual(len(self.clips()), 3)
 
     def test_the_cleanup_waits_for_the_ends_that_are_not_in_the_file(self):
         """The settings are saved, or the app is killed and starts again, while the end of a render waits."""
@@ -14384,6 +14573,23 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(sorted(caught.exception.problems), ["chunks.json: size differs", f"{self.CLIP}: missing"])
         self.assertEqual(self._snapshot(), before)
         self.assertIsNone(project_store.interrupted_open(self.root))
+
+    def test_a_clip_that_was_edited_in_place_does_not_stop_the_open(self):
+        """Another program wrote into the working clip, which the revision has a hard link to."""
+        for how in (lambda f: f.truncate(50), lambda f: (f.seek(0, 2), f.write(b"more"))):
+            self._save()
+            with open(self._path(self.CLIP), "r+b") as f:
+                how(f)
+            opened = self._open()
+            self.assertEqual((opened["changed_clips"], opened["left_files"], opened["skipped_outputs"]), (1, [], []))
+            self.assertEqual(json.loads(self._read("chunks.json"))[0]["audio_path"], self.CLIP)
+            self._write_wav(self.CLIP, 1000)
+            project_store.delete_revision(self.root, "a")
+        self._save()
+        self.assertEqual(self._open()["changed_clips"], 0)
+        os.remove(self._saved("a", self.CLIP))
+        with self.assertRaises(project_store.RevisionError):
+            self._open()
 
     def test_every_kind_of_damage_is_named(self):
         self._save()

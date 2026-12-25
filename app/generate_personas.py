@@ -884,9 +884,7 @@ def resolve_ref_check(root, voice_config, speaker, take, use, save):
     released = voice_assets.voice_files(entry)
     ref_path = os.path.join(root, old_clip)
     take_path = os.path.join(root, chosen["audio"])
-    # CLAUDE CODE: The clip's path and modification time are part of each rendered line's
-    # render_sig: another take makes those lines pending; the take already in use (the
-    # same audio) is not copied, so they stay done.
+    # CLAUDE CODE: The take already in use (the same audio) is not copied.
     new_clip = None
     if not (os.path.exists(ref_path) and filecmp.cmp(take_path, ref_path, shallow=False)):
         new_clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), take_path)

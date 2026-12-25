@@ -360,7 +360,7 @@ Fine-tune your audiobook before export:
 
 A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
 
-Every clip records the text, voice and engine settings that produced it. A line whose text, voice, reference clip or engine changed shows as pending again. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
+Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
 
 ### Render Modes
 
@@ -691,7 +691,8 @@ curl -X POST http://127.0.0.1:4200/api/projects/save \
   -H "Content-Type: application/json" \
   -d '{"name": "my-novel", "overwrite": false}'
 
-# Open a saved project; the reply's backup names the project it replaced
+# Open a saved project; the reply's backup names the project it replaced, and changed_clips counts the
+# lines to render again because their clips were changed after the project was saved
 curl -X POST http://127.0.0.1:4200/api/projects/my-novel/open
 
 # Delete a saved project

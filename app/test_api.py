@@ -1599,7 +1599,8 @@ def render_without_tts(data_dir, indices=None):
         write_wav(os.path.join(data_dir, path))
         with mock.patch.dict(os.environ, {paths.DATA_DIR_ENV: data_dir}):   # where the reference clips are
             signature = pm.render_signature(chunk, voices, config)
-        chunk.update(status="done", audio_path=path, check=None, render_sig=signature)
+        chunk.update(status="done", audio_path=path, check=None, render_sig=signature,
+                     clip_bytes=os.path.getsize(os.path.join(data_dir, path)))
     with open(chunks_path, "w", encoding="utf-8") as f:
         json.dump(chunks, f, ensure_ascii=False)
     return chunks
@@ -2346,8 +2347,9 @@ def test_a_designed_narrator_is_rendered_from_one_saved_clip():
             clips = {(os.path.normcase(os.path.realpath(r["voice_ref"])), r["reference_text"]) for r in spoken}
             if clips != {(os.path.normcase(os.path.realpath(os.path.join(root, clip))), said)} or len(spoken) <= len(lines):
                 raise TestFailure(f"Lines were rendered from other clips: {clips}, {len(spoken)} requests")
-            # The render_sig of every line names this clip: with another one in its place all are out of date.
-            os.utime(os.path.join(root, clip), (1, 1))
+            # The render_sig of every line names this clip's content: with another one in its place all are out of date.
+            with open(os.path.join(root, clip), "ab") as f:
+                f.write(b"more")
             if {line["status"] for line in ok(get("/api/chunks"))} != {"pending"}:
                 raise TestFailure("A line does not depend on the narrator's clip")
         finally:
@@ -2595,7 +2597,8 @@ def test_project_save_and_open_round_trip():
         data = r.json()
         backup = listed_project(data.get("backup"))
         if (set(data) != {"status", "name", "backup", "skipped_outputs", "left_files", "config_damaged",
-                          "voice_revision"}
+                          "changed_clips", "voice_revision"}
+                or data["changed_clips"] != 0
                 or data["name"] != PROJECT or data["config_damaged"] is not False):
             raise TestFailure(f"Unexpected answer to an open: {data}")
         if not data["backup"].startswith("auto-") or not backup or backup["kind"] != "auto":
