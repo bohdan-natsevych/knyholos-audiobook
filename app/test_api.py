@@ -2180,7 +2180,8 @@ def test_routes_endpoint():
     assert_status(routes, 200)
     language = get("/api/config").json()["language"]
     expected = {"engine": "qwen_custom", "provider": "local", "language": language, "max_input_chars": None,
-                "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None}
+                "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None,
+                "sends_direction": True, "sends_traits": True, "default_direction": "neutral", "one_seed_per_call": True}
     speakers = [v["name"] for v in get("/api/voices").json()]
     if routes.json() != {speaker: expected for speaker in speakers}:
         raise TestFailure(f"Unexpected routes of {speakers}: {routes.json()}")

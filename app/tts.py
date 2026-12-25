@@ -12,6 +12,7 @@ import drama3_tts
 import routing
 from paths import data_dir, data_path
 from ref_check import reference_problems
+from render_request import RenderRequest, engine_input
 
 
 def sanitize_filename(name):
@@ -27,7 +28,7 @@ CODEC_TOKENS_PER_SECOND = 12.5
 CUT_OFF_SHARE = 0.98
 
 def effective_seed(batch_seed, voice_data):
-    """Seed for a batch render: batch_seed when >= 0, else the voice's own seed (-1 = random)."""
+    """Seed for a batch render of LoRA voices: batch_seed when >= 0, else the voice's own seed (-1 = random)."""
     if batch_seed is not None and int(batch_seed) >= 0:
         return int(batch_seed)
     seed = (voice_data or {}).get("seed", -1)
@@ -37,11 +38,10 @@ def effective_seed(batch_seed, voice_data):
 class TTSEngine:
     """Renders lines and designs voices with the settings `config` (config_store.effective).
 
-    routing.resolve picks the engine of each voice, routing.design_route that of voice design:
-      - "drama3": Fish Audio Drama 3 on the audio.cpp server (drama3_tts.py), one request at a
-        time, reading plain text with the line's instruct as a leading "[direction]".
-      - "qwen_base", "qwen_custom": the Qwen3-TTS model in this process. Clones receive each
-        line's instruct (see clone_instruct_mode).
+    routing.resolve picks the engine of each voice, routing.design_route that of voice design. What a
+    line is rendered from is its RenderRequest, sent as render_request.engine_input gives it:
+      - "drama3": Fish Audio Drama 3 on the audio.cpp server (drama3_tts.py), one request at a time.
+      - "qwen_base", "qwen_custom": the Qwen3-TTS model in this process, several lines in one call.
       - "qwen_design": Qwen3-TTS VoiceDesign, on its audio.cpp server or in this process.
 
     Models and clients are lazily initialized on first use. The methods for LoRA voices and for
@@ -58,7 +58,6 @@ class TTSEngine:
         # Language setting (passed to Qwen3-TTS)
         self._language = config["language"]
         self._design_route = routing.design_route(config)
-        self._clone_instruct_mode = tts_config["clone_instruct_mode"]
         # Ceiling on generated codec tokens per line (local Qwen custom, clone and LoRA voices).
         self._max_new_tokens = tts_config["max_new_tokens"]
 
@@ -718,14 +717,6 @@ class TTSEngine:
                 instruct_ids.append(None)
         return instruct_ids
 
-    def _clone_instructs(self, instructs, voice_data):
-        """(instructs, character_style) for a local Qwen clone voice under clone_instruct_mode."""
-        if self._clone_instruct_mode == "reference_only":
-            return [""] * len(instructs), ""
-        if self._clone_instruct_mode == "line_only":
-            return list(instructs), ""
-        return list(instructs), self._character_style(voice_data)
-
     def _cut_off(self, seconds):
         """True if a clip this long hit the max_new_tokens ceiling (its end is missing)."""
         return seconds >= CUT_OFF_SHARE * self._max_new_tokens / CODEC_TOKENS_PER_SECOND
@@ -783,44 +774,36 @@ class TTSEngine:
 
     # ── Core generation methods ──────────────────────────────────
 
-    def generate_voice(self, text, instruct_text, speaker, voice_config, output_path):
-        """Write the line as `speaker` (not an alias) says it to output_path. Raises RouteError for a
-        voice that nothing renders, and what the engine raises when the render fails."""
-        engine = routing.resolve(speaker, voice_config, self.config).engine
-        if engine == "drama3":
-            self._drama3_generate_clone(text, speaker, voice_config, output_path, instruct_text)
-        elif engine == "qwen_base":
-            self._local_generate_clone(text, speaker, voice_config, output_path, instruct_text)
-        else:
-            self._local_generate_custom(text, instruct_text, speaker, voice_config, output_path)
+    def generate_voice(self, request: RenderRequest, speaker, voice_config, output_path):
+        """Write what `request` asks for, in the voice of `speaker` (not an alias), to output_path. Raises
+        RouteError for a voice that nothing renders, and what the engine raises when the render fails."""
+        route = routing.resolve(speaker, voice_config, self.config)
+        render = {"drama3": self._drama3_generate_clone, "qwen_base": self._local_generate_clone,
+                  "qwen_custom": self._local_generate_custom}[route.engine]
+        render(request, route, speaker, voice_config, output_path)
 
-    def _drama3_generate_clone(self, text, speaker, voice_config, output_path, instruct_text="", seed=-1):
-        """Render one clone line with Drama 3. seed >= 0 overrides the voice's seed."""
+    def _drama3_generate_clone(self, request, route, speaker, voice_config, output_path):
+        """Render one request with Drama 3."""
         import time
-        voice_data = voice_config[speaker]
         ref_audio_path, ref_text = self._clone_refs(speaker, voice_config)
-        instructs, style = self._clone_instructs([instruct_text or ""], voice_data)
-        tts_input = drama3_tts.compose_input(text, instructs[0], style)
-        seed = drama3_tts.resolve_seed(seed if seed is not None and seed >= 0
-                                       else effective_seed(-1, voice_data))
+        tts_input, _ = engine_input(request, route)
         t_start = time.time()
-        self._drama3_client().synthesize(tts_input, ref_audio_path, ref_text, seed, output_path)
+        self._drama3_client().synthesize(tts_input, ref_audio_path, ref_text, request.seed, output_path)
         gen_time = time.time() - t_start
         audio_seconds = sf.info(output_path).duration
-        print(f"TTS [Drama 3] '{speaker}' seed={seed}: {audio_seconds:.1f}s audio in {gen_time:.1f}s")
+        print(f"TTS [Drama 3] '{speaker}' seed={request.seed}: {audio_seconds:.1f}s audio in {gen_time:.1f}s")
 
-    def _drama3_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
+    def _drama3_batch_clone(self, chunks, voice_config, output_dir, on_item=None):
         """Render clone chunks one by one with Drama 3, in the order given; on_item(uid)
         after each one rendered."""
         results = {"completed": [], "failed": []}
         print(f"Batch [Drama 3]: {len(chunks)} clone chunks, one at a time")
         for chunk in chunks:
             uid = chunk["uid"]
-            seed = drama3_tts.resolve_seed(effective_seed(batch_seed, voice_config[chunk["speaker"]]))
             output_path = os.path.join(output_dir, f"temp_batch_{uid}.wav")
             try:
-                self._drama3_generate_clone(chunk["text"], chunk["speaker"], voice_config, output_path,
-                                            chunk.get("instruct", ""), seed)
+                self._drama3_generate_clone(chunk["request"], chunk["route"], chunk["speaker"], voice_config,
+                                            output_path)
             except Exception as e:
                 # A line that cannot be rendered fails alone; the batch goes on.
                 print(f"Error generating Drama 3 clone for '{chunk['speaker']}': {e}")
@@ -1013,15 +996,13 @@ class TTSEngine:
 
     # ── Batch generation ─────────────────────────────────────────
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
+    def generate_batch(self, chunks, voice_config, output_dir, on_item=None):
         """Generate multiple audio files, each with the engine of its voice (routing.resolve).
 
         Args:
-            chunks: List of dicts with 'text', 'instruct', 'speaker' (not an alias), 'uid' keys
+            chunks: List of dicts with 'uid', 'speaker' (not an alias) and 'request' (a RenderRequest) keys
             voice_config: Voice configuration dict
             output_dir: Directory to save output files
-            batch_seed: Single seed for all generations; -1 uses each voice's own seed
-                (clone voices) or a random one
             on_item: Optional callback(uid) as soon as one chunk's file is written, for
                 engines that render one chunk at a time (Drama 3); the others report only
                 through the returned lists
@@ -1043,7 +1024,8 @@ class TTSEngine:
         by_engine = {"qwen_custom": [], "drama3": [], "qwen_base": []}
         for chunk in chunks:
             try:
-                by_engine[routing.resolve(chunk["speaker"], voice_config, self.config).engine].append(chunk)
+                route = routing.resolve(chunk["speaker"], voice_config, self.config)
+                by_engine[route.engine].append({**chunk, "route": route})
             except routing.RouteError as e:
                 results["failed"].append((chunk["uid"], str(e)))
 
@@ -1052,7 +1034,7 @@ class TTSEngine:
                 ("drama3", lambda *args: self._drama3_batch_clone(*args, on_item)),
                 ("qwen_base", self._local_batch_clone)):
             if by_engine[engine]:
-                batch_results = render(by_engine[engine], voice_config, output_dir, batch_seed)
+                batch_results = render(by_engine[engine], voice_config, output_dir)
                 results["completed"].extend(batch_results["completed"])
                 results["failed"].extend(batch_results["failed"])
                 self._clear_gpu_cache()
@@ -1063,26 +1045,20 @@ class TTSEngine:
 
     # ── Local backend methods ────────────────────────────────────
 
-    def _local_generate_custom(self, text, instruct_text, speaker, voice_config, output_path):
+    def _local_generate_custom(self, request, route, speaker, voice_config, output_path):
         """Generate custom voice audio using local Qwen3-TTS model."""
         try:
             import torch
 
-            voice_data = voice_config[speaker]
-            voice = voice_data["voice"]
-            default_style = voice_data.get("default_style", "")
-            seed = int(voice_data.get("seed", -1))
-
-            instruct = instruct_text if instruct_text else (default_style if default_style else "neutral")
-
             import time
+
+            voice = voice_config[speaker]["voice"]
+            text, instruct = engine_input(request, route)
 
             print(f"TTS [local] generating with instruct='{instruct}' for text='{text[:50]}...'")
 
             model = self._init_local_custom()
-
-            if seed >= 0:
-                torch.manual_seed(seed)
+            torch.manual_seed(request.seed)
 
             t_start = time.time()
             wavs, sr = model.generate_custom_voice(
@@ -1113,30 +1089,27 @@ class TTSEngine:
             traceback.print_exc()
             raise
 
-    def _local_generate_clone(self, text, speaker, voice_config, output_path, instruct_text=""):
+    def _local_generate_clone(self, request, route, speaker, voice_config, output_path):
         """Generate voice-cloned audio using local Qwen3-TTS Base model."""
         try:
             import torch
 
-            voice_data = voice_config[speaker]
-            seed = int(voice_data.get("seed", -1))
-
             import time
 
+            text, instruct = engine_input(request, route)
+
             print(f"TTS [local clone] generating for speaker='{speaker}', "
-                  f"instruct='{instruct_text}', text='{text[:50]}...'")
+                  f"instruct='{instruct}', text='{text[:50]}...'")
 
             prompt = self._get_clone_prompt(speaker, voice_config)
             model = self._init_local_clone()
 
             gen_extra = {}
-            instructs, style = self._clone_instructs([instruct_text], voice_data)
-            instruct_ids = self._style_instruct_ids(model, instructs, style)
+            instruct_ids = self._style_instruct_ids(model, [instruct], "")
             if instruct_ids[0] is not None:
                 gen_extra["instruct_ids"] = instruct_ids
 
-            if seed >= 0:
-                torch.manual_seed(seed)
+            torch.manual_seed(request.seed)
 
             t_start = time.time()
             wavs, sr = model.generate_voice_clone(
@@ -1166,8 +1139,9 @@ class TTSEngine:
             traceback.print_exc()
             raise
 
-    def _local_batch_custom(self, chunks, voice_config, output_dir, batch_seed=-1):
-        """Batch generate custom voice using native list API with sub-batching.
+    def _local_batch_custom(self, chunks, voice_config, output_dir):
+        """Batch generate custom voice using native list API with sub-batching, the lines of each seed
+        for themselves: one call has one seed.
 
         Autoregressive batch generation runs for as long as the longest sequence.
         Shorter sequences waste compute on padding. To minimize this, chunks are
@@ -1180,41 +1154,13 @@ class TTSEngine:
 
         results = {"completed": [], "failed": []}
 
-        texts = []
-        speakers = []
-        instructs = []
-        uids = []
-
-        for chunk in chunks:
-            uid = chunk["uid"]
-            text = chunk.get("text", "")
-            instruct_text = chunk.get("instruct", "")
-            speaker_name = chunk.get("speaker", "")
-
-            voice_data = voice_config[speaker_name]
-            voice = voice_data["voice"]
-            character_style = voice_data.get("character_style", "") or voice_data.get("default_style", "")
-
-            instruct = instruct_text if instruct_text else "neutral"
-            if character_style:
-                instruct = f"{instruct} {character_style}"
-
-            texts.append(text)
-            speakers.append(voice)
-            instructs.append(instruct)
-            uids.append(uid)
-
-        total_text_chars = sum(len(t) for t in texts)
-
         # Sort by text length to group similar-length chunks together.
         # This reduces wasted padding during autoregressive generation
         # (the LLM runs until ALL sequences finish, so short chunks
         # waste compute waiting for long ones).
-        sort_order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-        texts = [texts[i] for i in sort_order]
-        speakers = [speakers[i] for i in sort_order]
-        instructs = [instructs[i] for i in sort_order]
-        uids = [uids[i] for i in sort_order]
+        by_seed = {}
+        for chunk in sorted(chunks, key=lambda c: len(c["request"].text)):
+            by_seed.setdefault(chunk["request"].seed, []).append(chunk)
 
         model = self._init_local_custom()
 
@@ -1230,30 +1176,31 @@ class TTSEngine:
 
 
         max_items = self._estimate_max_batch_size(
-            model, max_text_chars=len(texts[-1]),
+            model, max_text_chars=max(len(c["request"].text) for c in chunks),
         )
-        sub_batches = self._build_sub_batches(texts, max_items=max_items)
+        sub_batches = [group[start:end] for group in by_seed.values() for start, end in
+                       self._build_sub_batches([c["request"].text for c in group], max_items=max_items)]
 
-        print(f"Batch [local]: generating {len(texts)} chunks ({total_text_chars} chars) "
-              f"in {len(sub_batches)} sub-batch(es)...")
+        print(f"Batch [local]: generating {len(chunks)} chunks "
+              f"({sum(len(c['request'].text) for c in chunks)} chars) in {len(sub_batches)} sub-batch(es)...")
 
         t_total_start = time.time()
         total_audio_duration = 0.0
 
-        for sb_idx, (start, end) in enumerate(sub_batches):
-            sb_texts = texts[start:end]
-            sb_speakers = speakers[start:end]
-            sb_instructs = instructs[start:end]
-            sb_uids = uids[start:end]
+        for sb_idx, sub_batch in enumerate(sub_batches):
+            sb_texts, sb_instructs = zip(*(engine_input(c["request"], c["route"]) for c in sub_batch))
+            sb_speakers = [voice_config[c["speaker"]]["voice"] for c in sub_batch]
+            sb_uids = [c["uid"] for c in sub_batch]
+            seed = sub_batch[0]["request"].seed
             sb_chars = sum(len(t) for t in sb_texts)
 
             print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
                   f"({sb_chars} chars, {len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
 
             try:
-                def generate(positions, sb_texts=sb_texts, sb_speakers=sb_speakers, sb_instructs=sb_instructs):
-                    if batch_seed >= 0:
-                        torch.manual_seed(batch_seed)
+                def generate(positions, sb_texts=sb_texts, sb_speakers=sb_speakers, sb_instructs=sb_instructs,
+                             seed=seed):
+                    torch.manual_seed(seed)
                     return model.generate_custom_voice(
                         text=[sb_texts[p] for p in positions],
                         language=[self._language] * len(positions),
@@ -1332,23 +1279,21 @@ class TTSEngine:
             seconds += self._save_batch_wav(wavs_one[0], sr_one, uid, output_dir, results)
         return seconds
 
-    def _local_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
-        """Batch generate clone voices, grouped by speaker.
+    def _local_batch_clone(self, chunks, voice_config, output_dir):
+        """Batch generate clone voices, grouped by speaker and seed.
 
-        Chunks sharing the same speaker (same reference audio) are batched
+        Chunks sharing the same speaker (same reference audio) and seed are batched
         together through generate_voice_clone(text=[list], ...).
-        Sub-batching by text length is applied within each speaker group.
+        Sub-batching by text length is applied within each group.
         """
         import torch
         import time
 
         results = {"completed": [], "failed": []}
 
-        # Group chunks by speaker
-        speaker_groups = {}
+        groups = {}
         for chunk in chunks:
-            speaker = chunk.get("speaker", "")
-            speaker_groups.setdefault(speaker, []).append(chunk)
+            groups.setdefault((chunk["speaker"], chunk["request"].seed), []).append(chunk)
 
         model = self._init_local_clone()
         self._clear_gpu_cache()
@@ -1357,7 +1302,7 @@ class TTSEngine:
         t_total_start = time.time()
         total_audio_duration = 0.0
 
-        for speaker, group in speaker_groups.items():
+        for (speaker, seed), group in groups.items():
             try:
                 prompt = self._get_clone_prompt(speaker, voice_config)
             except Exception as e:
@@ -1371,16 +1316,10 @@ class TTSEngine:
                 self._warmup_model(model, voice_clone_prompt=prompt)
                 self._warmup_needed = False
 
-            seed = effective_seed(batch_seed, voice_config.get(speaker, {}))
-            texts = [c["text"] for c in group]
-            instructs_raw = [c.get("instruct", "") for c in group]
-            uids = [c["uid"] for c in group]
-
             # Sort by text length for sub-batching efficiency
-            sort_order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-            texts = [texts[i] for i in sort_order]
-            instructs_raw = [instructs_raw[i] for i in sort_order]
-            uids = [uids[i] for i in sort_order]
+            group.sort(key=lambda c: len(c["request"].text))
+            texts, instructs = zip(*(engine_input(c["request"], c["route"]) for c in group))
+            uids = [c["uid"] for c in group]
 
             # Estimate max batch size from VRAM + clone prompt overhead
             clone_tokens = prompt[0].ref_code.shape[0] if prompt[0].ref_code is not None else 0
@@ -1390,27 +1329,24 @@ class TTSEngine:
             )
             sub_batches = self._build_sub_batches(texts, max_items=max_items)
 
-            print(f"Batch [clone] speaker='{speaker}': {len(texts)} chunks "
+            print(f"Batch [clone] speaker='{speaker}', seed={seed}: {len(texts)} chunks "
                   f"in {len(sub_batches)} sub-batch(es)")
 
             for sb_idx, (start, end) in enumerate(sub_batches):
                 sb_texts = texts[start:end]
-                sb_instructs = instructs_raw[start:end]
                 sb_uids = uids[start:end]
 
                 print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
                       f"({len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
 
                 try:
-                    instructs, style = self._clone_instructs(sb_instructs, voice_config.get(speaker, {}))
-                    instruct_ids = self._style_instruct_ids(model, instructs, style)
+                    instruct_ids = self._style_instruct_ids(model, instructs[start:end], "")
 
                     def generate(positions, sb_texts=sb_texts, instruct_ids=instruct_ids, prompt=prompt, seed=seed):
                         gen_extra = {}
                         if any(instruct_ids[p] is not None for p in positions):
                             gen_extra["instruct_ids"] = [instruct_ids[p] for p in positions]
-                        if seed >= 0:
-                            torch.manual_seed(seed)
+                        torch.manual_seed(seed)
                         return model.generate_voice_clone(
                             text=[sb_texts[p] for p in positions],
                             language=[self._language] * len(positions),

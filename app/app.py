@@ -48,6 +48,7 @@ from speaker_names import similar_speakers
 
 # Import ProjectManager
 from project import FAILED, INVALIDATED, LineGone, ProjectManager, invalidated_texts, throughput_text
+import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
 # Setup logging
@@ -1598,9 +1599,16 @@ async def get_voices(response: Response):
             "has_voice": has_voice,
             "type_refused": type_refused,
             "problems": voice_assets.voice_problems(voice_name, voice_config, settings) if own_voice and settings else [],
-            "persona_pending": voice_name in missing_speakers
+            "persona_pending": voice_name in missing_speakers,
+            "route": _route_of(voice_name, voice_config, settings) if settings else None
         })
     return result
+
+def _route_of(speaker: str, voice_config: dict, settings: dict) -> Optional[dict]:
+    try:
+        return dataclasses.asdict(routing.resolve(speaker, voice_config, settings))
+    except routing.RouteError:
+        return None
 
 
 @app.get("/api/routes")
@@ -1724,8 +1732,7 @@ async def save_voice_config(request: SaveVoicesRequest):
 def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]) -> List[str]:
     """Put the sent settings into the voices and return their speakers; 422 for one that cannot be saved."""
     # CLAUDE CODE: Merge instead of replace. Voice cards only send the fields
-    # they display, so a full replace would wipe fields written by persona
-    # generation (e.g. ref_check). A field sent as null is
+    # that the user changed, so a full replace would wipe the others. A field sent as null is
     # removed, which is how the UI clears alias_of. ref_language belongs to the clip.
     new_aliases, new_clips, names = [], [], []
     for voice_name, config in config_data.items():
@@ -1744,9 +1751,8 @@ def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]
         entry.update(sent)
         current_config[voice_name] = {k: v for k, v in entry.items() if v is not None}
         names.append(voice_name)
-    # CLAUDE CODE: Only of the aliases and clips that this save sets. A card is sent with all its fields, and an
-    # alias that lost its voice or a clip that cannot be used since must not stop another change; the route of its
-    # lines, or its card and the render, name it.
+    # CLAUDE CODE: Only of the aliases and clips that this save sets. An alias that lost its voice or a clip that
+    # cannot be used since must not stop another change; the route of its lines, or its card and the render, name it.
     for voice_name in new_aliases:
         _require_alias_voice(voice_name, current_config)
     if new_clips:
@@ -2073,8 +2079,8 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
-    """Generate multiple chunks using batch TTS API with single seed. Faster but less flexible.
-    Requires custom Qwen3-TTS with /generate_batch endpoint.
+    """Generate multiple chunks using batch TTS API: a Qwen model renders tts.parallel_workers lines in one call.
+    `batch_seed` in the reply is the seed of the lines whose voice has none of its own, -1 for a random one.
     `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
     _without_empty_lines)."""
     _require_lines_kept()
@@ -2096,7 +2102,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     job = _start_job(background_tasks, "render", lambda job: _render_batch(
         job, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...", uids,
         skipped, empty, batch_size, lambda uids, progress, cancel_check: project_manager.generate_chunks_batch(
-            uids, batch_seed, batch_size, progress, cancel_check=cancel_check)))
+            uids, batch_size, progress, cancel_check=cancel_check)))
     return {"status": "started", "job_id": job.id, "batch_seed": batch_seed, "batch_size": batch_size,
             "total_chunks": total, "skipped_fallback": skipped, "skipped_empty": empty}
 
@@ -2994,8 +3000,7 @@ async def lora_test_model(request: LoraTestRequest):
         }
         voice_config = {"_lora_test_": voice_data}
         engine.generate_voice(
-            text=request.text,
-            instruct_text=request.instruct or "",
+            render_request.RenderRequest(request.text, request.instruct or "", "", render_request.draw_seed(), "random"),
             speaker="_lora_test_",
             voice_config=voice_config,
             output_path=output_path,
@@ -3058,8 +3063,7 @@ async def lora_preview(adapter_id: str):
         }
         voice_config = {"_lora_preview_": voice_data}
         engine.generate_voice(
-            text=LORA_PREVIEW_TEXT,
-            instruct_text="",
+            render_request.RenderRequest(LORA_PREVIEW_TEXT, "", "", render_request.draw_seed(), "random"),
             speaker="_lora_preview_",
             voice_config=voice_config,
             output_path=preview_path,

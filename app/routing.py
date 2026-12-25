@@ -28,6 +28,10 @@ class Route:
     check: Literal["whole_line", "ending"]      # what the clip check hears (clip_check.py)
     model_id: str
     max_ref_seconds: float | None = None        # the longest reference clip of a clone voice; None: no limit
+    sends_direction: bool = True                # whether the engine gets the line's instruct
+    sends_traits: bool = True                   # whether it gets the voice's character_style
+    default_direction: str = ""                 # what a line without an instruct is sent with
+    one_seed_per_call: bool = False             # one call of the model renders several lines, with one seed
 
 
 class RouteError(Exception):
@@ -117,16 +121,19 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
 
 def custom_route(config: dict) -> Route:
     """The route of every voice that uses a preset voice of Qwen."""
-    return Route("qwen_custom", "local", config["language"], None, "ending", QWEN_CUSTOM_MODEL)
+    return Route("qwen_custom", "local", config["language"], None, "ending", QWEN_CUSTOM_MODEL,
+                 default_direction="neutral", one_seed_per_call=True)
 
 
 def clone_route(config: dict) -> Route:
     """The route of every clone voice, also of one that is not made yet."""
     tts = config["tts"]
+    sends = {"sends_direction": tts["clone_instruct_mode"] != "reference_only",
+             "sends_traits": tts["clone_instruct_mode"] == "line_and_traits"}
     if tts["clone_engine"] == "drama3":
         return Route("drama3", f"audiocpp:{tts['drama3_url']}", config["language"], tts["drama3_max_input_chars"],
-                     "whole_line", tts["drama3_model"], DRAMA3_MAX_REF_SECONDS)
-    return Route("qwen_base", "local", config["language"], None, "ending", QWEN_BASE_MODEL)
+                     "whole_line", tts["drama3_model"], DRAMA3_MAX_REF_SECONDS, **sends)
+    return Route("qwen_base", "local", config["language"], None, "ending", QWEN_BASE_MODEL, one_seed_per_call=True, **sends)
 
 
 def design_route(config: dict) -> Route:

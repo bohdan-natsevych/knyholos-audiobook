@@ -59,6 +59,7 @@ import persona_stages
 import project
 import project_store
 import ref_check
+import render_request
 import review_prompts
 import review_script
 import routing
@@ -6677,10 +6678,6 @@ class Drama3ClientTests(unittest.TestCase):
         self.server.status, self.server.reply = 200, None
         self.client.probe_reference(self.ref, "Текст.")
 
-    def test_resolve_seed(self):
-        self.assertEqual(drama3_tts.resolve_seed(5), 5)
-        self.assertTrue(0 <= drama3_tts.resolve_seed(-1) < 2 ** 31)
-
 
 class VoiceDesignClientTests(unittest.TestCase):
     def setUp(self):
@@ -6750,14 +6747,6 @@ class TTSSettingsTests(unittest.TestCase):
     def _engine(self, **tts_cfg):
         return tts.TTSEngine(_settings(**{"clone_engine": "qwen", **tts_cfg}))
 
-    def test_clone_instruct_modes(self):
-        voice = {"character_style": "Male, low."}
-        self.assertEqual(self._engine(clone_instruct_mode="line_and_traits")._clone_instructs(["Angry."], voice),
-                         (["Angry."], "Male, low."))
-        self.assertEqual(self._engine()._clone_instructs(["Angry."], voice), (["Angry."], ""))
-        self.assertEqual(self._engine(clone_instruct_mode="reference_only")._clone_instructs(["Angry."], voice),
-                         ([""], ""))
-
     def _drama3_engine(self, fail_on=None, **tts_cfg):
         """Drama 3 engine with a fake client; returns (engine, fake, voices, ref path, output dir)."""
         out = tempfile.mkdtemp()
@@ -6785,31 +6774,24 @@ class TTSSettingsTests(unittest.TestCase):
     def test_drama3_clone_line_gets_its_direction(self):
         engine, fake, voices, ref, out = self._drama3_engine()
         with contextlib.redirect_stdout(io.StringIO()):
-            engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav"))
-        self.assertEqual(fake.calls[-1], ("[sad] Да.", ref, "Ref.", 3))
-
-    def test_drama3_instruct_modes(self):
-        for mode, expected in (("line_and_traits", "[sad; male, low] Да."), ("reference_only", "Да.")):
-            engine, fake, voices, ref, out = self._drama3_engine(clone_instruct_mode=mode)
-            with contextlib.redirect_stdout(io.StringIO()):
-                engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav"))
-            self.assertEqual(fake.calls[-1][0], expected)
+            engine.generate_voice(_request("Да.", "Sad.", "Male, low.", 3), "A", voices, os.path.join(out, "a.wav"))
+        self.assertEqual(fake.calls[-1], ("[sad; male, low] Да.", ref, "Ref.", 3))
 
     def test_drama3_batch_reports_every_chunk(self):
         engine, fake, voices, ref, out = self._drama3_engine(fail_on="Два.")
-        chunks = [{"uid": i, "speaker": "A", "text": t, "instruct": ""} for i, t in enumerate(["Раз.", "Два.", "Три."])]
+        chunks = [{"uid": i, "speaker": "A", "request": _request(t, seed=i)} for i, t in enumerate(["Раз.", "Два.", "Три."])]
         with contextlib.redirect_stdout(io.StringIO()):
-            result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
+            result = engine.generate_batch(chunks, voices, out)
         self.assertEqual(result["completed"], [0, 2])
         self.assertEqual(result["failed"], [(1, "Drama 3 server returned HTTP 500: boom")])
         self.assertTrue(os.path.exists(os.path.join(out, "temp_batch_2.wav")))
-        self.assertEqual([seed for *_, seed in fake.calls], [3, 3])   # the voice's own seed
+        self.assertEqual([seed for *_, seed in fake.calls], [0, 2])
 
     def test_drama3_batch_reports_a_line_that_fails_unexpectedly(self):
         engine, fake, voices, ref, out = self._drama3_engine()
-        chunks = [{"uid": i, "speaker": "A", "text": t, "instruct": ""} for i, t in enumerate(["Раз.", "Сбой.", "Три."])]
+        chunks = [{"uid": i, "speaker": "A", "request": _request(t)} for i, t in enumerate(["Раз.", "Сбой.", "Три."])]
         with contextlib.redirect_stdout(io.StringIO()):
-            result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
+            result = engine.generate_batch(chunks, voices, out)
         self.assertEqual(result["completed"], [0, 2])
         self.assertEqual(result["failed"], [(1, "disk full")])
 
@@ -6912,12 +6894,12 @@ class TTSSettingsTests(unittest.TestCase):
         engine = self._engine()
         engine._warmup_needed = False
         lines = ["Еще один за́мок.", "Замок."]
-        chunks = [{"uid": n, "speaker": "A", "text": text} for n, text in enumerate(lines)]
+        chunks = [{"uid": n, "speaker": "A", "request": _request(text)} for n, text in enumerate(lines)]
         with (mock.patch.object(engine, "_init_local_clone", lambda: types.SimpleNamespace(generate_voice_clone=generate)),
               mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
               mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
               contextlib.redirect_stdout(io.StringIO())):
-            engine.generate_voice(lines[0], "", "A", voices, os.path.join(out, "a.wav"))
+            engine.generate_voice(_request(lines[0]), "A", voices, os.path.join(out, "a.wav"))
             result = engine.generate_batch(chunks, voices, out)
         self.assertEqual((sorted(result["completed"]), result["failed"]), ([0, 1], []))
         self.assertEqual(calls, [(lines[0], True), (lines[::-1], True)])   # a batch is sorted by length
@@ -7225,6 +7207,10 @@ class ClipCheckTests(unittest.TestCase):
                              (False, "Между некоторыми до сих пор", "ends early"))
 
 
+def _request(text, direction="", traits="", seed=3):
+    return render_request.RenderRequest(text, direction, traits, seed, "voice")
+
+
 class _Engine:
     """Writes a short tone for every request; drop_last leaves the last batch item unreported.
     line_by_line reports each batch item through on_item, then calls after_item, as Drama 3 does.
@@ -7239,14 +7225,14 @@ class _Engine:
     def reference_error(self, speaker, voice_config):
         return None
 
-    def generate_voice(self, text, instruct, speaker, voice_config, output_path):
+    def generate_voice(self, request, speaker, voice_config, output_path):
         sf.write(output_path, np.full(2400, 1000, dtype=np.int16), 24000)
         return True
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
+    def generate_batch(self, chunks, voice_config, output_dir, on_item=None):
         done = chunks[:-1] if self.drop_last else chunks
         for c in done:
-            self.generate_voice(c["text"], "", c["speaker"], voice_config,
+            self.generate_voice(c["request"], c["speaker"], voice_config,
                                 os.path.join(output_dir, f"temp_batch_{c['uid']}.wav"))
             if self.line_by_line and on_item:
                 on_item(c["uid"])
@@ -7255,15 +7241,15 @@ class _Engine:
 
 
 class _RecordingEngine(_Engine):
-    """_Engine that records the texts and seed of every batch call."""
+    """_Engine that records the texts and the sources of the seeds of every batch call."""
 
     def __init__(self):
         super().__init__()
         self.calls = []
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
-        self.calls.append(([c["text"] for c in chunks], batch_seed))
-        return super().generate_batch(chunks, voice_config, output_dir, batch_seed, on_item)
+    def generate_batch(self, chunks, voice_config, output_dir, on_item=None):
+        self.calls.append(([c["request"].text for c in chunks], {c["request"].seed_source for c in chunks}))
+        return super().generate_batch(chunks, voice_config, output_dir, on_item)
 
 
 class RoutingTests(unittest.TestCase):
@@ -7304,13 +7290,13 @@ class RoutingTests(unittest.TestCase):
         """{name: call} of every way ProjectManager renders these lines."""
         return {"line": lambda: [pm.generate_chunk_audio(uid_at(pm, i)) for i in indices],
                 "parallel": lambda: pm.generate_chunks_parallel(uids_at(pm, indices), 2),
-                "batch": lambda: pm.generate_chunks_batch(uids_at(pm, indices), -1, 4),
-                "halves": lambda: pm.generate_chunks_batch(uids_at(pm, indices), -1, 4, split_halves=True)}
+                "batch": lambda: pm.generate_chunks_batch(uids_at(pm, indices), 4),
+                "halves": lambda: pm.generate_chunks_batch(uids_at(pm, indices), 4, attempt=1, split_parts=True)}
 
     def test_four_routes(self):
-        drama3 = dict(engine="drama3", provider="audiocpp:http://127.0.0.1:8035", max_input_chars=300,
+        drama3 = dict(engine="drama3", sends_traits=False, provider="audiocpp:http://127.0.0.1:8035", max_input_chars=300,
                       check="whole_line", model_id="drama-3", max_ref_seconds=30.0)
-        qwen = dict(engine="qwen_base", provider="local", max_input_chars=None, check="ending",
+        qwen = dict(engine="qwen_base", sends_traits=False, one_seed_per_call=True, provider="local", max_input_chars=None, check="ending",
                     model_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
         for language in ("English", "Russian"):
             for clone_engine, expected in (("drama3", drama3), ("qwen", qwen)):
@@ -7335,7 +7321,8 @@ class RoutingTests(unittest.TestCase):
         for clone_engine in ("drama3", "qwen"):
             custom = routing.resolve("CUSTOM", self.voices, _settings(clone_engine=clone_engine))
             self.assertEqual(custom, routing.Route("qwen_custom", "local", "Russian", None, "ending",
-                                                   "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"))
+                                                   "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", default_direction="neutral",
+                                                   one_seed_per_call=True))
 
     def test_route_of_voice_design(self):
         self.assertEqual(routing.design_route(_settings("English")), routing.Route(
@@ -7384,9 +7371,9 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 pm, used = self.project(["A", "B", "C"], check_clips=False), []
 
-                def generate_voice(text, instruct, speaker, voice_config, output_path):
+                def generate_voice(request, speaker, voice_config, output_path):
                     used.append((speaker, routing.resolve(speaker, voice_config, pm.engine.config).engine))
-                    return _Engine.generate_voice(pm.engine, text, instruct, speaker, voice_config, output_path)
+                    return _Engine.generate_voice(pm.engine, request, speaker, voice_config, output_path)
                 with mock.patch.object(pm.engine, "generate_voice", generate_voice):
                     self.renders(pm, [0, 1, 2])[name]()
                 self.assertEqual(set(used), {("C", "qwen_custom")})
@@ -7435,7 +7422,7 @@ class RoutingTests(unittest.TestCase):
     def test_language_change_makes_clips_stale(self):
         pm = self.project(self.voices, check_clips=False)
         with contextlib.redirect_stdout(io.StringIO()):
-            pm.generate_chunks_batch(uids_at(pm, [0, 1]), -1, 2)
+            pm.generate_chunks_batch(uids_at(pm, [0, 1]), 2)
         self.assertEqual([c["status"] for c in pm.refresh_stale()], ["done"] * 2)
         config_store.save(self.config, {"language": "English"})
         self.assertEqual([c["status"] for c in pm.refresh_stale()], ["pending"] * 2)
@@ -7445,7 +7432,7 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(name):
                 pm = self.project(["CLONE"], check_clips=False)
                 with contextlib.redirect_stdout(io.StringIO()):
-                    pm.generate_chunks_batch(uids_at(pm, [0]), -1, 1)
+                    pm.generate_chunks_batch(uids_at(pm, [0]), 1)
                 utils.atomic_json_write({"CLONE": {**self.voices["CLONE"], **change}}, pm.voice_config_path)
                 uid = uid_at(pm, 0)
                 pm.update_chunk(uid, {"text": "Changed."})
@@ -7504,8 +7491,8 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 pm = self.project(["CUSTOM", "NOBODY", "CLONE"], check_clips=False)
                 asked = []
-                pm.engine.generate_voice = lambda text, instruct, speaker, *args: (
-                    asked.append(speaker), _Engine.generate_voice(pm.engine, text, instruct, speaker, *args))
+                pm.engine.generate_voice = lambda request, speaker, *args: (
+                    asked.append(speaker), _Engine.generate_voice(pm.engine, request, speaker, *args))
                 self.renders(pm, [0, 1, 2])[name]()
                 chunks = pm.load_chunks()
                 self.assertEqual([c["status"] for c in chunks], ["done", "error", "done"])
@@ -7546,7 +7533,7 @@ class RoutingTests(unittest.TestCase):
               mock.patch.object(engine, "_local_batch_lora", batch("lora")),
               mock.patch.object(engine, "generate_voice_design", lambda *args, **kwargs: used.append(("design", args))),
               contextlib.redirect_stdout(io.StringIO())):
-            result = engine.generate_batch([{"uid": n, "speaker": s, "text": s, "instruct": ""}
+            result = engine.generate_batch([{"uid": n, "speaker": s, "request": _request(s)}
                                             for n, s in enumerate([*voices, "NOBODY"])], voices, self.root)
         self.assertEqual(sorted(used), [("custom", ["CUSTOM"]), ("drama3", ["CLONE"])])
         self.assertEqual(sorted(result["completed"]), [0, 1])
@@ -7555,12 +7542,12 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("NOBODY: no voice", result["failed"][2][1])
         for speaker in ("LORA", "NOBODY"):
             with self.assertRaises(routing.RouteError):
-                engine.generate_voice("x", "", speaker, voices, os.path.join(self.root, "x.wav"))
+                engine.generate_voice(_request("x"), speaker, voices, os.path.join(self.root, "x.wav"))
 
     def test_no_code_path_picks_a_preset_for_a_voice_that_names_none(self):
         engine = tts.TTSEngine(_settings())
         client = mock.Mock(**{"predict.side_effect": AssertionError("the server was asked")})
-        chunk = {"uid": 0, "speaker": "A", "text": "One.", "instruct": ""}
+        chunk = {"uid": 0, "speaker": "A", "text": "One.", "instruct": "", "request": _request("One.")}
         with (mock.patch.object(engine, "_init_external", return_value=client),
               mock.patch.object(engine, "_init_local_custom", side_effect=AssertionError("the model was loaded")),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
@@ -7629,6 +7616,161 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNot(new, engine)
         self.assertEqual((settings["tts"]["clone_engine"], changed["tts"]["clone_engine"], new.config),
                          ("drama3", "qwen", changed))
+
+
+class _CapturedRequests:
+    """The clients and models of a real TTSEngine, which write a short tone. `sent`: what each line was rendered
+    from, as (text, instruct, seed)."""
+
+    def __init__(self, engine):
+        import torch
+        self.sent, self.calls, self._seed = [], 0, None
+        self.patches = [
+            mock.patch.object(engine, "_drama3", self),
+            mock.patch.object(engine, "_init_local_custom", lambda: self),
+            mock.patch.object(engine, "_init_local_clone", lambda: self),
+            mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
+            mock.patch.object(engine, "_estimate_max_batch_size", lambda *a, **k: 10),
+            mock.patch.object(engine, "_warmup_needed", False),
+            mock.patch.object(torch, "manual_seed", self._set_seed)]
+
+    def __enter__(self):
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *error):
+        for patch in self.patches:
+            patch.stop()
+
+    def _set_seed(self, seed):
+        self._seed = seed
+
+    def probe_reference(self, path, text):
+        pass
+
+    def synthesize(self, tts_input, ref_audio_path, ref_text, seed, output_path):
+        self.calls += 1
+        self.sent.append((tts_input, "", seed))
+        _write_tone(output_path)
+
+    @staticmethod
+    def _tokenize_texts(texts):
+        return [t.removeprefix("<|im_start|>user\n").removesuffix("<|im_end|>\n") for t in texts]
+
+    def _generate(self, text, instructs):
+        self.calls += 1
+        texts = [text] if isinstance(text, str) else text
+        self.sent += [(t, i or "", self._seed) for t, i in zip(texts, instructs or [""] * len(texts))]
+        self._seed = None
+        return [np.full(2400, 0.1, dtype=np.float32) for _ in texts], 24000
+
+    def generate_custom_voice(self, text, instruct, **kwargs):
+        return self._generate(text, [instruct] if isinstance(instruct, str) else instruct)
+
+    def generate_voice_clone(self, text, instruct_ids=None, **kwargs):
+        return self._generate(text, instruct_ids)
+
+
+class RenderRequestTests(unittest.TestCase):
+    """What the engines get for a line, however it is rendered."""
+    LINE = "Он шел домой. Было уже темно."
+    HALVES = ["Он шел домой.", "Было уже темно."]
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.config = os.path.join(self.root, "config.json")
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env.start()
+        self.addCleanup(env.stop)
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        self.clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "character_style": "Male, low."}
+
+    def rendered(self, voices, rows, how, **tts_cfg):
+        """Render `rows` [(speaker, text, instruct)] by the button `how`: (what was sent, the lines, calls of the engine)."""
+        utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, **tts_cfg}}, self.config)
+        utils.atomic_json_write(voices, os.path.join(self.root, "voice_config.json"))
+        pm = project.ProjectManager(self.root)
+        pm.save_chunks([{"id": n, "uid": f"u{n}", "speaker": s, "text": t, "instruct": i, "status": "pending", "audio_path": None}
+                        for n, (s, t, i) in enumerate(rows)])
+        uids = [f"u{n}" for n in range(len(rows))]
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine, _ = pm.engine_and_settings()
+            with _CapturedRequests(engine) as captured:
+                {"line": lambda: [pm.generate_chunk_audio(uid) for uid in uids],
+                 "parallel": lambda: pm.generate_chunks_parallel(uids, 1),
+                 "batch": lambda: pm.generate_chunks_batch(uids, 4),
+                 "retry": lambda: pm.generate_chunks_batch(uids, 4, attempt=1),
+                 "halves": lambda: pm.generate_chunks_batch(uids, 4, attempt=1, split_parts=True)}[how]()
+        lines = pm.load_chunks()
+        self.assertEqual([(c["status"], c.get("error")) for c in lines], [("done", None)] * len(rows))
+        return captured.sent, lines, captured.calls
+
+    def test_every_button_sends_the_same_request(self):
+        """The three modes of clones, preset voices, an alias, a line without a direction."""
+        custom = {"type": "custom", "voice": "Ryan", "character_style": "Old, hoarse."}
+        both, line, nothing = "line_and_traits", "line_only", "reference_only"
+        drama3 = lambda direction: (lambda text: (f"[{direction}] {text}" if direction else text, ""))
+        qwen = lambda instruct: (lambda text: (text, instruct))
+        cases = [
+            ("drama3", both, self.clone, "Sad.", drama3("sad; male, low")), ("drama3", both, self.clone, "", drama3("male, low")),
+            ("drama3", line, self.clone, "Sad.", drama3("sad")), ("drama3", nothing, self.clone, "Sad.", drama3("")),
+            ("qwen", both, self.clone, "Sad.", qwen("Sad. Male, low.")), ("qwen", both, self.clone, "", qwen("Male, low.")),
+            ("qwen", line, self.clone, "Sad.", qwen("Sad.")), ("qwen", nothing, self.clone, "Sad.", qwen("")),
+            *(("drama3", mode, custom, "Sad.", qwen("Sad. Old, hoarse.")) for mode in (both, line, nothing)),
+            ("drama3", line, custom, "", qwen("neutral Old, hoarse.")),
+            ("drama3", line, {**custom, "character_style": "", "default_style": "Calm."}, "Sad.", qwen("Sad. Calm.")),
+            ("drama3", line, {"type": "custom", "voice": "Ryan"}, "", qwen("neutral"))]
+        for engine, mode, voice, instruct, expected in cases:
+            voices = {"A": {**voice, "seed": 3}, "ALIAS": {"alias_of": "A"}}
+            for how in ("line", "parallel", "batch", "retry", "halves"):
+                with self.subTest(engine=engine, mode=mode, type=voice["type"], instruct=instruct, how=how):
+                    sent, _, _ = self.rendered(voices, [("ALIAS", self.LINE, instruct)], how, clone_engine=engine,
+                                               clone_instruct_mode=mode)
+                    self.assertEqual(sorted(s[:2] for s in sent),
+                                     sorted(expected(text) for text in (self.HALVES if how == "halves" else [self.LINE])))
+                    if how in ("line", "parallel", "batch"):
+                        self.assertEqual({s[2] for s in sent}, {3})
+
+    def test_the_seed_of_a_line_and_its_record(self):
+        """The voice's, else the batch's, else a drawn one; a retry draws a new one. The line says which."""
+        custom = {"type": "custom", "voice": "Ryan"}
+        for engine, voice in (("drama3", self.clone), ("qwen", self.clone), ("drama3", custom)):
+            for own, batch, seed, source in ((3, 5, 3, "voice"), (0, 5, 0, "voice"), (3, None, 3, "voice"), (-1, 5, 5, "batch"),
+                                             (None, 0, 0, "batch"), (-1, None, None, "random"), (None, -1, None, "random")):
+                voices = {"A": {**voice, **({} if own is None else {"seed": own})}}
+                for how in ("line", "parallel", "batch", "retry", "halves"):
+                    with self.subTest(engine=engine, type=voice["type"], own=own, batch=batch, how=how):
+                        sent, [line], _ = self.rendered(voices, [("A", self.LINE, "")], how, clone_engine=engine, batch_seed=batch)
+                        retry = how in ("retry", "halves")
+                        self.assertEqual({s[2] for s in sent}, {line["clip_seed"]})
+                        self.assertEqual(line["clip_seed_source"], "retry" if retry else source)
+                        self.assertNotIn("seed", line)
+                        if seed is None or retry:
+                            self.assertTrue(5 < line["clip_seed"] < 2 ** 31)
+                        else:
+                            self.assertEqual(line["clip_seed"], seed)
+
+    def test_lines_that_one_call_renders_have_one_seed(self):
+        """Random seeds do not break the batches of Qwen; another seed of a voice needs a call of its own."""
+        rows = [(s, f"Строка {n}.", "") for n, s in enumerate("AABBC")]
+        custom = {"type": "custom", "voice": "Ryan"}
+        voices = {"A": custom, "B": {**custom, "voice": "Serena"}, "C": {**custom, "seed": 7}}
+        sent, lines, calls = self.rendered(voices, rows, "batch", sub_batch_enabled=False, parallel_workers=5)
+        by_text = {s[0]: s[2] for s in sent}
+        self.assertEqual([by_text[c["text"]] for c in lines], [c["clip_seed"] for c in lines])
+        # batch_size 4 of `rendered`: the lines 0-3 share a drawn seed, the last one has its own call.
+        self.assertEqual((len({c["clip_seed"] for c in lines[:4]}), lines[4]["clip_seed"], calls), (1, 7, 2))
+        sent, lines, _ = self.rendered({s: self.clone for s in "ABC"}, rows, "batch")
+        self.assertEqual(len({c["clip_seed"] for c in lines}), 5)      # Drama 3 renders line by line
+
+    def test_the_route_says_what_a_voice_uses(self):
+        for mode, used in (("line_and_traits", (True, True)), ("line_only", (True, False)), ("reference_only", (False, False))):
+            for engine in ("drama3", "qwen"):
+                route = routing.clone_route(_settings(clone_instruct_mode=mode, clone_engine=engine))
+                self.assertEqual((route.sends_direction, route.sends_traits), used)
+            route = routing.custom_route(_settings(clone_instruct_mode=mode))
+            self.assertEqual((route.sends_direction, route.sends_traits), (True, True))
 
 
 class LanguageProfileTests(unittest.TestCase):
@@ -7986,7 +8128,7 @@ class ProjectTests(unittest.TestCase):
     def test_damaged_settings_compute_and_write_nothing(self):
         self.pm.load_chunks()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         config, before = self.pm._load_config(), self._chunks_bytes()
         for name in ("config.json", "voice_config.json"):
             for content in ("{broken", "[]"):
@@ -7996,8 +8138,8 @@ class ProjectTests(unittest.TestCase):
                         "impact": lambda: self.pm.lines_made_stale(config),
                         "check clips": self.pm.check_existing_clips,
                         "edit": lambda: self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Edited."}),
-                        "render": lambda: self.pm.render_with_checks(uids_at(self.pm, [0]), lambda idx: self.pm.generate_chunks_batch(idx, -1, 1), 1),
-                        "batch": lambda: self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), -1, 2)}.items():
+                        "render": lambda: self.pm.render_with_checks(uids_at(self.pm, [0]), lambda idx: self.pm.generate_chunks_batch(idx, 1), 1),
+                        "batch": lambda: self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)}.items():
                     with self.subTest(file=name, content=content, call=what), \
                             contextlib.redirect_stdout(io.StringIO()), self.assertRaises(utils.ProjectFileError):
                         call()
@@ -8108,7 +8250,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_render_reports_measured_speed(self):
         self.pm.load_chunks()
-        result = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        result = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.assertAlmostEqual(result["audio_seconds"], 0.3, places=2)
         self.assertIn("x real-time", project.throughput_text(result))
 
@@ -8137,12 +8279,12 @@ class ProjectTests(unittest.TestCase):
     def test_unreported_batch_item_is_a_failure_not_a_cancel(self):
         self.pm.load_chunks()
         self.pm.engine = _Engine(drop_last=True)
-        result = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        result = self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.assertEqual((len(result["completed"]), len(result["failed"]), result["cancelled"]), (2, 1, 0))
 
     def test_export_is_blocked_by_missing_or_stale_audio(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.assertEqual(self.pm.export_plan()[1], [])
         self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Changed!"})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
@@ -8157,7 +8299,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 0, "stale_lines": 0})
         self.assertFalse(os.path.exists(self.pm.chunks_path))
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         change_lines(self.pm, {self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
         with open(self.pm.chunks_path, encoding="utf-8") as f:
             chunks = json.load(f)
@@ -8179,7 +8321,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_lines_made_stale_by_repairing_the_settings(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         utils.atomic_json_write({"language": "English", "tts": {"check_threads": 99}}, self.pm.config_path)
         # Nothing tells which clips are current, so each counts.
         self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 3, "stale_lines": 0})
@@ -8187,7 +8329,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_undone_edit_gives_the_line_its_clip_status_back(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Changed."})
         self.assertEqual(self.pm.load_chunks()[0]["status"], "pending")
         self.pm.update_chunk(uid_at(self.pm, 0), {"text": "One.", "instruct": "calm", "speaker": "NARRATOR"})
@@ -8231,7 +8373,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_relabel_renames_every_line_of_a_speaker(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.pm.set_speaker_ok(uid_at(self.pm, 0), True)
         change_lines(self.pm, {self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
         with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
@@ -8267,7 +8409,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_a_label_is_stored_without_outer_spaces(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         same = self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": " A "})
         self.assertEqual((same["speaker"], same["status"]), ("A", "done"))
         self.assertEqual(self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": " B"})["speaker"], "B")
@@ -8287,7 +8429,7 @@ class ProjectTests(unittest.TestCase):
             json.dump({"NARRATOR": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."},
                        "A": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}}, f)
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         # A refresh looks at a reference file once per speaker, and once for its stat, however many lines use it.
         for _ in range(20):
             self.pm.insert_chunk(uid_at(self.pm, 0))
@@ -8393,7 +8535,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_audacity_export_replaces_its_zip(self):
         self.pm.load_chunks()
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
         first, kept = os.path.join(self.root, "audacity_export.zip"), os.path.join(self.root, "keep.zip")
         with open(first, "rb") as f:
@@ -8411,7 +8553,7 @@ class ProjectTests(unittest.TestCase):
         with mock.patch.object(clip_check, "needs_check", lambda text: True):
             line = self.pm.load_chunks()[0]
             fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", self.pm.render_signature(
-                line, self.pm._load_voice_config(), self.pm._load_config()), _settings())
+                line, self.pm._load_voice_config(), self.pm._load_config()), _request("One."), _settings())
         uid = line["uid"]
         change_lines(self.pm, {uid: fields})
         job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -9329,13 +9471,13 @@ class ProjectApiTests(ProjectAppCase):
                 "pm.engine = t._Engine()\n"
                 "real = pm.engine.generate_batch\n"
                 "def generate_batch(chunks, *args, **kwargs):\n"
-                "    if chunks[0]['text'] == 'Two.': os._exit(9)\n"
+                "    if chunks[0]['request'].text == 'Two.': os._exit(9)\n"
                 "    return real(chunks, *args, **kwargs)\n"
                 "pm.engine.generate_batch = generate_batch\n"
                 "pm._load_config = lambda: {**t.config_store.AppConfig().model_dump(), 'tts': {"
                 "**t.config_store.AppConfig().model_dump()['tts'], 'check_clips': False}}\n"
                 "pm.engine_and_settings = lambda: (pm.engine, pm._load_config())\n"
-                "pm.render_with_checks(uids_at(pm, [0, 1, 2]), lambda idx: pm.generate_chunks_batch(idx, -1, 1), 1)\n")
+                "pm.render_with_checks(uids_at(pm, [0, 1, 2]), lambda idx: pm.generate_chunks_batch(idx, 1), 1)\n")
         run = subprocess.run([sys.executable, "-B", "-c", code], cwd=paths.APP_DIR, capture_output=True, timeout=120,
                              env={**paths.child_env(), "ROOT": self.root})
         self.assertEqual(run.returncode, 9, run.stderr.decode("utf-8", "replace"))
@@ -9394,7 +9536,7 @@ class ProjectApiTests(ProjectAppCase):
         with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(out), \
                 mock.patch.object(self.pm.engine, "generate_batch", side_effect=ValueError("the engine's error")), \
                 self.assertRaisesRegex(ValueError, "the engine's error"):
-            self.pm.render_with_checks(uids_at(self.pm, [0, 1]), lambda idx: self.pm.generate_chunks_batch(idx, -1, 2), 2)
+            self.pm.render_with_checks(uids_at(self.pm, [0, 1]), lambda idx: self.pm.generate_chunks_batch(idx, 2), 2)
         self.assertIn("in use", out.getvalue())
 
     def test_conflicting_jobs_409(self):
@@ -9467,14 +9609,14 @@ class ProjectApiTests(ProjectAppCase):
             change_lines(self.pm, {c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
             tasks, job_ids = self.app.BackgroundTasks(), []
 
-            def generate_voice(engine, text, *args):
-                if text == "Two.":
+            def generate_voice(engine, request, *args):
+                if request.text == "Two.":
                     started.set()
                     finish.wait(10)
                 else:
                     self.assertTrue(started.wait(10))
                     self.pm.jobs.cancel(job_ids[0])
-                return real(engine, text, *args)
+                return real(engine, request, *args)
 
             with self.subTest(name), mock.patch.object(_Engine, "generate_voice", generate_voice), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -9525,7 +9667,7 @@ class ProjectApiTests(ProjectAppCase):
                     hear, tasks = self.slow_whisper(), self.app.BackgroundTasks()
                     request = self.batch([0, 1, 2])
                     if name == "check_clips_endpoint":
-                        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+                        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
                         hear.set()
                         self.pm.clip_checker.wait()
                         hear.clear()
@@ -9559,7 +9701,7 @@ class ProjectApiTests(ProjectAppCase):
     def test_clips_whose_check_was_dropped_can_be_checked_at_once(self):
         hear = self.slow_whisper()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(uids_at(self.pm, range(5)), -1, 5)
+            self.pm.generate_chunks_batch(uids_at(self.pm, range(5)), 5)
             while self.pm.clip_checker._hearing is None:
                 time.sleep(0.01)
             asyncio.run(self.app.cancel_job(self.pm.jobs.latest("clip_check").id))
@@ -10571,6 +10713,12 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.read("voice_config.json"), before)
         self.assertEqual(self.save_voices({"A": {"type": "custom", "voice": "Aiden"}}).status_code, 200)
 
+    def test_a_save_changes_only_the_fields_that_it_names(self):
+        voice = {"type": "custom", "voice": "Ryan", "seed": 7, "character_style": "Old.", "note": "mine"}
+        utils.atomic_json_write({"A": voice}, self.app.VOICE_CONFIG_PATH)
+        self.assertEqual(self.save_voices({"A": {"voice": "Aiden"}}).status_code, 200)
+        self.assertEqual(self.voices()["A"], {**voice, "voice": "Aiden"})
+
     def test_an_empty_line_needs_no_voice(self):
         self.pm.insert_chunk(uid_at(self.pm, 1))
         self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NOBODY"})
@@ -10582,10 +10730,14 @@ class ProjectApiTests(ProjectAppCase):
         utils.atomic_json_write({"A": {"alias_of": "B"}, "B": {"type": "custom", "voice": "Ryan"}, "OTHER": {}},
                                 app.VOICE_CONFIG_PATH)
         custom = {"engine": "qwen_custom", "provider": "local", "language": "Russian", "max_input_chars": None,
-                  "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None}
+                  "check": "ending", "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "max_ref_seconds": None,
+                  "sends_direction": True, "sends_traits": True, "default_direction": "neutral", "one_seed_per_call": True}
+        in_the_cards = lambda: {v["name"]: v["route"] for v in self.request("GET", "/api/voices").json()}
         self.assertEqual(asyncio.run(app.get_routes()), {"A": custom, "B": custom})
+        self.assertEqual(in_the_cards(), {"A": custom, "B": custom})
         utils.atomic_json_write({"B": {"type": "lora"}}, app.VOICE_CONFIG_PATH)
         routes = asyncio.run(app.get_routes())
+        self.assertEqual(in_the_cards(), {"A": None, "B": None})
         self.assertEqual([list(route) for route in routes.values()], [["error"]] * 2)
         self.assertIn("no voice", routes["A"]["error"])
         self.assertIn("lora", routes["B"]["error"])
@@ -10672,7 +10824,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_impact_names_the_voices_without_a_route(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), -1, 2)
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)
         none = {"rendered_lines": 2, "stale_lines": 0, "route_errors": {}, "loses_route": []}
         self.assertEqual(asyncio.run(self.app.config_impact({"tts": {"check_clips": True}})), none)
         utils.atomic_json_write({**_custom_voices("A"), "B": {"type": "lora"}}, self.app.VOICE_CONFIG_PATH)
@@ -11110,7 +11262,7 @@ class ProjectApiTests(ProjectAppCase):
             self.pm.insert_chunk(one)
             with contextlib.redirect_stdout(io.StringIO()):
                 asyncio.run(self.tasks())
-            self.assertEqual([call.args[0] for call in render.call_args_list], ["Two."])
+            self.assertEqual([call.args[0].text for call in render.call_args_list], ["Two."])
             self.assertEqual([line["status"] for line in self.pm.load_chunks()], ["pending", "pending", "done"])
 
             tasks, clips = self.app.BackgroundTasks(), os.listdir(self.pm.voicelines_dir)
@@ -11306,7 +11458,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(json.loads(self.read("voice_config.json"))["NARRATOR"], {"type": "custom", "voice": "Ryan"})
 
     def test_a_conversion_keeps_the_clips(self):
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), -1, 2)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)
         utils.save_narration(self.root, "single", "A")
         before = self.pm.refresh_stale()
         self.assertEqual([c["status"] for c in before], ["done", "done"])
@@ -11501,7 +11653,7 @@ class ProjectApiTests(ProjectAppCase):
             with mock.patch.object(clip_check, "needs_check", lambda text: True):
                 line = self.pm.load_chunks()[0]
                 fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", self.pm.render_signature(
-                    line, self.pm._load_voice_config(), self.pm._load_config()), _settings())
+                    line, self.pm._load_voice_config(), self.pm._load_config()), _request("One."), _settings())
             uid = line["uid"]
             change_lines(self.pm, {uid: fields})
             job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
@@ -11622,11 +11774,14 @@ class _TakeEngine(_Engine):
         self.takes, self.during, self.texts = {}, {}, []
         self.lock = threading.Lock()
 
-    def generate_voice(self, text, instruct, speaker, voice_config, output_path):
+    def generate_voice(self, request, speaker, voice_config, output_path):
+        text = request.text
         with self.lock:
             level = 100 + len(self.takes)
             lines = project._LineRoutes(json.loads(json.dumps(voice_config)), self.config)
-            self.takes[level] = lines.signature({"text": text, "instruct": instruct, "speaker": speaker})
+            line = {"text": text, "instruct": "", "speaker": speaker}
+            self.takes[level] = lines.signature({**line, "instruct": request.direction.removeprefix(
+                lines.voice(line)[1].default_direction)})
             self.texts.append(text)
             happens = self.during.pop(text, None)
         if happens:
@@ -11675,7 +11830,7 @@ class RenderByUidTests(ProjectAppCase):
             if path == "parallel":
                 return self.pm.generate_chunks_parallel(list(uids), 1)
             self.engine.line_by_line = path == "line by line"
-            return self.pm.generate_chunks_batch(list(uids), -1, 1)
+            return self.pm.generate_chunks_batch(list(uids), 1)
 
     def rows(self):
         return {c["uid"]: c for c in self.pm.refresh_stale()}
@@ -11967,7 +12122,7 @@ class RenderByUidTests(ProjectAppCase):
         self.engine.line_by_line = True
         self.engine.after_item = lambda uid: self.right_after_the_failed_write(other)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(["u1"], -1, 1)
+            self.pm.generate_chunks_batch(["u1"], 1)
             self.pm.clip_checker.wait()
         self.pm.save_check_results()
         row = json.loads(self.read("chunks.json"))[1]
@@ -12144,7 +12299,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.pm.clip_checker.wait()
         self.engine.line_by_line, self.engine.after_item = True, again
         with contextlib.redirect_stdout(io.StringIO()):
-            results = self.pm.generate_chunks_batch(["u0", "u1"], -1, 2)
+            results = self.pm.generate_chunks_batch(["u0", "u1"], 2)
             self.pm.clip_checker.wait()
         self.assertEqual((results["completed"], results["invalidated"]), (["u1"], {"u0": project.NEWER_CLIP}))
         self.assertEqual([(c["status"], c["check"]["ok"]) for c in self.pm.load_chunks()[:2]], [("done", True)] * 2)
@@ -12178,7 +12333,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.pm.update_chunk("u1", {"speaker": "B"})
                 utils.atomic_json_write({"tts": {"check_clips": True, "check_retry_passes": 2}}, self.config)
                 results = self.pm.render_with_checks(
-                    ["u0", "u1", "u2"], lambda uids: self.pm.generate_chunks_batch(uids, -1, 3), 3, log=logs.append)
+                    ["u0", "u1", "u2"], lambda uids: self.pm.generate_chunks_batch(uids, 3), 3, log=logs.append)
                 self.assertEqual((sorted(results["completed"]), results["invalidated"], results["check_failed"]),
                                  (["u0", "u2"], {"u1": reason}, []), logs)
                 self.assertEqual((len(heard), [t for t in self.engine.texts if not t.endswith(("0.", "2."))]), (checked, texts))
@@ -12203,7 +12358,7 @@ class RenderByUidTests(ProjectAppCase):
                             empty()
                         return real(*args, **kwargs)
                     with mock.patch.object(self.pm, "generate_chunks_batch", render):
-                        results = self.pm.render_with_checks(["u0", "u1"], lambda uids: render(uids, -1, 2), 2, log=print)
+                        results = self.pm.render_with_checks(["u0", "u1"], lambda uids: render(uids, 2), 2, log=print)
                     self.assertEqual((results["completed"], results["invalidated"]), (["u0"], {"u1": project.LINE_EDITED}))
                     self.assertEqual(self.engine.texts.count(text), 1)
                     continue
@@ -12243,7 +12398,7 @@ class RenderByUidTests(ProjectAppCase):
             return real(*args, **kwargs)
         with mock.patch.object(self.pm, "generate_chunks_batch", render), contextlib.redirect_stdout(io.StringIO()):
             results = self.pm.render_with_checks(
-                ["u0", "u1"], lambda uids: render(uids, -1, 2, cancel_check=cancelled.is_set), 2,
+                ["u0", "u1"], lambda uids: render(uids, 2, cancel_check=cancelled.is_set), 2,
                 cancel_check=cancelled.is_set, log=print)
         self.assertEqual((len(passes), results["stopped"]), (2, True))
 
@@ -12378,7 +12533,7 @@ class RenderByUidTests(ProjectAppCase):
             with contextlib.redirect_stdout(io.StringIO()), \
                     mock.patch.object(project, "atomic_json_write", sometimes_locked):
                 threads = [threading.Thread(target=work, args=(call,)) for call in (
-                    lambda: self.pm.generate_chunks_batch(uids, -1, 2), lambda: self.pm.generate_chunk_audio(chance.choice(uids)),
+                    lambda: self.pm.generate_chunks_batch(uids, 2), lambda: self.pm.generate_chunk_audio(chance.choice(uids)),
                     lambda: self.pm.generate_chunk_audio(chance.choice(uids)))]
                 for thread in threads:
                     thread.start()
@@ -12750,7 +12905,7 @@ class VoiceAssetTests(ProjectAppCase):
                 "ref_audio": old, "takes": [{"audio": take, "match": 0.5, "heard": "Hm.", "text": "Hello."}]}},
             "NARRATOR": {**self.clone(old.replace("/", "\\")), "description": "Of the user."},
             "B": {**self.clone(self.clip("clone_voices/b.wav")), "description": "Calm."}, "C": {"alias_of": "A"}, "D": None})
-        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), -1, 2)
+        self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)
         self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done", "done"])
         preview = os.path.basename(self.take(9))
         sound = self.content(f"designed_voices/previews/{preview}")
@@ -13148,7 +13303,7 @@ class ReferenceCheckTests(ProjectAppCase):
         self.refused(save(A={"type": "clone"}), "A: the reference clip")
 
     def render(self, how):
-        run = {"batch": lambda uids: self.pm.generate_chunks_batch(uids, 7, 2),
+        run = {"batch": lambda uids: self.pm.generate_chunks_batch(uids, 2),
                "parallel": lambda uids: self.pm.generate_chunks_parallel(uids, 2),
                "lines": lambda uids: [self.pm.generate_chunk_audio(uid) for uid in uids]}[how]
         self.pm.engine = None       # not the fake one: one made from the settings
@@ -14872,7 +15027,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
     def _render(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            return self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=lambda msg: None)
+            return self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, 3), 3, log=lambda msg: None)
 
     def test_line_by_line_engine_gets_each_line_checked_while_its_batch_renders(self):
         checked_before_next = []
@@ -14898,7 +15053,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(result["check_failed"], [])
         self.assertEqual([texts for texts, _ in self.pm.engine.calls],
                          [self.LINES, [self.LINES[1]], [self.LINES[1]]])
-        self.assertTrue(all(seed > 0 for _, seed in self.pm.engine.calls[1:]))   # a new seed each retry
+        self.assertEqual([seeds for _, seeds in self.pm.engine.calls[1:]], [{"retry"}] * (len(self.pm.engine.calls) - 1))
         chunks = self.pm.load_chunks()
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
@@ -14948,7 +15103,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
             self.assertEqual(self.pm.clip_checker.pending(), 3)
             tag = self.pm.chunks_tag()
             with mock.patch.object(project, "atomic_json_write", wraps=project.atomic_json_write) as write:
@@ -14974,7 +15129,7 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.pm.load_chunks()
             with mock.patch.object(ref_check, "set_cpu_threads") as set_threads:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), -1, 3)
+                    self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
                     self.pm.clip_checker.wait()
             self.assertEqual([c.args[0] for c in set_threads.call_args_list], expected)
 
@@ -14982,7 +15137,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.bad_checks_left, self.same_heard = 4, True
         logs = []
         with contextlib.redirect_stdout(io.StringIO()):
-            result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=logs.append)
+            result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, 3), 3, log=logs.append)
         # The first retry heard what the first take did: no second retry, no halves.
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES, [self.LINES[1]]])
         self.assertEqual(result["check_failed"], uids_at(self.pm, [1]))
@@ -14996,11 +15151,11 @@ class ClipCheckRenderTests(unittest.TestCase):
         def generate_batch(chunks, *args, **kwargs):
             if not self.pm.engine.calls:
                 return render(chunks, *args, **kwargs)
-            self.pm.engine.calls.append(([c["text"] for c in chunks], 0))
+            self.pm.engine.calls.append(([c["request"].text for c in chunks], {"retry"}))
             return {"completed": [], "failed": [(c["uid"], "Drama 3 is not reachable: start it") for c in chunks]}
         with mock.patch.object(self.pm.engine, "generate_batch", generate_batch), \
                 contextlib.redirect_stdout(io.StringIO()):
-            result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=logs.append)
+            result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), lambda idx: self.pm.generate_chunks_batch(idx, 3), 3, log=logs.append)
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES, [self.LINES[1]]])
         self.assertEqual(result["check_failed"], uids_at(self.pm, [1]))   # it still has the clip that failed the check
         self.assertFalse([line for line in logs if "same transcript" in line])
@@ -15010,7 +15165,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.bad_checks_left = 1
 
         def first_pass(idx):
-            result = self.pm.generate_chunks_batch(idx, -1, 3)
+            result = self.pm.generate_chunks_batch(idx, 3)
             self.pm.delete_chunk(uid_at(self.pm, 0))   # the Editor deletes a row above while the render runs
             return result
 
@@ -15024,7 +15179,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self._render()
         before = self.pm.load_chunks()[0]
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.generate_chunks_batch(uids_at(self.pm, [0]), -1, 1)
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0]), 1)
         after = self.pm.load_chunks()[0]
         self.assertNotEqual(after["clip_version"], before["clip_version"])
         self.assertEqual([os.path.exists(os.path.join(self.root, c["audio_path"])) for c in (before, after)], [False, True])
@@ -15134,7 +15289,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
     def test_settings_damaged_during_a_render_lose_nothing(self):
         real = _Engine.generate_voice
-        fast = lambda idx: self.pm.generate_chunks_batch(idx, -1, 1)
+        fast = lambda idx: self.pm.generate_chunks_batch(idx, 1)
         for name in ("config.json", "voice_config.json"):
             for how in ("batch", "line by line", "one batch"):
                 self.pm.engine.line_by_line = how == "line by line"
@@ -15145,7 +15300,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                         repairs.append(self._damage(name))
                     return real(engine, *args)
 
-                render = (lambda idx: self.pm.generate_chunks_batch(idx, -1, 3)) if how != "batch" else fast
+                render = (lambda idx: self.pm.generate_chunks_batch(idx, 3)) if how != "batch" else fast
                 with self.subTest(file=name, how=how), mock.patch.object(_Engine, "generate_voice", generate_voice), \
                         contextlib.redirect_stdout(io.StringIO()):
                     result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]), render, 3, log=lambda msg: None)
@@ -15182,7 +15337,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
         def failing_batch(uids):
             with mock.patch.object(self.pm.engine, "generate_batch", side_effect=MemoryError("in use")):
-                self.pm.generate_chunks_batch(uids, -1, 1)
+                self.pm.generate_chunks_batch(uids, 1)
 
         self._config(check_clips=False)
         with mock.patch.object(_Engine, "generate_voice", generate_voice), \
@@ -15206,7 +15361,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.bad_checks_left = 99
 
         def first_pass(idx):
-            result = self.pm.generate_chunks_batch(idx, -1, 3)
+            result = self.pm.generate_chunks_batch(idx, 3)
             self.pm.clip_checker.wait()
             self._damage("config.json")
             return result

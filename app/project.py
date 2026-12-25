@@ -2,7 +2,6 @@ import collections
 import os
 import itertools
 import json
-import random
 import subprocess
 import threading
 import zipfile
@@ -12,7 +11,7 @@ import uuid
 import hashlib
 import logging
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import numpy as np
 import soundfile as sf
@@ -30,6 +29,7 @@ from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_sp
                    replace_with_retries, save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry
+from render_request import draw_seed, render_request
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
@@ -244,6 +244,11 @@ class _LineRoutes:
         except routing.RouteError:
             return False
 
+    def request(self, row, attempt=0, drawn_seed=None):
+        """The render_request.RenderRequest of a line (RowSnapshot) that has a route."""
+        return render_request(row.content(), self._voice_config[row.canonical], row.route,
+                              self._config["tts"]["batch_seed"], attempt, drawn_seed)
+
     def snapshot(self, chunk, order):
         """The line as a render takes it now (RowSnapshot)."""
         row = RowSnapshot(chunk["uid"], chunk.get("text", ""), chunk.get("instruct", ""), chunk["speaker"], self, order)
@@ -289,6 +294,9 @@ class RowSnapshot:
     route: routing.Route | None = None
     render_sig: str | None = None   # None: nothing renders its voice, `error` says why
     error: str | None = None
+
+    def content(self):
+        return {"text": self.text, "instruct": self.instruct, "speaker": self.speaker}
 
     def same_content(self, chunk):
         return (self.text, self.instruct, self.speaker) == (
@@ -512,14 +520,16 @@ class ProjectManager:
     def _checks_enabled(config):
         return config["tts"]["check_clips"]
 
-    def _clip_fields(self, text, audio_path, render_sig, config):
-        """Chunk fields for a freshly rendered clip and whether it must be checked.
+    def _clip_fields(self, text, audio_path, render_sig, request, config):
+        """Chunk fields for a freshly rendered clip and whether it must be checked; `request` is the
+        RenderRequest that made it.
 
         CLAUDE CODE: clip_version is new for every rendered clip; the Editor puts it in the audio
         URL so the browser fetches a clip again only after it was re-rendered."""
         check = self._checks_enabled(config) and clip_check.needs_check(text)
         return {"status": "checking" if check else "done", "audio_path": audio_path, "error": None,
-                "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
+                "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12],
+                "clip_seed": request.seed, "clip_seed_source": request.seed_source}, check
 
     @staticmethod
     def _check_job(chunk, route):
@@ -1611,14 +1621,14 @@ class ProjectManager:
         replace_with_retries(temp_path, os.path.join(self.voicelines_dir, filename), max_retries=5)
         return f"voicelines/{filename}"
 
-    def _rendered_fields(self, temp_path, row, config):
-        """Move the rendered WAV of a line into voicelines/; returns (the line's chunk fields, the job of its clip
-        check or None). Raises for a WAV without sound."""
+    def _rendered_fields(self, temp_path, row, request, config):
+        """Move the WAV of a line that `request` made into voicelines/; returns (the line's chunk fields, the job of
+        its clip check or None). Raises for a WAV without sound."""
         if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
             raise RuntimeError("The engine wrote no audio file for this line")
         if sf.info(temp_path).frames == 0:
             raise RuntimeError("Generated audio has 0 duration")
-        fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, config)
+        fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, request, config)
         return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
 
     def generate_chunk_audio(self, uid, batch=None, expected=None):
@@ -1682,8 +1692,9 @@ class ProjectManager:
         temp_path = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav")
         try:
             # Pass canonical speaker to the TTS engine so it uses the aliased config
-            engine.generate_voice(row.text, row.instruct, row.canonical, voice_config, temp_path)
-            return self._rendered_fields(temp_path, row, config)
+            request = row.lines.request(row)
+            engine.generate_voice(request, row.canonical, voice_config, temp_path)
+            return self._rendered_fields(temp_path, row, request, config)
         finally:
             _remove_unless_in_use(temp_path)
 
@@ -2163,18 +2174,18 @@ class ProjectManager:
             print(f"  Voice group '{key}': {len(group)} chunks")
         return [row for group in groups.values() for row in group]
 
-    def generate_chunks_batch(self, uids, batch_seed, batch_size, progress_callback=None,
-                               cancel_check=None, split_halves=False):
-        """Generate multiple chunks using batch TTS API with a single seed. With tts.batch_group_by_type
+    def generate_chunks_batch(self, uids, batch_size, progress_callback=None, cancel_check=None, attempt=0,
+                              split_parts=False):
+        """Generate multiple chunks using batch TTS API. With tts.batch_group_by_type
         the chunks are grouped by voice before batching (GPU efficiency), else batched in order.
 
         Args:
             uids: The lines to generate, by uid
-            batch_seed: Single seed for all generations (-1 for random)
             batch_size: Number of chunks per batch request
             progress_callback: Optional callback(results so far, total) for progress updates
             cancel_check: Optional callable returning True when cancellation is requested
-            split_halves: Render each line as two halves (split_in_two) joined into one clip
+            attempt: 0, or the number of the retry (render_request: a retry has a random seed)
+            split_parts: Render each line as two halves (split_in_two) joined into one clip
 
         Returns:
             the results (_new_results)
@@ -2186,7 +2197,7 @@ class ProjectManager:
         waiting = self._take_lines(uids, _LineRoutes(voice_config, config), results, mark=True)
         total = len(waiting) + len(results["invalidated"])
         group_by_type = config["tts"]["batch_group_by_type"]
-        print(f"Starting batch generation of {len(waiting)} chunks (batch_size={batch_size}, seed={batch_seed}, "
+        print(f"Starting batch generation of {len(waiting)} chunks (batch_size={batch_size}, "
               f"group_by_type={group_by_type})...")
         try:
             if not engine:
@@ -2206,7 +2217,7 @@ class ProjectManager:
                 batch, waiting = self._next_batch(waiting, batch_size, results)
                 if batch:
                     print(f"Batch of {len(batch)} chunks, {len(waiting)} more wait")
-                    self._render_batch(batch, unusable, engine, voice_config, config, batch_seed, split_halves, results)
+                    self._render_batch(batch, unusable, engine, voice_config, config, attempt, split_parts, results)
                 if progress_callback:
                     progress_callback(results, total)
             results["cancelled"] = len(waiting)
@@ -2239,29 +2250,32 @@ class ProjectManager:
         """Where TTSEngine.generate_batch writes the clip of the request `key`."""
         return os.path.join(self.root_dir, f"temp_batch_{key}.wav")
 
-    def _render_batch(self, rows, unusable, engine, voice_config, config, batch_seed, split_halves, results):
+    def _render_batch(self, rows, unusable, engine, voice_config, config, attempt, split_parts, results):
         """Render these lines (RowSnapshot) with one call of the engine, except those that cannot be: `unusable` is
         _reference_errors. Their ends are recorded when it returns or raises."""
         ends = {row.uid: _RenderEnd(row) for row in rows}
-        requests, halves, checks = [], {}, []
+        requests, halves, checks, made_by = [], {}, [], {}
+        # CLAUDE CODE: The lines that one call renders share their random seed, or each would need a call of its own.
+        call_seed = draw_seed()
         for row in rows:
             row.order = next(self._orders)
             error = unusable.get(row.uid) or row.error
             if error:
                 ends[row.uid].fields = self._failed_fields(error)
                 continue
-            pieces = split_in_two(row.text) if split_halves else [row.text]
+            request = made_by[row.uid] = row.lines.request(row, attempt, call_seed if row.route.one_seed_per_call else None)
+            pieces = split_in_two(request.text) if split_parts else [request.text]
             keys = [row.uid] if len(pieces) == 1 else [f"{row.uid}_{n + 1}" for n in range(len(pieces))]
             if len(keys) > 1:
                 halves[row.uid] = keys
-            requests += [{"uid": key, "text": piece, "instruct": row.instruct, "speaker": row.canonical}
+            requests += [{"uid": key, "speaker": row.canonical, "request": replace(request, text=piece)}
                          for key, piece in zip(keys, pieces)]
 
         def store(uid):
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
             end = ends[uid]
             try:
-                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, config)
+                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, made_by[uid], config)
             except Exception as e:
                 end.fields = self._failed_fields(e)
                 return None
@@ -2283,7 +2297,7 @@ class ProjectManager:
 
         try:
             if requests:
-                rendered = engine.generate_batch(requests, voice_config, self.root_dir, batch_seed, on_item=on_item)
+                rendered = engine.generate_batch(requests, voice_config, self.root_dir, on_item=on_item)
                 if halves:
                     rendered = self._join_halves(rendered, halves)
                 for uid in rendered["completed"]:
@@ -2389,8 +2403,8 @@ class ProjectManager:
             halves = n == passes
             log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
                 + (", rendering each as two halves" if halves else ""))
-            again = self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
-                                               cancel_check=cancel_check, split_halves=halves)
+            again = self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check,
+                                               attempt=n, split_parts=halves)
             self._invalidate(again["invalidated"], results)
             results["stopped"] |= bool(again["cancelled"])
         return results

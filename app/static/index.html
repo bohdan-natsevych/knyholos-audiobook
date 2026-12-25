@@ -161,7 +161,7 @@
                             <div class="col-md-2">
                                 <label class="form-label">Batch Seed</label>
                                 <input type="number" class="form-control" id="batch-seed" placeholder="-1 (random)" min="-1" max="2147483647">
-                                <div class="form-text">Seed for reproducibility</div>
+                                <div class="form-text">For voices without a seed of their own</div>
                             </div>
                         </div>
                         <div class="row mb-3">
@@ -1598,6 +1598,7 @@
             showConfigError('');
             showDesignSample(config.language);
             showToast('Configuration Saved!', 'success');
+            queueVoiceWork(updateVoiceCards).catch(() => { /* the Voices tab loads them again */ });    // their routes
             return true;
         }
 
@@ -2211,6 +2212,7 @@
             }
             window._voicesData = voices;
             voicesRevision = revision;
+            showUsedDirections();
             document.getElementById('voice-save-status').innerHTML = '';
             showPersonaNewOnly();
             // Cache simple names for the Editor's speaker lists
@@ -2247,6 +2249,7 @@
             const otherClips = clips !== JSON.stringify([window._cloneVoicesCache, window._designedVoicesCache]);
             window._voicesData = voices;
             voicesRevision = revision;
+            showUsedDirections();
             showPersonaNewOnly();
             const lost = {};
             voiceCards().forEach((card, i) => {
@@ -2277,15 +2280,13 @@
                 config = {
                     type: 'custom',
                     voice: card.querySelector('.voice-select').value || null,
-                    character_style: card.querySelector('.character-style').value,
-                    seed: -1
+                    character_style: card.querySelector('.character-style').value
                 };
             } else if (type === 'clone') {
                 config = {
                     type: 'clone',
                     ref_text: card.querySelector('.ref-text').value,
-                    ref_audio: card.querySelector('.ref-audio').value,
-                    seed: -1
+                    ref_audio: card.querySelector('.ref-audio').value
                 };
             } else if (type === 'builtin_lora') {
                 const adapterId = card.querySelector('.builtin-lora-select').value;
@@ -2294,8 +2295,7 @@
                     type: 'builtin_lora',
                     adapter_id: adapterId,
                     adapter_path: adapterEntry?.adapter_path || '',
-                    character_style: card.querySelector('.builtin-lora-style').value,
-                    seed: -1
+                    character_style: card.querySelector('.builtin-lora-style').value
                 };
             } else if (type === 'lora') {
                 const adapterId = card.querySelector('.lora-adapter-select').value;
@@ -2304,13 +2304,22 @@
                     type: 'lora',
                     adapter_id: adapterId,
                     adapter_path: adapterEntry?.adapter_path || (adapterId ? `lora_models/${adapterId}` : ''),
-                    character_style: card.querySelector('.lora-character-style').value,
-                    seed: -1
+                    character_style: card.querySelector('.lora-character-style').value
                 };
             }
-            // CLAUDE CODE: Always sent; null tells the server to clear a previous alias
+            // CLAUDE CODE: null tells the server to clear a previous alias
             config.alias_of = card.querySelector('.alias-select').value || null;
             return config;
+        }
+
+        // CLAUDE CODE: The settings of a card that the user changed: a save sends only these, and the server keeps the
+        // others. A voice that had no type yet, or one that is not available, gets the one of the card.
+        function changedSettings(card) {
+            const saved = JSON.parse(card.dataset.saved), settings = cardSettings(card);
+            const changed = Object.fromEntries(Object.entries(settings).filter(([key, value]) => !(key in saved) || saved[key] !== value));
+            const type = settings.type;
+            if (type && type !== voiceData(card.dataset.voice)?.config.type && Object.keys(changed).some(key => key !== 'alias_of')) changed.type = type;
+            return changed;
         }
 
         // CLAUDE CODE: The cards that got a clip which has no transcript yet, such as an uploaded one. The server
@@ -2364,7 +2373,8 @@
             clearTimeout(_voiceSaveTimer);
             let saved = false;
             for (let refusals = 0, cards; (cards = cardsToSave()).length;) {
-                const voices = Object.fromEntries(cards.map(card => [card.dataset.voice, cardSettings(card)]));
+                const sent = Object.fromEntries(cards.map(card => [card.dataset.voice, JSON.stringify(cardSettings(card))]));
+                const voices = Object.fromEntries(cards.map(card => [card.dataset.voice, changedSettings(card)]));
                 try {
                     const reply = await API.post('/api/save_voice_config', { revision: voicesRevision, voices });
                     voicesRevision = reply.revision;
@@ -2373,7 +2383,7 @@
                     cards.forEach(card => {
                         const name = card.dataset.voice;
                         voiceData(name).config = reply.voices[name];
-                        card.dataset.saved = JSON.stringify(voices[name]);
+                        card.dataset.saved = sent[name];
                     });
                 } catch (e) {
                     if (e.reply?.voices_changed && ++refusals < 5) {
@@ -2474,6 +2484,14 @@
             const outdated = !!(error.reply?.line_gone || error.reply?.lines_changed);
             if (outdated) reloadLines();
             return outdated;
+        }
+
+        // CLAUDE CODE: Hides the direction of the lines whose voice is rendered without it (`route` of GET /api/voices).
+        function showUsedDirections(rows = document.querySelectorAll('#chunks-table-body > tr[data-uid]')) {
+            const unused = new Set((window._voicesData || []).filter(v => v.route && !v.route.sends_direction).map(v => v.name));
+            for (const tr of rows) {
+                tr.querySelector('.chunk-instruct').classList.toggle('d-none', unused.has(tr.querySelector(CHUNK_FIELDS.speaker).value));
+            }
         }
 
         // CLAUDE CODE: `saved`: the speaker that the server has for the line (isChanged).
@@ -3059,6 +3077,7 @@
                             </tr>
                         `;
                     }).join(''));
+                    showUsedDirections();
                 }
 
                 cachedChunks = chunks;
@@ -3312,7 +3331,9 @@
         }
 
         function showSavedLine(tr, chunk) {
-            for (const name in CHUNK_FIELDS) if (tr) showSaved(tr, name, chunk[name]);
+            if (!tr) return;
+            for (const name in CHUNK_FIELDS) showSaved(tr, name, chunk[name]);
+            showUsedDirections([tr]);
         }
 
         // CLAUDE CODE: How many edits were saved: loadChunks drops a list that it asked for before one of them.
@@ -3324,6 +3345,7 @@
             const show = value => {
                 const tr = lineRow(uid);    // the table may have been drawn anew
                 for (const name in data) if (tr) showSaved(tr, name, value(name, tr), data[name]);
+                if (tr) showUsedDirections([tr]);
             };
             try {
                 const line = await API.post(`/api/chunks/${encodeURIComponent(uid)}`, data);

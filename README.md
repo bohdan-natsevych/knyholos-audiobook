@@ -252,7 +252,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Device** - `auto` (recommended), `cuda`, `cpu`, or `mps`
 - **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
 - **Parallel Workers** - Batch size for fast batch rendering (higher = more VRAM usage)
-- **Batch Seed** - Fixed seed for reproducible batch output (leave empty for random)
+- **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
 - **Compile Codec** - Enable `torch.compile` for 3-4x faster batch decoding (adds ~30-60s warmup on first generation)
 - **Sub-batching** - Split batches by text length to reduce wasted GPU compute on padding (enabled by default)
 - **Min Sub-batch Size** - Minimum chunks per sub-batch before allowing a split (default: 4)
@@ -321,12 +321,13 @@ Aliases resolve transitively (A → B → C uses C's config). Only a speaker tha
 
 **Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them. A corrected text of the same book counts as another book: its voices are cleared too, and the backup and the libraries have them.
 
-**Saving:** the cards save themselves, and only those that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
+**Saving:** the cards save themselves, and only the settings that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
 
 **Custom Voice Mode:**
 - Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian
 - Set a character style that appends persistent traits to every TTS instruct (e.g., "Heavy Scottish accent", "Refined aristocratic tone")
-- Optionally set a seed for reproducible output
+- The style follows the line's instruct ("neutral" when it has none), whichever button renders the line
+- A fixed `seed` for a voice can be set over the API (`POST /api/save_voice_config`); a save of the card keeps it
 
 **Clone Voice Mode:**
 - Select a designed voice or enter a custom reference audio path
@@ -361,12 +362,11 @@ Every clip records the text, voice and engine settings that produced it. A line 
 
 ### Render Modes
 
-Alexandria offers two methods for batch rendering audio:
+Alexandria offers two methods for batch rendering audio. Both, and **Gen** on a single line, send the engine the same text, direction and seed for a line: the seed of its voice, else the **Batch Seed**, else a random one. The seed that made a clip and where it came from are kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`); a retry after a failed clip check always takes a random one.
 
 #### Render Pending (Standard)
 The default rendering mode. Sends individual TTS calls in parallel using the configured worker count.
 
-- **Per-speaker seeds** - Each voice uses its configured seed for reproducible output
 - **Voice cloning support** - Works with both custom voices and cloned voices
 
 #### Batch (Fast)
@@ -374,7 +374,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 
 - **3-6x real-time throughput** - With codec compilation enabled, batches of 20-60 chunks process at 3-6x real-time speed
 - **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
-- **Seeds** - All voices share the `Batch Seed` from config when it is set; otherwise each voice uses its own seed (empty or -1 = random)
+- **Random seeds** - The lines of one batched call share one random seed; Drama 3 lines get one each
 - **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones are sequential
 - **Parallel Workers** setting controls batch size (higher values use more VRAM)
 

@@ -5,7 +5,6 @@ its config); this client only sends the line, the reference clip and the seed.
 """
 
 import os
-import random
 import re
 import threading
 
@@ -47,10 +46,6 @@ def compose_input(text, instruct="", character_style=""):
     if not parts:
         return text
     return f"[{'; '.join(parts)}] {text}"
-
-
-def resolve_seed(seed):
-    return seed if seed >= 0 else random.randrange(2 ** 31)
 
 
 class Drama3Client:
