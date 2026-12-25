@@ -22,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -9683,6 +9684,80 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertEqual(self.pm.load_chunks()[0]["status"], "pending")
                 self.assertIsNone(self.status()["earlier_run"])
 
+    def app_process(self, port):
+        """A real app on the data root and the port; its output goes to a file outside of the root: (process, path)."""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, "app.log")
+        with open(path, "wb") as log:
+            process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, stdin=subprocess.DEVNULL,
+                                       env={**paths.child_env(), "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port)},
+                                       stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process, path
+
+    def answers(self, process, port, url="/api/instance"):
+        """The reply of that app, which may still start."""
+        deadline = time.monotonic() + 60
+        while process.poll() is None and time.monotonic() < deadline:
+            with contextlib.suppress(httpx.TransportError):
+                return httpx.get(f"http://127.0.0.1:{port}{url}", timeout=5).json()
+            time.sleep(0.1)
+        self.fail(f"The app did not answer: exit code {process.poll()}")
+
+    def test_a_second_app_on_the_same_data_root_ends_and_changes_nothing(self):
+        """The first one renders: the clip of the first line is stored and waits for the end of its batch."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        first, _ = self.app_process(port)
+        self.assertEqual(self.answers(first, port)["data_dir"], self.root)
+        uids = [c["uid"] for c in self.pm.load_chunks()]
+        change_lines(self.pm, dict.fromkeys(uids, {"status": "generating"}))
+        _write_tone(os.path.join(self.root, "voicelines", f"voiceline_{uids[0]}_a_0123456789ab.wav"))
+        _write_tone(os.path.join(self.root, f"temp_batch_{uids[1]}.wav"))
+        before = project_files_of(self.root)
+        second, log = self.app_process(port)
+        self.assertEqual(second.wait(60), 1)
+        with open(log, encoding="utf-8") as f:
+            said = f.read()
+        self.assertEqual(project_files_of(self.root), before, said)
+        self.assertIn(f"Alexandria already runs on the data root {self.root}", said)
+        self.assertNotIn("Traceback", said)
+        self.assertIsNone(first.poll())
+
+        # Killed, with a stage process that outlives it.
+        stage = self.stage_process()
+        first.kill()
+        first.wait()
+        third, _ = self.app_process(port)
+        self.assertIn("script generation is running", self.answers(third, port, "/api/project/status")["earlier_run"])
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "generating")
+        stage.stdin.write("\n")
+        stage.stdin.flush()
+        deadline = time.monotonic() + 20
+        while self.pm.load_chunks()[0]["status"] == "generating" and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["pending", "pending"])
+
+    def test_a_process_that_the_app_started_does_not_hold_its_data_root(self):
+        code = ("import subprocess, sys\nimport app\nlock = app._hold_data_root()\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nprint('child', child.pid, flush=True)\ninput()")
+        parent = subprocess.Popen([sys.executable, "-c", code], cwd=paths.APP_DIR, env=paths.child_env(),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(parent.communicate)
+        self.addCleanup(parent.kill)
+        child = next(int(line.split()[1]) for line in parent.stdout if line.startswith("child"))
+        self.addCleanup(os.kill, child, signal.SIGTERM)     # raises when it has ended before
+        with self.assertRaises(TimeoutError), utils.file_lock(self.root, timeout=0):
+            pass
+        parent.kill()
+        parent.wait()
+        with utils.file_lock(self.root, timeout=5):
+            pass
+
     def test_two_stage_processes_do_not_work_on_one_project(self):
         process, before = self.stage_process(), project_files_of(self.root)
         runs = {script: subprocess.Popen([sys.executable, script], cwd=paths.APP_DIR, env=paths.child_env(),
@@ -10888,7 +10963,7 @@ class ProjectApiTests(ProjectAppCase):
         uids = [c["uid"] for c in self.pm.load_chunks()]
         change_lines(self.pm, {uids[0]: {"status": "checking"}, uids[1]: {"status": "generating"}})
         self.damage("config.json")
-        run = subprocess.run([sys.executable, "-c", "import app; print('busy:', app._project_busy())"],
+        run = subprocess.run([sys.executable, "-c", "import app; app._put_right_at_startup(); print('busy:', app._project_busy())"],
                              cwd=paths.APP_DIR, env=paths.child_env(), capture_output=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
         output = run.stdout.decode("utf-8")
@@ -11531,7 +11606,7 @@ class ProjectApiTests(ProjectAppCase):
         self.save()
         projects = os.path.join(self.root, "projects")
         os.rename(os.path.join(projects, "a"), os.path.join(projects, ".old-01234567-a"))
-        run = subprocess.run([sys.executable, "-c", "import app"], cwd=paths.APP_DIR, env=paths.child_env(),
+        run = subprocess.run([sys.executable, "-c", "import app; app._put_right_at_startup()"], cwd=paths.APP_DIR, env=paths.child_env(),
                              capture_output=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
         self.assertRegex(run.stdout.decode("utf-8"), r"Startup: .*\ba\b")
@@ -11839,6 +11914,138 @@ class RenderByUidTests(ProjectAppCase):
                     self.assertEqual((row["status"], row["audio_path"]), ("done", shown["audio_path"]))
                     self.assert_clips_belong_to_their_rows()
 
+    def right_after_the_failed_write(self, other):
+        """The write that records the next end fails, and another thread, which waits for the lines, does other()
+        as soon as it gets them. Call it while the line renders."""
+        real, threads = project.atomic_json_write, []
+
+        def write(data, path, *args, **kwargs):
+            if path == self.pm.chunks_path and not threads:
+                threads.append(threading.Thread(target=other))
+                threads[0].start()
+                raise PermissionError(13, "in use")
+            return real(data, path, *args, **kwargs)
+
+        def say(text="", *args, **kwargs):
+            if threads and str(text).startswith("The ends of"):
+                threads[0].join(20)
+        for patcher in (mock.patch.object(project, "atomic_json_write", write),
+                        mock.patch.object(project, "print", say, create=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_an_edit_that_waits_for_a_failed_write_finds_the_end(self):
+        """The line was edited while it rendered, and the undo comes when the end could not be written."""
+        for path in self.PATHS:
+            for rendered in (False, True):
+                with self.subTest(path, rendered=rendered):
+                    self.new_lines()
+                    if rendered:
+                        self.render("line", ["u1"])
+                    old = self.rows()["u1"]["audio_path"]
+
+                    def edit():
+                        self.pm.update_chunk("u1", {"text": "Two!"})
+                        self.right_after_the_failed_write(lambda: self.pm.update_chunk("u1", {"text": "Two."}))
+                    self.engine.during["Two."] = edit
+                    results = self.render(path, ["u1"])
+                    for saved in (False, True):
+                        row = self.rows()["u1"]
+                        self.assertEqual((row["status"], row["audio_path"]), ("done" if rendered else "pending", old))
+                        self.pm.save_check_results()
+                    self.assert_clips_belong_to_their_rows()
+                    self.assertEqual((results["completed"], results["invalidated"]), ([], {"u1": project.LINE_EDITED}))
+
+    def test_a_check_that_ends_when_the_end_could_not_be_written(self):
+        self.whisper(lambda text: (heard.wait(20), (True, text, ""))[1])
+        heard = threading.Event()
+
+        def other():
+            heard.set()
+            self.pm.clip_checker.wait()
+            self.pm.set_speaker_ok("u2", True)      # a write
+        self.engine.line_by_line = True
+        self.engine.after_item = lambda uid: self.right_after_the_failed_write(other)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(["u1"], -1, 1)
+            self.pm.clip_checker.wait()
+        self.pm.save_check_results()
+        row = json.loads(self.read("chunks.json"))[1]
+        self.assertEqual((row["status"], (row["check"] or {}).get("ok")), ("done", True))
+        self.assert_clips_belong_to_their_rows()
+
+    def test_an_edited_line_counts_as_such_when_its_end_cannot_be_written(self):
+        for path in self.PATHS:
+            with self.subTest(path):
+                self.new_lines()
+                unlock = []
+
+                def edit():
+                    self.pm.update_chunk("u1", {"text": "Two!"})
+                    unlock.append(self.locked())
+                self.engine.during["Two."] = edit
+                results = self.render(path, ["u1"])
+                self.assertEqual((results["completed"], results["invalidated"]), ([], {"u1": project.LINE_EDITED}))
+                unlock[0]()
+                self.pm.save_check_results()
+                self.assert_clips_belong_to_their_rows()
+
+    def test_the_cleanup_waits_for_the_ends_that_are_not_in_the_file(self):
+        """The settings are saved, or the app is killed and starts again, while the end of a render waits."""
+        for locked in (False, True):
+            with self.subTest(locked=locked), contextlib.redirect_stdout(io.StringIO()):
+                self.new_lines()
+                self.render("line", ["u1"])
+                unlock = []
+                self.engine.during["Two."] = lambda: unlock.append(self.locked())
+                self.render("line", ["u1"])
+                if not locked:
+                    unlock[0]()
+                self.app._resume_lines("Settings saved")
+                in_file = json.loads(self.read("chunks.json"))[1]
+                self.assertIn(in_file["audio_path"], self.clips())
+                if locked:
+                    unlock[0]()
+                again = project.ProjectManager(self.root)       # what was in memory is lost
+                with mock.patch.object(self.app, "project_manager", again):
+                    self.app._resume_lines("Startup")
+                self.assertEqual(again.load_chunks()[1]["audio_path"], in_file["audio_path"])
+                self.assert_clips_belong_to_their_rows()
+
+    def test_the_clip_of_an_end_whose_lines_are_gone_is_deleted(self):
+        unlock = []
+        self.engine.during["Two."] = lambda: unlock.append(self.locked())
+        self.render("line", ["u1"])
+        unlock[0]()
+        self.assertEqual(len(self.clips()), 1)
+        os.remove(self.pm.chunks_path)
+        self.pm.save_check_results()
+        self.assertEqual(self.clips(), [])
+
+    def test_a_render_deletes_only_clips(self):
+        """A line can come from a request or a file that names any path as its clip."""
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside)
+        os.makedirs(os.path.join(self.root, "voicelines", "mine"))
+        paths_of_files = [os.path.join(outside, "thesis.docx"), "uploads/x/book.txt", "voicelines/../state.json",
+                          "voicelines/mine/a.wav"]
+        for path in paths_of_files:
+            if not os.path.exists(os.path.join(self.root, path)):
+                with open(os.path.join(self.root, path), "w") as f:
+                    f.write("x")
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, "voicelines", "mine"), ignore_errors=True)
+        for path in [*paths_of_files, "voicelines/mine", "voicelines", "voicelines/a\0b.wav", "voicelines/b.wav"]:
+            with self.subTest(path):
+                deleted, after, _ = self.pm.delete_chunk("u1")
+                if path == "voicelines/b.wav":
+                    _write_tone(os.path.join(self.root, path))
+                reply = self.request("POST", "/api/chunks/restore",
+                                     {"chunk": {**deleted, "audio_path": path}, "after_uid": after})
+                self.assertEqual(reply.status_code, 200)
+                self.assertEqual(self.render("line", ["u1"])["completed"], ["u1"])
+                found = "\0" not in path and os.path.exists(os.path.join(self.root, path))
+                self.assertEqual(found, path not in ("voicelines/b.wav", "voicelines/a\0b.wav"))
+
     def test_an_end_that_waits_is_judged_when_it_is_recorded(self):
         """Another process changes the voice while chunks.json is locked."""
         self.render("line", ["u1"])
@@ -11980,6 +12187,81 @@ class RenderByUidTests(ProjectAppCase):
                                  ("pending", None, "Louder.") if during else ("error", None, ""))
                 self.pm.save_check_results()
                 self.assert_clips_belong_to_their_rows()
+
+    def test_a_line_that_is_emptied_after_the_request_counts_as_edited(self):
+        text = "This is line number 1."
+        for name in ("batch", "fast", "line", "retry"):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                empty = lambda: self.pm.update_chunk("u1", {"text": " "})
+                if name == "retry":
+                    self.whisper(lambda spoken: (spoken != text, spoken, "ends early"))
+                    real, passes = self.pm.generate_chunks_batch, []
+
+                    def render(*args, **kwargs):
+                        passes.append(1)
+                        if len(passes) == 2:
+                            empty()
+                        return real(*args, **kwargs)
+                    with mock.patch.object(self.pm, "generate_chunks_batch", render):
+                        results = self.pm.render_with_checks(["u0", "u1"], lambda uids: render(uids, -1, 2), 2, log=print)
+                    self.assertEqual((results["completed"], results["invalidated"]), (["u0"], {"u1": project.LINE_EDITED}))
+                    self.assertEqual(self.engine.texts.count(text), 1)
+                    continue
+                self.new_lines()
+                tasks = self.app.BackgroundTasks()
+                asyncio.run(self.app.generate_chunk_endpoint("u1", self.render_request(), tasks) if name == "line" else
+                            {"batch": self.app.generate_batch_endpoint, "fast": self.app.generate_batch_fast_endpoint}[name](
+                                self.batch([0, 1, 2]), tasks))
+                empty()
+                asyncio.run(tasks())
+                job = self.pm.jobs.latest("line" if name == "line" else "audio")
+                self.assertEqual((job.state, job.outputs), ("succeeded", {"invalidated": 1}), job.logs)
+                self.assertIn(project.LINE_EDITED, " ".join(job.logs))
+                self.assertEqual(self.engine.texts, [] if name == "line" else ["One.", "Three."])
+                self.assertEqual(self.rows()["u1"]["status"], "pending")
+
+    def test_lines_without_text_are_named_in_the_reply(self):
+        for url in ("/api/generate_batch", "/api/generate_batch_fast"):
+            with self.subTest(url), contextlib.redirect_stdout(io.StringIO()):
+                self.new_lines()
+                empty = self.pm.insert_chunk("u0")[1]["uid"]
+                reply = self.request("POST", url, self.body(["u0", empty, "u2"])).json()
+                self.assertEqual((reply["total_chunks"], reply["skipped_empty"], reply["skipped_fallback"]), (2, [empty], []))
+                job = self.pm.jobs.latest("audio")
+                self.assertEqual((job.state, job.outputs), ("succeeded", {"invalidated": 0}))
+                self.assertIn("1 line(s) are not rendered, because they have no text (#2)", " ".join(job.logs))
+                self.assertEqual(self.engine.texts, ["One.", "Three."])
+
+    def test_a_cancel_before_the_first_line_of_a_retry_cancels_the_render(self):
+        self.whisper(lambda text: (False, "x", "ends early"))
+        cancelled, passes, real = threading.Event(), [], self.pm.generate_chunks_batch
+
+        def render(*args, **kwargs):
+            passes.append(1)
+            if len(passes) == 2:
+                cancelled.set()
+            return real(*args, **kwargs)
+        with mock.patch.object(self.pm, "generate_chunks_batch", render), contextlib.redirect_stdout(io.StringIO()):
+            results = self.pm.render_with_checks(
+                ["u0", "u1"], lambda uids: render(uids, -1, 2, cancel_check=cancelled.is_set), 2,
+                cancel_check=cancelled.is_set, log=print)
+        self.assertEqual((len(passes), results["stopped"]), (2, True))
+
+    def test_the_log_of_many_different_failures_reads_the_lines_once(self):
+        counts = []
+        for texts in (["A."], [f"{n}." for n in range(20)]):
+            self.new_lines(texts)
+            uids = [f"u{n}" for n in range(len(texts))]
+            results = {**self.pm._new_results(), "failed": [(uid, f"no sound for {uid}") for uid in uids]}
+            job = jobs.Job("render")
+            with mock.patch.object(self.pm, "load_chunks", side_effect=self.pm.load_chunks) as read, \
+                    mock.patch.object(self.pm, "render_with_checks",
+                                      return_value={**results, "check_failed": [], "stopped": False}), \
+                    self.assertRaises(jobs.JobFailed):
+                self.app._render_batch(job, "", uids, [], [], 1, None)
+            counts.append(read.call_count)
+            self.assertIn(f"  1 line(s) failed (#{len(texts)}): no sound for {uids[-1]}", job.logs)
+        self.assertEqual(counts, [1, 1])
 
     def test_a_job_whose_lines_were_all_changed_succeeds_and_says_so(self):
         for name, start in {"batch": self.app.generate_batch_endpoint, "fast": self.app.generate_batch_fast_endpoint}.items():

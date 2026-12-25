@@ -471,7 +471,7 @@ voicelines/
 
 Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Every render writes a file with a new `<take>` and the replaced one is deleted: `audio_path` of the chunk names the current file. Use the Audacity export below for clips in timeline order on per-speaker tracks.
 
-**Runtime files in the Alexandria folder (gitignored):**
+**Runtime files in the Alexandria folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
 - `character_guide.json` - whole-book character guide and the id of its book
 - `script_sources.json` - the book passage behind each script entry (used by the review)
 - `review_failed.json` - ranges a partial review could not fix
@@ -622,7 +622,7 @@ Every render names the voices it is meant for: `voice_revision` is the `X-Voices
 
 A request about one line names it by its `uid` in the list of chunks, not by its position, which changes. When no line has it any more (it was deleted, or its script was replaced), the answer is 409 with `line_gone` and nothing changes: get the chunks again.
 
-The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. The log of the render says how many lines this were and why, and their number is `invalidated` in the `outputs` of the job.
+The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. The log of the render says how many lines this were and why, and their number is `invalidated` in the `outputs` of the job. Lines without text are not rendered: `skipped_empty` in the reply has their uids.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)

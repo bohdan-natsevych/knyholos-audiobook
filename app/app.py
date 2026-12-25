@@ -60,6 +60,22 @@ app = FastAPI(title="Alexandria Audiobook")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = paths.data_dir()
 CONFIG_PATH = paths.config_path()
+
+def _hold_data_root():
+    """The lock of the data root, held as long as the caller keeps it, at the latest until this process ends. Ends
+    the process while another app has it.
+    CLAUDE CODE: What one app puts right at its start, another one that runs is just working on."""
+    lock = file_lock(DATA_DIR, timeout=5)
+    try:
+        lock.__enter__()
+    except TimeoutError:
+        sys.exit(f"Error: Alexandria already runs on the data root {DATA_DIR}. Use that one, or stop it before you "
+                 "start another. Nothing was changed.")
+    return lock
+
+if __name__ == "__main__":
+    _data_root_lock = _hold_data_root()     # before anything there is read or written
+
 VOICE_CONFIG_PATH = os.path.join(DATA_DIR, "voice_config.json")
 SCRIPT_PATH = os.path.join(DATA_DIR, "annotated_script.json")
 AUDIOBOOK_PATH = os.path.join(DATA_DIR, "cloned_audiobook.mp3")
@@ -154,10 +170,6 @@ async def job_conflict(request: Request, e: jobs.JobConflict):
 @app.exception_handler(LineGone)
 async def line_gone(request: Request, e: LineGone):
     return JSONResponse({"detail": str(e), "line_gone": True}, status_code=409)
-
-for _restored in project_store.recover_interrupted_saves(DATA_DIR):
-    print(f"Startup: brought back the saved project {_restored}, which an interrupted save or deletion had moved aside")
-
 
 class AnswersWait(Exception):
     """The answers of a script retry could not be put into the lines and stay in its checkpoint."""
@@ -258,8 +270,12 @@ def _adopt_earlier_stage() -> bool:
     threading.Thread(target=_follow_earlier_stage, args=(job,), daemon=True).start()
     return True
 
-if not _adopt_earlier_stage():
-    _resume_lines("Startup")
+def _put_right_at_startup():
+    """Finish or undo what an earlier run of the app left unfinished in the data root, which this process holds."""
+    for restored in project_store.recover_interrupted_saves(DATA_DIR):
+        print(f"Startup: brought back the saved project {restored}, which an interrupted save or deletion had moved aside")
+    if not _adopt_earlier_stage():
+        _resume_lines("Startup")
 
 # CORS for development
 app.add_middleware(
@@ -753,6 +769,12 @@ def _without_fallback_rows(uids: List[str]) -> tuple[List[str], List[str]]:
     return [uid for uid in uids if uid not in lost], [uid for uid in uids if uid in lost]
 
 
+def _without_empty_lines(uids: List[str]) -> tuple[List[str], List[str]]:
+    """(those of the lines `uids` to render, those without text)."""
+    empty = {chunk["uid"] for chunk in project_manager.load_chunks() if not chunk.get("text", "").strip()}
+    return [uid for uid in uids if uid not in empty], [uid for uid in uids if uid in empty]
+
+
 def _require_routes(uids: List[str]):
     """409 while nothing renders the voice of one of the lines `uids` (routing.resolve); all such
     speakers are named. Call it for every render, after _require_text_integrity and
@@ -768,7 +790,9 @@ def _require_routes(uids: List[str]):
                             route_errors=errors)
 
 
-def _log_skipped_rows(job: jobs.Job, skipped: List[str]):
+def _log_skipped_rows(job: jobs.Job, skipped: List[str], empty: List[str]):
+    if empty:
+        job.log(f"{len(empty)} line(s) are not rendered, because they have no text{project_manager.row_numbers()(empty)}.")
     if skipped:
         job.log(
             f"{len(skipped)} line(s) are not rendered, because they lost their speakers in a failed script chunk: "
@@ -1982,11 +2006,12 @@ async def delete_m4b_cover():
 def _log_check_failures(job: jobs.Job, failed_uids):
     """CLAUDE CODE: Report lines that still fail the clip check after its retries."""
     if failed_uids:
-        rows = project_manager.row_numbers(failed_uids)
-        job.log(f"Clip check: {len(failed_uids)} line(s) still fail the clip check{rows}. Listen to them in the Editor "
+        rows = project_manager.row_numbers()
+        job.log(f"Clip check: {len(failed_uids)} line(s) still fail the clip check{rows(failed_uids)}. Listen to them in the Editor "
                 f"and press Accept if the line is complete, or render them again.")
 
-def _render_batch(job: jobs.Job, start: str, uids: List[str], skipped: List[str], batch_size: int, first_pass):
+def _render_batch(job: jobs.Job, start: str, uids: List[str], skipped: List[str], empty: List[str], batch_size: int,
+                  first_pass):
     """The work of a batch render job: first_pass(uids, progress, cancel_check) renders the lines, then those
     that fail their clip check are rendered again (ProjectManager.render_with_checks). Lines that were changed
     meanwhile get no clip, which is no failure; the job's outputs have their number as "invalidated"."""
@@ -1997,20 +2022,21 @@ def _render_batch(job: jobs.Job, start: str, uids: List[str], skipped: List[str]
 
     cancel_check = job.cancel.is_set
     job.log(start)
-    _log_skipped_rows(job, skipped)
+    _log_skipped_rows(job, skipped, empty)
     results = project_manager.render_with_checks(uids, lambda uids: first_pass(uids, progress, cancel_check),
                                                  batch_size, progress, cancel_check, log=job.log)
     failed, cancelled = results["failed"], results["cancelled"]
     job.log(f"Batch generation complete: {len(results['completed'])} succeeded, {len(failed)} failed"
             + (f", {cancelled} cancelled" if cancelled else ""))
     job.log(f"Measured speed: {throughput_text(results)}")
-    for text in invalidated_texts(results, project_manager.row_numbers):
+    row_numbers = project_manager.row_numbers()
+    for text in invalidated_texts(results, row_numbers):
         job.log(text)
     by_error = collections.defaultdict(list)
     for uid, error in failed:
         by_error[error].append(uid)
     for error, failed_uids in by_error.items():
-        job.log(f"  {len(failed_uids)} line(s) failed{project_manager.row_numbers(failed_uids)}: {error}")
+        job.log(f"  {len(failed_uids)} line(s) failed{row_numbers(failed_uids)}: {error}")
     _log_check_failures(job, results["check_failed"])
     if results["stopped"]:
         raise jobs.JobCancelled
@@ -2021,7 +2047,8 @@ def _render_batch(job: jobs.Job, start: str, uids: List[str], skipped: List[str]
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks in parallel using configured worker count.
-    `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
+    `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
+    _without_empty_lines)."""
     _require_lines_kept()
     project_manager.jobs.require_free("render")
     _require_current_lines(request)
@@ -2032,21 +2059,24 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     workers = config_store.load(CONFIG_PATH).tts.parallel_workers
 
     uids, skipped = _without_fallback_rows(request.uids)
+    uids, empty = _without_empty_lines(uids)
     _require_routes(uids)
     total = len(uids)
 
     job = _start_job(background_tasks, "render", lambda job: _render_batch(
-        job, f"Starting parallel generation of {total} chunks with {workers} workers...", uids, skipped, workers,
+        job, f"Starting parallel generation of {total} chunks with {workers} workers...", uids, skipped, empty,
+        workers,
         lambda uids, progress, cancel_check: project_manager.generate_chunks_parallel(
             uids, workers, progress, cancel_check=cancel_check)))
     return {"status": "started", "job_id": job.id, "workers": workers, "total_chunks": total,
-            "skipped_fallback": skipped}
+            "skipped_fallback": skipped, "skipped_empty": empty}
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks using batch TTS API with single seed. Faster but less flexible.
     Requires custom Qwen3-TTS with /generate_batch endpoint.
-    `skipped_fallback` in the reply: the uids of the lines left out (_without_fallback_rows)."""
+    `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
+    _without_empty_lines)."""
     _require_lines_kept()
     project_manager.jobs.require_free("render")
     _require_current_lines(request)
@@ -2059,15 +2089,16 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     batch_size = tts.parallel_workers
 
     uids, skipped = _without_fallback_rows(request.uids)
+    uids, empty = _without_empty_lines(uids)
     _require_routes(uids)
     total = len(uids)
 
     job = _start_job(background_tasks, "render", lambda job: _render_batch(
         job, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...", uids,
-        skipped, batch_size, lambda uids, progress, cancel_check: project_manager.generate_chunks_batch(
+        skipped, empty, batch_size, lambda uids, progress, cancel_check: project_manager.generate_chunks_batch(
             uids, batch_seed, batch_size, progress, cancel_check=cancel_check)))
     return {"status": "started", "job_id": job.id, "batch_seed": batch_seed, "batch_size": batch_size,
-            "total_chunks": total, "skipped_fallback": skipped}
+            "total_chunks": total, "skipped_fallback": skipped, "skipped_empty": empty}
 
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
@@ -3602,4 +3633,5 @@ if __name__ == "__main__":
     import uvicorn
     host = os.environ.get("ALEXANDRIA_HOST", "127.0.0.1")
     port = int(os.environ.get("ALEXANDRIA_PORT", "4200"))
+    _put_right_at_startup()
     uvicorn.run(app, host=host, port=port, access_log=False)

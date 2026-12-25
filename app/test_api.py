@@ -1881,6 +1881,22 @@ def test_batches_name_their_lines_by_uid():
         raise TestFailure("A refused request changed the lines or started a task")
 
 
+def test_batches_name_the_lines_without_text():
+    require_chunks()
+    count = len(get("/api/chunks").json())
+    assert_status(post(line_url(count - 1, "/insert")), 200)
+    try:
+        for endpoint in ("/api/generate_batch", "/api/generate_batch_fast"):
+            body = with_lines([count])
+            r = post(endpoint, json=body)
+            assert_status(r, 200, endpoint)
+            job, reply = wait_for_job(r.json()["job_id"], 60), r.json()
+            if (reply["total_chunks"], reply["skipped_empty"], job["state"]) != (0, body["uids"], "succeeded"):
+                raise TestFailure(f"{endpoint} with a line without text: {reply}, {job}")
+    finally:
+        assert_status(delete(line_url(count)), 200)
+
+
 def test_check_clips_with_no_lines():
     # An empty selection checks nothing, so the test never loads speech recognition.
     r = post("/api/check_clips", json={"uids": []})
@@ -3453,6 +3469,7 @@ def run_all_tests():
     run_test("relabel_speaker", test_relabel_speaker)
     run_test("labels_have_no_outer_spaces", test_labels_have_no_outer_spaces)
     run_test("batches_name_their_lines_by_uid", test_batches_name_their_lines_by_uid)
+    run_test("batches_name_the_lines_without_text", test_batches_name_the_lines_without_text)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("delete_chunk", test_delete_chunk)

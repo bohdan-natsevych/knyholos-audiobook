@@ -638,29 +638,49 @@ class ProjectManager:
     def _end_renders(self, ends):
         """The renders of these lines (_RenderEnd) have ended: record what they made, by the rule of _outdated.
         Returns {uid: why} of the lines that get nothing of it. While chunks.json cannot be read or written, the
-        ends wait in _unsaved_ends."""
-        ends = list(ends)
+        ends wait in _unsaved_ends.
+        CLAUDE CODE: They get there in the hold of the lock in which the write failed: an edit or a check result
+        that waits for the lock must find them."""
+        ends, outdated, error = list(ends), {}, None
         if not ends:
-            return {}
+            return outdated
         try:
             with self._chunks_lock:
                 self._forget_renders(ends)
-                chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
-                by_uid, lines = {c["uid"]: c for c in chunks}, self._lines_now()
-                outdated = {end.row.uid: self._apply_end(by_uid.get(end.row.uid), end, lines) for end in ends}
-                if chunks:
-                    self._write_lines(chunks)
-                else:
-                    self._delete_dropped(chunks)
-        except (OSError, ProjectFileError) as e:
-            print(f"The ends of {len(ends)} render(s) are not saved yet: {e}")
+                dropped = set(self._dropped_clips)
+                try:
+                    chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+                    by_uid, lines = {c["uid"]: c for c in chunks}, self._lines_now()
+                    for end in ends:
+                        if why := self._apply_end(by_uid.get(end.row.uid), end, lines):
+                            outdated[end.row.uid] = why
+                    if chunks:
+                        self._write_lines(chunks, clean_up=lines is not None)
+                    else:
+                        self._delete_dropped(chunks)
+                except (OSError, ProjectFileError) as e:
+                    error, self._dropped_clips = e, dropped
+                    self._keep_ends(ends, outdated)
+        except OSError as e:    # the lines are locked by another process
+            error = e
             with self._chunks_lock.in_process():
                 self._forget_renders(ends)
-                self._unsaved_ends.extend(ends)
-                self._unsaved_version += 1
-                self._save_later()
-            return {}
-        return {uid: why for uid, why in outdated.items() if why}
+                self._keep_ends(ends, outdated)
+        if error:
+            print(f"The ends of {len(ends)} render(s) are not saved yet: {error}")
+        return outdated
+
+    def _keep_ends(self, ends, outdated):
+        """Have these ends wait in _unsaved_ends; caller holds _chunks_lock or its in_process(). What the lines in
+        `outdated` got nothing of is not for them later either: they were reported so, and their clip has no check."""
+        for end in ends:
+            if end.row.uid in outdated and end.fields:
+                if end.fields.get("audio_path"):
+                    self._dropped_clips.add(end.fields["audio_path"])
+                end.fields = None
+        self._unsaved_ends.extend(ends)
+        self._unsaved_version += 1
+        self._save_later()
 
     def _forget_renders(self, ends):
         """No render works on these lines any more; caller holds _chunks_lock or its in_process().
@@ -670,21 +690,25 @@ class ProjectManager:
             if self._unsaved_clips.get(end.row.uid) is end:
                 del self._unsaved_clips[end.row.uid]
 
-    def _write_lines(self, chunks):
+    def _write_lines(self, chunks, clean_up=True):
         """Write the lines that _read_chunks returned in this hold of _chunks_lock, with what was changed in
-        them. What waited in memory is in the file then."""
+        them. What waited in memory is in the file then. Without `clean_up` the _dropped_clips wait for the next
+        write: when the voices could not be read, _delete_dropped would try that for as long again."""
         atomic_json_write(chunks, self.chunks_path)
         if self._save_timer is not None:
             self._save_timer.cancel()
             self._save_timer = None
         self._unsaved_checks.clear()
         self._unsaved_ends.clear()
-        self._delete_dropped(chunks)
+        if clean_up:
+            self._delete_dropped(chunks)
 
     def _delete_dropped(self, chunks):
-        """Delete the _dropped_clips that neither the lines in chunks.json (`chunks`) nor the voices name. A clip
-        that a player holds, or whose users cannot be read, is tried again after the next write. Returns the
-        number deleted."""
+        """Delete the _dropped_clips that neither the lines nor the voices name; `chunks` are the lines that
+        chunks.json has now. A clip that a player holds, or whose users cannot be read, is tried again after the
+        next write. Returns the number deleted.
+        CLAUDE CODE: Only files that are directly in voicelines/: a line can name any path as its clip, since a
+        request (restore) or a damaged file can."""
         if not self._dropped_clips:
             return 0
         try:
@@ -693,14 +717,15 @@ class ProjectManager:
             return 0
         # CLAUDE CODE: By file name only: no two clips have the same one, and clip_key of every line takes too long here.
         named = {re.split(r"[\\/]", c["audio_path"])[-1].lower() for c in chunks if c.get("audio_path")}
-        deleted = 0
+        deleted, folder = 0, os.path.normcase(os.path.realpath(self.voicelines_dir))
         for clip in sorted(self._dropped_clips):
-            if os.path.basename(clip).lower() not in named and voice_assets.clip_key(self.root_dir, clip) not in used:
+            path = os.path.realpath(os.path.join(self.root_dir, clip))      # also of a short Windows name
+            name = os.path.basename(path)
+            if os.path.normcase(os.path.dirname(path)) == folder and os.path.isfile(path) \
+                    and name.lower() not in named and voice_assets.clip_key(self.root_dir, f"voicelines/{name}") not in used:
                 try:
-                    os.remove(os.path.join(self.root_dir, clip))
+                    os.remove(path)
                     deleted += 1
-                except FileNotFoundError:
-                    pass
                 except OSError:
                     continue
             self._dropped_clips.discard(clip)
@@ -709,7 +734,8 @@ class ProjectManager:
     def remove_render_leftovers(self):
         """Delete what a render of an earlier run of the app left when it was stopped: its temporary files, and
         clips of lines that name another one. A clip whose line is gone stays: Undo may bring the line back.
-        Call it as resume_interrupted_checks. Returns the number of clips deleted."""
+        Call it as resume_interrupted_checks. Returns the number of clips deleted. Raises OSError, with every
+        clip left, while ends of renders wait that cannot be written."""
         with self._chunks_lock:
             if self._rendering:
                 return 0
@@ -717,6 +743,8 @@ class ProjectManager:
                 if name.startswith(("temp_batch_", "temp_chunk_")) and name.endswith(".wav"):
                     _remove_unless_in_use(os.path.join(self.root_dir, name))
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            if chunks and self._unsaved_ends:
+                self._write_lines(chunks)       # until then the file names the clips of before
             uids = {c["uid"] for c in chunks}
             for name in os.listdir(self.voicelines_dir):
                 match = _CLIP_NAME.fullmatch(name)
@@ -755,8 +783,11 @@ class ProjectManager:
             if not self._unsaved_checks and not self._unsaved_ends:
                 return
             if not os.path.exists(self.chunks_path):
+                self._dropped_clips.update(end.fields["audio_path"] for end in self._unsaved_ends
+                                           if end.fields and end.fields.get("audio_path"))
                 self._unsaved_checks.clear()
                 self._unsaved_ends.clear()
+                self._delete_dropped([])
                 return
             try:
                 self._write_lines(self._read_chunks())
@@ -1557,14 +1588,19 @@ class ProjectManager:
         with self._sent_chunk_lists_lock:
             return version in self._sent_chunk_lists
 
-    def row_numbers(self, uids, most=30):
-        """" (#3, #7)": where these lines are in the list now, for a text to the user; "" when nobody can tell."""
-        uids = set(uids)
+    def row_numbers(self):
+        """A function that gives " (#3, #7)" for the uids of lines: where they are in the list of now, for a text
+        to the user; "" when nobody can tell."""
         try:
-            rows = [f"#{n}" for n, chunk in enumerate(self.load_chunks(), 1) if chunk["uid"] in uids]
+            order = [chunk["uid"] for chunk in self.load_chunks()]
         except (ProjectFileError, OSError):
-            return ""
-        return f" ({', '.join(rows[:most])}{', ...' if len(rows) > most else ''})" if rows else ""
+            order = []
+
+        def named(uids, most=30):
+            uids = set(uids)
+            rows = [f"#{n}" for n, uid in enumerate(order, 1) if uid in uids]
+            return f" ({', '.join(rows[:most])}{', ...' if len(rows) > most else ''})" if rows else ""
+        return named
 
     def _store_clip(self, temp_path, row):
         """Move the rendered WAV of a line (RowSnapshot) into voicelines/ under a name that no clip had before;
@@ -1600,7 +1636,10 @@ class ProjectManager:
         with self._chunks_lock:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             chunk = next((c for c in chunks if c["uid"] == uid), None)
-            why = self._outdated(chunk, expected, lines) if expected else LINE_DELETED if chunk is None else None
+            if expected:
+                why = self._outdated(chunk, expected, lines)
+            else:       # an empty line is not accepted for a render, so it was emptied since
+                why = LINE_DELETED if chunk is None else None if chunk.get("text", "").strip() else LINE_EDITED
             if why:
                 print(f"Line {uid} is not rendered: {why}")
                 return INVALIDATED, why
@@ -1988,8 +2027,9 @@ class ProjectManager:
                 "audio_seconds": 0.0, "wall_seconds": 0.0}
 
     def _take_lines(self, uids, lines, results, mark=False):
-        """The RowSnapshots of those of the lines `uids` that have text, in this order; a line that is gone goes
-        into `results`. With `mark` the lines are "generating" from here on, until _end_renders."""
+        """The RowSnapshots of the lines `uids`, in this order. One that is gone, or has no text any more (such
+        lines are not accepted for a render), goes into `results`. With `mark` the lines are "generating" from here
+        on, until _end_renders."""
         with self._chunks_lock:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             by_uid, rows = {c["uid"]: c for c in chunks}, []
@@ -1997,7 +2037,9 @@ class ProjectManager:
                 chunk = by_uid.get(uid)
                 if chunk is None:
                     results["invalidated"][uid] = LINE_DELETED
-                elif chunk.get("text", "").strip():
+                elif not chunk.get("text", "").strip():
+                    results["invalidated"][uid] = LINE_EDITED
+                else:
                     rows.append(lines.snapshot(chunk, next(self._orders)))
             if mark and rows:
                 for row in rows:
@@ -2323,7 +2365,7 @@ class ProjectManager:
             if unrendered:
                 stopped.update(c["uid"] for c in unrendered)
                 log(f"Clip check: {len(unrendered)} line(s) could not be rendered again and keep the clip that "
-                    f"failed{self.row_numbers(stopped)}: {unrendered[0]['error']}")
+                    f"failed{self.row_numbers()(stopped)}: {unrendered[0]['error']}")
             if not failed_chunks or n > passes:
                 break
             if cancel_check and cancel_check():
@@ -2340,7 +2382,7 @@ class ProjectManager:
                 last_heard[c["uid"]] = heard
             if repeated:
                 log(f"Clip check: {len(repeated)} line(s) failed twice with the same transcript and are not "
-                    f"rendered again (review them in the Editor){self.row_numbers(repeated)}")
+                    f"rendered again (review them in the Editor){self.row_numbers()(repeated)}")
             failed = [c["uid"] for c in failed_chunks if c["uid"] not in stopped]
             if not failed:
                 break
@@ -2350,6 +2392,7 @@ class ProjectManager:
             again = self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
                                                cancel_check=cancel_check, split_halves=halves)
             self._invalidate(again["invalidated"], results)
+            results["stopped"] |= bool(again["cancelled"])
         return results
 
     def _failed_takes(self, uids, results):
@@ -2370,7 +2413,7 @@ class ProjectManager:
 
 
 def invalidated_texts(results, row_numbers):
-    """One text for each reason why lines got nothing from a render; row_numbers: ProjectManager.row_numbers."""
+    """One text for each reason why lines got nothing from a render; row_numbers: ProjectManager.row_numbers()."""
     by_reason = collections.defaultdict(list)
     for uid, why in results["invalidated"].items():
         by_reason[why].append(uid)
