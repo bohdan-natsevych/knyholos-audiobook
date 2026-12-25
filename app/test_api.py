@@ -2217,6 +2217,35 @@ def test_lines_without_a_route_are_refused():
         save_voices(RYAN)
 
 
+def test_a_direction_that_is_too_long_is_refused():
+    require_chunks()
+    require_local()
+    line = get("/api/chunks").json()[0]
+    speakers = [v["name"] for v in get("/api/voices").json()]
+    wav = os.path.join(shared["data_dir"], f"{TEST_PREFIX}direction.wav")
+    write_wav(wav)
+    engine = get("/api/config").json()["tts"]["clone_engine"]
+    try:
+        assert_status(post("/api/config", json={"tts": {"clone_engine": "drama3"}}), 200)
+        with open(os.path.join(shared["data_dir"], "voice_config.json"), "w", encoding="utf-8") as f:
+            json.dump({speaker: {"type": "clone", "ref_audio": wav, "ref_text": "Lorem."} for speaker in speakers}, f)
+        assert_status(post(line_url(0), json={"instruct": "x" * 305}), 200)
+        before = get("/api/chunks").json()
+        for endpoint, body in ((line_url(0, "/generate"), with_voices()), ("/api/generate_batch", with_lines([0])),
+                               ("/api/generate_batch_fast", with_lines([0]))):
+            r = post(endpoint, json=body)
+            assert_status(r, 409, endpoint)
+            if list(r.json().get("direction_errors", {})) != [line["uid"]] or "#1 (" not in r.json()["detail"]:
+                raise TestFailure(f"{endpoint}: unexpected refusal: {r.json()}")
+        if get("/api/chunks").json() != before:
+            raise TestFailure("A refused render changed the lines")
+    finally:
+        assert_status(post(line_url(0), json={"instruct": line.get("instruct", "")}), 200)
+        assert_status(post("/api/config", json={"tts": {"clone_engine": engine}}), 200)
+        save_voices(RYAN)
+        os.remove(wav)
+
+
 def test_one_narrator_renders_without_llm_and_designer():
     """CLAUDE CODE: On a server of its own, where nothing answers at the addresses of the LLM and of the
     voice design server and no TTS model can be loaded: a preset voice comes as far as the model, a clone
@@ -3488,6 +3517,7 @@ def run_all_tests():
     section("Voice routes")
     run_test("routes_endpoint", test_routes_endpoint)
     run_test("lines_without_a_route_are_refused", test_lines_without_a_route_are_refused)
+    run_test("a_direction_that_is_too_long_is_refused", test_a_direction_that_is_too_long_is_refused)
     run_test("render_with_a_stale_voice_revision_is_refused", test_render_with_a_stale_voice_revision_is_refused)
     run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
     run_test("a_designed_narrator_is_rendered_from_one_saved_clip", test_a_designed_narrator_is_rendered_from_one_saved_clip)

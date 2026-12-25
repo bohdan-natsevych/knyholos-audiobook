@@ -29,19 +29,14 @@ from utils import (MissingBookError, ProjectFileError, atomic_json_write, get_sp
                    replace_with_retries, save_narration, source_id)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry
-from render_request import draw_seed, render_request
+from render_request import (MIN_TEXT_CHARS, DirectionTooLong, draw_seed, render_request, segments_for, split_in_two,
+                            split_long_text, text_budget)
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
 MAX_CHUNK_CHARS = 500
-# CLAUDE CODE: Shortest chunk text limit, however much an engine adds to the text.
-MIN_CHUNK_CHARS = 50
-# CLAUDE CODE: Silence between the two halves of a line rendered in halves (last clip check retry).
-HALF_JOIN_PAUSE_MS = 300
-# CLAUDE CODE: A half cut at a space ends with a word of at least this many letters when it can:
-# shorter words (и, к, of, the) belong to the next phrase, and a half ending in one made Drama 3
-# add a junk word to finish it.
-HALF_CUT_WORD_LETTERS = 4
+# CLAUDE CODE: Silence between the parts of a line that is rendered in parts (_LineRoutes.requests).
+PART_JOIN_PAUSE_MS = 300
 
 # Voice config fields that change how a clip sounds; part of each clip's render signature.
 _VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
@@ -57,58 +52,6 @@ def _is_structural_text(text):
     if len(stripped) < 80 and not stripped[-1] in '.!?':
         return True
     return False
-
-
-# Places to cut a line, best first: sentence ends, clause punctuation, spaces.
-_CUT_PATTERNS = (r"[.!?…][\"'»”)]*\s", r"[,;:–—]\s", r"\s")
-
-
-def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
-    """Split `text` into pieces of at most max_chars, preferring sentence ends,
-    then clause punctuation, then spaces. Text without any of them is cut hard."""
-    text = text.strip()
-    pieces = []
-    while len(text) > max_chars:
-        window = text[:max_chars + 1]
-        cut = -1
-        for pattern in _CUT_PATTERNS:
-            matches = list(re.finditer(pattern, window))
-            if matches:
-                cut = matches[-1].end()
-                break
-        if cut <= 0:
-            cut = max_chars
-        pieces.append(text[:cut].strip())
-        text = text[cut:].strip()
-    if text:
-        pieces.append(text)
-    return pieces
-
-
-def split_in_two(text):
-    """`text` as two pieces, cut at the sentence end nearest its middle, else at
-    clause punctuation, else at a space after a word of HALF_CUT_WORD_LETTERS
-    letters (each only in the middle half of the text), else at any space nearest
-    the middle; [text] when there is no place to cut."""
-    text = text.strip()
-    middle = len(text) / 2
-
-    def in_middle(cut):
-        return len(text) / 4 <= cut <= len(text) * 3 / 4
-
-    def after_long_word(cut):
-        return sum(ch.isalpha() for ch in text[:cut].split()[-1]) >= HALF_CUT_WORD_LETTERS
-
-    for n, pattern in enumerate(_CUT_PATTERNS):
-        cuts = [m.end() for m in re.finditer(pattern, text) if 0 < m.end() < len(text)]
-        if n < len(_CUT_PATTERNS) - 1:
-            cuts = [c for c in cuts if in_middle(c)]
-        else:
-            cuts = [c for c in cuts if in_middle(c) and after_long_word(c)] or cuts
-        if cuts:
-            cut = min(cuts, key=lambda c: abs(c - middle))
-            return [text[:cut].strip(), text[cut:].strip()]
-    return [text]
 
 
 def check_failed(chunk):
@@ -128,7 +71,7 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
     """Group consecutive entries by same speaker into chunks up to max_chars.
 
     `text_limit(speaker, instruct)`, when given, caps a chunk's text further (at
-    least MIN_CHUNK_CHARS): what the TTS input allows beside what the engine adds.
+    least MIN_TEXT_CHARS): what the TTS input allows beside what the engine adds.
     An entry longer than its limit is split at sentence or clause boundaries.
     A scene break record ends the current chunk and sets scene_break_after on
     it; a heading record becomes its own chunk with "heading": true. Text is
@@ -160,7 +103,7 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
 
         speaker = get_speaker(entry)
         instruct = entry.get("instruct", "")
-        limit = max_chars if text_limit is None else max(MIN_CHUNK_CHARS, min(max_chars, text_limit(speaker, instruct)))
+        limit = max_chars if text_limit is None else max(MIN_TEXT_CHARS, min(max_chars, text_limit(speaker, instruct)))
         pieces = split_long_text(entry.get("text", ""), limit) or [""]
         for n, text in enumerate(pieces):
             # Only the last piece of an entry carries the entry's pause_after.
@@ -220,6 +163,7 @@ class _LineRoutes:
         canonical speaker, that speaker's voice settings and reference files, and the engine, model
         and language of its route. Raises RouteError."""
         canonical, route = self.voice(chunk)
+        self.requests(chunk)    # raises for a direction that is too long
         voice = self._voice_config[canonical]
         # CLAUDE CODE: Hashed into every stored render_sig: a renamed key or a changed "mode" makes
         # the clips of all books stale.
@@ -244,10 +188,16 @@ class _LineRoutes:
         except routing.RouteError:
             return False
 
-    def request(self, row, attempt=0, drawn_seed=None):
-        """The render_request.RenderRequest of a line (RowSnapshot) that has a route."""
-        return render_request(row.content(), self._voice_config[row.canonical], row.route,
-                              self._config["tts"]["batch_seed"], attempt, drawn_seed)
+    def requests(self, chunk, attempt=0, drawn_seed=None, split=False):
+        """The render_request.RenderRequest of each part of a line, in their order: one, unless its text is too long
+        for one pass of the engine (segments_for). With `split` each of these is cut in two again. Raises RouteError."""
+        canonical, route = self.voice(chunk)
+        request = render_request(chunk, self._voice_config[canonical], route, self._config["tts"]["batch_seed"],
+                                 attempt, drawn_seed)
+        texts = segments_for(request, route, get_speaker(chunk))
+        if split:
+            texts = [half for text in texts for half in split_in_two(text)]
+        return [replace(request, text=text) for text in texts]
 
     def snapshot(self, chunk, order):
         """The line as a render takes it now (RowSnapshot)."""
@@ -312,30 +262,23 @@ class _RenderEnd:
 
 def chunk_text_limit(voice_config, config):
     """CLAUDE CODE: text_limit for group_into_chunks when the engine of clone voices has a
-    limit (Route.max_input_chars): the longest text whose Drama 3 input
-    (drama3_tts.compose_input: the line's direction, and the voice's traits under
-    line_and_traits) fits it, so each line is one generation pass. Speakers without a voice
+    limit (Route.max_input_chars): the longest text that is one segment (render_request.segments_for)
+    with the line's direction, so each line is one generation pass. Speakers without a voice
     yet count as clone voices (persona voices are). None for an engine without a limit."""
-    limit = routing.clone_route(config).max_input_chars
-    if limit is None:
+    clone = routing.clone_route(config)
+    if clone.max_input_chars is None:
         return None
-    mode = config["tts"]["clone_instruct_mode"]
     lines = _LineRoutes(voice_config, config)
 
     def text_limit(speaker, instruct):
-        try:
-            if lines.voice({"speaker": speaker})[1].max_input_chars is None:
-                return MAX_CHUNK_CHARS * 100
-        except routing.RouteError:
-            pass
+        voice, route = {}, clone
         try:
             voice = voice_config.get(routing.canonical_speaker(speaker, voice_config)) or {}
+            route = lines.voice({"speaker": speaker})[1]
         except routing.RouteError:
-            voice = {}
-        direction = "" if mode == "reference_only" else instruct
-        traits = (voice.get("character_style") or voice.get("default_style") or "") \
-            if mode == "line_and_traits" else ""
-        return limit - len(drama3_tts.compose_input("", direction, traits))
+            pass
+        budget = text_budget(render_request({"instruct": instruct}, voice, route, None), route)
+        return MAX_CHUNK_CHARS * 100 if budget is None else budget
     return text_limit
 
 
@@ -1442,6 +1385,21 @@ class ProjectManager:
         return {speaker: route.reason for speaker, route in self.routes(speakers, config).items()
                 if isinstance(route, routing.RouteError)}
 
+    def direction_errors(self, uids):
+        """{uid: (row number, speaker, reason)} of those of the lines `uids` whose direction leaves no room for their text
+        in one pass of the engine (render_request.segments_for). Lines without a route are not among them."""
+        lines, asked, found = _LineRoutes(self._load_voice_config(), self._load_config()), set(uids), {}
+        for n, chunk in enumerate(self.load_chunks(), 1):
+            if chunk["uid"] not in asked:
+                continue
+            try:
+                lines.requests(chunk)
+            except DirectionTooLong as e:
+                found[chunk["uid"]] = n, e.speaker, e.reason
+            except routing.RouteError:
+                pass
+        return found
+
     def routes(self, speakers=None, config=None):
         """{speaker: its routing.Route or the RouteError}, for the arguments of route_errors. Lines with
         text but no speaker are those of routing.NO_SPEAKER."""
@@ -1623,11 +1581,7 @@ class ProjectManager:
 
     def _rendered_fields(self, temp_path, row, request, config):
         """Move the WAV of a line that `request` made into voicelines/; returns (the line's chunk fields, the job of
-        its clip check or None). Raises for a WAV without sound."""
-        if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-            raise RuntimeError("The engine wrote no audio file for this line")
-        if sf.info(temp_path).frames == 0:
-            raise RuntimeError("Generated audio has 0 duration")
+        its clip check or None)."""
         fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, request, config)
         return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
 
@@ -1689,14 +1643,18 @@ class ProjectManager:
             print(f"Resolving alias: '{row.speaker}' -> '{row.canonical}'")
         print(f"Generating line {row.uid}: speaker={row.speaker}, instruct='{row.instruct}', text='{row.text[:50]}...'")
         # CLAUDE CODE: A name of its own: two jobs can render the same line.
-        temp_path = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav")
+        temp_path, parts = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav"), []
         try:
             # Pass canonical speaker to the TTS engine so it uses the aliased config
-            request = row.lines.request(row)
-            engine.generate_voice(request, row.canonical, voice_config, temp_path)
-            return self._rendered_fields(temp_path, row, request, config)
+            requests = row.lines.requests(row.content())
+            parts = [f"{temp_path[:-4]}_{n}.wav" for n in range(len(requests))]
+            for request, path in zip(requests, parts):
+                engine.generate_voice(request, row.canonical, voice_config, path)
+            _join_parts(parts, temp_path)
+            return self._rendered_fields(temp_path, row, requests[0], config)
         finally:
-            _remove_unless_in_use(temp_path)
+            for path in (temp_path, *parts):
+                _remove_unless_in_use(path)
 
     @staticmethod
     def _failed_fields(reason):
@@ -2185,7 +2143,7 @@ class ProjectManager:
             progress_callback: Optional callback(results so far, total) for progress updates
             cancel_check: Optional callable returning True when cancellation is requested
             attempt: 0, or the number of the retry (render_request: a retry has a random seed)
-            split_parts: Render each line as two halves (split_in_two) joined into one clip
+            split_parts: Render each line in shorter parts joined into one clip (_LineRoutes.requests)
 
         Returns:
             the results (_new_results)
@@ -2254,7 +2212,7 @@ class ProjectManager:
         """Render these lines (RowSnapshot) with one call of the engine, except those that cannot be: `unusable` is
         _reference_errors. Their ends are recorded when it returns or raises."""
         ends = {row.uid: _RenderEnd(row) for row in rows}
-        requests, halves, checks, made_by = [], {}, [], {}
+        requests, checks = {}, []     # requests: {uid: those of the line's parts}
         # CLAUDE CODE: The lines that one call renders share their random seed, or each would need a call of its own.
         call_seed = draw_seed()
         for row in rows:
@@ -2263,19 +2221,18 @@ class ProjectManager:
             if error:
                 ends[row.uid].fields = self._failed_fields(error)
                 continue
-            request = made_by[row.uid] = row.lines.request(row, attempt, call_seed if row.route.one_seed_per_call else None)
-            pieces = split_in_two(request.text) if split_parts else [request.text]
-            keys = [row.uid] if len(pieces) == 1 else [f"{row.uid}_{n + 1}" for n in range(len(pieces))]
-            if len(keys) > 1:
-                halves[row.uid] = keys
-            requests += [{"uid": key, "speaker": row.canonical, "request": replace(request, text=piece)}
-                         for key, piece in zip(keys, pieces)]
+            requests[row.uid] = row.lines.requests(
+                row.content(), attempt, call_seed if row.route.one_seed_per_call else None, split_parts)
+        parts = {uid: [uid] if len(asked) == 1 else [f"{uid}_{n}" for n in range(len(asked))] for uid, asked in requests.items()}
+        line_of = {part: uid for uid in parts for part in parts[uid]}
+        waiting = {uid: set(parts[uid]) for uid in parts}
 
         def store(uid):
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
             end = ends[uid]
             try:
-                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, made_by[uid], config)
+                _join_parts([self._temp_batch_path(part) for part in parts[uid]], self._temp_batch_path(uid))
+                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, requests[uid][0], config)
             except Exception as e:
                 end.fields = self._failed_fields(e)
                 return None
@@ -2286,8 +2243,10 @@ class ProjectManager:
         # line when it is done: its clip is stored and its check starts at once, while
         # the batch renders on. Its end waits in _unsaved_clips (where a check result
         # that comes first is applied) and is recorded with the batch.
-        def on_item(uid):
-            if uid not in ends or uid in halves or ends[uid].fields:
+        def on_item(part):
+            uid = line_of[part]
+            waiting[uid].discard(part)
+            if waiting[uid] or ends[uid].fields:
                 return
             check = store(uid)
             with self._chunks_lock.in_process():
@@ -2297,58 +2256,36 @@ class ProjectManager:
 
         try:
             if requests:
-                rendered = engine.generate_batch(requests, voice_config, self.root_dir, on_item=on_item)
-                if halves:
-                    rendered = self._join_halves(rendered, halves)
-                for uid in rendered["completed"]:
-                    if uid in ends and not ends[uid].fields:
+                rendered = engine.generate_batch(
+                    [{"uid": part, "speaker": ends[uid].row.canonical, "request": request}
+                     for uid in requests for part, request in zip(parts[uid], requests[uid])],
+                    voice_config, self.root_dir, on_item=on_item)
+                completed, errors = set(rendered["completed"]), dict(rendered["failed"])
+                for uid in requests:
+                    if ends[uid].fields:
+                        continue
+                    # CLAUDE CODE: A line that the engine did not report was not rendered either.
+                    missing = [errors.get(part, "TTS engine returned no result for this chunk")
+                               for part in parts[uid] if part not in completed]
+                    if missing:
+                        ends[uid].fields = self._failed_fields("; ".join(dict.fromkeys(missing)))
+                    else:
                         checks.append(store(uid))
-                errors = dict(rendered["failed"])
-                for uid, end in ends.items():
-                    if not end.fields:
-                        # CLAUDE CODE: A line that the engine did not report was not rendered either.
-                        end.fields = self._failed_fields(errors.get(uid, "TTS engine returned no result for this chunk"))
         except BaseException:
             self._end_renders(ends.values())
             raise
         finally:
-            for request in requests:
-                _remove_unless_in_use(self._temp_batch_path(request["uid"]))
+            for key in (*line_of, *parts):
+                _remove_unless_in_use(self._temp_batch_path(key))
         outdated = self._end_and_count(list(ends.values()), results)
         self._submit_checks([job for job in checks if job and job["uid"] not in outdated], config, self._batch)
-
-    def _join_halves(self, batch_results, halves):
-        """Batch results with each line's two rendered halves joined into the clip of the line
-        (HALF_JOIN_PAUSE_MS apart); a line fails when a half failed."""
-        half_keys = {key for keys in halves.values() for key in keys}
-        completed = set(batch_results["completed"])
-        errors = dict(batch_results["failed"])
-        joined = {"completed": [uid for uid in batch_results["completed"] if uid not in half_keys],
-                  "failed": [(uid, e) for uid, e in batch_results["failed"] if uid not in half_keys]}
-        for uid, keys in halves.items():
-            try:
-                missing = [key for key in keys if key not in completed]
-                if missing:
-                    joined["failed"].append((uid, "; ".join(errors.get(k, "no audio for a half") for k in missing)))
-                    continue
-                parts = [sf.read(self._temp_batch_path(key), dtype="float32") for key in keys]
-                sr = parts[0][1]
-                if any(rate != sr for _, rate in parts):
-                    raise ValueError("halves have different sample rates")
-                gap = np.zeros(sr * HALF_JOIN_PAUSE_MS // 1000, dtype=np.float32)
-                audio = np.concatenate([parts[0][0], gap] + [a for a, _ in parts[1:]])
-                sf.write(self._temp_batch_path(uid), audio, sr)
-                joined["completed"].append(uid)
-            except Exception as e:
-                joined["failed"].append((uid, f"Joining the halves failed: {e}"))
-        return joined
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
         """Render the lines `uids` with first_pass(uids), then re-render those whose
         clip check failed, after every other line, up to tts.check_retry_passes
         times (default 3). Each retry uses a new random seed; the last one renders
-        each line as two halves joined into one clip.
+        each line in shorter parts joined into one clip (_LineRoutes.requests).
 
         Returns first_pass's results plus "check_failed": uids of lines that
         still fail after the last retry, and "stopped": whether cancel_check() left
@@ -2400,11 +2337,11 @@ class ProjectManager:
             failed = [c["uid"] for c in failed_chunks if c["uid"] not in stopped]
             if not failed:
                 break
-            halves = n == passes
+            split = n == passes
             log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
-                + (", rendering each as two halves" if halves else ""))
+                + (", rendering each in halves" if split else ""))
             again = self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check,
-                                               attempt=n, split_parts=halves)
+                                               attempt=n, split_parts=split)
             self._invalidate(again["invalidated"], results)
             results["stopped"] |= bool(again["cancelled"])
         return results
@@ -2433,6 +2370,25 @@ def invalidated_texts(results, row_numbers):
         by_reason[why].append(uid)
     return [f"{len(by_reason[why])} line(s) got no clip from this render, because meanwhile {why}"
             f"{row_numbers(by_reason[why])}" for why in INVALIDATED_REASONS if why in by_reason]
+
+
+def _join_parts(parts, path):
+    """Make the WAV files `parts` that an engine wrote one, in their order, PART_JOIN_PAUSE_MS apart; a single one is
+    moved. Raises when one is missing or has no sound: its words would be missing."""
+    for part in parts:
+        if not os.path.exists(part) or os.path.getsize(part) == 0:
+            raise RuntimeError("The engine wrote no audio file for this line")
+        if sf.info(part).frames == 0:
+            raise RuntimeError("Generated audio has 0 duration")
+    if len(parts) == 1:
+        os.replace(parts[0], path)
+        return
+    sounds = [sf.read(part, dtype="float32") for part in parts]
+    rate = sounds[0][1]
+    if any(sr != rate for _, sr in sounds):
+        raise ValueError("the parts of the line have different sample rates")
+    gap = np.zeros(rate * PART_JOIN_PAUSE_MS // 1000, dtype=np.float32)
+    sf.write(path, np.concatenate([piece for audio, _ in sounds for piece in (gap, audio)][1:]), rate)
 
 
 def _remove_unless_in_use(path):

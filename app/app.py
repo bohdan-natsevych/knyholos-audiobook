@@ -777,8 +777,8 @@ def _without_empty_lines(uids: List[str]) -> tuple[List[str], List[str]]:
 
 
 def _require_routes(uids: List[str]):
-    """409 while nothing renders the voice of one of the lines `uids` (routing.resolve); all such
-    speakers are named. Call it for every render, after _require_text_integrity and
+    """409 while nothing renders the voice of one of the lines `uids` (routing.resolve; all such
+    speakers are named), or the direction of one is too long (all such lines are named). Call it for every render, after _require_text_integrity and
     _without_fallback_rows, and without an await before the work starts."""
     asked = set(uids)
     speakers = {get_speaker(chunk) for chunk in project_manager.load_chunks()
@@ -789,6 +789,12 @@ def _require_routes(uids: List[str]):
         more = f"; and {len(errors) - 5} more" if len(errors) > 5 else ""
         raise LinesNotReady(f"Speakers without a voice that can be rendered ({len(errors)}): {named}{more}",
                             route_errors=errors)
+    too_long = project_manager.direction_errors(uids)
+    if too_long:
+        named = "; ".join(f"#{n} ({speaker}): {reason}" for n, speaker, reason in list(too_long.values())[:5])
+        more = f"; and {len(too_long) - 5} more" if len(too_long) > 5 else ""
+        raise LinesNotReady(f"Lines whose direction is too long ({len(too_long)}): {named}{more}",
+                            direction_errors={uid: reason for uid, (_, _, reason) in too_long.items()})
 
 
 def _log_skipped_rows(job: jobs.Job, skipped: List[str], empty: List[str]):

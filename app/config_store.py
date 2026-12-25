@@ -105,7 +105,7 @@ class TTSConfig(_Settings):
     drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)
     max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
     # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
-    # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).
+    # early are re-rendered after the others, up to check_retry_passes times (the last time in halves).
     check_clips: bool = True
     check_retry_passes: int = Field(default=3, ge=0, le=10)
     # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave

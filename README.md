@@ -265,7 +265,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
-- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in two halves). On by default
+- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in halves). On by default
 - **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
 - **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
@@ -357,6 +357,8 @@ Fine-tune your audiobook before export:
 - **Merge all** - Combine chunks into final audiobook
 
 **Text check** above the table compares the words of the lines with the whole book and lists every difference with its place in both: missing, moved, extra, repeated and changed words. Rendering, merging and exporting wait until each one is fixed in its line or approved with a note. It also lists the lines that lost their speakers in a failed script chunk; they are not rendered until you give them a character or mark **Speaker is fine**.
+
+A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
 
 Every clip records the text, voice and engine settings that produced it. A line whose text, voice, reference clip or engine changed shows as pending again. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
 

@@ -7764,6 +7764,99 @@ class RenderRequestTests(unittest.TestCase):
         sent, lines, _ = self.rendered({s: self.clone for s in "ABC"}, rows, "batch")
         self.assertEqual(len({c["clip_seed"] for c in lines}), 5)      # Drama 3 renders line by line
 
+    ENGLISH = ("The road went on along the river, and nobody said a word for a long time. " * 7)[:488].strip() + "!"
+    RUSSIAN = ("Дорога шла вдоль реки, и до́лго никто не говорил ни слова [так было всегда]. " * 7).strip()
+    HEADING = "ГЛАВА ПЕРВАЯ, в которой " + "отряд покидает город и отправляется на север " * 8 + "без проводника"
+
+    def assert_segments(self, sent, line, text, direction="", budget=300):
+        """The requests `sent` for the row `line` hold `text` word for word and fit the budget; the row has one clip."""
+        parts = [request.removeprefix(direction) for request, _, _ in sent]
+        self.assertTrue(all(request.startswith(direction) and len(request) <= budget for request, _, _ in sent), sent)
+        self.assertEqual(" ".join(parts).split(), text.replace("[", "(").replace("]", ")").split())
+        self.assertEqual(line["text"], text)
+        self.assertEqual(os.listdir(os.path.join(self.root, "voicelines")), [os.path.basename(line["audio_path"])])
+        self.assertAlmostEqual(sf.info(os.path.join(self.root, line["audio_path"])).duration,
+                               0.1 * len(parts) + 0.3 * (len(parts) - 1), places=3)
+        self.assertEqual([name for name in os.listdir(self.root) if name.startswith("temp_")], [])
+        return parts
+
+    def test_long_row_renders_as_segments(self):
+        self.assertEqual(len(self.ENGLISH), 489)
+        traits = {**self.clone, "character_style": "Male, low, " + "calm, " * 15 + "slow."}
+        for text in (self.ENGLISH, self.RUSSIAN, self.HEADING):
+            for voice, mode, direction in ((self.clone, "line_only", "[sad] "),
+                                           (traits, "line_and_traits", f"[sad; m{traits['character_style'][1:-1]}] ")):
+                segments = None
+                for how in ("line", "parallel", "batch", "retry", "halves"):
+                    with self.subTest(text[:9], mode=mode, how=how):
+                        shutil.rmtree(os.path.join(self.root, "voicelines"), ignore_errors=True)
+                        sent, [line], _ = self.rendered({"A": voice}, [("A", text, "Sad.")], how, clone_instruct_mode=mode)
+                        parts = self.assert_segments(sent, line, text, direction)
+                        segments = segments or parts
+                        self.assertGreater(len(segments), 1)
+                        self.assertEqual(len(parts), len(segments) * (2 if how == "halves" else 1))
+                        self.assertEqual({seed for _, _, seed in sent}, {line["clip_seed"]})
+                        if how != "halves":
+                            self.assertEqual(parts, segments)
+        # An engine without a limit gets the whole line.
+        for how in ("line", "batch"):
+            shutil.rmtree(os.path.join(self.root, "voicelines"))
+            sent, _, _ = self.rendered({"A": self.clone}, [("A", self.ENGLISH, "Sad.")], how, clone_engine="qwen")
+            self.assertEqual([text for text, _, _ in sent], [self.ENGLISH])
+
+    def test_a_line_that_was_built_to_fit_is_one_segment(self):
+        """chunk_text_limit and segments_for agree on what fits."""
+        config, voices = _settings(clone_instruct_mode="line_and_traits"), {"A": self.clone}
+        lines = project._LineRoutes(voices, config)
+        for instruct in ("", "Sad.", "x" * 200, "x" * 238):
+            entry = {"speaker": "A", "text": self.RUSSIAN * 3, "instruct": instruct}
+            rows = project.group_into_chunks([entry], text_limit=project.chunk_text_limit(voices, config))
+            self.assertGreater(len(rows), 4)
+            for row in rows:
+                self.assertEqual([request.text for request in lines.requests(row)], [row["text"]])
+
+    def test_where_a_long_text_is_cut(self):
+        for text, expected in (("One is here. Two is there, and three is not", ["One is here.", "Two is there,", "and three is not"]),
+                               ("Alpha bravo, charlie delta echo", ["Alpha bravo,", "charlie delta echo"]),
+                               ("Alpha bravo charlie is it so", ["Alpha bravo charlie", "is it so"]),
+                               ("Он ушел далеко и он не был с ней", ["Он ушел далеко", "и он не был с ней"]),
+                               ("Он не был с ней и не был один", ["Он не был с ней и не был", "один"]),
+                               ("x" * 30, ["x" * 25, "x" * 5])):
+            with self.subTest(text):
+                self.assertEqual(render_request.split_long_text(text, 25), expected)
+        # No piece without a word: an engine makes up sounds for one.
+        self.assertEqual(render_request.split_long_text("Alpha bravo charlie delta. …", 26), ["Alpha bravo charlie", "delta. …"])
+        self.assertEqual(render_request.split_in_two("Alpha. — —"), ["Alpha. — —"])
+
+    def test_a_direction_that_leaves_no_room_fails_with_the_reason(self):
+        """It became too long after the request was accepted."""
+        long = "x" * 305
+        for mode, instruct, style, advice in (("line_only", long, "", "at least 48 characters"),
+                                              ("line_and_traits", "x" * 200, "y" * 100, "at least 45 characters"),
+                                              ("line_and_traits", "Sad.", "y" * 290, "Line emotion only")):
+            utils.atomic_json_write({"tts": {"clone_instruct_mode": mode, "check_clips": False}}, self.config)
+            utils.atomic_json_write({"A": {**self.clone, "character_style": style}}, os.path.join(self.root, "voice_config.json"))
+            for how in ("line", "parallel", "batch"):
+                with self.subTest(mode=mode, how=how), contextlib.redirect_stdout(io.StringIO()):
+                    pm = project.ProjectManager(self.root)
+                    pm.save_chunks([{"id": n, "uid": f"u{n}", "speaker": "A", "text": "Да.", "instruct": i, "status": "pending",
+                                     "audio_path": None} for n, i in enumerate((instruct, ""))])
+                    pm.engine = _Engine()
+                    {"line": lambda: [pm.generate_chunk_audio(uid) for uid in ("u0", "u1")],
+                     "parallel": lambda: pm.generate_chunks_parallel(["u0", "u1"], 2),
+                     "batch": lambda: pm.generate_chunks_batch(["u0", "u1"], 2)}[how]()
+                    lines = pm.load_chunks()
+                    self.assertEqual(lines[0]["status"], "error")
+                    self.assertIn(advice, lines[0]["error"])
+                    self.assertEqual(lines[1]["status"], "error" if len(style) > 262 else "done")
+                    self.assertEqual([c["status"] for c in pm.refresh_stale()], [c["status"] for c in lines])
+        # 40 characters are enough, one less is not.
+        lines = project._LineRoutes({"A": self.clone}, _settings())
+        row = {"speaker": "A", "text": "Да.", "instruct": "x" * 257}
+        self.assertEqual(len(lines.requests(row)), 1)
+        with self.assertRaises(routing.RouteError):
+            lines.requests({**row, "instruct": "x" * 258})
+
     def test_the_route_says_what_a_voice_uses(self):
         for mode, used in (("line_and_traits", (True, True)), ("line_only", (True, False)), ("reference_only", (False, False))):
             for engine in ("drama3", "qwen"):
@@ -10585,6 +10678,26 @@ class ProjectApiTests(ProjectAppCase):
                 self.renders(tasks)[name]()
                 self.run_tasks(tasks)
                 self.assertEqual(self.pm.load_chunks()[1]["status"], "done")
+
+    def test_a_direction_that_leaves_no_room_for_the_text_is_refused(self):
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        utils.atomic_json_write({**_custom_voices("A"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
+                                self.app.VOICE_CONFIG_PATH)
+        one, two = uids_at(self.pm, [0, 1])
+        for uid in (one, two):      # that of a preset voice has no limit
+            self.pm.update_chunk(uid, {"instruct": "x" * 305})
+        before = self.read("chunks.json")
+        with mock.patch.object(self.pm, "engine_and_settings", side_effect=AssertionError("the engine was used")):
+            for name, call in self.renders().items():
+                with self.subTest(name):
+                    reply = self.refused_reply(call)
+                    self.assertEqual(list(reply["direction_errors"]), [two])
+                    self.assertIn("at least 48 characters", reply["direction_errors"][two])
+                    self.assertIn(f"#2 (B): {reply['direction_errors'][two]}", reply["detail"])
+                    self.assertNotIn("#1", reply["detail"])
+        self.assertEqual((self.tasks.tasks, self.app._project_busy(), self.read("chunks.json")), ([], None, before))
+        self.pm.update_chunk(two, {"instruct": "x" * 257})
+        self.assertEqual({asyncio.run(self.app.generate_batch_endpoint(self.batch([0, 1]), self.tasks))["status"]}, {"started"})
 
     def test_lines_without_a_route_are_not_rendered(self):
         app = self.app
