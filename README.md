@@ -353,6 +353,7 @@ Fine-tune your audiobook before export:
 - **Edit inline** - Click to modify speaker, text, or instruct
 - **Generate single** - Regenerate just one chunk after editing
 - **Batch render** - Process all pending chunks (see Render Modes below)
+- **Regenerate All**, **Regenerate Speaker** - Render finished chunks anew. These, and **Gen** of a finished chunk, first say how many finished clips they replace and ask
 - **Play sequence** - Preview audio playback in order
 - **Merge all** - Combine chunks into final audiobook
 

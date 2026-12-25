@@ -1001,9 +1001,9 @@
                         <tr>
                             <td class="text-center align-top" style="min-width:110px;"><button class="btn btn-primary btn-sm w-100" id="btn-play-seq" onclick="playSequence()"><i class="fas fa-play me-1"></i>Play Sequence</button></td>
                             <td class="align-middle text-muted px-1">|</td>
-                            <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-success btn-sm w-100" id="btn-batch-fast" onclick="startRender(false)"><i class="fas fa-bolt me-1"></i>Render Pending</button></td>
+                            <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-success btn-sm w-100" id="btn-batch-fast" onclick="startRender()"><i class="fas fa-bolt me-1"></i>Render Pending</button></td>
                             <td class="align-middle text-muted px-1">|</td>
-                            <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-outline-success btn-sm w-100" id="btn-regen-all" onclick="startRender(true)"><i class="fas fa-redo me-1"></i>Regenerate All</button></td>
+                            <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-outline-success btn-sm w-100" id="btn-regen-all" onclick="regenerateAll()"><i class="fas fa-redo me-1"></i>Regenerate All</button></td>
                             <td class="text-center align-top"><button class="btn btn-danger btn-sm w-100" id="btn-cancel-render" onclick="cancelRender()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button></td>
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button><button class="btn btn-outline-secondary btn-sm" onclick="relabelSpeaker()" title="Give every line of this speaker another label"><i class="fas fa-tag me-1"></i>Relabel</button></div></td>
@@ -1455,6 +1455,13 @@
             });
         }
 
+        // CLAUDE CODE: The number in a field, null when the field is empty, which is not 0. The `value` of a field that
+        // holds no number, such as "-" or "1e", is '' too.
+        function numberIn(field, name) {
+            if (field.validity.badInput) throw new Error(`${name} is not a number.`);
+            return field.value === '' ? null : Number(field.value);
+        }
+
         // --- Setup Tab ---
 
         function toggleTTSMode() {
@@ -1551,11 +1558,7 @@
             return Object.fromEntries(Object.entries(fields).map(([name, id]) => {
                 const field = document.getElementById(id);
                 if (field.type === 'checkbox') return [name, field.checked];
-                if (field.type === 'number') {
-                    // CLAUDE CODE: The value of a field that holds no number, such as "-" or "1e", is '' too.
-                    if (field.validity.badInput) throw new Error(`${field.previousElementSibling.textContent} is not a number.`);
-                    return [name, field.value === '' ? null : Number(field.value)];
-                }
+                if (field.type === 'number') return [name, numberIn(field, field.previousElementSibling.textContent)];
                 if (name === 'banned_tokens') return [name, field.value.split(',').map(t => t.trim()).filter(t => t)];
                 return [name, field.type === 'text' ? field.value.trim() : field.value];
             }));
@@ -1829,8 +1832,7 @@
 
         document.getElementById('btn-review-script-contextual').addEventListener('click', async () => {
             try {
-                const rawWindow = parseInt(document.getElementById('review-context-window').value, 10);
-                const windowSize = Number.isFinite(rawWindow) ? Math.max(1, Math.min(rawWindow, 12)) : 4;
+                const windowSize = numberIn(document.getElementById('review-context-window'), 'The context window') ?? 4;
                 if (!await confirmReplacingLines('Review')) return;
                 const result = await API.post('/api/review_script_contextual', { window_size: windowSize });
                 showBackup(result);
@@ -1871,10 +1873,9 @@
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
             const advancedToggle = document.getElementById('advanced-persona-toggle');
-            const batchInput = document.getElementById('persona-batch-size');
             const advanced = !!(advancedToggle && advancedToggle.checked);
-            const batchSize = Math.max(1, Math.min(parseInt(batchInput?.value || '40', 10) || 40, 200));
             try {
+                const batchSize = numberIn(document.getElementById('persona-batch-size'), 'The batch size') ?? 40;
                 statusSpan.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i>${advanced ? 'Starting advanced...' : 'Starting...'}`;
                 if (cancelButton) {
                     cancelButton.style.display = '';
@@ -3089,7 +3090,7 @@
                                     <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(rowUid(this), 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
                                     <div class="chunk-pause-row d-none mt-1 align-items-center gap-1">
                                         <small class="text-muted text-nowrap">Pause after (ms):</small>
-                                        <input type="number" class="form-control form-control-sm chunk-pause-after" style="width:80px;" value="${chunk.pause_after ?? ''}" placeholder="default" min="0" step="50" onchange="updateChunk(rowUid(this), 'pause_after', pauseValue(this))">
+                                        <input type="number" class="form-control form-control-sm chunk-pause-after" style="width:80px;" value="${chunk.pause_after ?? ''}" placeholder="default" min="0" step="50" onchange="savePause(this)">
                                     </div>
                                 </td>
                                 <td class="chunk-status">${statusCellHtml(chunk)}</td>
@@ -3329,20 +3330,29 @@
                                instruct: '.chunk-instruct', pause_after: '.chunk-pause-after' };
 
         // The pause of a line: none (null) means the default of the settings.
-        const pauseValue = input => input.value === '' ? null : parseInt(input.value);
+        const pauseValue = input => numberIn(input, 'The pause');
+
+        window.savePause = input => {
+            try {
+                updateChunk(rowUid(input), 'pause_after', pauseValue(input));
+            } catch (e) {
+                input.value = savedValue(input);
+                showToast(e.message, 'error');
+            }
+        };
 
         const fieldValue = (name, input) => name === 'pause_after' ? pauseValue(input) : input.value;
 
         // CLAUDE CODE: A field of a row knows what the server has for it: the value it was drawn with or that
-        // showSaved gave it. What differs is an edit that is not saved yet.
+        // showSaved gave it. What differs is an edit that is not saved yet; what is no number (yet) is none.
         const savedValue = input => input.dataset.saved ?? input.defaultValue;
-        const isChanged = input => input.value !== savedValue(input);
+        const isChanged = input => !input.validity.badInput && input.value !== savedValue(input);
 
         // CLAUDE CODE: `value` is what the server has for this field of the row `tr`, which shows it unless the user is
         // editing it. `sent`: the edit whose save has ended; the user may be in the field again since.
         function showSaved(tr, name, value, sent) {
             const input = tr.querySelector(CHUNK_FIELDS[name]);
-            const editing = fieldValue(name, input) !== sent
+            const editing = input.validity.badInput || fieldValue(name, input) !== sent
                             && (isChanged(input) || (sent !== undefined && input === document.activeElement));
             if (name === 'speaker') {
                 value = (value || '').trim();
@@ -3397,11 +3407,19 @@
             if (edits.length) await saveFields(uid, Object.fromEntries(edits));
         }
 
+        // A line whose clip is of its text and voice of now; the clip of a "checking" line waits for its check.
+        const isFinished = chunk => chunk.status === 'done' || chunk.status === 'checking';
+
         window.generateChunk = async (uid) => {
             try {
                 if (!await readyToRender()) return;
                 // Save any pending edits in this row
                 await saveRowEdits(uid);
+
+                await loadChunks(false);
+                const position = cachedChunks.findIndex(c => c.uid === uid);
+                if (position >= 0 && isFinished(cachedChunks[position])
+                    && !await showConfirm(`Regenerate line #${position + 1}? Its finished clip will be replaced.`)) return;
 
                 // Skip empty lines
                 const tr = lineRow(uid);
@@ -3499,16 +3517,18 @@
             }
         };
 
-        // pick(chunks) -> chunks to render; without it, pending (or all) non-empty lines.
-        // A line still "checking" has a fresh clip waiting for its check, so it is not pending.
-        window.startRender = async (regenerateAll = false, pick = null) => {
+        window.regenerateAll = () => startRender({ pick: chunks => chunks, what: count => `all ${count} line(s)` });
+
+        // CLAUDE CODE: Renders the lines that are not finished, or those that `regenerate` picks from the lines of now:
+        // {pick(chunks), what(their number)}. Then it asks first and names the finished clips that this replaces.
+        window.startRender = async (regenerate = null) => {
             if (batchRender) return;
             const render = batchRender = { job: null, cancelled: false };
             showBatchRender();
             try {
                 if (!await readyToRender()) return;
                 const { lines: chunks, version } = await fetchLines();
-                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
+                const toProcess = (regenerate ? regenerate.pick(chunks) : chunks.filter(c => !isFinished(c)))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {
@@ -3516,7 +3536,8 @@
                     return;
                 }
 
-                if (regenerateAll && !pick && !await showConfirm(`Regenerate all ${toProcess.length} non-empty chunks? This will replace existing audio.`)) return;
+                if (regenerate && !await showConfirm(`Regenerate ${regenerate.what(toProcess.length)}? `
+                    + `${toProcess.filter(isFinished).length} finished clip(s) will be replaced.`)) return;
 
                 requireSavedVoices(toProcess);
                 if (render.cancelled) return;
@@ -3620,9 +3641,11 @@
             }
             const labels = [...new Set(lines.map(c => (c.speaker || '').trim()))].sort((a, b) => a.localeCompare(b));
             const labelNote = labels.length > 1 ? ` (labels: ${labels.join(', ')})` : '';
-            if (!await showConfirm(`Regenerate ${lines.length} line(s) voiced by ${owner}${labelNote}? This replaces their existing audio.`)) return;
             const uids = new Set(lines.map(c => c.uid));
-            startRender(true, all => all.filter(c => uids.has(c.uid)));
+            startRender({
+                pick: all => all.filter(c => uids.has(c.uid)),
+                what: count => `${count} line(s) voiced by ${owner}${labelNote}`,
+            });
         };
 
         // CLAUDE CODE: Every line labelled with the selected speaker gets another label; lines

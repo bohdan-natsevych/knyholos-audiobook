@@ -2898,6 +2898,46 @@ def test_project_survives_another_project_and_a_restart():
         remove_data_root(root)
 
 
+def test_zero_pause_round_trip():
+    """On a server of its own: a pause of 0 is not the default pause, after a restart and in the merged timeline."""
+    global BASE_URL
+    shared_url = BASE_URL
+    process, BASE_URL, root = start_test_server(None)
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    try:
+        ok(post("/api/config", json={"language": "English", "tts": {"pause_same_speaker_ms": 300}}))
+        ok(upload_text(f"{TEST_PREFIX}pause.txt",
+                       "\n\n".join(f"Line {i}. " + "Lorem ipsum dolor sit amet. " * 15 for i in range(4)).encode()))
+        generate_with_one_narrator("Olga")
+        save_voices(RYAN)
+        for i, pause in enumerate((0, None, 500)):
+            if ok(post(line_url(i), json={"pause_after": pause})).get("pause_after") != pause:
+                raise TestFailure(f"The pause {pause} was not saved")
+        render_without_tts(root)
+        stop_server(process)
+        process, BASE_URL = launch_server(root)
+        lines = ok(get("/api/chunks"))
+        if [line.get("pause_after") for line in lines] != [0, None, 500, None]:
+            raise TestFailure(f"Unexpected pauses after a restart: {lines}")
+        ended_job(post("/api/export_audacity", json={}))
+        export = get("/api/export_audacity")
+        assert_status(export, 200)
+        with zipfile.ZipFile(io.BytesIO(export.content)) as z:
+            times = [[round(float(t) * 1000) for t in label.split("\t")[:2]]
+                     for label in z.read("labels.txt").decode().splitlines()]
+        gaps = [start - end for (_, end), (start, _) in zip(times, times[1:])]
+        if gaps != [0, 300, 500]:
+            raise TestFailure(f"Expected the pauses 0, 300 and 500 ms, got {gaps}: {times}")
+    finally:
+        BASE_URL = shared_url
+        stop_server(process)
+        remove_data_root(root)
+
+
 def test_script_export():
     require_chunks()
     r = get("/api/script/export")
@@ -3518,6 +3558,7 @@ def run_all_tests():
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
     run_test("open_recovers_from_damaged_settings", test_open_recovers_from_damaged_settings)
     run_test("project_survives_another_project_and_a_restart", test_project_survives_another_project_and_a_restart)
+    run_test("zero_pause_round_trip", test_zero_pause_round_trip)
     run_test("script_export", test_script_export)
     run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
     run_test("generate_personas_saves_a_backup", test_generate_personas_saves_a_backup)
