@@ -1611,7 +1611,7 @@ class TTSEngine:
                 print(f"Warning: No voice configuration for '{speaker}'. Skipping.")
                 return False
 
-            voice = voice_data.get("voice", "Ryan")
+            voice = voice_data["voice"]
             default_style = voice_data.get("default_style", "")
             seed = int(voice_data.get("seed", -1))
 

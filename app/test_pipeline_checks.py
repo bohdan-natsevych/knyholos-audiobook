@@ -7541,6 +7541,21 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(routing.RouteError):
                 engine.generate_voice("x", "", speaker, voices, os.path.join(self.root, "x.wav"))
 
+    def test_no_code_path_picks_a_preset_for_a_voice_that_names_none(self):
+        engine = tts.TTSEngine(_settings())
+        client = mock.Mock(**{"predict.side_effect": AssertionError("the server was asked")})
+        chunk = {"index": 0, "speaker": "A", "text": "One.", "instruct": ""}
+        with (mock.patch.object(engine, "_init_external", return_value=client),
+              mock.patch.object(engine, "_init_local_custom", side_effect=AssertionError("the model was loaded")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            for name, call in {
+                    "external": lambda: engine._sequential_custom([chunk], {"A": {"type": "custom"}}, self.root),
+                    "batch": lambda: engine.generate_batch([chunk], {"A": {"type": "custom"}}, self.root)}.items():
+                with self.subTest(name):
+                    result = call()
+                    self.assertEqual((result["completed"], [i for i, _ in result["failed"]]), ([], [0]))
+        self.assertEqual(client.predict.call_count, 0)
+
     def test_a_render_signs_with_the_settings_of_its_engine(self):
         """Settings that are saved while a render takes its engine: whichever it gets, the route, the
         signature and the clip are those of the engine's settings."""
@@ -10279,6 +10294,47 @@ class ProjectApiTests(ProjectAppCase):
         self.exports(False, tasks)["m4b"]()
         self.run_tasks(tasks)
         self.assertEqual(self.logs("m4b_export")[-1], "Export failed: The script has no lines")
+
+    def test_a_line_without_a_usable_voice_is_neither_rendered_nor_exported(self):
+        unusable = {"unassigned": None, "preset without a name": {"type": "custom"}, "no type": {"voice": "Ryan"},
+                    "unknown type": {"type": "robot", "voice": "Ryan"}, "unresolved alias": {"alias_of": "GHOST"},
+                    "clone without a reference": {"type": "clone"}}
+        outputs = {"merge": ("audio", "cloned_audiobook.mp3"), "audacity": ("audacity_export", "audacity_export.zip"),
+                   "m4b": ("m4b_export", "audiobook.m4b")}
+        self.assertEqual(set(outputs), set(self.exports(False)))
+        for case, voice in unusable.items():
+            voices = _custom_voices("A") if voice is None else {**_custom_voices("A"), "B": voice}
+            utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+            self.pm.refresh_stale()     # B's clip is of its old voice
+            before = self.read("chunks.json")
+            self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
+            with mock.patch.object(self.pm, "engine_and_settings", side_effect=AssertionError("the engine was used")):
+                for name, call in self.renders().items():
+                    with self.subTest(case, render=name):
+                        self.assertEqual(list(self.refused_reply(call)["route_errors"]), ["B"])
+                        self.assertEqual((self.tasks.tasks, self.app._project_busy(), self.read("chunks.json")),
+                                         ([], None, before))
+            for name, (task, output) in outputs.items():
+                with self.subTest(case, export=name):
+                    path = os.path.join(self.root, output)
+                    if os.path.exists(path):
+                        os.remove(path)
+                    tasks = self.app.BackgroundTasks()
+                    self.exports(False, tasks)[name]()
+                    self.run_tasks(tasks)
+                    self.assertEqual(self.pm.jobs.latest(task).state, "failed")
+                    self.assertFalse(os.path.exists(path))
+
+    def test_a_preset_that_was_chosen_renders(self):
+        utils.atomic_json_write({name: {"type": "custom", "voice": "Ryan"} for name in "AB"}, self.app.VOICE_CONFIG_PATH)
+        for name in self.renders():
+            with self.subTest(name):
+                self.pm.engine = _Engine()
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                tasks = self.app.BackgroundTasks()
+                self.renders(tasks)[name]()
+                self.run_tasks(tasks)
+                self.assertEqual(self.pm.load_chunks()[1]["status"], "done")
 
     def test_lines_without_a_route_are_not_rendered(self):
         app = self.app
@@ -13943,6 +13999,26 @@ class ClipCheckRenderTests(unittest.TestCase):
         chunks = self.pm.load_chunks()
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
+
+    def test_retries_leave_a_line_whose_voice_has_no_route_any_more(self):
+        for case, voice in {"unassigned": None, "unknown type": {"type": "robot"},
+                            "unresolved alias": {"alias_of": "GHOST"}}.items():
+            with self.subTest(case):
+                utils.atomic_json_write(_custom_voices(*"ABC"), self.pm.voice_config_path)
+                self.pm._update_chunks_by_uid({c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                self.pm.engine = _RecordingEngine()
+                self.bad_checks_left = 9
+
+                def check(*args):
+                    ok = self._check(*args)
+                    if not ok[0]:
+                        utils.atomic_json_write({**_custom_voices("A", "C"), **({"B": voice} if voice else {})},
+                                                self.pm.voice_config_path)
+                    return ok
+                self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
+                self._render()
+                self.assertEqual([t for texts, _ in self.pm.engine.calls for t in texts], self.LINES)
+                self.assertNotEqual(self.pm.refresh_stale()[1]["status"], "done")
 
     def test_retries_batch_the_lines_as_the_settings_say(self):
         _write_tone(os.path.join(self.root, "ref.wav"))
