@@ -2467,12 +2467,13 @@
         const rowUid = el => el.closest('tr').dataset.uid;
         const lineRow = uid => document.querySelector(`#chunks-table-body > tr[data-uid="${CSS.escape(uid)}"]`);
 
-        // CLAUDE CODE: Shows why a request about a line failed. When the server has no such line (any more), the
-        // table shows lines of an older list and is loaded anew; returns whether it was.
+        // CLAUDE CODE: Shows why a request about lines failed. When the server has no such line (any more), or the
+        // lines were chosen from a list that is too old, the table is loaded anew; returns whether it was.
         function showLineError(what, error) {
             showToast(`${what}: ${error.message}`, 'error');
-            if (error.reply?.line_gone) reloadLines();
-            return !!error.reply?.line_gone;
+            const outdated = !!(error.reply?.line_gone || error.reply?.lines_changed);
+            if (outdated) reloadLines();
+            return outdated;
         }
 
         // CLAUDE CODE: `saved`: the speaker that the server has for the line (isChanged).
@@ -3398,6 +3399,23 @@
 
         let renderJob = null;       // the batch render that this page started
 
+        // CLAUDE CODE: The lines of now, to choose those of a batch render, and the version of this list, which the
+        // request for the render names (chunks_version).
+        async function fetchLines() {
+            const res = await fetch('/api/chunks', { cache: 'no-store' });
+            await API._handleError(res);
+            return { lines: await res.json(), version: res.headers.get('X-Chunks-Version') };
+        }
+
+        // CLAUDE CODE: Says how a batch render of the lines `uids` ended, unless each has its clip; `job` is its status.
+        function showRenderEnd(uids, job) {
+            const count = status => cachedChunks.filter(c => uids.has(c.uid) && c.status === status).length;
+            const failed = count('error'), changed = job.outputs?.invalidated || 0;
+            if (!failed && !changed) return;
+            showToast(`Batch complete: ${count('done')} succeeded, ${failed} failed`
+                + (changed ? `. ${changed} line(s) were changed while the render ran and got no new clip from it` : ''), 'warning');
+        }
+
         const cancelJob = id => API.post(`/api/jobs/${id}/cancel`, {});
 
         window.cancelRender = async (skipApi = false) => {
@@ -3558,7 +3576,7 @@
                     cancelRender(true);
                     return;
                 }
-                const chunks = await API.get('/api/chunks');
+                const { lines: chunks, version } = await fetchLines();
                 const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
 
@@ -3576,7 +3594,7 @@
                 requireSavedVoices(toProcess);
 
                 // Mark all chunks as generating in UI
-                const indices = toProcess.map(c => c.id);
+                const uids = new Set(toProcess.map(c => c.uid));
                 for (const { uid } of toProcess) {
                     const tr = lineRow(uid);
                     if (tr) {
@@ -3590,7 +3608,9 @@
                 }
 
                 // Call batch endpoint for parallel processing
-                const response = await API.post('/api/generate_batch', { indices, voice_revision: voicesRevision });
+                const response = await API.post('/api/generate_batch', {
+                    uids: [...uids], chunks_version: version, voice_revision: voicesRevision,
+                });
                 if (!isRenderingAll) {     // cancelled while it was being started
                     await cancelJob(response.job_id);
                     loadChunks(true);
@@ -3609,27 +3629,18 @@
 
                     try {
                         await loadChunks(false);
-                        const updated = cachedChunks;
-                        const stillGenerating = updated.filter(c =>
-                            indices.includes(c.id) && c.status === 'generating'
-                        );
+                        const stillGenerating = cachedChunks.some(c => uids.has(c.uid) && c.status === 'generating');
                         // CLAUDE CODE: The render task also waits for clip checks and
                         // re-renders lines that end early, so it ends when the task does.
                         const audioStatus = await API.get('/api/status/audio');
 
-                        if (!audioStatus.running && stillGenerating.length === 0) {
+                        if (!audioStatus.running && !stillGenerating) {
                             clearInterval(pollInterval);
                             // Clear highlights
                             document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
                             cancelRender(true);
                             await loadChunks(false);
-
-                            // Show completion summary
-                            const completed = updated.filter(c => indices.includes(c.id) && c.status === 'done').length;
-                            const failed = updated.filter(c => indices.includes(c.id) && c.status === 'error').length;
-                            if (failed > 0) {
-                                showToast(`Batch complete: ${completed} succeeded, ${failed} failed`, 'warning');
-                            }
+                            showRenderEnd(uids, audioStatus);
                         }
                     } catch (e) {
                         console.error("Polling error", e);
@@ -3638,10 +3649,9 @@
 
             } catch (e) {
                 console.error("Render All error:", e);
-                showToast("Error during batch rendering: " + e.message, 'error');
                 cancelRender(true);
                 // CLAUDE CODE: The rows may already be marked as generating.
-                loadChunks(true);
+                if (!showLineError('Error during batch rendering', e)) loadChunks(true);
                 showTextCheckRefusal(e);
                 showChangedVoices(e);
             }
@@ -3659,7 +3669,7 @@
                     cancelRender(true);
                     return;
                 }
-                const chunks = await API.get('/api/chunks');
+                const { lines: chunks, version } = await fetchLines();
                 const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
 
@@ -3672,7 +3682,7 @@
                 requireSavedVoices(toProcess);
 
                 // Mark all chunks as generating in UI
-                const indices = toProcess.map(c => c.id);
+                const uids = new Set(toProcess.map(c => c.uid));
                 for (const { uid } of toProcess) {
                     const tr = lineRow(uid);
                     if (tr) {
@@ -3686,7 +3696,9 @@
                 }
 
                 // Call fast batch endpoint (requires custom Qwen3-TTS)
-                const response = await API.post('/api/generate_batch_fast', { indices, voice_revision: voicesRevision });
+                const response = await API.post('/api/generate_batch_fast', {
+                    uids: [...uids], chunks_version: version, voice_revision: voicesRevision,
+                });
                 if (!isRenderingAll) {     // cancelled while it was being started
                     await cancelJob(response.job_id);
                     loadChunks(true);
@@ -3705,25 +3717,17 @@
 
                     try {
                         await loadChunks(false);
-                        const updated = cachedChunks;
-                        const stillGenerating = updated.filter(c =>
-                            indices.includes(c.id) && c.status === 'generating'
-                        );
+                        const stillGenerating = cachedChunks.some(c => uids.has(c.uid) && c.status === 'generating');
                         // CLAUDE CODE: The render task also waits for clip checks and
                         // re-renders lines that end early, so it ends when the task does.
                         const audioStatus = await API.get('/api/status/audio');
 
-                        if (!audioStatus.running && stillGenerating.length === 0) {
+                        if (!audioStatus.running && !stillGenerating) {
                             clearInterval(pollInterval);
                             document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
                             cancelRender(true);
                             await loadChunks(false);
-
-                            const completed = updated.filter(c => indices.includes(c.id) && c.status === 'done').length;
-                            const failed = updated.filter(c => indices.includes(c.id) && c.status === 'error').length;
-                            if (failed > 0) {
-                                showToast(`Batch complete: ${completed} succeeded, ${failed} failed`, 'warning');
-                            }
+                            showRenderEnd(uids, audioStatus);
                         }
                     } catch (e) {
                         console.error("Polling error", e);
@@ -3732,10 +3736,9 @@
 
             } catch (e) {
                 console.error("Batch Fast error:", e);
-                showToast("Error during batch rendering: " + e.message, 'error');
                 cancelRender(true);
                 // CLAUDE CODE: The rows may already be marked as generating.
-                loadChunks(true);
+                if (!showLineError('Error during batch rendering', e)) loadChunks(true);
                 showTextCheckRefusal(e);
                 showChangedVoices(e);
             }

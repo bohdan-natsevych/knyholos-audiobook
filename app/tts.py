@@ -810,25 +810,25 @@ class TTSEngine:
         print(f"TTS [Drama 3] '{speaker}' seed={seed}: {audio_seconds:.1f}s audio in {gen_time:.1f}s")
 
     def _drama3_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
-        """Render clone chunks one by one with Drama 3, in the order given; on_item(index)
+        """Render clone chunks one by one with Drama 3, in the order given; on_item(uid)
         after each one rendered."""
         results = {"completed": [], "failed": []}
         print(f"Batch [Drama 3]: {len(chunks)} clone chunks, one at a time")
         for chunk in chunks:
-            idx = chunk["index"]
+            uid = chunk["uid"]
             seed = drama3_tts.resolve_seed(effective_seed(batch_seed, voice_config[chunk["speaker"]]))
-            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
+            output_path = os.path.join(output_dir, f"temp_batch_{uid}.wav")
             try:
                 self._drama3_generate_clone(chunk["text"], chunk["speaker"], voice_config, output_path,
                                             chunk.get("instruct", ""), seed)
             except Exception as e:
                 # A line that cannot be rendered fails alone; the batch goes on.
                 print(f"Error generating Drama 3 clone for '{chunk['speaker']}': {e}")
-                results["failed"].append((idx, str(e)))
+                results["failed"].append((uid, str(e)))
                 continue
-            results["completed"].append(idx)
+            results["completed"].append(uid)
             if on_item:
-                on_item(idx)
+                on_item(uid)
         return results
 
     # ── Voice design generation ──────────────────────────────────
@@ -1017,17 +1017,17 @@ class TTSEngine:
         """Generate multiple audio files, each with the engine of its voice (routing.resolve).
 
         Args:
-            chunks: List of dicts with 'text', 'instruct', 'speaker' (not an alias), 'index' keys
+            chunks: List of dicts with 'text', 'instruct', 'speaker' (not an alias), 'uid' keys
             voice_config: Voice configuration dict
             output_dir: Directory to save output files
             batch_seed: Single seed for all generations; -1 uses each voice's own seed
                 (clone voices) or a random one
-            on_item: Optional callback(index) as soon as one chunk's file is written, for
+            on_item: Optional callback(uid) as soon as one chunk's file is written, for
                 engines that render one chunk at a time (Drama 3); the others report only
                 through the returned lists
 
         Returns:
-            dict with 'completed' (list of indices) and 'failed' (list of (index, error) tuples).
+            dict with 'completed' (list of uids) and 'failed' (list of (uid, error) tuples).
             Every chunk is in exactly one of the two lists.
         """
         results = {"completed": [], "failed": []}
@@ -1045,7 +1045,7 @@ class TTSEngine:
             try:
                 by_engine[routing.resolve(chunk["speaker"], voice_config, self.config).engine].append(chunk)
             except routing.RouteError as e:
-                results["failed"].append((chunk["index"], str(e)))
+                results["failed"].append((chunk["uid"], str(e)))
 
         for engine, render in (
                 ("qwen_custom", self._local_batch_custom),
@@ -1183,10 +1183,10 @@ class TTSEngine:
         texts = []
         speakers = []
         instructs = []
-        indices = []
+        uids = []
 
         for chunk in chunks:
-            idx = chunk["index"]
+            uid = chunk["uid"]
             text = chunk.get("text", "")
             instruct_text = chunk.get("instruct", "")
             speaker_name = chunk.get("speaker", "")
@@ -1202,7 +1202,7 @@ class TTSEngine:
             texts.append(text)
             speakers.append(voice)
             instructs.append(instruct)
-            indices.append(idx)
+            uids.append(uid)
 
         total_text_chars = sum(len(t) for t in texts)
 
@@ -1214,7 +1214,7 @@ class TTSEngine:
         texts = [texts[i] for i in sort_order]
         speakers = [speakers[i] for i in sort_order]
         instructs = [instructs[i] for i in sort_order]
-        indices = [indices[i] for i in sort_order]
+        uids = [uids[i] for i in sort_order]
 
         model = self._init_local_custom()
 
@@ -1244,7 +1244,7 @@ class TTSEngine:
             sb_texts = texts[start:end]
             sb_speakers = speakers[start:end]
             sb_instructs = instructs[start:end]
-            sb_indices = indices[start:end]
+            sb_uids = uids[start:end]
             sb_chars = sum(len(t) for t in sb_texts)
 
             print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
@@ -1264,7 +1264,7 @@ class TTSEngine:
                     )
 
                 t_start = time.time()
-                sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
+                sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
                 gen_time = time.time() - t_start
                 total_audio_duration += sb_audio_duration
                 sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1272,8 +1272,8 @@ class TTSEngine:
 
             except Exception as e:
                 print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                for idx in sb_indices:
-                    results["failed"].append((idx, f"Batch error: {e}"))
+                for uid in sb_uids:
+                    results["failed"].append((uid, f"Batch error: {e}"))
 
             # Free GPU memory between sub-batches to prevent VRAM exhaustion
             self._clear_gpu_cache()
@@ -1286,25 +1286,25 @@ class TTSEngine:
 
         return results
 
-    def _save_batch_wav(self, wav, sr, idx, output_dir, results):
-        """Save one batch result as temp_batch_{idx}.wav; returns its seconds (0 on failure)."""
+    def _save_batch_wav(self, wav, sr, uid, output_dir, results):
+        """Save one batch result as temp_batch_{uid}.wav; returns its seconds (0 on failure)."""
         try:
-            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
+            output_path = os.path.join(output_dir, f"temp_batch_{uid}.wav")
             audio = self._concat_audio(wav)
             seconds = len(audio) / sr
             if self._cut_off(seconds):
-                print(f"    Chunk {idx}: {self._cut_off_message(seconds)}")
-                results["failed"].append((idx, self._cut_off_message(seconds)))
+                print(f"    Chunk {uid}: {self._cut_off_message(seconds)}")
+                results["failed"].append((uid, self._cut_off_message(seconds)))
                 return 0.0
             self._save_wav(audio, sr, output_path)
-            results["completed"].append(idx)
+            results["completed"].append(uid)
             return seconds
         except Exception as e:
-            print(f"    Error saving chunk {idx}: {e}")
-            results["failed"].append((idx, str(e)))
+            print(f"    Error saving chunk {uid}: {e}")
+            results["failed"].append((uid, str(e)))
             return 0.0
 
-    def _run_sub_batch(self, generate, sb_indices, output_dir, results):
+    def _run_sub_batch(self, generate, sb_uids, output_dir, results):
         """Run one sub-batch and save one clip per request; returns seconds of audio.
 
         generate(positions) renders the sub-batch items at those positions and
@@ -1312,24 +1312,24 @@ class TTSEngine:
         waveform per request cannot be matched to its requests, so those items
         are rendered again one at a time; an item still without a waveform fails.
         """
-        wavs_list, sr = generate(list(range(len(sb_indices))))
-        if wavs_list is not None and len(wavs_list) == len(sb_indices):
-            return sum(self._save_batch_wav(wav, sr, idx, output_dir, results)
-                       for wav, idx in zip(wavs_list, sb_indices))
+        wavs_list, sr = generate(list(range(len(sb_uids))))
+        if wavs_list is not None and len(wavs_list) == len(sb_uids):
+            return sum(self._save_batch_wav(wav, sr, uid, output_dir, results)
+                       for wav, uid in zip(wavs_list, sb_uids))
         got = "no" if wavs_list is None else len(wavs_list)
-        print(f"    Model returned {got} waveform(s) for {len(sb_indices)} requests; "
+        print(f"    Model returned {got} waveform(s) for {len(sb_uids)} requests; "
               f"rendering them one at a time")
         seconds = 0.0
-        for pos, idx in enumerate(sb_indices):
+        for pos, uid in enumerate(sb_uids):
             try:
                 wavs_one, sr_one = generate([pos])
             except Exception as e:
-                results["failed"].append((idx, f"Single retry error: {e}"))
+                results["failed"].append((uid, f"Single retry error: {e}"))
                 continue
             if wavs_one is None or len(wavs_one) != 1:
-                results["failed"].append((idx, "Model returned no waveform for this line"))
+                results["failed"].append((uid, "Model returned no waveform for this line"))
                 continue
-            seconds += self._save_batch_wav(wavs_one[0], sr_one, idx, output_dir, results)
+            seconds += self._save_batch_wav(wavs_one[0], sr_one, uid, output_dir, results)
         return seconds
 
     def _local_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
@@ -1363,7 +1363,7 @@ class TTSEngine:
             except Exception as e:
                 print(f"  Error building clone prompt for '{speaker}': {e}")
                 for chunk in group:
-                    results["failed"].append((chunk["index"], str(e)))
+                    results["failed"].append((chunk["uid"], str(e)))
                 continue
 
             if self._warmup_needed:
@@ -1374,13 +1374,13 @@ class TTSEngine:
             seed = effective_seed(batch_seed, voice_config.get(speaker, {}))
             texts = [c["text"] for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
-            indices = [c["index"] for c in group]
+            uids = [c["uid"] for c in group]
 
             # Sort by text length for sub-batching efficiency
             sort_order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
             texts = [texts[i] for i in sort_order]
             instructs_raw = [instructs_raw[i] for i in sort_order]
-            indices = [indices[i] for i in sort_order]
+            uids = [uids[i] for i in sort_order]
 
             # Estimate max batch size from VRAM + clone prompt overhead
             clone_tokens = prompt[0].ref_code.shape[0] if prompt[0].ref_code is not None else 0
@@ -1396,7 +1396,7 @@ class TTSEngine:
             for sb_idx, (start, end) in enumerate(sub_batches):
                 sb_texts = texts[start:end]
                 sb_instructs = instructs_raw[start:end]
-                sb_indices = indices[start:end]
+                sb_uids = uids[start:end]
 
                 print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
                       f"({len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
@@ -1421,7 +1421,7 @@ class TTSEngine:
                         )
 
                     t_start = time.time()
-                    sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
+                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
                     gen_time = time.time() - t_start
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1429,8 +1429,8 @@ class TTSEngine:
 
                 except Exception as e:
                     print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                    for idx in sb_indices:
-                        results["failed"].append((idx, f"Batch error: {e}"))
+                    for uid in sb_uids:
+                        results["failed"].append((uid, f"Batch error: {e}"))
 
                 self._clear_gpu_cache()
 
@@ -1465,7 +1465,7 @@ class TTSEngine:
             adapter_path = voice_data.get("adapter_path", "")
 
             if not adapter_path:
-                results["failed"].append((chunk["index"], "No adapter_path"))
+                results["failed"].append((chunk["uid"], "No adapter_path"))
                 continue
 
             if not os.path.isabs(adapter_path):
@@ -1484,7 +1484,7 @@ class TTSEngine:
             if not os.path.isdir(adapter_path):
                 print(f"  Error: adapter path not found: {adapter_path}")
                 for chunk in group:
-                    results["failed"].append((chunk["index"], f"Adapter not found: {adapter_path}"))
+                    results["failed"].append((chunk["uid"], f"Adapter not found: {adapter_path}"))
                 continue
 
             # Load adapter and build/get clone prompt
@@ -1519,7 +1519,7 @@ class TTSEngine:
             except Exception as e:
                 print(f"  Error loading LoRA adapter {os.path.basename(adapter_path)}: {e}")
                 for chunk in group:
-                    results["failed"].append((chunk["index"], str(e)))
+                    results["failed"].append((chunk["uid"], str(e)))
                 continue
 
             if self._warmup_needed:
@@ -1534,13 +1534,13 @@ class TTSEngine:
                 f"{self._character_style(voice_config.get(c.get('speaker', ''), {}))}".strip()
                 for c in group
             ]
-            indices = [c["index"] for c in group]
+            uids = [c["uid"] for c in group]
 
             # Sort by text length
             sort_order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
             texts = [texts[i] for i in sort_order]
             instructs_raw = [instructs_raw[i] for i in sort_order]
-            indices = [indices[i] for i in sort_order]
+            uids = [uids[i] for i in sort_order]
 
             # Estimate max batch size from VRAM + clone prompt overhead
             clone_tokens = prompt[0].ref_code.shape[0] if prompt[0].ref_code is not None else 0
@@ -1556,7 +1556,7 @@ class TTSEngine:
             for sb_idx, (start, end) in enumerate(sub_batches):
                 sb_texts = texts[start:end]
                 sb_instructs = instructs_raw[start:end]
-                sb_indices = indices[start:end]
+                sb_uids = uids[start:end]
 
                 print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
                       f"({len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
@@ -1580,7 +1580,7 @@ class TTSEngine:
                         )
 
                     t_start = time.time()
-                    sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
+                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
                     gen_time = time.time() - t_start
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1588,8 +1588,8 @@ class TTSEngine:
 
                 except Exception as e:
                     print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                    for idx in sb_indices:
-                        results["failed"].append((idx, f"Batch error: {e}"))
+                    for uid in sb_uids:
+                        results["failed"].append((uid, f"Batch error: {e}"))
 
                 self._clear_gpu_cache()
 
@@ -1714,8 +1714,8 @@ class TTSEngine:
         results = {"completed": [], "failed": []}
 
         for chunk in chunks:
-            idx = chunk["index"]
-            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
+            uid = chunk["uid"]
+            output_path = os.path.join(output_dir, f"temp_batch_{uid}.wav")
             try:
                 success = self._external_generate_custom(
                     chunk.get("text", ""),
@@ -1725,12 +1725,12 @@ class TTSEngine:
                     output_path,
                 )
                 if success:
-                    results["completed"].append(idx)
-                    print(f"Batch chunk {idx} saved: {os.path.getsize(output_path)} bytes")
+                    results["completed"].append(uid)
+                    print(f"Batch chunk {uid} saved: {os.path.getsize(output_path)} bytes")
                 else:
-                    results["failed"].append((idx, "Custom voice generation failed"))
+                    results["failed"].append((uid, "Custom voice generation failed"))
             except Exception as e:
-                results["failed"].append((idx, str(e)))
+                results["failed"].append((uid, str(e)))
 
         return results
 

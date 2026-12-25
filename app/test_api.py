@@ -132,6 +132,13 @@ def with_voices(**fields):
     return {"voice_revision": get("/api/voices").headers.get("X-Voices-Revision", ""), **fields}
 
 
+def with_lines(positions):
+    """The body of a batch render of the lines at these positions of the list, as they and the voices are now."""
+    r = get("/api/chunks")
+    assert_status(r, 200)
+    return with_voices(uids=[r.json()[i]["uid"] for i in positions], chunks_version=r.headers["X-Chunks-Version"])
+
+
 def post_voices(voices):
     return post("/api/save_voice_config", json={"revision": with_voices()["voice_revision"], "voices": voices})
 
@@ -1299,7 +1306,7 @@ def test_opening_voices_writes_nothing():
 def test_render_with_a_stale_voice_revision_is_refused():
     require_chunks()
     save_voices(RYAN)
-    stale = with_voices(indices=[0])
+    stale = with_lines([0])
     speaker = get("/api/chunks").json()[0]["speaker"]
     try:
         assert_status(post_voices({speaker: {**RYAN, "voice": "Aiden"}}), 200)
@@ -1308,7 +1315,8 @@ def test_render_with_a_stale_voice_revision_is_refused():
             assert_status(r, 409, endpoint)
             if r.json() != {"detail": "The voices changed: wait for the save and try again.", "voices_changed": True}:
                 raise TestFailure(f"{endpoint}: unexpected refusal: {r.text}")
-            assert_status(post(endpoint, json={"indices": [0]}), 422, f"{endpoint} without the revision")
+            without = {name: value for name, value in stale.items() if name != "voice_revision"}
+            assert_status(post(endpoint, json=without), 422, f"{endpoint} without the revision")
         if get("/api/status/audio").json()["running"]:
             raise TestFailure("A refused render started a task")
     finally:
@@ -1650,9 +1658,9 @@ def test_work_needs_readable_settings():
             ("/api/review_script_contextual", {"json": {}}),
             ("/api/generate_personas", {"json": {}}),
             (line_url(0, "/generate"), {"json": with_voices()}),
-            ("/api/generate_batch", {"json": with_voices(indices=[])}),
-            ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
-            ("/api/check_clips", {"json": {"indices": []}})]
+            ("/api/generate_batch", {"json": with_lines([])}),
+            ("/api/generate_batch_fast", {"json": with_lines([])}),
+            ("/api/check_clips", {"json": {"uids": []}})]
     for name, path in settings_files().items():
         with damaged_file(path):
             for endpoint, body in work:
@@ -1855,9 +1863,27 @@ def test_line_without_a_checked_clip():
     assert_status(post(line_url(0, "/accept"), json={}), 400, "accepting a clip that did not fail its check must fail")
 
 
+def test_batches_name_their_lines_by_uid():
+    require_chunks()
+    body = with_lines([0])
+    uid = body["uids"][0]
+    before = get("/api/chunks").json()
+    for endpoint, lines in (("/api/generate_batch", body), ("/api/generate_batch_fast", body), ("/api/check_clips", {"uids": [uid]})):
+        for what, change, status, named in (
+                ("positions", {"indices": [0]}, 422, None), ("a line twice", {"uids": [uid, uid]}, 422, None),
+                ("a line that is gone", {"uids": [uid, "gone"]}, 409, "line_gone"),
+                *([("an old list", {"chunks_version": "old"}, 409, "lines_changed")] if "chunks_version" in lines else [])):
+            r = post(endpoint, json={**lines, **change})
+            assert_status(r, status, f"{endpoint} with {what}")
+            if named and r.json().get(named) is not True:
+                raise TestFailure(f"{endpoint} with {what}: the refusal has no {named}: {r.text}")
+    if get("/api/chunks").json() != before or get("/api/status/audio").json()["running"]:
+        raise TestFailure("A refused request changed the lines or started a task")
+
+
 def test_check_clips_with_no_lines():
     # An empty selection checks nothing, so the test never loads speech recognition.
-    r = post("/api/check_clips", json={"indices": []})
+    r = post("/api/check_clips", json={"uids": []})
     if r.status_code == 400:
         raise TestFailure("SKIP: audio generation is running")
     assert_status(r, 200)
@@ -1985,8 +2011,8 @@ def test_damaged_text_check():
     name = f"{TEST_PREFIX}damaged_check"
     calls = [("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
              (line_url(0, "/generate"), {"json": with_voices()}),
-             ("/api/generate_batch", {"json": with_voices(indices=[])}),
-             ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
+             ("/api/generate_batch", {"json": with_lines([])}),
+             ("/api/generate_batch_fast", {"json": with_lines([])}),
              *((endpoint, {"json": {"allow_partial": True}})
                for endpoint in ("/api/merge", "/api/export_audacity", "/api/merge_m4b"))]
     path = os.path.join(shared["data_dir"], "text_check.json")
@@ -2057,8 +2083,8 @@ def cut_first_line():
 def test_render_and_export_are_blocked_by_open_discrepancies():
     audio = get("/api/status/audio").json()
     work = [(line_url(0, "/generate"), {"json": with_voices()}),
-            ("/api/generate_batch", {"json": with_voices(indices=[0])}),
-            ("/api/generate_batch_fast", {"json": with_voices(indices=[0])}),
+            ("/api/generate_batch", {"json": with_lines([0])}),
+            ("/api/generate_batch_fast", {"json": with_lines([0])}),
             ("/api/merge", {}),
             ("/api/merge", {"json": {"allow_partial": True}}),
             ("/api/merge_m4b", {"json": {}}),
@@ -2156,8 +2182,8 @@ def test_lines_without_a_route_are_refused():
         speaker = before[0]["speaker"]
         if list(routes[speaker]) != ["error"] or "lora is not available in this release" not in routes[speaker]["error"]:
             raise TestFailure(f"Unexpected route of a LoRA voice: {routes}")
-        for endpoint, body in ((line_url(0, "/generate"), {"json": with_voices()}), ("/api/generate_batch", {"json": with_voices(indices=[0])}),
-                               ("/api/generate_batch_fast", {"json": with_voices(indices=[0])})):
+        for endpoint, body in ((line_url(0, "/generate"), {"json": with_voices()}), ("/api/generate_batch", {"json": with_lines([0])}),
+                               ("/api/generate_batch_fast", {"json": with_lines([0])})):
             r = post(endpoint, **body)
             assert_status(r, 409, endpoint)
             reply = r.json()
@@ -2265,7 +2291,7 @@ def test_a_designed_narrator_is_rendered_from_one_saved_clip():
                 clip = "designed_voices/" + next(v["filename"] for v in ok(get("/api/voice_design/list")) if v["id"] == voice_id)
                 ok(post_voices({"Olga": {"type": "clone", "ref_audio": clip, "ref_text": said}}))
                 lines = ok(get("/api/chunks"))
-                ok(post("/api/generate_batch", json=with_voices(indices=[line["id"] for line in lines])))
+                ok(post("/api/generate_batch", json=with_lines(range(len(lines)))))
                 if not wait_for_task("audio", 120, poll_interval=0.2):
                     raise TestFailure("The render did not end within 120s")
                 lines = ok(get("/api/chunks"))
@@ -2672,12 +2698,12 @@ def test_interrupted_open_blocks_work():
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
             (line_url(0, "/generate"), {"json": with_voices()}),
-            ("/api/generate_batch", {"json": with_voices(indices=[])}),
-            ("/api/generate_batch_fast", {"json": with_voices(indices=[])}),
+            ("/api/generate_batch", {"json": with_lines([])}),
+            ("/api/generate_batch_fast", {"json": with_lines([])}),
             ("/api/merge", {}),
             ("/api/merge_m4b", {"json": {}}),
             ("/api/export_audacity", {}),
-            ("/api/check_clips", {"json": {"indices": []}}),
+            ("/api/check_clips", {"json": {"uids": []}}),
             ("/api/project/narration", {"json": {"mode": "multi"}}),
             ("/api/projects/save", {"json": {"name": f"{TEST_PREFIX}mixed"}}),
             ("/api/upload", {"files": {"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}})]
@@ -3281,7 +3307,7 @@ def test_generate_chunk():
 
 
 def render_batch(endpoint, lines, indices):
-    r = post(endpoint, json=with_voices(indices=indices))
+    r = post(endpoint, json=with_lines(indices))
     assert_status(r, 200)
     data = r.json()
     if data.get("status") != "started":
@@ -3302,7 +3328,7 @@ def test_generate_batch_fast():
 
 def test_cancel_batch():
     lines = lines_with_a_voice()
-    r = post("/api/generate_batch", json=with_voices(indices=list(range(len(lines)))))
+    r = post("/api/generate_batch", json=with_lines(range(len(lines))))
     assert_status(r, 200)
     job_id = r.json()["job_id"]
     assert_status(post(f"/api/jobs/{job_id}/cancel", json={}), 200)
@@ -3426,6 +3452,7 @@ def run_all_tests():
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
     run_test("relabel_speaker", test_relabel_speaker)
     run_test("labels_have_no_outer_spaces", test_labels_have_no_outer_spaces)
+    run_test("batches_name_their_lines_by_uid", test_batches_name_their_lines_by_uid)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("delete_chunk", test_delete_chunk)

@@ -464,12 +464,12 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 **Individual Voicelines (for DAW editing):**
 ```
 voicelines/
-├── voiceline_<uid>_narrator.wav
-├── voiceline_<uid>_elena.wav
+├── voiceline_<uid>_narrator_<take>.wav
+├── voiceline_<uid>_elena_<take>.wav
 └── ...
 ```
 
-Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Use the Audacity export below for clips in timeline order on per-speaker tracks.
+Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Every render writes a file with a new `<take>` and the replaced one is deleted: `audio_path` of the chunk names the current file. Use the Audacity export below for clips in timeline order on per-speaker tracks.
 
 **Runtime files in the Alexandria folder (gitignored):**
 - `character_guide.json` - whole-book character guide and the id of its book
@@ -622,6 +622,8 @@ Every render names the voices it is meant for: `voice_revision` is the `X-Voices
 
 A request about one line names it by its `uid` in the list of chunks, not by its position, which changes. When no line has it any more (it was deleted, or its script was replaced), the answer is 409 with `line_gone` and nothing changes: get the chunks again.
 
+The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. The log of the render says how many lines this were and why, and their number is `invalidated` in the `outputs` of the job.
+
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
 curl http://127.0.0.1:4200/api/text_check
@@ -656,12 +658,12 @@ curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate \
 # Standard batch render (parallel individual calls)
 curl -X POST http://127.0.0.1:4200/api/generate_batch \
   -H "Content-Type: application/json" \
-  -d '{"indices": [0, 1, 2, 3, 4], "voice_revision": "<X-Voices-Revision>"}'
+  -d '{"uids": ["<uid>", "<uid>"], "chunks_version": "<X-Chunks-Version>", "voice_revision": "<X-Voices-Revision>"}'
 
 # Fast batch render (batched TTS calls, much faster)
 curl -X POST http://127.0.0.1:4200/api/generate_batch_fast \
   -H "Content-Type: application/json" \
-  -d '{"indices": [0, 1, 2, 3, 4], "voice_revision": "<X-Voices-Revision>"}'
+  -d '{"uids": ["<uid>", "<uid>"], "chunks_version": "<X-Chunks-Version>", "voice_revision": "<X-Voices-Revision>"}'
 
 # Merge all chunks into final audiobook (fails while lines are missing or out of date)
 curl -X POST http://127.0.0.1:4200/api/merge
@@ -806,9 +808,11 @@ saved = requests.post(f"{BASE}/api/save_voice_config",
                       json={"revision": voices.headers["X-Voices-Revision"], "voices": voice_config}).json()
 
 # Fast batch render all chunks
-chunks = requests.get(f"{BASE}/api/chunks").json()
-indices = [c["id"] for c in chunks]
-reply = requests.post(f"{BASE}/api/generate_batch_fast", json={"indices": indices, "voice_revision": saved["revision"]})
+chunks = requests.get(f"{BASE}/api/chunks")
+reply = requests.post(f"{BASE}/api/generate_batch_fast",
+                      json={"uids": [c["uid"] for c in chunks.json()],
+                            "chunks_version": chunks.headers["X-Chunks-Version"],
+                            "voice_revision": saved["revision"]})
 if not reply.ok:
     raise SystemExit(reply.json())  # why nothing is rendered, e.g. route_errors
 # ... poll until all chunks status == "done" ...
@@ -867,12 +871,12 @@ const saved = await (await fetch(`${BASE}/api/save_voice_config`, {
 })).json();
 
 // Fast batch render all chunks
-const chunks = await (await fetch(`${BASE}/api/chunks`)).json();
-const indices = chunks.map(c => c.id);
+const chunks = await fetch(`${BASE}/api/chunks`);
+const uids = (await chunks.json()).map(c => c.uid);
 const reply = await fetch(`${BASE}/api/generate_batch_fast`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ indices, voice_revision: saved.revision })
+  body: JSON.stringify({ uids, chunks_version: chunks.headers.get("X-Chunks-Version"), voice_revision: saved.revision })
 });
 if (!reply.ok) throw new Error(JSON.stringify(await reply.json()));  // why nothing is rendered
 // ... poll until all chunks done ...

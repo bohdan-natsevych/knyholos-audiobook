@@ -1,4 +1,6 @@
+import collections
 import os
+import itertools
 import json
 import random
 import subprocess
@@ -10,6 +12,7 @@ import uuid
 import hashlib
 import logging
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 import numpy as np
 import soundfile as sf
@@ -241,6 +244,16 @@ class _LineRoutes:
         except routing.RouteError:
             return False
 
+    def snapshot(self, chunk, order):
+        """The line as a render takes it now (RowSnapshot)."""
+        row = RowSnapshot(chunk["uid"], chunk.get("text", ""), chunk.get("instruct", ""), chunk["speaker"], self, order)
+        try:
+            row.canonical, row.route = self.voice(chunk)
+            row.render_sig = self.signature(chunk)
+        except routing.RouteError as e:
+            row.error = str(e)
+        return row
+
     def _file_stat(self, path):
         path = paths.data_path(path)
         if path not in self._file_stats:
@@ -250,6 +263,43 @@ class _LineRoutes:
             except OSError:
                 self._file_stats[path] = None
         return self._file_stats[path]
+
+
+# How the render of a line ended (ProjectManager.generate_chunk_audio).
+RENDERED, FAILED, INVALIDATED = "rendered", "failed", "invalidated"
+# Why a line got nothing from its render: INVALIDATED.
+LINE_EDITED = "the line was edited"
+VOICE_CHANGED = "its voice or the settings were changed"
+NEWER_CLIP = "another render gave the line a newer clip"
+LINE_DELETED = "the line was deleted"
+INVALIDATED_REASONS = (LINE_EDITED, VOICE_CHANGED, NEWER_CLIP, LINE_DELETED)
+
+
+@dataclass(eq=False)
+class RowSnapshot:
+    """A line as one render of it took it. What that render makes belongs to the line only while the line, its
+    voice and the settings still give `render_sig` (ProjectManager._outdated)."""
+    uid: str
+    text: str
+    instruct: str
+    speaker: str
+    lines: _LineRoutes              # of the voices and settings that the render works with
+    order: int                      # a take that began later has a higher one
+    canonical: str = ""             # the speaker whose voice reads the line
+    route: routing.Route | None = None
+    render_sig: str | None = None   # None: nothing renders its voice, `error` says why
+    error: str | None = None
+
+    def same_content(self, chunk):
+        return (self.text, self.instruct, self.speaker) == (
+            chunk.get("text", ""), chunk.get("instruct", ""), get_speaker(chunk))
+
+
+@dataclass(eq=False)
+class _RenderEnd:
+    """What the render of a line made: the chunk fields of a clip or of a failure, None when it made nothing."""
+    row: RowSnapshot
+    fields: dict | None = None
 
 
 def chunk_text_limit(voice_config, config):
@@ -319,6 +369,7 @@ CHECK_RESULT_SAVE_SECONDS = 60
 # CLAUDE CODE: How many recently sent chunk lists chunk_list_changes can diff against
 # (one per Editor tab is enough; a tab further behind gets the whole list).
 CHUNK_LISTS_KEPT = 8
+_CLIP_NAME = re.compile(r"voiceline_([^_]+)_.*\.wav")
 
 
 class _LinesLock:
@@ -368,21 +419,28 @@ class ProjectManager:
         self.engine = None
         self._engine_lock = threading.Lock()
         self._chunks_lock = _LinesLock(self.chunks_path)
-        # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
-        # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
+        # CLAUDE CODE: {uid: _RenderEnd} of the lines whose clip was stored as soon as the engine rendered
+        # it; it is recorded in chunks.json with the rest of their batch (guarded by _chunks_lock).
         self._unsaved_clips = {}
-        # CLAUDE CODE: The uid of each line that generate_chunk_audio is rendering, once per render.
-        self._rendering = []
-        # CLAUDE CODE: Check results for clips already in chunks.json: {uid: [job, ok, heard,
+        # CLAUDE CODE: The RowSnapshot of each line that a render works on, once per render; and the numbers
+        # that say which take of a line began last (guarded by _chunks_lock).
+        self._rendering = set()
+        self._orders = itertools.count(1)
+        # CLAUDE CODE: {uid: (clip_version, order of its take)} of the clips recorded since the app started.
+        self._clip_orders = {}
+        # CLAUDE CODE: Clips that lost their line or never got it, deleted once chunks.json names them no more
+        # (_delete_dropped).
+        self._dropped_clips = set()
+        # CLAUDE CODE: Check results for clips already in chunks.json: {(uid, clip_version): [job, ok, heard,
         # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
         # after the first one (save_check_results), instead of a ~5 MB write per result. Results
         # lost in a crash leave their lines "checking", and resume_interrupted_checks checks them again.
         self._unsaved_checks = {}
-        # CLAUDE CODE: {uid: chunk fields} of the lines whose render ended while chunks.json could not be
-        # written. They reach readers and the file as _unsaved_checks do; in the file such a line is
-        # "generating" until then.
-        self._unsaved_ends = {}
+        # CLAUDE CODE: The _RenderEnd of each render that ended while chunks.json could not be read or
+        # written, in the order of their ends. They reach readers and the file as _unsaved_checks do; in the
+        # file such a line is "generating", with its old clip, until then.
+        self._unsaved_ends = []
         self._unsaved_version = 0   # part of chunks_tag: counts what was added to these two
         self._save_timer = None
         # CLAUDE CODE: {uid: clip_version} of the clips an earlier run left unchecked whose check cannot
@@ -457,16 +515,15 @@ class ProjectManager:
     def _clip_fields(self, text, audio_path, render_sig, config):
         """Chunk fields for a freshly rendered clip and whether it must be checked.
 
-        CLAUDE CODE: clip_version is new for every rendered clip (a re-render keeps the
-        file name); the Editor puts it in the audio URL so the browser fetches a clip
-        again only after it was re-rendered."""
+        CLAUDE CODE: clip_version is new for every rendered clip; the Editor puts it in the audio
+        URL so the browser fetches a clip again only after it was re-rendered."""
         check = self._checks_enabled(config) and clip_check.needs_check(text)
         return {"status": "checking" if check else "done", "audio_path": audio_path, "error": None,
                 "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
 
     @staticmethod
     def _check_job(chunk, route):
-        """The line's clip, rendered by `route`, as _submit_checks takes it."""
+        """The clip of a line (its chunk), rendered by `route`, as _submit_checks takes it."""
         return {"uid": chunk["uid"], "audio_path": chunk["audio_path"], "render_sig": chunk.get("render_sig"),
                 "clip_version": chunk.get("clip_version"), "text": chunk.get("text", ""),
                 "language": route.language, "whole": route.check == "whole_line"}
@@ -501,13 +558,12 @@ class ProjectManager:
         any other in _unsaved_checks."""
         with self._chunks_lock.in_process():
             unsaved = self._unsaved_clips.get(job["uid"])
-            if unsaved is not None:
-                if self._is_checked_clip(unsaved, job):
-                    self._set_check_result(unsaved, job, ok, heard, error, reason, f"line {job['uid']}")
+            if unsaved is not None and self._is_checked_clip(unsaved.fields, job):
+                self._set_check_result(unsaved.fields, job, ok, heard, error, reason, f"line {job['uid']}")
                 return
             if not os.path.exists(self.chunks_path):
                 return
-            self._unsaved_checks[job["uid"]] = [job, ok, heard, error, reason, False]
+            self._unsaved_checks[job["uid"], job["clip_version"]] = [job, ok, heard, error, reason, False]
             self._unsaved_version += 1
             self._save_later()
 
@@ -529,31 +585,160 @@ class ProjectManager:
             with self._chunks_lock.in_process():
                 self._save_later()
 
-    def _end_renders(self, updates, unsaved=()):
-        """_update_chunks_by_uid for lines whose render has ended: while chunks.json cannot be
-        written, their fields wait in _unsaved_ends."""
+    # --- The ends of renders --------------------------------------------------
+    # CLAUDE CODE: Every take has a file of its own, and its row names it in the same write that gives the
+    # row its render_sig: whatever stops in between leaves the row with its old clip, whose sound is unchanged.
+
+    def _lines_now(self):
+        """_LineRoutes of the saved voices and settings; None while one of them cannot be read."""
         try:
-            return self._update_chunks_by_uid(updates, unsaved)
-        except OSError as e:
-            print(f"The ends of {len(updates) + len(unsaved)} render(s) are not saved yet: {e}")
+            return _LineRoutes(self._load_voice_config(), self._load_config())
+        except (ProjectFileError, OSError):
+            return None
+
+    def _outdated(self, chunk, row, lines):
+        """Why nothing that a render of `row` (RowSnapshot) made belongs to its line any more, None while it does.
+        `chunk` is the line now (None: deleted), `lines` is _lines_now; while that is None, the voices and
+        settings of the render count. Caller holds _chunks_lock."""
+        if chunk is None:
+            return LINE_DELETED
+        try:
+            render_sig = (lines or row.lines).signature(chunk)
+        except routing.RouteError:
+            render_sig = None
+        same_content = row.same_content(chunk)
+        if render_sig != row.render_sig or (render_sig is None and not same_content):
+            return VOICE_CHANGED if same_content else LINE_EDITED
+        version, order = self._clip_orders.get(row.uid, (None, 0))
+        if order > row.order and (chunk.get("clip_version"), chunk.get("render_sig")) == (version, render_sig):
+            return NEWER_CLIP
+        return None
+
+    def _apply_end(self, chunk, end, lines):
+        """Give the line what its render made, unless that is outdated: returns why (_outdated). A line that is
+        left "generating" is released, unless another render works on it. Caller holds _chunks_lock.
+        CLAUDE CODE: An end that waits (_unsaved_ends) is applied to each new read of the file, so this keeps
+        nothing that would change the outcome of the next time."""
+        clip = (end.fields or {}).get("audio_path")
+        why = self._outdated(chunk, end.row, lines)
+        if why is None and end.fields:
+            if clip:
+                if chunk.get("audio_path") not in (None, clip):
+                    self._dropped_clips.add(chunk["audio_path"])
+                self._clip_orders[end.row.uid] = end.fields["clip_version"], end.row.order
+            chunk.update(end.fields)
+            return None
+        if clip:
+            self._dropped_clips.add(clip)
+        if chunk is not None and chunk.get("status") == "generating" \
+                and all(row.uid != end.row.uid for row in self._rendering):
+            chunk["status"] = self._clip_status(chunk, lines) if why and lines else "pending"
+        return why
+
+    def _end_renders(self, ends):
+        """The renders of these lines (_RenderEnd) have ended: record what they made, by the rule of _outdated.
+        Returns {uid: why} of the lines that get nothing of it. While chunks.json cannot be read or written, the
+        ends wait in _unsaved_ends."""
+        ends = list(ends)
+        if not ends:
+            return {}
+        try:
+            with self._chunks_lock:
+                self._forget_renders(ends)
+                chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+                by_uid, lines = {c["uid"]: c for c in chunks}, self._lines_now()
+                outdated = {end.row.uid: self._apply_end(by_uid.get(end.row.uid), end, lines) for end in ends}
+                if chunks:
+                    self._write_lines(chunks)
+                else:
+                    self._delete_dropped(chunks)
+        except (OSError, ProjectFileError) as e:
+            print(f"The ends of {len(ends)} render(s) are not saved yet: {e}")
             with self._chunks_lock.in_process():
-                clips = {uid: self._unsaved_clips.pop(uid) for uid in unsaved if uid in self._unsaved_clips}
-                self._unsaved_ends.update({**updates, **clips})
+                self._forget_renders(ends)
+                self._unsaved_ends.extend(ends)
                 self._unsaved_version += 1
                 self._save_later()
-            return set()
+            return {}
+        return {uid: why for uid, why in outdated.items() if why}
+
+    def _forget_renders(self, ends):
+        """No render works on these lines any more; caller holds _chunks_lock or its in_process().
+        CLAUDE CODE: In one step with their ends: a check result in between finds the clip in neither place."""
+        for end in ends:
+            self._rendering.discard(end.row)
+            if self._unsaved_clips.get(end.row.uid) is end:
+                del self._unsaved_clips[end.row.uid]
+
+    def _write_lines(self, chunks):
+        """Write the lines that _read_chunks returned in this hold of _chunks_lock, with what was changed in
+        them. What waited in memory is in the file then."""
+        atomic_json_write(chunks, self.chunks_path)
+        if self._save_timer is not None:
+            self._save_timer.cancel()
+            self._save_timer = None
+        self._unsaved_checks.clear()
+        self._unsaved_ends.clear()
+        self._delete_dropped(chunks)
+
+    def _delete_dropped(self, chunks):
+        """Delete the _dropped_clips that neither the lines in chunks.json (`chunks`) nor the voices name. A clip
+        that a player holds, or whose users cannot be read, is tried again after the next write. Returns the
+        number deleted."""
+        if not self._dropped_clips:
+            return 0
+        try:
+            used = voice_assets.references(self.root_dir)
+        except (ProjectFileError, OSError):
+            return 0
+        # CLAUDE CODE: By file name only: no two clips have the same one, and clip_key of every line takes too long here.
+        named = {re.split(r"[\\/]", c["audio_path"])[-1].lower() for c in chunks if c.get("audio_path")}
+        deleted = 0
+        for clip in sorted(self._dropped_clips):
+            if os.path.basename(clip).lower() not in named and voice_assets.clip_key(self.root_dir, clip) not in used:
+                try:
+                    os.remove(os.path.join(self.root_dir, clip))
+                    deleted += 1
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+            self._dropped_clips.discard(clip)
+        return deleted
+
+    def remove_render_leftovers(self):
+        """Delete what a render of an earlier run of the app left when it was stopped: its temporary files, and
+        clips of lines that name another one. A clip whose line is gone stays: Undo may bring the line back.
+        Call it as resume_interrupted_checks. Returns the number of clips deleted."""
+        with self._chunks_lock:
+            if self._rendering:
+                return 0
+            for name in os.listdir(self.root_dir):
+                if name.startswith(("temp_batch_", "temp_chunk_")) and name.endswith(".wav"):
+                    _remove_unless_in_use(os.path.join(self.root_dir, name))
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            uids = {c["uid"] for c in chunks}
+            for name in os.listdir(self.voicelines_dir):
+                match = _CLIP_NAME.fullmatch(name)
+                if match and match[1] in uids:
+                    self._dropped_clips.add(f"voicelines/{name}")
+            return self._delete_dropped(chunks)
 
     def _merge_unsaved(self, chunks):
         """Apply _unsaved_ends and _unsaved_checks to `chunks` (just read from chunks.json); caller
         holds _chunks_lock."""
-        by_uid = {c.get("uid"): c for c in chunks}
-        for uid, fields in self._unsaved_ends.items():
-            if uid in by_uid and by_uid[uid].get("status") == "generating":
-                by_uid[uid].update(fields)
-        for uid, entry in self._unsaved_checks.items():
+        if not self._unsaved_ends and not self._unsaved_checks:
+            return
+        by_uid, lines = {c.get("uid"): c for c in chunks}, self._lines_now()
+        for end in self._unsaved_ends:
+            self._apply_end(by_uid.get(end.row.uid), end, lines)
+        for (uid, _), entry in self._unsaved_checks.items():
             job, ok, heard, error, reason, reported = entry
             chunk = by_uid.get(uid)
             if chunk is None or not self._is_checked_clip(chunk, job):
+                continue
+            if lines and not lines.is_current(chunk):
+                chunk["status"] = "pending"     # its voice changed: nobody needs to know how the old clip sounds
                 continue
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
             self._set_check_result(chunk, job, ok, heard, error, reason, line, report=not reported)
@@ -567,23 +752,24 @@ class ProjectManager:
             if self._save_timer is not None:
                 self._save_timer.cancel()
                 self._save_timer = None
-            if (self._unsaved_checks or self._unsaved_ends) and os.path.exists(self.chunks_path):
-                try:
-                    atomic_json_write(self._read_chunks(), self.chunks_path)
-                except ProjectFileError as e:
-                    print(f"Clip check results are not saved: {e}")
-                    return
-                except OSError:
-                    self._save_later()
-                    raise
-            self._unsaved_checks.clear()
-            self._unsaved_ends.clear()
+            if not self._unsaved_checks and not self._unsaved_ends:
+                return
+            if not os.path.exists(self.chunks_path):
+                self._unsaved_checks.clear()
+                self._unsaved_ends.clear()
+                return
+            try:
+                self._write_lines(self._read_chunks())
+            except ProjectFileError as e:
+                print(f"Clip check results are not saved: {e}")
+            except OSError:
+                self._save_later()
+                raise
 
     @staticmethod
     def _is_checked_clip(fields, job):
         """True when `fields` (a chunk) still wait for the check of the clip `job` heard.
-        CLAUDE CODE: A re-render keeps the file name and, for an unchanged line,
-        the render_sig; only clip_version tells the checked clip from a newer one."""
+        CLAUDE CODE: A re-render of an unchanged line keeps the render_sig."""
         return (fields.get("status") == "checking"
                 and fields.get("audio_path") == job["audio_path"]
                 and fields.get("render_sig") == job["render_sig"]
@@ -631,7 +817,7 @@ class ProjectManager:
             jobs = self._interrupted_check_jobs(stuck, config) if stuck else []
             if any(c["status"] == "done" for c in stuck):
                 try:
-                    atomic_json_write(chunks, self.chunks_path)
+                    self._write_lines(chunks)
                 except OSError:
                     self._waiting_checks = waiting
                     raise
@@ -670,11 +856,12 @@ class ProjectManager:
             return 0
         with self._chunks_lock:
             chunks = self._read_chunks()
-            stuck = [c for c in chunks if c.get("status") == "generating"]
+            stuck = [c for c in chunks if c.get("status") == "generating"
+                     and all(row.uid != c["uid"] for row in self._rendering)]
             for chunk in stuck:
                 chunk["status"] = "pending"
             if stuck:
-                atomic_json_write(chunks, self.chunks_path)
+                self._write_lines(chunks)
         return len(stuck)
 
     def reset_after_open(self):
@@ -688,6 +875,8 @@ class ProjectManager:
             self._unsaved_checks.clear()
             self._unsaved_ends.clear()
             self._unsaved_version += 1
+            self._dropped_clips.clear()
+            self._clip_orders.clear()
             self._waiting_checks = {}
         with self._sent_chunk_lists_lock:
             self._sent_chunk_lists.clear()
@@ -718,7 +907,7 @@ class ProjectManager:
             chunk["status"] = "done"
             chunk["error"] = None
             chunk["check"]["accepted"] = True
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
             return chunk, None
 
     def speaker_checks(self):
@@ -866,7 +1055,7 @@ class ProjectManager:
                 chunk["speaker_ok"] = True
             else:
                 chunk.pop("speaker_ok", None)
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
             return chunk
 
     def relabel_speaker(self, old, new):
@@ -889,7 +1078,7 @@ class ProjectManager:
                     chunk["status"] = "pending"
                     chunk.pop("error", None)
             if changed:
-                atomic_json_write(chunks, self.chunks_path)
+                self._write_lines(chunks)
                 if (narration["mode"] == "single" or narration.get("unreviewed")) \
                         and old == narration.get("relabelled", narration["narrator"]):
                     save_narration(self.root_dir, **{**narration, "relabelled": new})
@@ -908,18 +1097,18 @@ class ProjectManager:
                 "ok": check.get("ok"), "accepted": bool(check.get("accepted")),
                 "can_accept": check_failed(chunk), "line": line, "heard": heard}, None
 
-    def check_existing_clips(self, indices=None, cancel_check=None):
-        """Check up-to-date clips that have no check result yet (all, or those of `indices`).
+    def check_existing_clips(self, uids=None, cancel_check=None):
+        """Check up-to-date clips that have no check result yet (all, or those of the lines `uids`).
 
         Lines that fail the check become "error"; Render Pending re-renders
-        them. Returns {"checked": count, "failed": [row ids], "stopped": whether cancel_check()
+        them. Returns {"checked": count, "failed": [uids], "stopped": whether cancel_check()
         left clips unchecked}.
         """
         config = self._load_config()
         lines = _LineRoutes(self._load_voice_config(), config)
         if not self.refresh_stale():
             return {"checked": 0, "failed": [], "stopped": False}
-        wanted = None if indices is None else set(indices)
+        wanted = None if uids is None else set(uids)
         jobs, self._batch = [], object()
         with self._chunks_lock:
             # CLAUDE CODE: Taken before the lines: a check that ends in between has its result on its line.
@@ -928,7 +1117,7 @@ class ProjectManager:
             for chunk in chunks:
                 path = chunk.get("audio_path")
                 check = chunk.get("check") or {}
-                if ((wanted is not None and chunk.get("id") not in wanted)
+                if ((wanted is not None and chunk["uid"] not in wanted)
                         or chunk.get("status") not in ("done", "checking")
                         or not path or not os.path.exists(os.path.join(self.root_dir, path))
                         or not clip_check.needs_check(chunk.get("text", ""))
@@ -941,14 +1130,12 @@ class ProjectManager:
                     continue   # its voice changed since refresh_stale
                 chunk["status"] = "checking"
             if jobs:
-                atomic_json_write(chunks, self.chunks_path)
-                for job in jobs:
-                    self._unsaved_checks.pop(job["uid"], None)    # of an earlier check of this clip
+                self._write_lines(chunks)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
         self._submit_checks(jobs, config, self._batch)
         stopped = not self._wait_for_checks(cancel_check)
-        uids = {job["uid"] for job in jobs}
-        failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
+        checked = {job["uid"] for job in jobs}
+        failed = [c["uid"] for c in self.load_chunks() if c["uid"] in checked and check_failed(c)]
         return {"checked": len(jobs), "failed": failed, "stopped": stopped}
 
     def voices_revision(self):
@@ -1085,43 +1272,12 @@ class ProjectManager:
             report["new"] += len(new)
             rows[first:end] = new
         if places:
-            atomic_json_write(self._numbered(rows), self.chunks_path)
+            self._write_lines(self._numbered(rows))
         return rows, put
 
     def save_chunks(self, chunks):
         with self._chunks_lock:
             atomic_json_write(chunks, self.chunks_path)
-
-    def _update_chunks_by_uid(self, updates, unsaved=()):
-        """Apply {uid: fields} to chunks.json in one locked read-modify-write, together
-        with the _unsaved_clips of the uids in `unsaved` (with the check results that
-        arrived meanwhile).
-
-        Chunks are found by uid, so rows inserted or deleted meanwhile do not
-        receive another row's result. Returns the uids that no longer exist.
-        """
-        with self._chunks_lock:
-            clips = {uid: self._unsaved_clips[uid] for uid in unsaved if uid in self._unsaved_clips}
-            updates = {**updates, **clips}
-            if not os.path.exists(self.chunks_path):
-                for uid in clips:
-                    del self._unsaved_clips[uid]
-                return set(updates)
-            chunks = self._read_chunks()
-            by_uid = {c["uid"]: c for c in chunks}
-            missing = set()
-            for uid, fields in updates.items():
-                if uid in by_uid:
-                    by_uid[uid].update(fields)
-                else:
-                    missing.add(uid)
-            atomic_json_write(chunks, self.chunks_path)
-            for uid in clips:
-                del self._unsaved_clips[uid]
-            for uid, fields in updates.items():
-                if fields.get("status") == "generating":
-                    self._unsaved_ends.pop(uid, None)    # the end of an earlier render
-            return missing
 
     def insert_chunk(self, after_uid):
         """Insert an empty line after the line `after_uid`. Returns the new list. Raises LineGone."""
@@ -1147,7 +1303,7 @@ class ProjectManager:
             for i, chunk in enumerate(chunks):
                 chunk["id"] = i
 
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
             return chunks
 
     def delete_chunk(self, uid):
@@ -1165,7 +1321,7 @@ class ProjectManager:
             for i, chunk in enumerate(chunks):
                 chunk["id"] = i
 
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
             return deleted, after_uid, chunks
 
     def restore_chunk(self, after_uid, chunk_data):
@@ -1197,7 +1353,7 @@ class ProjectManager:
             for i, chunk in enumerate(chunks):
                 chunk["id"] = i
 
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
         if checks:
             self._submit_checks(checks, config)
         return chunks
@@ -1230,7 +1386,7 @@ class ProjectManager:
                 chunk.pop("error", None)
                 chunk["status"] = self._status_after_edit(chunk)
 
-            atomic_json_write(chunks, self.chunks_path)
+            self._write_lines(chunks)
             return chunk
 
     # --- Render provenance ---------------------------------------------------
@@ -1274,14 +1430,18 @@ class ProjectManager:
         return {"route_errors": after, "loses_route": [speaker for speaker in after if speaker not in now]}
 
     def _status_after_edit(self, chunk):
-        """CLAUDE CODE: Status of a line whose text, instruct or speaker was just edited:
-        "pending", unless its clip was rendered from exactly this content (the edit was
-        undone); then the clip's own status: "error" while its clip check failed and was
-        not accepted, else "done". The old audio stays until the line is re-rendered."""
+        """CLAUDE CODE: Status of a line whose text, instruct or speaker was just edited: "pending", unless its
+        clip was rendered from exactly this content (the edit was undone). The old audio stays until the line is
+        re-rendered."""
+        if not chunk.get("audio_path") or not chunk.get("render_sig"):
+            return "pending"
+        return self._clip_status(chunk, _LineRoutes(self._load_voice_config(), self._load_config()))
+
+    def _clip_status(self, chunk, lines):
+        """The status that the clip of a line gives it: "pending" without a current one (_LineRoutes), "error"
+        while its clip check failed and was not accepted, else "done"."""
         path = chunk.get("audio_path")
-        if (not path or not chunk.get("render_sig")
-                or not os.path.exists(os.path.join(self.root_dir, path))
-                or not _LineRoutes(self._load_voice_config(), self._load_config()).is_current(chunk)):
+        if not path or not os.path.exists(os.path.join(self.root_dir, path)) or not lines.is_current(chunk):
             return "pending"
         check = chunk.get("check") or {}
         return "error" if check.get("ok") is False and not check.get("accepted") else "done"
@@ -1306,7 +1466,7 @@ class ProjectManager:
                     chunk["status"] = "pending"
                     changed = True
             if changed:
-                atomic_json_write(chunks, self.chunks_path)
+                self._write_lines(chunks)
             return chunks
 
     def lines_made_stale(self, new_config):
@@ -1392,91 +1552,101 @@ class ProjectManager:
         rows = [c for c, uid, d in zip(chunks, uids, digests) if old_digests.get(uid) != d]
         return version, {"order": None if uids == old_uids else uids, "rows": rows}
 
-    def _store_clip(self, temp_path, uid, speaker):
-        """Move a rendered WAV into voicelines/ under the chunk's uid; returns its relative path.
+    def knows_chunk_list(self, version):
+        """Whether `version` names one of the lists that chunk_list_changes keeps."""
+        with self._sent_chunk_lists_lock:
+            return version in self._sent_chunk_lists
 
-        Clips stay WAV (lossless) and are encoded once, when the book is merged.
-        CLAUDE CODE: A clip is only ever replaced: saved projects hard-link it
-        (project_store.py), so writing into it would change them too."""
-        filename = f"voiceline_{uid}_{sanitize_filename(speaker)}.wav"
-        dest = os.path.join(self.voicelines_dir, filename)
-        # CLAUDE CODE: 8 tries wait up to 6 s for a player or a clip check to let go of the old clip.
-        replace_with_retries(temp_path, dest, max_retries=8)
+    def row_numbers(self, uids, most=30):
+        """" (#3, #7)": where these lines are in the list now, for a text to the user; "" when nobody can tell."""
+        uids = set(uids)
+        try:
+            rows = [f"#{n}" for n, chunk in enumerate(self.load_chunks(), 1) if chunk["uid"] in uids]
+        except (ProjectFileError, OSError):
+            return ""
+        return f" ({', '.join(rows[:most])}{', ...' if len(rows) > most else ''})" if rows else ""
+
+    def _store_clip(self, temp_path, row):
+        """Move the rendered WAV of a line (RowSnapshot) into voicelines/ under a name that no clip had before;
+        returns its relative path. Clips stay WAV (lossless) and are encoded once, when the book is merged.
+        CLAUDE CODE: No clip is ever written to or replaced: saved projects hard-link it (project_store.py), and
+        its row names it with its render_sig until the new one is recorded (_apply_end)."""
+        filename = f"voiceline_{row.uid}_{sanitize_filename(row.canonical)}_{uuid.uuid4().hex[:12]}.wav"
+        replace_with_retries(temp_path, os.path.join(self.voicelines_dir, filename), max_retries=5)
         return f"voicelines/{filename}"
 
-    def generate_chunk_audio(self, uid, batch=None):
-        """Render the line `uid` as it is now, for a batch render with its _batch. Returns (True, its
-        clip) or (False, why not)."""
+    def _rendered_fields(self, temp_path, row, config):
+        """Move the rendered WAV of a line into voicelines/; returns (the line's chunk fields, the job of its clip
+        check or None). Raises for a WAV without sound."""
+        if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+            raise RuntimeError("The engine wrote no audio file for this line")
+        if sf.info(temp_path).frames == 0:
+            raise RuntimeError("Generated audio has 0 duration")
+        fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, config)
+        return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
+
+    def generate_chunk_audio(self, uid, batch=None, expected=None):
+        """Render the line `uid` as it is now. A batch render names its _batch and the RowSnapshot that it took
+        of the line when it began: the line is rendered only while that holds.
+        Returns (RENDERED, its clip), (FAILED, why not) or (INVALIDATED, why the line got nothing)."""
         try:
             voice_config = self._load_voice_config()
             engine, config = self.engine_and_settings()
         except (ProjectFileError, OSError) as e:
             # CLAUDE CODE: The line keeps its status and its clip: nothing is wrong with them.
             print(f"Line {uid} was not rendered: {e}")
-            return False, str(e)
-        self._rendering.append(uid)
+            return FAILED, str(e)
+        lines = _LineRoutes(voice_config, config)
+        with self._chunks_lock:
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            chunk = next((c for c in chunks if c["uid"] == uid), None)
+            why = self._outdated(chunk, expected, lines) if expected else LINE_DELETED if chunk is None else None
+            if why:
+                print(f"Line {uid} is not rendered: {why}")
+                return INVALIDATED, why
+            row = lines.snapshot(chunk, next(self._orders))
+            chunk["status"] = "generating"
+            self._write_lines(chunks)
+            self._rendering.add(row)
+        end, check, failed = _RenderEnd(row), None, None
         try:
-            with self._chunks_lock:
-                chunks, index = self._find_line(uid)
-                chunks[index]["status"] = "generating"
-                atomic_json_write(chunks, self.chunks_path)
-                self._unsaved_ends.pop(uid, None)    # the end of an earlier render
-            return self._render_line(index, chunks[index], engine, voice_config, config, batch)
-        except LineGone as e:
-            print(f"Line {uid} was not rendered: {e}")
-            return False, str(e)
-        finally:
-            self._rendering.remove(uid)
-
-    def _render_line(self, index, chunk, engine, voice_config, config, batch):
-        """generate_chunk_audio for a line that is marked "generating"."""
-        uid = chunk["uid"]
-        try:
-            if not engine:
-                raise RuntimeError("TTS engine not initialized")
-            lines = _LineRoutes(voice_config, config)
-            canonical_speaker, route = lines.voice(chunk)
-            render_sig = lines.signature(chunk)
-            problem = engine.reference_error(canonical_speaker, voice_config)
-            if problem:
-                raise routing.RouteError(get_speaker(chunk), problem)
-
-            speaker = chunk["speaker"]
-            if canonical_speaker != speaker:
-                print(f"Resolving alias: '{speaker}' -> '{canonical_speaker}'")
-            text = chunk["text"]
-            instruct = chunk.get("instruct", "")
-
-            print(f"Generating chunk {index}: speaker={speaker}, instruct='{instruct}', text='{text[:50]}...'")
-
-            # CLAUDE CODE: A name of its own: two jobs can render the same line.
-            temp_path = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav")
-            try:
-                # Pass canonical speaker to the TTS engine so it uses the aliased config
-                engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
-                if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                    raise RuntimeError("Generated audio file is missing or empty")
-                if sf.info(temp_path).frames == 0:
-                    raise RuntimeError("Generated audio has 0 duration")
-                audio_path = self._store_clip(temp_path, uid, canonical_speaker)
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            fields, check = self._clip_fields(text, audio_path, render_sig, config)
-            missing = self._end_renders({uid: fields})
-            if missing:
-                return False, "Chunk was deleted while it was rendered"
-            if check:
-                self._submit_checks([self._check_job({**chunk, **fields}, route)], config, batch)
-            return True, audio_path
-
+            end.fields, check = self._render_line(row, engine, voice_config, config)
         except Exception as e:
-            print(f"Chunk {index} was not rendered: {e}")
-            try:
-                self._end_renders({uid: self._failed_fields(e)})
-            except Exception as update_err:
-                print(f"Warning: Failed to update chunk {index} status to error: {update_err}")
-            return False, str(e)
+            print(f"Line {uid} was not rendered: {e}")
+            failed = str(e)
+            end.fields = self._failed_fields(e)
+        finally:
+            why = self._end_renders([end]).get(uid)
+        if why:
+            print(f"Line {uid} gets nothing of its render: {why}")
+            return INVALIDATED, why
+        if failed is not None:
+            return FAILED, failed
+        if check:
+            self._submit_checks([check], config, batch)
+        return RENDERED, end.fields["audio_path"]
+
+    def _render_line(self, row, engine, voice_config, config):
+        """_rendered_fields of a line that generate_chunk_audio marked "generating"; raises when it cannot be
+        rendered."""
+        if not engine:
+            raise RuntimeError("TTS engine not initialized")
+        if row.error:
+            raise RuntimeError(row.error)
+        problem = engine.reference_error(row.canonical, voice_config)
+        if problem:
+            raise routing.RouteError(row.speaker, problem)
+        if row.canonical != row.speaker:
+            print(f"Resolving alias: '{row.speaker}' -> '{row.canonical}'")
+        print(f"Generating line {row.uid}: speaker={row.speaker}, instruct='{row.instruct}', text='{row.text[:50]}...'")
+        # CLAUDE CODE: A name of its own: two jobs can render the same line.
+        temp_path = os.path.join(self.root_dir, f"temp_chunk_{uuid.uuid4().hex}.wav")
+        try:
+            # Pass canonical speaker to the TTS engine so it uses the aliased config
+            engine.generate_voice(row.text, row.instruct, row.canonical, voice_config, temp_path)
+            return self._rendered_fields(temp_path, row, config)
+        finally:
+            _remove_unless_in_use(temp_path)
 
     @staticmethod
     def _failed_fields(reason):
@@ -1484,24 +1654,22 @@ class ProjectManager:
         return {"status": "error", "error": str(reason)}
 
     @staticmethod
-    def _reference_errors(indices, chunks, engine, voice_config, config, cancel_check=None):
-        """{index: why its voice's reference clip cannot be rendered with} of the lines `indices`; asks the
-        engine once for each voice, before the first line."""
-        lines, found, errors = _LineRoutes(voice_config, config), {}, {}
-        for idx in indices:
-            speaker = get_speaker(chunks[idx])
-            try:
-                canonical, _ = lines.voice(chunks[idx])
-                if canonical not in found:
-                    if cancel_check and cancel_check():
-                        break
-                    found[canonical] = engine.reference_error(canonical, voice_config)
-            except routing.RouteError:
+    def _reference_errors(rows, engine, voice_config, cancel_check=None):
+        """{uid: why its voice's reference clip cannot be rendered with} of the lines `rows` (RowSnapshot); asks
+        the engine once for each voice, before the first line."""
+        found, errors = {}, {}
+        for row in rows:
+            if row.error:
                 continue    # the render reports it
-            except drama3_tts.Drama3NoAnswer:
-                break       # each line says it
-            if found[canonical]:
-                errors[idx] = str(routing.RouteError(speaker, found[canonical]))
+            if row.canonical not in found:
+                if cancel_check and cancel_check():
+                    break
+                try:
+                    found[row.canonical] = engine.reference_error(row.canonical, voice_config)
+                except drama3_tts.Drama3NoAnswer:
+                    break       # each line says it
+            if found[row.canonical]:
+                errors[row.uid] = str(routing.RouteError(row.speaker, found[row.canonical]))
         return errors
 
     # --- Merge and export ----------------------------------------------------
@@ -1810,89 +1978,128 @@ class ProjectManager:
 
     # --- Rendering many chunks ---------------------------------------------
 
-    def generate_chunks_parallel(self, indices, max_workers, progress_callback=None,
+    # CLAUDE CODE: The results of a render: "completed" (uids), "failed" [(uid, error)], "invalidated" {uid: why}
+    # (INVALIDATED_REASONS: the line was changed since the render began, so it was left out or its clip was not
+    # kept), "cancelled" (how many lines a cancel stopped before their turn), "audio_seconds" and "wall_seconds".
+
+    @staticmethod
+    def _new_results():
+        return {"completed": [], "failed": [], "invalidated": {}, "cancelled": 0,
+                "audio_seconds": 0.0, "wall_seconds": 0.0}
+
+    def _take_lines(self, uids, lines, results, mark=False):
+        """The RowSnapshots of those of the lines `uids` that have text, in this order; a line that is gone goes
+        into `results`. With `mark` the lines are "generating" from here on, until _end_renders."""
+        with self._chunks_lock:
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            by_uid, rows = {c["uid"]: c for c in chunks}, []
+            for uid in uids:
+                chunk = by_uid.get(uid)
+                if chunk is None:
+                    results["invalidated"][uid] = LINE_DELETED
+                elif chunk.get("text", "").strip():
+                    rows.append(lines.snapshot(chunk, next(self._orders)))
+            if mark and rows:
+                for row in rows:
+                    by_uid[row.uid]["status"] = "generating"
+                self._write_lines(chunks)
+                self._rendering.update(rows)
+        return rows
+
+    def generate_chunks_parallel(self, uids, max_workers, progress_callback=None,
                                   cancel_check=None):
         """Generate multiple chunks in parallel using ThreadPoolExecutor.
 
         Uses individual TTS API calls with per-speaker voice settings.
 
         Args:
-            indices: List of chunk indices to generate
+            uids: The lines to generate, by uid
             max_workers: Number of concurrent TTS workers
-            progress_callback: Optional callback(completed, failed, total) for progress updates
+            progress_callback: Optional callback(results so far, total) for progress updates
             cancel_check: Optional callable returning True when cancellation is requested
 
         Returns:
-            dict with 'completed', 'failed', and 'cancelled' keys
+            the results (_new_results)
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        results = {"completed": [], "failed": [], "cancelled": 0, "audio_seconds": 0.0, "wall_seconds": 0.0}
+        results = self._new_results()
         t_start = time.time()
-
-        # Filter out empty-text chunks
-        chunks = self.load_chunks()
-        if chunks:
-            indices = [i for i in indices if 0 <= i < len(chunks) and chunks[i].get("text", "").strip()]
-        uid_by_index = {i: chunks[i]["uid"] for i in indices}
-
-        total = len(indices)
-
-        if total == 0:
-            return results
-
-        print(f"Starting parallel generation of {total} chunks with {max_workers} workers...")
-
-        unusable = {}
         try:
             voice_config = self._load_voice_config()
             engine, config = self.engine_and_settings()
-            if engine:
-                unusable = self._reference_errors(indices, chunks, engine, voice_config, config, cancel_check)
-        except (ProjectFileError, OSError):
-            pass    # each line says it
-        if unusable:
-            self._update_chunks_by_uid({uid_by_index[idx]: self._failed_fields(e) for idx, e in unusable.items()})
-            for idx, error in unusable.items():
-                print(f"Chunk {idx} was not rendered: {error}")
-                results["failed"].append((idx, error))
-            if progress_callback:
-                progress_callback(0, len(unusable), total)
-            indices = [idx for idx in indices if idx not in unusable]
+        except (ProjectFileError, OSError) as e:
+            # CLAUDE CODE: The lines keep their status and their clips: nothing is wrong with them.
+            results["failed"] = [(uid, str(e)) for uid in uids]
+            return results
+        rows = self._take_lines(uids, _LineRoutes(voice_config, config), results)
+        total = len(rows) + len(results["invalidated"])
+        if not rows:
+            return results
 
-        def render(uid):
+        print(f"Starting parallel generation of {len(rows)} chunks with {max_workers} workers...")
+
+        unusable = self._reference_errors(rows, engine, voice_config, cancel_check) if engine else {}
+        if unusable:
+            self._end_and_count([_RenderEnd(row, self._failed_fields(unusable[row.uid]))
+                                 for row in rows if row.uid in unusable], results)
+            if progress_callback:
+                progress_callback(results, total)
+
+        def render(row):
             # CLAUDE CODE: A line is marked only when its own render starts, so a cancel, which lets
             # the renders that have started end, leaves the others as they were.
-            return None if cancel_check and cancel_check() else self.generate_chunk_audio(uid, self._batch)
+            return None if cancel_check and cancel_check() else self.generate_chunk_audio(row.uid, self._batch, row)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(render, uid_by_index[idx]): idx for idx in indices}
+            futures = {executor.submit(render, row): row.uid for row in rows if row.uid not in unusable}
             for future in as_completed(futures):
-                idx = futures[future]
+                uid = futures[future]
                 try:
                     rendered = future.result()
                     if rendered is None:
                         results["cancelled"] += 1
                         continue
-                    success, msg = rendered
-                    if success:
-                        results["completed"].append(idx)
-                        results["audio_seconds"] += self._clip_seconds(msg)
-                        print(f"Chunk {idx} completed: {msg}")
-                    else:
-                        results["failed"].append((idx, msg))
-                        print(f"Chunk {idx} failed: {msg}")
+                    outcome, detail = rendered
                 except Exception as e:
-                    results["failed"].append((idx, str(e)))
-                    print(f"Chunk {idx} error: {e}")
+                    outcome, detail = FAILED, str(e)
+                if outcome == RENDERED:
+                    results["completed"].append(uid)
+                    results["audio_seconds"] += self._clip_seconds(detail)
+                elif outcome == FAILED:
+                    results["failed"].append((uid, detail))
+                else:
+                    results["invalidated"][uid] = detail
+                print(f"Line {uid} {outcome}: {detail}")
 
                 if progress_callback:
-                    progress_callback(len(results["completed"]), len(results["failed"]), total)
+                    progress_callback(results, total)
 
         results["wall_seconds"] = time.time() - t_start
-        print(f"Parallel generation complete: {len(results['completed'])} succeeded, "
-              f"{len(results['failed'])} failed, {results['cancelled']} cancelled; {throughput_text(results)}")
+        print(f"Parallel generation complete: {self._counts(results)}")
         return results
+
+    @staticmethod
+    def _counts(results):
+        return (f"{len(results['completed'])} succeeded, {len(results['failed'])} failed, "
+                f"{len(results['invalidated'])} invalidated, {results['cancelled']} cancelled; "
+                f"{throughput_text(results)}")
+
+    def _end_and_count(self, ends, results):
+        """_end_renders of lines that were rendered or failed, and their places in `results`."""
+        outdated = self._end_renders(ends)
+        for end in ends:
+            uid = end.row.uid
+            if uid in outdated:
+                results["invalidated"][uid] = outdated[uid]
+                print(f"Line {uid} gets nothing of its render: {outdated[uid]}")
+            elif end.fields.get("audio_path"):
+                results["completed"].append(uid)
+                print(f"Line {uid} completed: {end.fields['audio_path']}")
+            else:
+                results["failed"].append((uid, end.fields["error"]))
+                print(f"Line {uid} was not rendered: {end.fields['error']}")
+        return outdated
 
     def _clip_seconds(self, audio_path):
         try:
@@ -1901,307 +2108,200 @@ class ProjectManager:
             return 0.0
 
     @staticmethod
-    def _group_indices_by_route(indices, chunks, lines):
-        """Reorder indices so that the lines which one model call can render are contiguous: those of
-        one clone voice, all CustomVoice lines. Within each group, the
-        original order is preserved. `lines`: _LineRoutes."""
+    def _group_by_route(rows):
+        """Reorder lines (RowSnapshot) so that those which one model call can render are contiguous: those of
+        one clone voice, all CustomVoice lines. Within each group, the original order is preserved."""
         groups = {}
-        for idx in indices:
-            try:
-                canonical, route = lines.voice(chunks[idx])
-                key = f"{route.engine}:{canonical}" if route.engine in ("drama3", "qwen_base") else route.engine
-            except routing.RouteError:
-                key = "no route"
-            groups.setdefault(key, []).append(idx)
+        for row in rows:
+            key = ("no route" if row.error else f"{row.route.engine}:{row.canonical}"
+                   if row.route.engine in ("drama3", "qwen_base") else row.route.engine)
+            groups.setdefault(key, []).append(row)
 
-        for key, group_indices in groups.items():
-            print(f"  Voice group '{key}': {len(group_indices)} chunks")
-        return [idx for group_indices in groups.values() for idx in group_indices]
+        for key, group in groups.items():
+            print(f"  Voice group '{key}': {len(group)} chunks")
+        return [row for group in groups.values() for row in group]
 
-    def generate_chunks_batch(self, indices, batch_seed, batch_size, progress_callback=None,
+    def generate_chunks_batch(self, uids, batch_seed, batch_size, progress_callback=None,
                                cancel_check=None, split_halves=False):
         """Generate multiple chunks using batch TTS API with a single seed. With tts.batch_group_by_type
         the chunks are grouped by voice before batching (GPU efficiency), else batched in order.
 
         Args:
-            indices: List of chunk indices to generate
+            uids: The lines to generate, by uid
             batch_seed: Single seed for all generations (-1 for random)
             batch_size: Number of chunks per batch request
-            progress_callback: Optional callback(completed, failed, total) for progress updates
+            progress_callback: Optional callback(results so far, total) for progress updates
             cancel_check: Optional callable returning True when cancellation is requested
             split_halves: Render each line as two halves (split_in_two) joined into one clip
 
         Returns:
-            dict with 'completed', 'failed', and 'cancelled' keys. A chunk is
-            'cancelled' only when cancellation stopped it before its batch ran.
+            the results (_new_results)
         """
-        results = {"completed": [], "failed": [], "cancelled": 0, "audio_seconds": 0.0, "wall_seconds": 0.0}
+        results = self._new_results()
         t_start = time.time()
-
-        # Load chunks and voice config
-        chunks = self.load_chunks()
-
-        # Filter out empty-text chunks
-        if chunks:
-            indices = [i for i in indices if 0 <= i < len(chunks) and chunks[i].get("text", "").strip()]
-
-        total = len(indices)
-
-        if total == 0:
-            return results
-
         voice_config = self._load_voice_config()
         engine, config = self.engine_and_settings()
+        waiting = self._take_lines(uids, _LineRoutes(voice_config, config), results, mark=True)
+        total = len(waiting) + len(results["invalidated"])
         group_by_type = config["tts"]["batch_group_by_type"]
-        print(f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed}, "
+        print(f"Starting batch generation of {len(waiting)} chunks (batch_size={batch_size}, seed={batch_seed}, "
               f"group_by_type={group_by_type})...")
-
-        if not engine:
-            error = "TTS engine not initialized"
-            results["failed"] = [(idx, error) for idx in indices]
-            self._update_chunks_by_uid({chunks[idx]["uid"]: self._failed_fields(error) for idx in indices})
-            return results
-
-        # Chunks are identified by uid from here on: rows inserted or deleted
-        # during the render must not receive another row's result.
-        uid_by_index = {idx: chunks[idx]["uid"] for idx in indices}
-        chunk_by_index = {idx: chunks[idx] for idx in indices}
-        self._update_chunks_by_uid({uid: {"status": "generating"} for uid in uid_by_index.values()})
-
-        # Optionally reorder indices so same voice-type chunks are contiguous.
-        # This produces larger homogeneous batches (e.g. all custom voices
-        # together) instead of fragmenting each batch across voice types.
-        if group_by_type:
-            indices = self._group_indices_by_route(
-                indices, chunks, _LineRoutes(voice_config, config))
-        unusable = self._reference_errors(indices, chunks, engine, voice_config, config, cancel_check)
-
-        # Split indices into batches
-        batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
-        print(f"Processing {len(batches)} batches...")
-
-        attempted = set()
-        for batch_num, batch_indices in enumerate(batches):
-            if cancel_check and cancel_check():
-                print(f"[CANCEL] Cancellation requested before batch {batch_num + 1}")
-                break
-
-            print(f"Batch {batch_num + 1}/{len(batches)}: {len(batch_indices)} chunks")
-
-            # Build batch request data
-            batch_chunks = []
-            routed = {}  # idx -> (canonical speaker, route, render signature)
-            unrouted = []  # (idx, why its voice cannot render it)
-            halves = {}  # idx -> the request keys of its two halves
-            lines = _LineRoutes(voice_config, config)
-            for idx in batch_indices:
-                chunk = chunk_by_index[idx]
-                if idx in unusable:
-                    unrouted.append((idx, unusable[idx]))
-                    continue
-                try:
-                    canonical, route = lines.voice(chunk)
-                except routing.RouteError as e:
-                    unrouted.append((idx, str(e)))
-                    continue
-                routed[idx] = canonical, route, lines.signature(chunk)
-                pieces = split_in_two(chunk.get("text", "")) if split_halves else [chunk.get("text", "")]
-                keys = [idx] if len(pieces) == 1 else [f"{idx}_{n + 1}" for n in range(len(pieces))]
-                if len(keys) > 1:
-                    halves[idx] = keys
-                for key, piece in zip(keys, pieces):
-                    batch_chunks.append({
-                        "index": key,
-                        "text": piece,
-                        "instruct": chunk.get("instruct", ""),
-                        "speaker": canonical
-                    })
-            attempted.update(batch_indices)
-
-            def store(idx):
-                """Move a rendered line's clip into voicelines/; (its chunk fields, its check job or None)."""
-                uid = uid_by_index[idx]
-                temp_path = os.path.join(self.root_dir, f"temp_batch_{idx}.wav")
-                if not os.path.exists(temp_path):
-                    raise FileNotFoundError("Temp audio file not found")
-                if sf.info(temp_path).frames == 0:
-                    os.remove(temp_path)
-                    raise ValueError("Audio has 0 duration")
-                chunk, (speaker, route, render_sig) = chunk_by_index[idx], routed[idx]
-                audio_path = self._store_clip(temp_path, uid, speaker)
-                fields, check = self._clip_fields(chunk.get("text", ""), audio_path, render_sig, config)
-                return fields, self._check_job({**chunk, **fields}, route) if check else None
-
-            # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
-            # line when it is done: its clip is stored and its check starts at once, while
-            # the batch renders on. Its fields wait in _unsaved_clips (where a check result
-            # that comes first is applied) and are written to chunks.json with the batch.
-            early = {}  # idx -> its error, or None once its clip was stored
-
-            def on_item(idx):
-                if idx not in uid_by_index or idx not in batch_indices or idx in halves or idx in early:
-                    return
-                try:
-                    fields, job = store(idx)
-                except Exception as e:
-                    early[idx] = str(e)
-                    return
-                with self._chunks_lock:
-                    self._unsaved_clips[uid_by_index[idx]] = fields
-                early[idx] = None
-                if job:
-                    self._submit_checks([job], config, self._batch)
-
-            try:
-                batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed,
-                                                      on_item=on_item)
-            except BaseException:
-                self._end_renders({}, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
-                raise
-            if halves:
-                batch_results = self._join_halves(batch_results, halves)
-            batch_results["failed"].extend(unrouted)
-
-            updates = {}
-            check_jobs = []
-            for idx in batch_results["completed"]:
-                uid = uid_by_index.get(idx)
-                if uid is None:
-                    results["failed"].append((idx, "Temp audio file not found"))
-                    continue
-                try:
-                    if idx in early:
-                        if early[idx] is not None:
-                            raise RuntimeError(early[idx])
-                        with self._chunks_lock:
-                            audio_path = self._unsaved_clips[uid]["audio_path"]
-                    else:
-                        updates[uid], job = store(idx)
-                        audio_path = updates[uid]["audio_path"]
-                        if job:
-                            check_jobs.append(job)
-                    results["completed"].append(idx)
-                    results["audio_seconds"] += self._clip_seconds(audio_path)
-                    print(f"Chunk {idx} completed: {audio_path}")
-                except Exception as e:
-                    print(f"Error processing chunk {idx}: {e}")
-                    results["failed"].append((idx, str(e)))
-                    updates[uid] = self._failed_fields(e)
-
-            for idx, error in batch_results["failed"]:
-                print(f"Chunk {idx} was not rendered: {error}")
-                results["failed"].append((idx, error))
-                if idx in uid_by_index:
-                    updates[uid_by_index[idx]] = self._failed_fields(error)
-
-            # CLAUDE CODE: The engine must report every requested chunk; one it
-            # did not report was still not rendered, which is a failure.
-            reported = set(batch_results["completed"]) | {idx for idx, _ in batch_results["failed"]}
-            for idx in batch_indices:
-                if idx not in reported:
-                    error = "TTS engine returned no result for this chunk"
-                    results["failed"].append((idx, error))
-                    updates[uid_by_index[idx]] = self._failed_fields(error)
-
-            deleted = self._end_renders(
-                updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
-            for uid in deleted:
-                print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
-            self._submit_checks([job for job in check_jobs if job["uid"] not in deleted], config, self._batch)
-
-            if progress_callback:
-                progress_callback(len(results["completed"]), len(results["failed"]), total)
-
-        # Chunks whose batch never ran (cancelled) go back to pending.
-        not_run = [uid_by_index[idx] for idx in indices if idx not in attempted]
-        results["cancelled"] = len(not_run)
-        if not_run:
-            self._release_generating(not_run)
+        try:
+            if not engine:
+                failed, waiting = waiting, []
+                self._end_and_count([_RenderEnd(row, self._failed_fields("TTS engine not initialized"))
+                                     for row in failed], results)
+                return results
+            # Same-voice chunks side by side give larger homogeneous batches
+            # instead of batches fragmented across voice types.
+            if group_by_type:
+                waiting = self._group_by_route(waiting)
+            unusable = self._reference_errors(waiting, engine, voice_config, cancel_check)
+            while waiting:
+                if cancel_check and cancel_check():
+                    print(f"[CANCEL] Cancellation requested with {len(waiting)} chunks left")
+                    break
+                batch, waiting = self._next_batch(waiting, batch_size, results)
+                if batch:
+                    print(f"Batch of {len(batch)} chunks, {len(waiting)} more wait")
+                    self._render_batch(batch, unusable, engine, voice_config, config, batch_seed, split_halves, results)
+                if progress_callback:
+                    progress_callback(results, total)
+            results["cancelled"] = len(waiting)
+        finally:
+            self._end_renders([_RenderEnd(row) for row in waiting])
 
         results["wall_seconds"] = time.time() - t_start
-        print(f"Batch generation complete: {len(results['completed'])} succeeded, "
-              f"{len(results['failed'])} failed, {results['cancelled']} cancelled; {throughput_text(results)}")
+        print(f"Batch generation complete: {self._counts(results)}")
         return results
 
+    def _next_batch(self, waiting, batch_size, results):
+        """(the next batch_size of the `waiting` lines that are still as the render took them, the lines after
+        them). A line whose turn came and that was changed goes into `results` and is released."""
+        try:
+            with self._chunks_lock:
+                chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+                by_uid, lines = {c["uid"]: c for c in chunks}, self._lines_now()
+                outdated = {row.uid: self._outdated(by_uid.get(row.uid), row, lines) for row in waiting}
+        except (OSError, ProjectFileError):
+            outdated = {}       # nobody can tell now; _end_renders asks again
+        batch, left_out, waiting = [], [], list(waiting)
+        while waiting and len(batch) < batch_size:
+            row = waiting.pop(0)
+            (left_out if outdated.get(row.uid) else batch).append(row)
+        results["invalidated"].update((row.uid, outdated[row.uid]) for row in left_out)
+        self._end_renders([_RenderEnd(row) for row in left_out])
+        return batch, waiting
+
+    def _temp_batch_path(self, key):
+        """Where TTSEngine.generate_batch writes the clip of the request `key`."""
+        return os.path.join(self.root_dir, f"temp_batch_{key}.wav")
+
+    def _render_batch(self, rows, unusable, engine, voice_config, config, batch_seed, split_halves, results):
+        """Render these lines (RowSnapshot) with one call of the engine, except those that cannot be: `unusable` is
+        _reference_errors. Their ends are recorded when it returns or raises."""
+        ends = {row.uid: _RenderEnd(row) for row in rows}
+        requests, halves, checks = [], {}, []
+        for row in rows:
+            row.order = next(self._orders)
+            error = unusable.get(row.uid) or row.error
+            if error:
+                ends[row.uid].fields = self._failed_fields(error)
+                continue
+            pieces = split_in_two(row.text) if split_halves else [row.text]
+            keys = [row.uid] if len(pieces) == 1 else [f"{row.uid}_{n + 1}" for n in range(len(pieces))]
+            if len(keys) > 1:
+                halves[row.uid] = keys
+            requests += [{"uid": key, "text": piece, "instruct": row.instruct, "speaker": row.canonical}
+                         for key, piece in zip(keys, pieces)]
+
+        def store(uid):
+            """Move a rendered line's clip into voicelines/; returns its check job or None."""
+            end = ends[uid]
+            try:
+                end.fields, check = self._rendered_fields(self._temp_batch_path(uid), end.row, config)
+            except Exception as e:
+                end.fields = self._failed_fields(e)
+                return None
+            results["audio_seconds"] += self._clip_seconds(end.fields["audio_path"])
+            return check
+
+        # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
+        # line when it is done: its clip is stored and its check starts at once, while
+        # the batch renders on. Its end waits in _unsaved_clips (where a check result
+        # that comes first is applied) and is recorded with the batch.
+        def on_item(uid):
+            if uid not in ends or uid in halves or ends[uid].fields:
+                return
+            check = store(uid)
+            with self._chunks_lock.in_process():
+                self._unsaved_clips[uid] = ends[uid]
+            if check:
+                self._submit_checks([check], config, self._batch)
+
+        try:
+            if requests:
+                rendered = engine.generate_batch(requests, voice_config, self.root_dir, batch_seed, on_item=on_item)
+                if halves:
+                    rendered = self._join_halves(rendered, halves)
+                for uid in rendered["completed"]:
+                    if uid in ends and not ends[uid].fields:
+                        checks.append(store(uid))
+                errors = dict(rendered["failed"])
+                for uid, end in ends.items():
+                    if not end.fields:
+                        # CLAUDE CODE: A line that the engine did not report was not rendered either.
+                        end.fields = self._failed_fields(errors.get(uid, "TTS engine returned no result for this chunk"))
+        except BaseException:
+            self._end_renders(ends.values())
+            raise
+        finally:
+            for request in requests:
+                _remove_unless_in_use(self._temp_batch_path(request["uid"]))
+        outdated = self._end_and_count(list(ends.values()), results)
+        self._submit_checks([job for job in checks if job and job["uid"] not in outdated], config, self._batch)
+
     def _join_halves(self, batch_results, halves):
-        """Batch results with each line's two rendered halves joined into its
-        temp_batch_{idx}.wav (HALF_JOIN_PAUSE_MS apart); a line fails when a half failed."""
+        """Batch results with each line's two rendered halves joined into the clip of the line
+        (HALF_JOIN_PAUSE_MS apart); a line fails when a half failed."""
         half_keys = {key for keys in halves.values() for key in keys}
         completed = set(batch_results["completed"])
         errors = dict(batch_results["failed"])
-        joined = {"completed": [i for i in batch_results["completed"] if i not in half_keys],
-                  "failed": [(i, e) for i, e in batch_results["failed"] if i not in half_keys]}
-        for idx, keys in halves.items():
-            paths = [os.path.join(self.root_dir, f"temp_batch_{key}.wav") for key in keys]
+        joined = {"completed": [uid for uid in batch_results["completed"] if uid not in half_keys],
+                  "failed": [(uid, e) for uid, e in batch_results["failed"] if uid not in half_keys]}
+        for uid, keys in halves.items():
             try:
                 missing = [key for key in keys if key not in completed]
                 if missing:
-                    joined["failed"].append((idx, "; ".join(errors.get(k, "no audio for a half") for k in missing)))
+                    joined["failed"].append((uid, "; ".join(errors.get(k, "no audio for a half") for k in missing)))
                     continue
-                parts = [sf.read(p, dtype="float32") for p in paths]
+                parts = [sf.read(self._temp_batch_path(key), dtype="float32") for key in keys]
                 sr = parts[0][1]
                 if any(rate != sr for _, rate in parts):
                     raise ValueError("halves have different sample rates")
                 gap = np.zeros(sr * HALF_JOIN_PAUSE_MS // 1000, dtype=np.float32)
                 audio = np.concatenate([parts[0][0], gap] + [a for a, _ in parts[1:]])
-                sf.write(os.path.join(self.root_dir, f"temp_batch_{idx}.wav"), audio, sr)
-                joined["completed"].append(idx)
+                sf.write(self._temp_batch_path(uid), audio, sr)
+                joined["completed"].append(uid)
             except Exception as e:
-                joined["failed"].append((idx, f"Joining the halves failed: {e}"))
-            finally:
-                for p in paths:
-                    if os.path.exists(p):
-                        os.remove(p)
+                joined["failed"].append((uid, f"Joining the halves failed: {e}"))
         return joined
 
-    def render_with_checks(self, indices, first_pass, batch_size, progress_callback=None,
+    def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
-        """Render lines with first_pass(indices), then re-render the lines whose
+        """Render the lines `uids` with first_pass(uids), then re-render those whose
         clip check failed, after every other line, up to tts.check_retry_passes
         times (default 3). Each retry uses a new random seed; the last one renders
         each line as two halves joined into one clip.
 
-        Returns first_pass's results plus "check_failed": row ids of lines that
+        Returns first_pass's results plus "check_failed": uids of lines that
         still fail after the last retry, and "stopped": whether cancel_check() left
-        something undone.
+        something undone. A line that was changed before a retry could mend its clip is
+        "invalidated", not "completed".
         """
-        # CLAUDE CODE: Taken before the first pass: rows inserted or deleted in the
-        # Editor during the render shift row positions, not uids.
-        chunks = self.load_chunks()
         self._batch = object()
-        uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
-        try:
-            return self._render_and_retry(uids, indices, first_pass, batch_size, progress_callback, cancel_check, log)
-        finally:
-            self._release_generating(uids)
-
-    def _release_generating(self, uids):
-        """Lines that a render which has ended, maybe with an error, left "generating" go back
-        to pending: the Editor would show them as being rendered. A line that
-        generate_chunk_audio renders meanwhile keeps its status."""
-        try:
-            with self._chunks_lock:
-                chunks = self._read_chunks()
-                left = [c for c in chunks if c["uid"] in uids and c.get("status") == "generating"
-                        and c["uid"] not in self._rendering]
-                for chunk in left:
-                    chunk["status"] = "pending"
-                if left:
-                    atomic_json_write(chunks, self.chunks_path, max_retries=8)
-        except Exception as e:
-            # CLAUDE CODE: Must not hide the error that ended the render.
-            print(f"Lines that were not rendered are not saved as pending yet: {e}")
-            with self._chunks_lock.in_process():
-                for uid in uids:
-                    if uid not in self._rendering:
-                        self._unsaved_ends.setdefault(uid, {"status": "pending"})
-                self._unsaved_version += 1
-                self._save_later()
-
-    def _render_and_retry(self, uids, indices, first_pass, batch_size, progress_callback, cancel_check, log):
-        """render_with_checks for the lines `uids`."""
         config = self._load_config()
-        results = first_pass(indices)
+        results = first_pass(uids)
         results["check_failed"], results["stopped"] = [], bool(results["cancelled"])
         if not self._checks_enabled(config):
             return results
@@ -2216,14 +2316,14 @@ class ProjectManager:
                 log("[CANCEL] Clip checks stopped; unchecked lines stay done")
                 results["stopped"] = True
                 break
-            failed_chunks = [c for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
-            results["check_failed"] = [c["id"] for c in failed_chunks]
+            failed_chunks = self._failed_takes(uids, results)
+            results["check_failed"] = [c["uid"] for c in failed_chunks]
             # CLAUDE CODE: The render of these failed, so they still have the clip of before.
             unrendered = [c for c in failed_chunks if c.get("error") and c["uid"] not in stopped]
             if unrendered:
                 stopped.update(c["uid"] for c in unrendered)
                 log(f"Clip check: {len(unrendered)} line(s) could not be rendered again and keep the clip that "
-                    f"failed: rows {', '.join(str(c['id']) for c in unrendered)}: {unrendered[0]['error']}")
+                    f"failed{self.row_numbers(stopped)}: {unrendered[0]['error']}")
             if not failed_chunks or n > passes:
                 break
             if cancel_check and cancel_check():
@@ -2236,20 +2336,53 @@ class ProjectManager:
                 heard = clip_check.heard_words((c.get("check") or {}).get("heard", ""))
                 if last_heard.get(c["uid"]) == heard:
                     stopped.add(c["uid"])
-                    repeated.append(c["id"])
+                    repeated.append(c["uid"])
                 last_heard[c["uid"]] = heard
             if repeated:
                 log(f"Clip check: {len(repeated)} line(s) failed twice with the same transcript and are not "
-                    f"rendered again (review them in the Editor): rows {', '.join(map(str, repeated))}")
-            failed = [c["id"] for c in failed_chunks if c["uid"] not in stopped]
+                    f"rendered again (review them in the Editor){self.row_numbers(repeated)}")
+            failed = [c["uid"] for c in failed_chunks if c["uid"] not in stopped]
             if not failed:
                 break
             halves = n == passes
             log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
                 + (", rendering each as two halves" if halves else ""))
-            self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
-                                       cancel_check=cancel_check, split_halves=halves)
+            again = self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
+                                               cancel_check=cancel_check, split_halves=halves)
+            self._invalidate(again["invalidated"], results)
         return results
+
+    def _failed_takes(self, uids, results):
+        """Those of the lines `uids` whose current clip failed its check. A clip that failed before the voice or
+        the settings of its line changed is no concern of the render any more: `results` gets its line."""
+        uids = set(uids)
+        failed = [c for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
+        lines = self._lines_now()
+        outdated = {c["uid"]: VOICE_CHANGED for c in failed if lines and not c.get("error") and not lines.is_current(c)}
+        self._invalidate(outdated, results)
+        return [c for c in failed if c["uid"] not in outdated]
+
+    @staticmethod
+    def _invalidate(outdated, results):
+        """Move the lines {uid: why} of `results` from "completed" to "invalidated"."""
+        results["invalidated"].update(outdated)
+        results["completed"] = [uid for uid in results["completed"] if uid not in outdated]
+
+
+def invalidated_texts(results, row_numbers):
+    """One text for each reason why lines got nothing from a render; row_numbers: ProjectManager.row_numbers."""
+    by_reason = collections.defaultdict(list)
+    for uid, why in results["invalidated"].items():
+        by_reason[why].append(uid)
+    return [f"{len(by_reason[why])} line(s) got no clip from this render, because meanwhile {why}"
+            f"{row_numbers(by_reason[why])}" for why in INVALIDATED_REASONS if why in by_reason]
+
+
+def _remove_unless_in_use(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def throughput_text(results):
