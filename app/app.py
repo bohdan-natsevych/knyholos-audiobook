@@ -47,7 +47,7 @@ from ref_check import reference_problems
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import FAILED, INVALIDATED, LineGone, ProjectManager, invalidated_texts, throughput_text
+from project import LineGone, ProjectManager, invalidated_texts, throughput_text
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
@@ -624,18 +624,49 @@ _DEFERRED_TASKS = {"lora_training": "LoRA training", "dataset_gen": "LoRA traini
                    "batch_preparer": "The dataset preparer"}
 
 
-def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = "project") -> jobs.Job:
-    """Do work(job) after the response, as a new job (jobs.JobRegistry.run).
+def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = "project",
+               not_started: dict | None = None) -> jobs.Job:
+    """Do work(job) after the response, as a new job (jobs.JobRegistry.run, also for `not_started`).
     CLAUDE CODE: Call it right after the checks of the request, without an await in between: the job excludes other
     work from now on. A check that comes before a backup or other changes needs require_free or _require_project_idle."""
     job = project_manager.jobs.reserve(kind, scope)
-    background_tasks.add_task(project_manager.jobs.run, job, work)
+    background_tasks.add_task(project_manager.jobs.run, job, work, not_started)
     return job
 
 
-def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None) -> jobs.Job:
+def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None,
+                 check=None) -> jobs.Job:
     """_start_job for a script, review or persona process (run_process)."""
-    return _start_job(background_tasks, kind, functools.partial(run_process, command, after=after))
+    return _start_job(background_tasks, kind, functools.partial(run_process, command, after=after, check=check))
+
+
+def _script_written():
+    """run_process's `check` of a stage that replaces the script: call this before the stage starts."""
+    def stamp():
+        try:
+            found = os.stat(SCRIPT_PATH)
+        except FileNotFoundError:
+            return None
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    before = stamp()
+
+    def check():
+        written = stamp() not in (None, before)
+        return {"script_written": written}, None if written else "The run wrote no script."
+    return check
+
+
+def _voices_made(speakers):
+    """run_process's `check` of a persona run that designs the voices of these speakers: call this before it starts."""
+    config = config_store.effective(CONFIG_PATH)
+
+    def check():
+        without, _ = persona_stages.speakers_to_voice(sorted(speakers), read_json_object(VOICE_CONFIG_PATH), config,
+                                                      new_only=True)
+        return {"without_voice": without}, (
+            f"{len(without)} speaker(s) have no voice that can be used: {', '.join(without)}." if without else None)
+    return check
 
 
 def _project_busy() -> str | None:
@@ -871,10 +902,12 @@ def _log_line(text):
     return f"{time.strftime('%H:%M:%S')} {text}\n"
 
 
-def run_process(command: List[str], job: jobs.Job, after=None):
+def run_process(command: List[str], job: jobs.Job, after=None, check=None):
     """The work of a job that is a process of its own: its output goes to the job's log. `after`(log) runs when the
     process has ended, however it did and also when it could not start or its log cannot be written, and
-    before the job ends; the job fails with what it raises. Raises JobFailed or JobCancelled.
+    before the job ends; the job fails with what it raises. `check`() then returns the job's outputs and what of the
+    promised output is missing (None when all is there): exit code 0 alone is no success. Raises JobFailed or
+    JobCancelled.
 
     CLAUDE CODE: The output is also saved to logs/<kind>_<start time>.log, with the
     time of each line: the in-memory logs keep only the last lines and are gone after
@@ -915,19 +948,24 @@ def run_process(command: List[str], job: jobs.Job, after=None):
     return_code = attempt(run)
     if after:
         attempt(lambda: after(log))
+    outputs, missing = (attempt(check) if check else None) or ({}, None)
     end = None
     if errors:
         for error in reversed(errors):
             log(f"Error: {error}")
-        end = jobs.JobFailed(errors[0])
+        end = jobs.JobFailed(errors[0], outputs)
+    elif return_code == 0 and missing:
+        log(f"Error: {missing}")
+        end = jobs.JobFailed(missing, outputs)
     elif return_code == 0:
         log(f"Task {job.kind} completed successfully.")
     elif job.cancel.is_set():
         log(f"Task {job.kind} cancelled.")
-        end = jobs.JobCancelled()
+        end = jobs.JobCancelled(outputs)
     else:
         log(f"Task {job.kind} failed with return code {return_code}.")
-        end = jobs.JobFailed(f"The process ended with return code {return_code}.")
+        end = jobs.JobFailed(" ".join(filter(None, (f"The process ended with return code {return_code}.", missing))),
+                             outputs)
     try:
         if log_file:
             log_file.close()
@@ -938,6 +976,7 @@ def run_process(command: List[str], job: jobs.Job, after=None):
         job.log(f"Error: the task's log file cannot be written: {log_errors[0]}")
     if end:
         raise end
+    return outputs
 
 
 def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log_prefix: str = "") -> int:
@@ -1470,7 +1509,7 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
     if request.only_failed:
         cmd.append("--only-failed")
     backup = _backup_before("before generating the script")
-    job = _start_stage(background_tasks, "script", cmd, _finish_script_run)
+    job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written())
     return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
 @app.post("/api/review_script")
@@ -1485,7 +1524,8 @@ async def review_script(background_tasks: BackgroundTasks):
     _require_no_waiting_answers()
 
     backup = _backup_before("before reviewing the script")
-    job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"])
+    job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"],
+                       check=_script_written())
     return {"status": "started", "job_id": job.id, "backup": backup}
 
 @app.post("/api/review_script_contextual")
@@ -1512,7 +1552,8 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     backup = _backup_before("before reviewing the script")
     job = _start_stage(background_tasks, "review",
-                       [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)])
+                       [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)],
+                       check=_script_written())
     return {
         "status": "started",
         "job_id": job.id,
@@ -1674,7 +1715,8 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.extend(["--speakers", ",".join(request.speakers)])
     if request.new_only:
         command.append("--new-only")
-    job = _start_stage(background_tasks, "persona", command)
+    check = None if partial else _voices_made(request.speakers or known - {""})
+    job = _start_stage(background_tasks, "persona", command, check=check)
     return {"status": "started", "job_id": job.id,
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
@@ -1878,15 +1920,8 @@ async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_t
                             "or generate the script again.", fallback_rows=skipped)
     _require_routes([uid])
 
-    def work(job):
-        outcome, detail = project_manager.generate_chunk_audio(uid)
-        if outcome == FAILED:
-            raise jobs.JobFailed(detail)
-        if outcome == INVALIDATED:
-            job.log(f"The line got no clip from this render, because meanwhile {detail}.")
-        return {"invalidated": int(outcome == INVALIDATED)}
-
-    job = _start_job(background_tasks, "line", work, scope=uid)
+    job = _start_render(background_tasks, "line", [uid], {},
+                        lambda job, results: project_manager.generate_chunk_audio(uid, results=results), scope=uid)
     return {"status": "started", "job_id": job.id}
 
 class ExportRequest(BaseModel):
@@ -2016,46 +2051,82 @@ async def delete_m4b_cover():
         os.remove(cover_path)
     return {"status": "removed"}
 
-def _log_check_failures(job: jobs.Job, failed_uids):
-    """CLAUDE CODE: Report lines that still fail the clip check after its retries."""
-    if failed_uids:
-        rows = project_manager.row_numbers()
-        job.log(f"Clip check: {len(failed_uids)} line(s) still fail the clip check{rows(failed_uids)}. Listen to them in the Editor "
-                f"and press Accept if the line is complete, or render them again.")
+def _skipped_lines(fallback: List[str], empty: List[str]) -> Dict[str, str]:
+    """{uid: why} of the lines that _without_fallback_rows and _without_empty_lines left out of a render."""
+    return {**dict.fromkeys(fallback, "it lost its speaker in a failed script chunk"),
+            **dict.fromkeys(empty, "it has no text")}
 
-def _render_batch(job: jobs.Job, start: str, uids: List[str], skipped: List[str], empty: List[str], batch_size: int,
-                  first_pass):
-    """The work of a batch render job: first_pass(uids, progress, cancel_check) renders the lines, then those
-    that fail their clip check are rendered again (ProjectManager.render_with_checks). Lines that were changed
-    meanwhile get no clip, which is no failure; the job's outputs have their number as "invalidated"."""
-    def progress(results, total):
-        done, failed, left_out = (len(results[key]) for key in ("completed", "failed", "invalidated"))
-        job.log(f"Progress: {done + failed + left_out}/{total} ({done} done, {failed} failed"
-                + (f", {left_out} changed meanwhile)" if left_out else ")"))
-
-    cancel_check = job.cancel.is_set
-    job.log(start)
-    _log_skipped_rows(job, skipped, empty)
-    results = project_manager.render_with_checks(uids, lambda uids: first_pass(uids, progress, cancel_check),
-                                                 batch_size, progress, cancel_check, log=job.log)
-    failed, cancelled = results["failed"], results["cancelled"]
-    job.log(f"Batch generation complete: {len(results['completed'])} succeeded, {len(failed)} failed"
-            + (f", {cancelled} cancelled" if cancelled else ""))
-    job.log(f"Measured speed: {throughput_text(results)}")
+def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render) -> dict:
+    """The work of a job that renders the lines `requested` (uids) but for `skipped` {uid: why}: render(job, results)
+    does it and fills `results` (ProjectManager.new_results). Whatever happens, the job ends with
+    ProjectManager.line_counts as its outputs. It fails when render raises, and when a line has no clip or one that
+    fails its check; lines that were skipped or changed meanwhile are no failure."""
+    results, error = project_manager.new_results(), None
+    try:
+        render(job, results)
+    except Exception as e:
+        logger.error(f"Error in {job.kind}: {e}")
+        error = str(e) or type(e).__name__
+        job.log(f"Error: {error}")
+    outputs = project_manager.line_counts(requested, skipped, results, error)
+    reasons = outputs["reasons"]
+    failed = [uid for uid in reasons if uid not in skipped and uid not in results["invalidated"]]
     row_numbers = project_manager.row_numbers()
     for text in invalidated_texts(results, row_numbers):
         job.log(text)
-    by_error = collections.defaultdict(list)
-    for uid, error in failed:
-        by_error[error].append(uid)
-    for error, failed_uids in by_error.items():
-        job.log(f"  {len(failed_uids)} line(s) failed{row_numbers(failed_uids)}: {error}")
-    _log_check_failures(job, results["check_failed"])
+    by_reason = collections.defaultdict(list)
+    for uid in failed:
+        by_reason[reasons[uid]].append(uid)
+    for reason, uids in by_reason.items():
+        job.log(f"  {len(uids)} line(s) failed{row_numbers(uids)}: {reason}")
+    if results["check_failed"]:
+        job.log(_failed_clips_text(results["check_failed"], row_numbers))
+    if results["unchecked"]:
+        job.log(f"{len(results['unchecked'])} clip(s) could not be checked and count as done"
+                f"{row_numbers(results['unchecked'])}: {next(iter(results['unchecked'].values()))}")
+    job.log("{requested} line(s) requested: {done} done, {failed} failed, {cancelled} cancelled, {skipped} skipped, "
+            "{invalidated} changed meanwhile; {attempts} render(s)".format(**outputs))
+    if error:
+        raise jobs.JobFailed(error, outputs)
     if results["stopped"]:
-        raise jobs.JobCancelled
+        raise jobs.JobCancelled(outputs)
     if failed:
-        raise jobs.JobFailed(f"{len(failed)} of {len(uids)} line(s) were not rendered.")
-    return {"invalidated": len(results["invalidated"])}
+        why = f": {next(iter(by_reason))}" if len(by_reason) == 1 else "; the log and the reasons say why."
+        raise jobs.JobFailed(reasons[failed[0]] if job.kind == "line" else
+                             f"{len(failed)} of {len(requested)} line(s) failed{why}", outputs)
+    return outputs
+
+def _failed_clips_text(uids, row_numbers) -> str:
+    return (f"{len(uids)} line(s) fail the clip check{row_numbers(uids)}. Listen to them in the Editor and press Accept "
+            "if the line is complete, or render them again.")
+
+def _start_render(background_tasks: BackgroundTasks, kind: str, requested: List[str], skipped: Dict[str, str], render,
+                  scope: str = "project") -> jobs.Job:
+    """_start_job for _render."""
+    waiting = {**project_manager.new_results(), "cancelled": [uid for uid in requested if uid not in skipped]}
+    return _start_job(background_tasks, kind, functools.partial(_render, requested=requested, skipped=skipped, render=render),
+                      scope, not_started=project_manager.line_counts(requested, skipped, waiting))
+
+def _start_batch(background_tasks: BackgroundTasks, start: str, request: BatchGenerateRequest, uids: List[str],
+                 skipped: List[str], empty: List[str], batch_size: int, first_pass) -> jobs.Job:
+    """Start a batch render of the lines `uids` of the request, whose other lines are `skipped` and `empty`:
+    first_pass(uids, progress_callback=, cancel_check=, results=) renders them, then those that fail their clip check
+    are rendered again (ProjectManager.render_with_checks)."""
+    def render(job, results):
+        def progress(results, total):
+            done, failed, left_out = (len(results[key]) for key in ("completed", "failed", "invalidated"))
+            job.log(f"Progress: {done + failed + left_out}/{total} ({done} done, {failed} failed"
+                    + (f", {left_out} changed meanwhile)" if left_out else ")"))
+
+        cancel_check = job.cancel.is_set
+        job.log(start)
+        _log_skipped_rows(job, skipped, empty)
+        project_manager.render_with_checks(
+            uids, lambda uids: first_pass(uids, progress_callback=progress, cancel_check=cancel_check, results=results),
+            batch_size, progress, cancel_check, log=job.log)
+        job.log(f"Measured speed: {throughput_text(results)}")
+
+    return _start_render(background_tasks, "render", request.uids, _skipped_lines(skipped, empty), render)
 
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
@@ -2076,11 +2147,9 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     _require_routes(uids)
     total = len(uids)
 
-    job = _start_job(background_tasks, "render", lambda job: _render_batch(
-        job, f"Starting parallel generation of {total} chunks with {workers} workers...", uids, skipped, empty,
-        workers,
-        lambda uids, progress, cancel_check: project_manager.generate_chunks_parallel(
-            uids, workers, progress, cancel_check=cancel_check)))
+    job = _start_batch(
+        background_tasks, f"Starting parallel generation of {total} chunks with {workers} workers...", request, uids,
+        skipped, empty, workers, functools.partial(project_manager.generate_chunks_parallel, max_workers=workers))
     return {"status": "started", "job_id": job.id, "workers": workers, "total_chunks": total,
             "skipped_fallback": skipped, "skipped_empty": empty}
 
@@ -2106,10 +2175,10 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     _require_routes(uids)
     total = len(uids)
 
-    job = _start_job(background_tasks, "render", lambda job: _render_batch(
-        job, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...", uids,
-        skipped, empty, batch_size, lambda uids, progress, cancel_check: project_manager.generate_chunks_batch(
-            uids, batch_size, progress, cancel_check=cancel_check)))
+    job = _start_batch(
+        background_tasks, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...",
+        request, uids, skipped, empty, batch_size,
+        functools.partial(project_manager.generate_chunks_batch, batch_size=batch_size))
     return {"status": "started", "job_id": job.id, "batch_seed": batch_seed, "batch_size": batch_size,
             "total_chunks": total, "skipped_fallback": skipped, "skipped_empty": empty}
 
@@ -2127,11 +2196,19 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
     def work(job):
         job.log("Checking rendered clips with speech recognition...")
         result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set)
-        job.log(f"Clip check {'stopped' if result['stopped'] else 'complete'}: {result['checked']} clip(s) checked, "
-                f"{len(result['failed'])} fail the clip check")
-        _log_check_failures(job, result["failed"])
+        checked, failed, unchecked = result["checked"], result["failed"], result["unchecked"]
+        outputs = {"checked": checked, "failed": len(failed), "unchecked": len(unchecked),
+                   "reasons": {**failed, **unchecked}}
+        job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {unchecked} not checked".format(
+            "stopped" if result["stopped"] else "complete", **outputs))
+        if failed:
+            job.log(_failed_clips_text(failed, project_manager.row_numbers()))
         if result["stopped"]:
-            raise jobs.JobCancelled
+            raise jobs.JobCancelled(outputs)
+        if unchecked:
+            raise jobs.JobFailed(f"{len(unchecked)} of {checked + len(unchecked)} clip(s) could not be checked: "
+                                 f"{next(iter(unchecked.values()))}", outputs)
+        return outputs
 
     job = _start_job(background_tasks, "check_clips", work)
     return {"status": "started", "job_id": job.id}

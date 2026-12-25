@@ -576,10 +576,11 @@ curl -X POST http://127.0.0.1:4200/api/project/narration \
   -d '{"mode": "multi"}'
 
 # Check status: the latest job of the task, with "running", "logs", "job_id", "state" (queued, running, succeeded,
-# failed or cancelled) and "error"
+# failed or cancelled), "error" and "outputs". A script or a review succeeds only when it has written its script
 curl http://127.0.0.1:4200/api/status/script
 
-# The same for one job, by the job_id in the reply of every request that starts work
+# One job, by the job_id in the reply of every request that starts work: wait here for its "state", which alone
+# says that the work was done
 curl http://127.0.0.1:4200/api/jobs/job_id_here
 
 # Cancel one job. What it has finished stays
@@ -624,7 +625,9 @@ Every render names the voices it is meant for: `voice_revision` is the `X-Voices
 
 A request about one line names it by its `uid` in the list of chunks, not by its position, which changes. When no line has it any more (it was deleted, or its script was replaced), the answer is 409 with `line_gone` and nothing changes: get the chunks again.
 
-The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. The log of the render says how many lines this were and why, and their number is `invalidated` in the `outputs` of the job. Lines without text are not rendered: `skipped_empty` in the reply has their uids.
+The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. Lines without text are not rendered: `skipped_empty` in the reply has their uids.
+
+The `outputs` of every render job count each requested line once: `requested` = `done` + `failed` (no clip, or one that failed its check) + `cancelled` (not rendered before the cancel) + `skipped` (without a speaker or without text) + `invalidated` (changed meanwhile). `reasons` says why for each uid that is failed, skipped or invalidated, and `attempts` is the number of renders, retries included. The job is `failed` when a line failed or the render broke off, and `cancelled` when it was stopped; skipped and invalidated lines alone leave it `succeeded`.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
@@ -675,7 +678,8 @@ curl -X POST http://127.0.0.1:4200/api/merge \
   -H "Content-Type: application/json" \
   -d '{"allow_partial": true}'
 
-# Check rendered clips that were never checked (409 when the project has no lines)
+# Check rendered clips that were never checked (409 when the project has no lines). The outputs of its job have the
+# number of clips "checked", "failed" and "unchecked"; the job is failed when clips could not be checked
 curl -X POST http://127.0.0.1:4200/api/check_clips
 ```
 
@@ -728,7 +732,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_personas \
 # {"stage": "none" | "discovered" | "compiled" | "designed", "speakers": [...], "lines_current": true, "compile_current": true}
 curl http://127.0.0.1:4200/api/personas/status
 
-# Check persona generation status
+# Check persona generation status. A run that designs voices succeeds only when every speaker it was asked for has a
+# voice; "without_voice" in its outputs names the others
 curl http://127.0.0.1:4200/api/status/persona
 
 # Cancel persona generation (job_id: of its reply or its status)
@@ -767,40 +772,46 @@ The endpoints of features that are not available in this release (`/api/lora/*`,
 
 ### Audio Download
 ```bash
-# Download audiobook (after merging in editor)
+# Download audiobook (after its merge has succeeded)
 curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
 
 # Export to Audacity (per-speaker tracks + LOF + labels)
 curl -X POST http://127.0.0.1:4200/api/export_audacity
 
-# Poll for completion
-curl http://127.0.0.1:4200/api/status/audacity_export
+# Its state, by the job_id of the reply
+curl http://127.0.0.1:4200/api/jobs/job_id_here
 
-# Download the zip
+# Download the zip, once the job has succeeded
 curl http://127.0.0.1:4200/api/export_audacity --output audacity_export.zip
 ```
 
 ## Python Integration
 
 ```python
+import time
 import requests
 
 BASE = "http://127.0.0.1:4200"
+
+def run(path, **body):
+    """Start work and wait for the end of its job. Raises when it was refused or did not succeed."""
+    reply = requests.post(f"{BASE}{path}", json=body)
+    if not reply.ok:
+        raise SystemExit(reply.json())  # why nothing was started, e.g. route_errors
+    while True:
+        job = requests.get(f"{BASE}/api/jobs/{reply.json()['job_id']}").json()
+        if job["state"] not in ("queued", "running"):
+            break
+        time.sleep(2)
+    if job["state"] != "succeeded":
+        raise SystemExit(f"{path}: {job['state']}: {job['error']} {job['outputs']}")
+    return job["outputs"]
 
 # Upload and generate script
 with open("mybook.txt", "rb") as f:
     book = requests.post(f"{BASE}/api/upload", files={"file": f}).json()
 
-requests.post(f"{BASE}/api/generate_script", json={"source_id": book["source_id"], "only_failed": False})
-
-# Poll for completion
-import time
-while True:
-    status = requests.get(f"{BASE}/api/status/script").json()
-    if not status["running"]:
-        break
-    time.sleep(2)
-assert status["state"] == "succeeded", status["error"]
+run("/api/generate_script", source_id=book["source_id"], only_failed=False)
 
 # Configure voices. Every speaker needs one, or rendering answers 409 and renders nothing
 voices = requests.get(f"{BASE}/api/voices")
@@ -812,22 +823,17 @@ saved = requests.post(f"{BASE}/api/save_voice_config",
 
 # Fast batch render all chunks
 chunks = requests.get(f"{BASE}/api/chunks")
-reply = requests.post(f"{BASE}/api/generate_batch_fast",
-                      json={"uids": [c["uid"] for c in chunks.json()],
-                            "chunks_version": chunks.headers["X-Chunks-Version"],
-                            "voice_revision": saved["revision"]})
-if not reply.ok:
-    raise SystemExit(reply.json())  # why nothing is rendered, e.g. route_errors
-# ... poll until all chunks status == "done" ...
-requests.post(f"{BASE}/api/merge")
+lines = run("/api/generate_batch_fast", uids=[c["uid"] for c in chunks.json()],
+            chunks_version=chunks.headers["X-Chunks-Version"], voice_revision=saved["revision"])
+print(f"{lines['done']} of {lines['requested']} lines done")
+run("/api/merge")
 
 # Download
 with open("output.mp3", "wb") as f:
     f.write(requests.get(f"{BASE}/api/audiobook").content)
 
 # Export to Audacity
-requests.post(f"{BASE}/api/export_audacity")
-# ... poll /api/status/audacity_export until not running ...
+run("/api/export_audacity")
 with open("audacity_export.zip", "wb") as f:
     f.write(requests.get(f"{BASE}/api/export_audacity").content)
 ```
@@ -837,6 +843,23 @@ with open("audacity_export.zip", "wb") as f:
 ```javascript
 const BASE = "http://127.0.0.1:4200";
 
+// Start work and wait for the end of its job. Throws when it was refused or did not succeed
+async function run(path, body = {}) {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const reply = await res.json();
+  if (!res.ok) throw new Error(JSON.stringify(reply));  // why nothing was started, e.g. route_errors
+  while (true) {
+    const job = await (await fetch(`${BASE}/api/jobs/${reply.job_id}`)).json();
+    if (job.state === "succeeded") return job.outputs;
+    if (job.state !== "queued" && job.state !== "running") throw new Error(`${path}: ${job.state}: ${job.error}`);
+    await new Promise(r => setTimeout(r, 2000));
+  }
+}
+
 // Upload file
 const formData = new FormData();
 formData.append("file", fileInput.files[0]);
@@ -844,23 +867,7 @@ const upload = await fetch(`${BASE}/api/upload`, { method: "POST", body: formDat
 const { source_id } = await upload.json();
 
 // Generate script
-await fetch(`${BASE}/api/generate_script`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ source_id, only_failed: false }),
-});
-
-// Poll for completion
-async function waitForTask(taskName) {
-  while (true) {
-    const res = await fetch(`${BASE}/api/status/${taskName}`);
-    const data = await res.json();
-    if (data.state === "succeeded") return data;
-    if (!data.running) throw new Error(data.error || data.state);
-    await new Promise(r => setTimeout(r, 2000));
-  }
-}
-await waitForTask("script");
+await run("/api/generate_script", { source_id, only_failed: false });
 
 // Configure and generate. Every speaker needs a voice, or rendering answers 409 and renders nothing
 const voices = await fetch(`${BASE}/api/voices`);
@@ -876,20 +883,16 @@ const saved = await (await fetch(`${BASE}/api/save_voice_config`, {
 // Fast batch render all chunks
 const chunks = await fetch(`${BASE}/api/chunks`);
 const uids = (await chunks.json()).map(c => c.uid);
-const reply = await fetch(`${BASE}/api/generate_batch_fast`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ uids, chunks_version: chunks.headers.get("X-Chunks-Version"), voice_revision: saved.revision })
+const lines = await run("/api/generate_batch_fast", {
+  uids, chunks_version: chunks.headers.get("X-Chunks-Version"), voice_revision: saved.revision,
 });
-if (!reply.ok) throw new Error(JSON.stringify(await reply.json()));  // why nothing is rendered
-// ... poll until all chunks done ...
+console.log(`${lines.done} of ${lines.requested} lines done`);
 
 // Merge into final audiobook
-await fetch(`${BASE}/api/merge`, { method: "POST" });
+await run("/api/merge");
 
 // Export to Audacity
-await fetch(`${BASE}/api/export_audacity`, { method: "POST" });
-// ... poll /api/status/audacity_export until not running ...
+await run("/api/export_audacity");
 // Download zip from GET /api/export_audacity
 ```
 

@@ -100,17 +100,6 @@ def assert_key(data, key):
         raise TestFailure(f"Missing key '{key}' in: {json.dumps(data)[:300]}")
 
 
-def wait_for_task(task, timeout=120, poll_interval=2):
-    """Poll /api/status/{task} until it stops running or timeout is reached."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        r = requests.get(f"{BASE_URL}/api/status/{task}", timeout=10)
-        if r.status_code == 200 and not r.json().get("running"):
-            return True
-        time.sleep(poll_interval)
-    return False
-
-
 def get(path, **kwargs):
     return requests.get(f"{BASE_URL}{path}", timeout=30, **kwargs)
 
@@ -155,14 +144,14 @@ def wait_for_job(job_id, timeout):
     raise TestFailure(f"The job {job_id} did not end within {timeout} s")
 
 
-def require_job_done(task, done):
-    """Wait until the background job `task` has ended: while it runs, other work gets 409. `done` is
-    in the last line of its log when it succeeded."""
-    if not wait_for_task(task, FULL_JOB_SECONDS):
-        raise TestFailure(f"{task} did not end within {FULL_JOB_SECONDS} s")
-    logs = get(f"/api/status/{task}").json()["logs"]
-    if not logs or done not in logs[-1]:
-        raise TestFailure(f"{task} did not succeed: {logs[-10:]}")
+def ended_job(r, state="succeeded", timeout=120):
+    """The job that the reply `r` started, once it has ended, which must be as `state`."""
+    assert_status(r, 200, r.request.url)
+    job = wait_for_job(r.json()["job_id"], timeout)
+    if job["state"] != state:
+        raise TestFailure(f"Expected the {job['kind']} job as {state}, got {job['state']} ({job['error']}): "
+                          f"{job['outputs']}, {job['logs'][-10:]}")
+    return job
 
 
 # ── Test server ─────────────────────────────────────────────
@@ -1102,9 +1091,9 @@ def test_generate_script_single_speaker():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    job = wait_for_job(data["job_id"], 120)
-    if job["state"] != "succeeded" or job["kind"] != "script":
-        raise TestFailure(f"Script generation failed: {job}")
+    job = ended_job(r)
+    if job["kind"] != "script" or job["outputs"] != {"script_written": True}:
+        raise TestFailure(f"Unexpected job of a script generation: {job}")
     status = get("/api/status/script").json()
     if (status["job_id"], status["state"], status["running"]) != (job["id"], "succeeded", False):
         raise TestFailure(f"The status of the task is not that of its job: {status}")
@@ -1148,11 +1137,8 @@ MULTI_VOICE_WORK = (("/api/review_script", {}), ("/api/review_script_contextual"
 
 
 def generate_with_one_narrator(name):
-    r = post("/api/generate_script", json={"source_id": current_source_id(), "single_speaker": True,
-                                           "only_failed": False, "speaker_name": name})
-    assert_status(r, 200)
-    if not wait_for_task("script", 120, poll_interval=0.2):
-        raise TestFailure("generate_script did not complete within 120s")
+    ended_job(post("/api/generate_script", json={"source_id": current_source_id(), "single_speaker": True,
+                                                 "only_failed": False, "speaker_name": name}))
 
 
 def require_one_narrator(name):
@@ -1214,13 +1200,12 @@ def test_conversion_allows_review():
     with answering_server(400, "application/json", b'{"error": {"message": "no model here"}}') as (url, asked):
         assert_status(post("/api/config", json={"llm": {"base_url": f"{url}/v1"}}), 200)
         try:
-            r = post("/api/review_script")
-            assert_status(r, 200)
-            if not wait_for_task("review", 120, poll_interval=0.2):
-                raise TestFailure("The review did not end within 120s")
+            job = ended_job(post("/api/review_script"), "failed")
         finally:
             assert_status(post("/api/config", json={"llm": llm}), 200)
-    logs = get("/api/status/review").json()["logs"]
+    logs = job["logs"]
+    if job["outputs"] != {"script_written": False}:
+        raise TestFailure(f"Unexpected outputs of a review without an LLM: {job['outputs']}")
     if "/v1/chat/completions" not in asked or not any("Using the book passages of" in line for line in logs):
         raise TestFailure(f"The review did not come to its first batch: {logs[-10:]}")
     if [line["text"] for line in get("/api/chunks").json()] != [line["text"] for line in lines]:
@@ -1890,9 +1875,11 @@ def test_batches_name_the_lines_without_text():
         for endpoint in ("/api/generate_batch", "/api/generate_batch_fast"):
             body = with_lines([count])
             r = post(endpoint, json=body)
-            assert_status(r, 200, endpoint)
-            job, reply = wait_for_job(r.json()["job_id"], 60), r.json()
-            if (reply["total_chunks"], reply["skipped_empty"], job["state"]) != (0, body["uids"], "succeeded"):
+            job, reply = ended_job(r), r.json()
+            uid = body["uids"][0]
+            outputs = {"requested": 1, "done": 0, "failed": 0, "cancelled": 0, "skipped": 1, "invalidated": 0,
+                       "attempts": 0, "reasons": {uid: "it has no text"}}
+            if (reply["total_chunks"], reply["skipped_empty"], job["outputs"]) != (0, [uid], outputs):
                 raise TestFailure(f"{endpoint} with a line without text: {reply}, {job}")
     finally:
         assert_status(delete(line_url(count)), 200)
@@ -1903,15 +1890,9 @@ def test_check_clips_with_no_lines():
     r = post("/api/check_clips", json={"uids": []})
     if r.status_code == 400:
         raise TestFailure("SKIP: audio generation is running")
-    assert_status(r, 200)
-    for _ in range(50):
-        status = get("/api/status/audio").json()
-        if not status["running"]:
-            break
-        time.sleep(0.2)
-    logs = " ".join(status["logs"])
-    if "0 clip(s) checked" not in logs:
-        raise TestFailure(f"Unexpected clip check log: {logs}")
+    job = ended_job(r)
+    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "reasons": {}}:
+        raise TestFailure(f"Unexpected outputs of a clip check of no lines: {job['outputs']}")
 
 
 def test_insert_chunk():
@@ -2266,11 +2247,9 @@ def test_one_narrator_renders_without_llm_and_designer():
             return r.json()
 
         def rendered_line():
-            ok(post(line_url(0, "/generate"), json=with_voices()))
-            deadline = time.time() + 120
-            while (line := ok(get("/api/chunks"))[0])["status"] not in ("error", "done") and time.time() < deadline:
-                time.sleep(0.2)
-            return line
+            """The line and the state of the job that rendered it."""
+            job = wait_for_job(ok(post(line_url(0, "/generate"), json=with_voices()))["job_id"], 120)
+            return ok(get("/api/chunks"))[0], job["state"]
 
         try:
             with answering_server(200, "audio/wav", read(wav)) as (drama3_url, asked):
@@ -2284,17 +2263,17 @@ def test_one_narrator_renders_without_llm_and_designer():
                 ok(post_voices({"Olga": RYAN}))
                 if (route := ok(get("/api/routes")))["Olga"]["engine"] != "qwen_custom":
                     raise TestFailure(f"Unexpected route of a preset voice: {route}")
-                line = rendered_line()
-                if line["status"] != "error" or b"Loading Qwen3-TTS CustomVoice" not in read(os.path.join(root, "server.log")):
+                line, state = rendered_line()
+                if (line["status"], state) != ("error", "failed") or b"Loading Qwen3-TTS CustomVoice" not in read(os.path.join(root, "server.log")):
                     raise TestFailure(f"The preset voice did not come to its model: {line}")
 
                 with open(wav, "rb") as f:
                     reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
                 ok(post_voices({"Olga": {
                     "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
-                line = rendered_line()
+                line, state = rendered_line()
                 # The line, after a test request with the clip.
-                if line["status"] != "done" or asked != ["/v1/audio/speech"] * 2:
+                if (line["status"], state) != ("done", "succeeded") or asked != ["/v1/audio/speech"] * 2:
                     raise TestFailure(f"The clone voice has no clip: {line}, asked for {asked}")
         finally:
             BASE_URL = shared_url
@@ -2338,9 +2317,9 @@ def test_a_designed_narrator_is_rendered_from_one_saved_clip():
                 clip = "designed_voices/" + next(v["filename"] for v in ok(get("/api/voice_design/list")) if v["id"] == voice_id)
                 ok(post_voices({"Olga": {"type": "clone", "ref_audio": clip, "ref_text": said}}))
                 lines = ok(get("/api/chunks"))
-                ok(post("/api/generate_batch", json=with_lines(range(len(lines)))))
-                if not wait_for_task("audio", 120, poll_interval=0.2):
-                    raise TestFailure("The render did not end within 120s")
+                job = ended_job(post("/api/generate_batch", json=with_lines(range(len(lines)))))
+                if (job["outputs"]["requested"], job["outputs"]["done"]) != (len(lines), len(lines)):
+                    raise TestFailure(f"The render counts other lines: {job['outputs']}")
                 lines = ok(get("/api/chunks"))
             if len(lines) < 6 or [line["status"] for line in lines] != ["done"] * len(lines) or len(designs) != 1:
                 raise TestFailure(f"Expected one design and a clip for every line: {len(designs)} designs, {lines}")
@@ -2379,9 +2358,7 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
     def generate(only_failed):
         asked.clear()
         started = ok(post("/api/generate_script", json={"source_id": current_source_id(), "only_failed": only_failed}))
-        if not wait_for_task("script", 120, poll_interval=0.2):
-            raise TestFailure("generate_script did not complete within 120s")
-        return started, ok(get("/api/status/script"))["logs"], ok(get("/api/chunks"))
+        return started, wait_for_job(started["job_id"], 120), ok(get("/api/chunks"))
 
     process, BASE_URL, root = start_test_server(None)
     try:
@@ -2390,10 +2367,11 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
                                          "tts": {"check_clips": False}, "generation": {"character_guide_section_chars": 0}}))
             ok(upload_text(f"{TEST_PREFIX}retry.txt", b"The rain fell all day.\n\nThe old mill stood still.\n\n"
                                                       b"Nobody came to the door."))
-            started, logs, before = generate(False)
+            started, job, before = generate(False)
             lost = [c for c in before if c.get("fallback")]
-            if started["retry_lines"] != 0 or "return code 1" not in logs[-1] or [c["text"] for c in lost] != ["The old mill stood still."]:
-                raise TestFailure(f"Unexpected first script: {started}, {logs[-3:]}, {before}")
+            if (started["retry_lines"], job["state"], job["outputs"], [c["text"] for c in lost]) != (
+                    0, "failed", {"script_written": True}, ["The old mill stood still."]):
+                raise TestFailure(f"Unexpected first script: {started}, {job}, {before}")
             ok(post(line_url(0), json={"instruct": "Edited."}))
             before = ok(get("/api/chunks"))
             status = ok(get("/api/project/status"))
@@ -2414,9 +2392,9 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
                     raise TestFailure(f"Unexpected failed lines while chunks.json is {content[:7]}: {status}")
 
             failing.clear()
-            started, logs, after = generate(True)
-            if started["retry_lines"] != 1 or not listed_project(started["backup"]) or "successfully" not in logs[-1]:
-                raise TestFailure(f"Unexpected retry: {started}, {logs[-5:]}")
+            started, job, after = generate(True)
+            if started["retry_lines"] != 1 or not listed_project(started["backup"]) or job["state"] != "succeeded":
+                raise TestFailure(f"Unexpected retry: {started}, {job}")
             if asked != ["The old mill stood still."]:
                 raise TestFailure(f"The LLM was asked for {asked}")
             kept = [c for c in before if not c.get("fallback")]
@@ -2431,11 +2409,11 @@ def test_generate_script_again_asks_only_for_the_failed_lines():
             projects = ok(get("/api/projects"))
             r = post("/api/generate_script", json={"source_id": current_source_id(), "only_failed": True})
             assert_status(r, 409)
-            if ok(get("/api/status/script"))["logs"] != logs or ok(get("/api/projects")) != projects:
+            if ok(get("/api/status/script"))["job_id"] != job["id"] or ok(get("/api/projects")) != projects:
                 raise TestFailure("A retry of nothing must start no task and save no backup")
-            started, logs, lines = generate(False)
-            if started["retry_lines"] != 0 or len(asked) != 1 or len(lines) != 1 or "successfully" not in logs[-1]:
-                raise TestFailure(f"Unexpected new script: {started}, {logs[-3:]}, asked for {asked}, {lines}")
+            started, job, lines = generate(False)
+            if started["retry_lines"] != 0 or len(asked) != 1 or len(lines) != 1 or job["state"] != "succeeded":
+                raise TestFailure(f"Unexpected new script: {started}, {job}, asked for {asked}, {lines}")
             os.remove(rows_path)
             r = post("/api/chunks/restore", json={"chunk": kept[0], "after_uid": None})
             assert_status(r, 409, "a restore without lines")
@@ -2465,11 +2443,9 @@ def test_unreachable_drama3_fails_the_line():
             route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
             if (route["engine"], route["provider"], route["check"]) != ("drama3", f"audiocpp:{url}", "whole_line"):
                 raise TestFailure(f"Unexpected route of a clone voice: {route}")
-            assert_status(post(line_url(0, "/generate"), json=with_voices()), 200)
-            deadline = time.time() + 60
-            while (line := get("/api/chunks").json()[0])["status"] not in ("error", "done") and time.time() < deadline:
-                time.sleep(0.2)
-            if line["status"] != "error" or "start it" not in line["error"]:
+            job = ended_job(post(line_url(0, "/generate"), json=with_voices()), "failed")
+            line = get("/api/chunks").json()[0]
+            if line["status"] != "error" or "start it" not in line["error"] or job["outputs"]["failed"] != 1:
                 raise TestFailure(f"The line does not say why it failed: {line}")
         finally:
             assert_status(post("/api/config", json={"tts": old}), 200)
@@ -2691,10 +2667,8 @@ def test_generate_script_saves_a_backup():
     if not source:
         raise TestFailure("SKIP: no uploaded file")
     r = post("/api/generate_script", json={"source_id": source, "single_speaker": True, "only_failed": False})
-    assert_status(r, 200)
+    ended_job(r)
     backup = r.json().get("backup")
-    if not wait_for_task("script", 120, poll_interval=0.2):
-        raise TestFailure("generate_script did not complete within 120s")
     listed = listed_project(backup)
     if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before generating the script":
         raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
@@ -2714,8 +2688,9 @@ def test_generate_personas_saves_a_backup():
         if r.json().get("new_only") is not True:
             raise TestFailure(f"Expected new_only in the reply, got {r.json()}")
         second = post("/api/generate_personas", json={})
-        if not wait_for_task("persona", 120, poll_interval=0.2):
-            raise TestFailure("generate_personas did not end within 120s")
+        job = ended_job(r, "failed")
+        if not job["outputs"]["without_voice"]:
+            raise TestFailure(f"A run without a voice design server names no speaker without a voice: {job}")
     finally:
         assert_status(post("/api/config", json=body), 200)
     assert_status(second, 409)
@@ -2865,9 +2840,9 @@ def test_project_survives_another_project_and_a_restart():
     def new_book(name, speaker, pause_ms):
         text = "\n\n".join(f"{speaker} {i}. " + "Lorem ipsum dolor sit amet. " * 15 for i in range(4))
         source = ok(upload_text(f"{name}.txt", text.encode("utf-8")))["source_id"]
-        ok(post("/api/generate_script", json={"source_id": source, "single_speaker": True, "only_failed": False,
-                                              "speaker_name": speaker}))
-        if not wait_for_task("script", 120, poll_interval=0.2) or len(ok(get("/api/chunks"))) < 3:
+        ended_job(post("/api/generate_script", json={"source_id": source, "single_speaker": True, "only_failed": False,
+                                                     "speaker_name": speaker}))
+        if len(ok(get("/api/chunks"))) < 3:
             raise TestFailure(f"The script of {name} was not generated")
         config = ok(get("/api/config"))
         config["tts"]["pause_between_speakers_ms"] = pause_ms
@@ -3305,7 +3280,7 @@ def test_generate_script():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    require_job_done("script", "completed successfully")
+    ended_job(r, timeout=FULL_JOB_SECONDS)
 
 
 def test_review_script():
@@ -3316,7 +3291,7 @@ def test_review_script():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    require_job_done("review", "completed successfully")
+    ended_job(r, timeout=FULL_JOB_SECONDS)
 
 
 def lines_with_a_voice():
@@ -3341,17 +3316,13 @@ def require_new_clips(before, indices):
 
 def test_generate_chunk():
     lines = lines_with_a_voice()
-    assert_status(post(line_url(0, "/generate"), json=with_voices()), 200)
-    # The render of one line has no task to wait for.
+    ended_job(post(line_url(0, "/generate"), json=with_voices()), timeout=FULL_JOB_SECONDS)
+    # Its clip is checked by a job of its own.
     deadline = time.time() + FULL_JOB_SECONDS
-    while time.time() < deadline:
-        line = get("/api/chunks").json()[0]
-        if line["status"] == "error" or (line["status"] == "done"
-                                         and line.get("clip_version") != lines[0].get("clip_version")):
-            break
+    while get("/api/chunks").json()[0]["status"] == "checking":
+        if time.time() > deadline:
+            raise TestFailure(f"The clip of line 1 was not checked within {FULL_JOB_SECONDS} s")
         time.sleep(1)
-    else:
-        raise TestFailure(f"Line 1 was not rendered within {FULL_JOB_SECONDS} s: {line}")
     require_new_clips(lines, [0])
 
 
@@ -3361,8 +3332,11 @@ def render_batch(endpoint, lines, indices):
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    if not wait_for_task("audio", FULL_JOB_SECONDS):
-        raise TestFailure(f"The batch did not end within {FULL_JOB_SECONDS} s")
+    job = wait_for_job(data["job_id"], FULL_JOB_SECONDS)
+    outputs = job["outputs"]
+    # `failed` also counts the lines whose clip fails its check, which have a new clip.
+    if (outputs.get("requested"), outputs.get("done", 0) + outputs.get("failed", 0)) != (len(indices), len(indices)):
+        raise TestFailure(f"The batch ended as {job['state']} ({job['error']}): {outputs}")
     require_new_clips(lines, indices)
 
 
@@ -3382,8 +3356,10 @@ def test_cancel_batch():
     job_id = r.json()["job_id"]
     assert_status(post(f"/api/jobs/{job_id}/cancel", json={}), 200)
     job = wait_for_job(job_id, FULL_JOB_SECONDS)
-    if job["state"] != "cancelled":
-        raise TestFailure(f"Expected a cancelled render, got {job['state']}: {job['logs'][-5:]}")
+    outputs = job["outputs"]
+    counted = sum(outputs.get(key, 0) for key in ("done", "failed", "cancelled", "skipped", "invalidated"))
+    if job["state"] != "cancelled" or outputs.get("requested") != len(lines) or counted != len(lines):
+        raise TestFailure(f"Expected a cancelled render, got {job['state']}: {outputs}, {job['logs'][-5:]}")
     left = [line["status"] for line in get("/api/chunks").json() if line["status"] == "generating"]
     if left:
         raise TestFailure(f"{len(left)} line(s) are left generating")
@@ -3396,7 +3372,7 @@ def test_export_audacity():
     data = r.json()
     if data.get("status") != "started":
         raise TestFailure(f"Expected status=started, got {data}")
-    require_job_done("audacity_export", "Export complete")
+    ended_job(r, timeout=FULL_JOB_SECONDS)
 
 
 # ── Run all tests ────────────────────────────────────────────

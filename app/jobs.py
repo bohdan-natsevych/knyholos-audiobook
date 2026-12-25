@@ -62,11 +62,17 @@ def conflicts(a: str, b: str) -> bool:
 
 
 class JobCancelled(Exception):
-    """Ends the work of a job that was cancelled."""
+    """Ends the work of a job that was cancelled; `outputs` are the job's."""
+    def __init__(self, outputs: dict | None = None):
+        super().__init__()
+        self.outputs = outputs
 
 
 class JobFailed(Exception):
-    """Ends the work of a job that failed; the message is the job's `error`."""
+    """Ends the work of a job that failed; the message is the job's `error`, `outputs` are its outputs."""
+    def __init__(self, error: str, outputs: dict | None = None):
+        super().__init__(error)
+        self.outputs = outputs
 
 
 @dataclasses.dataclass(eq=False)
@@ -149,13 +155,14 @@ class JobRegistry:
         with self._lock:
             self._require_free(kind)
 
-    def start(self, job: Job) -> bool:
-        """The job's work begins; False when the job has ended or was cancelled before, which ends it."""
+    def start(self, job: Job, not_started: dict | None = None) -> bool:
+        """The job's work begins; False when the job has ended or was cancelled before, which ends it with the outputs
+        `not_started`."""
         with self._lock:
             if job.state == "queued" and not job.cancel.is_set():
                 job.state, job.started_at = "running", time.time()
                 return True
-        self.finish(job, "cancelled")
+        self.finish(job, "cancelled", outputs=not_started)
         return False
 
     def finish(self, job: Job, state: str, error: str | None = None, outputs: dict | None = None):
@@ -166,18 +173,19 @@ class JobRegistry:
                 job.outputs = outputs or {}
                 job.state = state       # last: who reads it finds the rest
 
-    def run(self, job: Job, work):
-        """Do work(job), which returns the job's outputs (or None) or raises, as the whole life of `job`."""
-        if not self.start(job):
+    def run(self, job: Job, work, not_started: dict | None = None):
+        """Do work(job), which returns the job's outputs (or None) or raises, as the whole life of `job`.
+        `not_started`: the outputs of a job that is cancelled before its work begins."""
+        if not self.start(job, not_started):
             return
         state, error, outputs = "failed", "The job ended without a result.", None
         try:
             outputs = work(job)
             state, error = "succeeded", None
-        except JobCancelled:
-            state, error = "cancelled", None
+        except JobCancelled as e:
+            state, error, outputs = "cancelled", None, e.outputs
         except JobFailed as e:
-            error = str(e)
+            error, outputs = str(e), e.outputs
         except Exception as e:
             logger.error(f"Error in {job.kind}: {e}")
             error = str(e) or type(e).__name__
