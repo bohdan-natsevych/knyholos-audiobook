@@ -133,18 +133,18 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False):
 # CLAUDE CODE: Whisper spells numbers out (see digit_token_ids), so digits in the
 # text are spelled out too before the two are compared.
 # A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st".
-_NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
+NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
 # A number written in groups of three digits ("40,000", "200 000"); it is read as one number.
 DIGIT_GROUPS = re.compile(r"(?<![\d,.])([1-9]\d{0,2})((?:[, \u00a0\u202f]\d{3})+)(?!\d|[,.]\d)")
 # Suffixes that make the number an ordinal (Russian: every suffix except the
 # cardinal case endings, as in "2-\u0445", "5-\u0442\u0438", "7-\u043c\u0438").
-_EN_ORDINAL_SUFFIXES = {"st", "nd", "rd", "th"}
+EN_ORDINAL_SUFFIXES = {"st", "nd", "rd", "th"}
 _RU_CARDINAL_SUFFIXES = {"\u0445", "\u0443\u0445", "\u0435\u0445", "\u0451\u0445", "\u0442\u0438", "\u043c\u0438", "\u043c\u044f"}
 # Russian number endings have at most 3 letters ("-\u043e\u0433\u043e", "-\u044b\u043c\u0438"); more letters glued to a
 # number are a word of their own. Such a number is usually read as an ordinal: a
 # heading that lost its line break ("\u0413\u043b\u0430\u0432\u0430 23\u0420\u0410\u0421\u0421\u0412\u0415\u0422", read "\u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u0442\u0440\u0435\u0442\u044c\u044f"), a year that lost its space.
-_RU_MAX_SUFFIX_LETTERS = 3
-_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
+RU_MAX_SUFFIX_LETTERS = 3
+CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 
 
 def spell_numbers(text, language):
@@ -161,20 +161,20 @@ def spell_numbers(text, language):
     def spell(match):
         digits, suffix = match.group(1), (match.group(2) or "").lower()
         number = int(digits)
-        if lang == "ru" and suffix and not _CYRILLIC.search(suffix):
+        if lang == "ru" and suffix and not CYRILLIC.search(suffix):
             # A code such as "0-CVI": the letters are no Russian ending.
-            return f" {spell(_NUMBER.match(digits))} {match.group(2)} "
+            return f" {spell(NUMBER.match(digits))} {match.group(2)} "
         # Leading zeros are read one by one, as in a code: "0023" -> "zero zero twenty-three".
         rest = digits.lstrip("0") or "0"
         if len(rest) < len(digits) and not suffix:
             spoken = [num2words(0, lang=lang)] * (len(digits) - len(rest)) + [num2words(int(rest), lang=lang)]
             return " " + " ".join(spoken) + " "
-        if lang == "ru" and len(suffix) > _RU_MAX_SUFFIX_LETTERS:
+        if lang == "ru" and len(suffix) > RU_MAX_SUFFIX_LETTERS:
             return f" {num2words(number, lang=lang, to='ordinal')} {match.group(2)} "
         if lang == "ru":
             ordinal = bool(suffix) and suffix not in _RU_CARDINAL_SUFFIXES
         else:
-            ordinal = suffix in _EN_ORDINAL_SUFFIXES
+            ordinal = suffix in EN_ORDINAL_SUFFIXES
         words = num2words(number, lang=lang, to="ordinal" if ordinal else "cardinal")
         keep = "" if ordinal or lang == "ru" or not suffix else " " + match.group(2)
         return f" {words}{keep} "
@@ -187,7 +187,7 @@ def spell_numbers(text, language):
             return match.group(0)
 
     text = DIGIT_GROUPS.sub(lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), str(text or ""))
-    return _NUMBER.sub(spell_or_keep, text)
+    return NUMBER.sub(spell_or_keep, text)
 
 
 # CLAUDE CODE: Whisper writes the Latin words of a Russian clip in Cyrillic ("Pax Imperialis" ->

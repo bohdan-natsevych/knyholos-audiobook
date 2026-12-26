@@ -7303,6 +7303,168 @@ class ClipCheckTests(unittest.TestCase):
                              (False, "Между некоторыми до сих пор", "ends early"))
 
 
+class SpokenFormTests(unittest.TestCase):
+    """Another reading of the same words passes both checks (A11); a cut ending or missing words do not."""
+
+    def verdicts(self, line, heard, language):
+        """(whole-line reason or "", whether the ending check hears the ending) of a clip that is not too long."""
+        return clip_check.whole_line_problem(line, heard, 1.0, language), clip_check.ending_heard(line, heard, language)
+
+    def assert_passes(self, line, heard, language):
+        self.assertEqual(self.verdicts(line, heard, language), ("", True), heard)
+
+    def assert_fails(self, line, heard, language, reason):
+        self.assertEqual(self.verdicts(line, heard, language)[0], reason, heard)
+
+    def test_joined_ending_heard_apart_passes(self):
+        # A last word glued to the one before it (a lost space in the book) is heard as two words.
+        for language, line, heard, cut in (
+                ("Russian", "Он устал и наконец сел на старыйпень.", "Он устал и наконец сел на старый пень.",
+                 "Он устал и наконец сел на"),
+                ("English", "They searched the old house and found nothing but dustandash.",
+                 "They searched the old house and found nothing but dust and ash.",
+                 "They searched the old house and found nothing but dust.")):
+            with self.subTest(language=language):
+                self.assert_passes(line, heard, language)
+                self.assert_fails(line, cut, language, "ends early")
+                self.assertFalse(clip_check.ending_heard(line, cut, language))
+
+    def test_line_joined_from_two_halves_passes_when_its_ending_is_heard(self):
+        # The last retry renders a line in two halves joined with a pause; Whisper hears the pause as a sentence end.
+        for language, line in (
+                ("Russian", "Утром мы вышли из деревни по старой дороге, а к вечеру добрались до реки и нашлиброд."),
+                ("English", "We left the village by the old road in the morning, and by evening we reached the "
+                            "river and found theford.")):
+            with self.subTest(language=language):
+                first, second = render_request.split_in_two(line)
+                heard = f"{first.rstrip(',')}. {second[0].upper()}{second[1:]}"
+                heard = heard.replace("нашлиброд", "нашли брод").replace("theford", "the ford")
+                self.assert_passes(line, heard, language)
+                self.assert_fails(line, heard.rsplit(" ", 3)[0], language, "ends early")
+
+    def test_years_read_as_spoken(self):
+        for language, line, heard, cut in (
+                ("English", "In 1941 the war came to our quiet little town.",
+                 "In nineteen forty-one, the war came to our quiet little town.",
+                 "In nineteen forty-one, the war came to our"),
+                ("English", "By the 1960s the old mill had been closed for years.",
+                 "By the nineteen sixties, the old mill had been closed for years.",
+                 "By the nineteen sixties, the old mill had been"),
+                ("Russian", "В 1941 году мы жили в маленьком доме у реки.",
+                 "В тысяча девятьсот сорок первом году мы жили в маленьком доме у реки.",
+                 "В тысяча девятьсот сорок первом году мы жили")):
+            with self.subTest(heard=heard):
+                self.assert_passes(line, heard, language)
+                self.assert_fails(line, cut, language, "ends early")
+
+    def test_numbers_read_digit_by_digit(self):
+        for language, line, heards, wrong in (
+                ("English", "Her room was 214, at the very end of the long corridor.",
+                 ("Her room was two fourteen, at the very end of the long corridor.",
+                  "Her room was two one four, at the very end of the long corridor."),
+                 "Her room was two one five, at the very end of the long corridor."),
+                ("English", "Flight 207 to Boston leaves from gate 9 at noon.",
+                 ("Flight two oh seven to Boston leaves from gate nine at noon.",
+                  "Flight two zero seven to Boston leaves from gate nine at noon."),
+                 "Flight two oh to Boston leaves from gate nine at noon."),
+                ("Russian", "Позвоните по номеру 2051 и спросите старшую сестру.",
+                 ("Позвоните по номеру два ноль пять один и спросите старшую сестру.",
+                  "Позвоните по номеру двадцать пятьдесят один и спросите старшую сестру."),
+                 "Позвоните по номеру два ноль и спросите старшую сестру.")):
+            for heard in heards:
+                with self.subTest(heard=heard):
+                    self.assert_passes(line, heard, language)
+            with self.subTest(heard=wrong):
+                self.assert_fails(line, wrong, language, "misses words")
+
+    def test_ordinals_and_percents_read_as_spoken(self):
+        for language, line, heard in (
+                ("English", "The meeting was set for June 21, the longest day of the year.",
+                 "The meeting was set for June twenty-first, the longest day of the year."),
+                ("English", "Prices rose by 15% in a single year.", "Prices rose by fifteen percent in a single year."),
+                ("Russian", "Это случилось 22 июня, рано утром, когда все ещё спали.",
+                 "Это случилось двадцать второго июня, рано утром, когда все ещё спали."),
+                ("Russian", "Цены выросли на 15% всего за один год.",
+                 "Цены выросли на пятнадцать процентов всего за один год.")):
+            with self.subTest(heard=heard):
+                self.assert_passes(line, heard, language)
+                self.assert_fails(line, heard.rsplit(" ", 3)[0], language, "ends early")
+
+    def test_acronyms_spelled_or_read_as_a_word(self):
+        for language, line, heards in (
+                ("English", "NASA sent the FBI a long letter about the strange lights.",
+                 ("NASA sent the F.B.I. a long letter about the strange lights.",
+                  "Nasa sent the F B I a long letter about the strange lights.")),
+                ("Russian", "Письмо из BBC пришло в ФСБ только через неделю.",
+                 ("Письмо из Би-би-си пришло в ФСБ только через неделю.",
+                  "Письмо из BBC пришло в эф-эс-бэ только через неделю."))):
+            for heard in heards:
+                with self.subTest(heard=heard):
+                    self.assert_passes(line, heard, language)
+                    self.assert_fails(line, heard.split(" только")[0].split(" a long")[0], language, "ends early")
+
+    def test_titles_and_abbreviations_read_in_full(self):
+        for language, line, heard in (
+                ("English", "Dr. Brown met Mr. Grey on Maple St. at noon.",
+                 "Doctor Brown met Mister Grey on Maple Street at noon."),
+                ("English", "Doctor Brown met Mister Grey on Maple Street at noon.",    # Whisper writes the abbreviation
+                 "Dr. Brown met Mr. Grey on Maple St. at noon."),
+                ("Russian", "В 1812 г. армия вошла в г. Москву, т. е. в столицу.",
+                 "В тысяча восемьсот двенадцатом году армия вошла в город Москву, то есть в столицу."),
+                ("Russian", "Он привёз книги, журналы и т. д. в старый дом.",
+                 "Он привез книги, журналы и так далее в старый дом.")):
+            with self.subTest(heard=heard):
+                self.assert_passes(line, heard, language)
+                self.assert_fails(line, heard.rsplit(" ", 3)[0], language, "ends early")
+        # A title heard is no reason to let a dropped phrase pass.
+        self.assert_fails("Dr. Brown met Mr. Grey on Maple St. at noon after a long and very difficult journey home.",
+                          "Doctor Brown met Mister Grey at noon after a long and very difficult journey home.",
+                          "English", "misses words")
+
+
+class ClipSampleTests(unittest.TestCase):
+    """Real Drama 3 clips of sentences of our own (test_data/checks/README.txt): the whole clip passes, the clip cut
+    at 60% fails, in both languages and by both policies."""
+    FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_data", "checks")
+    LINES = {"English": "We reached the river after sunset and spent a long time looking for the boat.",
+             "Russian": "Мы вышли к реке, когда солнце уже село, и долго искали лодку."}
+    HEARD = {("English", "full"): LINES["English"],
+             ("English", "cut"): "We reached the river after sunset and spent a long time",
+             ("Russian", "full"): LINES["Russian"],
+             ("Russian", "cut"): "Мы вышли к реке, когда солнце уже село,"}
+
+    def clip(self, language, kind):
+        return os.path.join(self.FOLDER, f"{config_store.LANGUAGE_CODES[language]}_{kind}.wav")
+
+    def test_samples_are_small_mono_clips(self):
+        for (language, kind) in self.HEARD:
+            path = self.clip(language, kind)
+            info = sf.info(path)
+            self.assertLess(os.path.getsize(path), 300_000)
+            self.assertEqual((info.channels, info.subtype), (1, "PCM_16"))
+
+    def test_full_clip_passes_and_cut_clip_fails_by_its_transcript(self):
+        for (language, kind), heard in self.HEARD.items():
+            for whole in (True, False):
+                with self.subTest(language=language, kind=kind, whole=whole), \
+                        mock.patch.object(ref_check, "transcribe", return_value=heard):
+                    ok, _, reason = clip_check.check_clip(self.clip(language, kind), self.LINES[language], language,
+                                                          whole=whole)
+                    self.assertEqual((ok, reason), (True, "") if kind == "full" else (False, "ends early"))
+
+    def test_full_clip_passes_and_cut_clip_fails_by_whisper(self):
+        import huggingface_hub
+        if not isinstance(huggingface_hub.try_to_load_from_cache(ref_check.ASR_MODEL, "config.json"), str):
+            self.skipTest(f"{ref_check.ASR_MODEL} is not in the Hugging Face cache; this test downloads nothing")
+        with mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), \
+                mock.patch.object(huggingface_hub.constants, "HF_HUB_OFFLINE", True):
+            for (language, kind) in self.HEARD:
+                with self.subTest(language=language, kind=kind):
+                    ok, heard, reason = clip_check.check_clip(self.clip(language, kind), self.LINES[language],
+                                                              language, whole=True)
+                    self.assertEqual((ok, reason), (True, "") if kind == "full" else (False, "ends early"), heard)
+
+
 def _request(text, direction="", traits="", seed=3):
     return render_request.RenderRequest(text, direction, traits, seed, "voice")
 

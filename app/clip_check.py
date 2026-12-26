@@ -10,6 +10,7 @@ Drama 3 clips get the whole-line check instead (whole=True, policy "whole_line")
 whole clip, which also catches skipped words, repeated phrases and drawn-out
 sounds or silences that keep the line's ending (whole_line_problem).
 """
+import bisect
 import difflib
 import re
 import threading
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field, replace
 
 import config_store
 import ref_check
+import spoken_forms
 
 # Under the ending policy, lines with fewer words are not checked: they practically
 # never end early, and Whisper is unreliable on sub-second clips. The whole-line
@@ -57,6 +59,10 @@ DROPPED_RUN_LETTERS = 8
 # RESPLIT_LETTERS letters on either side may differ, fewer than a junk word
 # (JUNK_WORD_LETTERS) or a dropped phrase (DROPPED_RUN_LETTERS) has.
 RESPLIT_LETTERS = 2
+# A written form ("1941", "Dr.", «т. е.») is compared in the reading that the transcript says where it stands
+# (spoken_forms), looked for up to READING_SLACK words around its place, in up to READING_ROUNDS rounds.
+READING_SLACK = 2
+READING_ROUNDS = 3
 # A code that joins letters and digits ("KRRJ-1211", "Альфа-Ро-25") or digit groups
 # ("HG-245-12-12"). Lines with one are heard with digits allowed (ref_check.transcribe),
 # and their digits are left out of the comparison on both sides: Whisper groups a code's
@@ -72,6 +78,140 @@ def _words(text, language=None, codes=False):
 
 def _ratio(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+@dataclass
+class _Unit:
+    """A word of a text, or a written form with its readings (spoken_forms.forms), as normalized words: `options`
+    [[word, ...], ...] with the written form first, `choice` the one taken, `tokens` the indexes of the text's
+    whitespace-separated words that it stands for."""
+    options: list
+    tokens: frozenset
+    choice: int = 0
+
+    @property
+    def words(self):
+        return self.options[self.choice]
+
+
+def _units(text, language):
+    """The units of `text` in order: its written forms with their readings in `language`, the rest word by word."""
+    text = str(text or "")
+    starts = [m.start() for m in re.finditer(r"\S+", text)]
+
+    def tokens(start, end):
+        first = max(bisect.bisect_right(starts, start) - 1, 0)
+        return frozenset(range(first, max(bisect.bisect_left(starts, end) - 1, first) + 1))
+
+    units, pos = [], 0
+
+    def plain(start, end):
+        for m in re.finditer(r"\S+", text[start:end]):
+            units.extend(_Unit([[word]], tokens(start + m.start(), start + m.end()))
+                         for word in ref_check._normalize(m.group(), language).split())
+
+    for form in spoken_forms.forms(text, language):
+        plain(pos, form.start)
+        options = []
+        for reading in form.readings:
+            words = ref_check._normalize(reading, language).split()
+            if words and words not in options:
+                options.append(words)
+        if options:
+            units.append(_Unit(options, tokens(form.start, form.end)))
+        pos = form.end
+    plain(pos, len(text))
+    return units
+
+
+def _flat(units):
+    """(words, the tokens of each word) of `units` as they are chosen."""
+    words, owners = [], []
+    for unit in units:
+        words += unit.words
+        owners += [unit.tokens] * len(unit.words)
+    return words, owners
+
+
+def _choose_readings(line, heard):
+    """Give each unit of the line and of the transcript that has readings the one that the other text says at its
+    place (_readings_said). A choice on one side moves the alignment of the other, so this goes a few rounds."""
+    for _ in range(READING_ROUNDS):
+        changed = False
+        for mine, other in ((line, heard), (heard, line)):
+            for unit, choice in zip(mine, _readings_said(mine, _flat(other)[0])):
+                if unit.choice != choice:
+                    unit.choice, changed = choice, True
+        if not changed:
+            return
+
+
+def _readings_said(units, other):
+    """The reading of each unit that the words `other` say where the unit stands (in its stretch of the alignment,
+    READING_SLACK words wider), each of its words like a word there (LAST_WORD_MATCH); the most of the words, else
+    the written form."""
+    words, starts = [], []
+    for unit in units:
+        starts.append(len(words))
+        words += unit.words
+    ops = _alignment(words, other)
+    choices = []
+    for unit, start in zip(units, starts):
+        if len(unit.options) < 2:
+            choices.append(unit.choice)
+            continue
+        lo, hi = _position(ops, start), _position(ops, start + len(unit.words), end=True)
+        window = other[max(0, lo - READING_SLACK):hi + READING_SLACK]
+        scores = [_fit(option, window) for option in unit.options]
+        best = max(range(len(scores)), key=lambda k: (scores[k], -k))
+        choices.append(best if scores[best] else 0)
+    return choices
+
+
+def _position(ops, p, end=False):
+    """Where the word position `p` of the first sequence of `ops` (difflib opcodes) falls in the second; `end`: as
+    the end of a stretch."""
+    for op, i1, i2, j1, j2 in ops:
+        if (i1 < p <= i2) if end else (i1 <= p < i2):
+            return j1 + (p - i1) if op == "equal" else (j2 if end else j1)
+    return ops[-1][4] if ops else 0
+
+
+def _fit(option, window):
+    """How well the words `option` stand in a row among `window`: the sum of their likeness to the words there
+    at the best place, 0 when one of them is not like its word there."""
+    best = 0.0
+    for start in range(len(window) - len(option) + 1):
+        ratios = [_ratio(word, heard) for word, heard in zip(option, window[start:])]
+        if min(ratios) >= LAST_WORD_MATCH:
+            best = max(best, sum(ratios))
+    return best
+
+
+@dataclass
+class _Compared:
+    """A line and a transcript as the checks compare them (_prepared): the words of each, the tokens that each word
+    stands for, and which heard words were heard with other letters (_resplit)."""
+    exp: list
+    exp_owners: list
+    got: list
+    got_owners: list
+    misheard: list
+
+
+def _prepared(expected, heard, language):
+    """The line and the transcript as the checks compare them (_Compared): each written form in the reading said
+    (_choose_readings), and heard words that say a stretch of the line with other word boundaries replaced by the
+    line's words (_resplit)."""
+    codes = has_code(expected)
+    if codes:
+        expected, heard = re.sub(r"\d+", " ", str(expected or "")), re.sub(r"\d+", " ", str(heard or ""))
+    line, said = _units(expected, language), _units(heard, language)
+    _choose_readings(line, said)
+    exp, exp_owners = _flat(line)
+    got, got_owners = _flat(said)
+    got, got_owners, misheard = _resplit(exp, got, got_owners)
+    return _Compared(exp, exp_owners, got, got_owners, misheard)
 
 
 def heard_words(heard):
@@ -97,8 +237,8 @@ def ending_heard(expected, heard, language=None):
     run of the last heard words. `language` (the setting's name) spells out the
     line's numbers the way Whisper writes them.
     """
-    codes = has_code(expected)
-    return _ending_heard(_words(expected, language, codes), _words(heard, language, codes))
+    compared = _prepared(expected, heard, language)
+    return _ending_heard(compared.exp, compared.got)
 
 
 def _ending_heard(exp, got):
@@ -119,10 +259,11 @@ def _ending_heard(exp, got):
     return best >= TAIL_MATCH
 
 
-def _resplit(exp, got):
-    """`got` with every stretch that differs from its stretch of `exp` only in word
-    boundaries (RESPLIT_LETTERS) replaced by the line's words."""
-    out = []
+def _resplit(exp, got, owners):
+    """(`got`, `owners`: the tokens of each word, `misheard`: whether each word stands for heard letters that differ
+    from it) with every stretch that differs from its stretch of `exp` only in word boundaries (RESPLIT_LETTERS)
+    replaced by the line's words, which stand for all tokens of the stretch."""
+    out, out_owners, misheard = [], [], []
     for op, i1, i2, j1, j2 in _alignment(exp, got):
         if op == "replace":
             line, heard = "".join(exp[i1:i2]), "".join(got[j1:j2])
@@ -130,9 +271,13 @@ def _resplit(exp, got):
                        difflib.SequenceMatcher(None, line, heard, autojunk=False).get_matching_blocks())
             if len(line) - same <= RESPLIT_LETTERS and len(heard) - same <= RESPLIT_LETTERS:
                 out += exp[i1:i2]
+                out_owners += [frozenset().union(*owners[j1:j2])] * (i2 - i1)
+                misheard += [line != heard] * (i2 - i1)
                 continue
         out += got[j1:j2]
-    return out
+        out_owners += owners[j1:j2]
+        misheard += [False] * (j2 - j1)
+    return out, out_owners, misheard
 
 
 def _alignment(exp, got):
@@ -196,13 +341,12 @@ def _dropped_runs(exp, got, ops):
 def whole_line_problem(expected, heard, seconds, language=None):
     """Why a clip of `seconds` whose whole transcript is `heard` does not speak
     `expected`: "ends early", "misses words", "repeats words", "extra words", "too long", or ""."""
-    codes = has_code(expected)
-    exp, got = _words(expected, language, codes), _words(heard, language, codes)
+    compared = _prepared(expected, heard, language)
+    exp, got = compared.exp, compared.got
     if not exp:
         return ""
     if not _ending_heard(exp, got):
         return "ends early"
-    got = _resplit(exp, got)
     ops = _alignment(exp, got)
     if _coverage(exp, got, ops) < WHOLE_MIN_COVERAGE or _dropped_runs(exp, got, ops):
         return "misses words"
@@ -234,24 +378,14 @@ def compare_words(expected, heard, language=None):
     match: the transcript covers only the clip's last seconds); "" for a token
     with no letters or digits.
     """
-    codes = has_code(expected)
-
-    def tokens(text):
-        display = str(text or "").split()
-        flat, owner = [], []
-        for i, word in enumerate(display):
-            for w in _words(word, language, codes):
-                flat.append(w)
-                owner.append(i)
-        return display, flat, owner
-
-    exp_display, exp, exp_owner = tokens(expected)
-    got_display, got, got_owner = tokens(heard)
+    exp_display, got_display = str(expected or "").split(), str(heard or "").split()
+    compared = _prepared(expected, heard, language)
+    exp, exp_owner, got, got_owner = compared.exp, compared.exp_owners, compared.got, compared.got_owners
     exp_state, got_state = ["missing"] * len(exp), ["extra"] * len(got)
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in _alignment(exp, got):
         if op == "equal":
-            exp_state[i1:i2] = ["same"] * (i2 - i1)
-            got_state[j1:j2] = ["same"] * (j2 - j1)
+            for k in range(i2 - i1):
+                exp_state[i1 + k] = got_state[j1 + k] = "similar" if compared.misheard[j1 + k] else "same"
         elif op == "replace":
             for k in range(min(i2 - i1, j2 - j1)):
                 if _ratio(exp[i1 + k], got[j1 + k]) >= LAST_WORD_MATCH:
@@ -263,7 +397,8 @@ def compare_words(expected, heard, language=None):
     def per_token(display, owner, states):
         merged = [set() for _ in display]
         for n, state in enumerate(states):
-            merged[owner[n]].add(state)
+            for token in owner[n]:
+                merged[token].add(state)
         return [[word, next((s for s in _STATE_ORDER if s in found), "")]
                 for word, found in zip(display, merged)]
 
