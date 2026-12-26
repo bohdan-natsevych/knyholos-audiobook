@@ -11,6 +11,7 @@ a particular book.
 """
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 import config_store
 import ref_check
@@ -253,7 +254,6 @@ def _plural(reading):
 
 def _decimal_readings(whole, fraction, language, prof):
     """Readings of the decimal number whole.fraction, its written form first."""
-    from decimal import Decimal
     lang = prof.code
     sep = "," if prof.decimal_comma else "."
     written = ref_check.spell_numbers(f"{whole}{sep}{fraction}", language).strip()
@@ -277,3 +277,240 @@ def _range_readings(lo, hi, language, prof):
     readings = [f"{a} {b}" for a in sides[0] for b in sides[1]]
     readings += [template.format(lo=a, hi=b) for template in prof.ranges for a in sides[0] for b in sides[1]]
     return tuple(readings)
+
+
+# --- Number words ---------------------------------------------------------------------------------------------------
+# CLAUDE CODE: Number words in every form that a language gives them («сорока двух», «полутора», "forty-second"), so
+# that a number said in any case and any way can be read back to its value (parse_numbers).
+
+@dataclass(frozen=True)
+class NumberWord:
+    """A number word: `value`, `kind` ("zero", "unit" 1-9, "teen" 10-19, "tens" 20-90, "hundreds" 100-900 written as
+    one word, "hundred": a word that multiplies what stands before it by 100, "mult" 1000 and up, "half": a number
+    and a half such as «полтора»), and whether it is an ordinal, which ends a number."""
+    value: object
+    kind: str
+    ordinal: bool = False
+
+
+def _kind(value):
+    return ("zero" if value == 0 else "unit" if value < 10 else "teen" if value < 20 else "tens" if value < 100
+            else "hundreds" if value < 1000 else "mult")
+
+
+def _lexicon(cardinals, ordinals, extra=()):
+    """{word: NumberWord} from {value: "forms ..."} of cardinals and ordinals, and (word, NumberWord) extras."""
+    words = {}
+    for table, ordinal in ((cardinals, False), (ordinals, True)):
+        for value, forms in table.items():
+            for word in forms.split():
+                words.setdefault(word, NumberWord(value, _kind(value), ordinal))
+    words.update(extra)
+    return words
+
+
+_RU_ADJECTIVE = "ый ой ий ая яя ое ее ого его ому ему ым им ом ем ую юю ые ие ых их ыми ими".split()
+_RU_TEEN_STEMS = {11: "одиннадцат", 12: "двенадцат", 13: "тринадцат", 14: "четырнадцат", 15: "пятнадцат",
+                  16: "шестнадцат", 17: "семнадцат", 18: "восемнадцат", 19: "девятнадцат"}
+_RU_ORDINAL_STEMS = {1: "перв", 2: "втор", 4: "четверт", 5: "пят", 6: "шест", 7: "седьм", 8: "восьм", 9: "девят",
+                     10: "десят", **_RU_TEEN_STEMS, 20: "двадцат", 30: "тридцат", 40: "сороков", 50: "пятидесят",
+                     60: "шестидесят", 70: "семидесят", 80: "восьмидесят", 90: "девяност", 100: "сот", 200: "двухсот",
+                     300: "трехсот", 400: "четырехсот", 500: "пятисот", 600: "шестисот", 700: "семисот",
+                     800: "восьмисот", 900: "девятисот", 1000: "тысячн", 10**6: "миллионн", 10**9: "миллиардн"}
+_RU_CARDINALS = {
+    0: "ноль нуль ноля нуля нолю нулю нолем нулем ноле нуле",
+    1: "один одна одно одни одного одной одному одним одном одну одною одними одних",
+    2: "два две двух двум двумя", 3: "три трех трем тремя", 4: "четыре четырех четырем четырьмя",
+    5: "пять пяти пятью", 6: "шесть шести шестью", 7: "семь семи семью", 8: "восемь восьми восемью восьмью",
+    9: "девять девяти девятью", 10: "десять десяти десятью",
+    **{value: f"{stem}ь {stem}и {stem}ью" for value, stem in _RU_TEEN_STEMS.items()},
+    20: "двадцать двадцати двадцатью", 30: "тридцать тридцати тридцатью", 40: "сорок сорока",
+    50: "пятьдесят пятидесяти пятьюдесятью", 60: "шестьдесят шестидесяти шестьюдесятью",
+    70: "семьдесят семидесяти семьюдесятью", 80: "восемьдесят восьмидесяти восемьюдесятью восьмьюдесятью",
+    90: "девяносто девяноста", 100: "сто ста", 200: "двести двухсот двумстам двумястами двухстах",
+    300: "триста трехсот трехстам тремстам тремястами трехстах",
+    400: "четыреста четырехсот четыремстам четырьмястами четырехстах",
+    500: "пятьсот пятисот пятистам пятьюстами пятистах", 600: "шестьсот шестисот шестистам шестьюстами шестистах",
+    700: "семьсот семисот семистам семьюстами семистах",
+    800: "восемьсот восьмисот восьмистам восемьюстами восьмьюстами восьмистах",
+    900: "девятьсот девятисот девятистам девятьюстами девятистах",
+    1000: "тысяча тысячи тысяче тысячу тысячей тысячею тысяч тысячам тысячами тысячах",
+    10**6: "миллион миллиона миллиону миллионом миллионе миллионы миллионов миллионам миллионами миллионах",
+    10**9: "миллиард миллиарда миллиарду миллиардом миллиарде миллиарды миллиардов миллиардам миллиардами миллиардах"}
+_RU_ORDINALS = {value: " ".join(stem + ending for ending in _RU_ADJECTIVE) for value, stem in _RU_ORDINAL_STEMS.items()}
+_RU_ORDINALS[3] = "третий третья третье третьего третьему третьим третьем третью третьи третьих третьими"
+
+_EN_UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
+            "seventeen eighteen nineteen".split()
+_EN_TENS = {20: "twenty", 30: "thirty", 40: "forty", 50: "fifty", 60: "sixty", 70: "seventy", 80: "eighty",
+            90: "ninety"}
+_EN_ORDINAL_UNITS = "zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth " \
+                    "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split()
+_EN_CARDINALS = {**{n: word for n, word in enumerate(_EN_UNITS)},
+                 **{n: f"{word} {word[:-1]}ies" for n, word in _EN_TENS.items()},
+                 1000: "thousand", 10**6: "million", 10**9: "billion"}
+_EN_ORDINALS = {**{n: word for n, word in enumerate(_EN_ORDINAL_UNITS)},
+                **{n: word[:-1] + "ieth" for n, word in _EN_TENS.items()},
+                100: "hundredth", 1000: "thousandth", 10**6: "millionth", 10**9: "billionth"}
+
+_NUMBER_WORDS = {
+    "ru": _lexicon(_RU_CARDINALS, _RU_ORDINALS, [
+        (w, NumberWord(Decimal("1.5"), "half")) for w in ("полтора", "полторы", "полутора")]
+        + [(w, NumberWord(150, "hundreds")) for w in ("полтораста", "полутораста")]),
+    "en": _lexicon(_EN_CARDINALS, _EN_ORDINALS, [("hundred", NumberWord(100, "hundred")),
+                                                 ("hundreds", NumberWord(100, "hundred"))]),
+}
+# Words that may stand inside a number: "one hundred and five", "a hundred".
+_NUMBER_JOINERS = {"en": {"and"}, "ru": set()}
+# A word for the digit 0 that is also a letter or a sound ("oh"): a number only next to other number words.
+WEAK_ZERO = {"en": {"oh", "o"}, "ru": set()}
+# Decimal fractions: the word after the whole number, and the words that name the place of the last digit.
+_DECIMAL_POINT = {"en": {"point"}, "ru": {"запятая"}}
+_WHOLE_WORDS = {"ru": {"целая", "целых", "целой", "целую"}, "en": set()}
+_FRACTION_PLACES = {"ru": {"десят": 1, "сот": 2, "тысячн": 3, "десятитысячн": 4}, "en": {}}
+_HALF_AFTER = {"ru": [("с", "половиной")], "en": [("and", "a", "half")]}
+
+
+def number_word(word, lang):
+    """The NumberWord of a normalized word, None for a word that is no number."""
+    return _NUMBER_WORDS.get(lang, {}).get(word)
+
+
+@dataclass
+class Number:
+    """A number said in words or digits: its `value` (a Decimal), the index of its `first` and `last` word in the list
+    parse_numbers read, whether it is one `digit` word (0-9, read digit by digit) and whether it is a `weak` zero."""
+    value: object
+    first: int
+    last: int
+    digit: bool = False
+    weak: bool = False
+
+    @property
+    def digits(self):
+        """The value as a digit string, None for a fraction."""
+        return str(int(self.value)) if self.value == int(self.value) else None
+
+
+_ORDER = {"hundreds": 3, "hundred": 3, "tens": 2, "teen": 1, "unit": 1, "half": 1}
+# Which kinds may follow which inside one group below a thousand.
+_FOLLOWS = {None: {"hundreds", "tens", "teen", "unit", "half"}, "hundreds": {"tens", "teen", "unit"},
+            "hundred": {"tens", "teen", "unit"}, "tens": {"unit"}, "teen": set(), "unit": set(), "half": set()}
+
+
+def parse_numbers(words, lang, breaks=()):
+    """The numbers said by the normalized `words` (Number, in order). `breaks`: indexes of words that start a new
+    number whatever they are (punctuation before them in the text). A number ends at its ordinal word, at a word
+    that cannot continue it ("one two" are two numbers, "twenty one" is one), and at a break; "and", "a", "point",
+    «целых ... десятых», «с половиной» are read where they belong to a number."""
+    words, numbers, n = list(words), [], 0
+    breaks = set(breaks)
+    joiners = _NUMBER_JOINERS.get(lang, set())
+
+    def word_at(i):
+        return number_word(words[i], lang) if i < len(words) else None
+
+    while n < len(words):
+        entry = word_at(n)
+        if entry is None and lang == "en" and words[n] == "a" and word_at(n + 1) and \
+                word_at(n + 1).kind in ("hundred", "mult") and n + 1 not in breaks:
+            entry = NumberWord(1, "unit")
+        if entry is None:
+            if words[n] in WEAK_ZERO.get(lang, ()):
+                numbers.append(Number(Decimal(0), n, n, digit=True, weak=True))
+            n += 1
+            continue
+        if entry.kind == "zero":
+            numbers.append(Number(Decimal(0), n, n, digit=True))
+            n += 1
+            continue
+        total, group, last, start, digit = Decimal(0), Decimal(0), None, n, entry.kind == "unit"
+        mult_seen = None
+        i = n
+        while i < len(words):
+            entry = word_at(i) if i > n else entry
+            if entry is None and words[i] in joiners and i + 1 < len(words) and i + 1 not in breaks \
+                    and last in ("hundreds", "hundred", "mult") and word_at(i + 1) \
+                    and word_at(i + 1).kind in ("tens", "teen", "unit"):
+                i += 1
+                continue
+            if entry is None and lang == "en" and words[i] == "a" and i > n:
+                break
+            if entry is None or (i > start and i in breaks):
+                break
+            kind = entry.kind
+            if kind == "mult":
+                if mult_seen is not None and entry.value >= mult_seen:
+                    break
+                total += (group or 1) * entry.value
+                group, last, mult_seen = Decimal(0), "mult", entry.value
+            elif kind == "hundred":
+                if group >= 100 or last == "hundred":
+                    break
+                group, last = (group or 1) * 100, "hundred"
+            elif kind == "zero":
+                break
+            else:
+                allowed = _FOLLOWS["hundreds" if last == "mult" and group == 0 else last] if last != "mult" \
+                    else _FOLLOWS[None]
+                if kind not in allowed:
+                    break
+                group += Decimal(entry.value)
+                last = kind
+            i += 1
+            if entry.ordinal:
+                break
+        if i == n:      # a word that is a number only before another one ("a" of "a hundred") stands alone
+            n += 1
+            continue
+        value = total + group
+        digit = digit and i == n + 1
+        value, i = _fraction_after(words, i, value, lang, breaks)
+        numbers.append(Number(value, start, i - 1, digit=digit and value == int(value)))
+        n = i
+    return numbers
+
+
+def _fraction_after(words, i, value, lang, breaks):
+    """(value, next index) with a decimal fraction or a half said after a whole number at words[i:] taken in."""
+    if i in breaks:
+        return value, i
+    for phrase in _HALF_AFTER.get(lang, ()):
+        if tuple(words[i:i + len(phrase)]) == phrase:
+            return value + Decimal("0.5"), i + len(phrase)
+    if i < len(words) and words[i] in _DECIMAL_POINT.get(lang, ()):
+        digits, j = "", i + 1
+        while j < len(words) and (number_word(words[j], lang) or NumberWord(None, "")).kind in ("unit", "zero"):
+            digits += str(number_word(words[j], lang).value)
+            j += 1
+        if digits:
+            return value + Decimal(f"0.{digits}"), j
+    if i < len(words) and words[i] in _WHOLE_WORDS.get(lang, ()):
+        fraction = parse_numbers(words[i + 1:i + 6], lang)
+        if fraction and fraction[0].first == 0:
+            j = i + 1 + fraction[0].last + 1
+            place = next((places for stem, places in sorted(_FRACTION_PLACES[lang].items(), key=lambda s: -len(s[0]))
+                          if j < len(words) and words[j].startswith(stem)), None)
+            if place:
+                return value + fraction[0].value / Decimal(10) ** place, j + 1
+    return value, i
+
+
+def letter_names(lang):
+    """{spoken name of a letter: the letter} of the language's alphabets, with the usual other spellings."""
+    prof = PROFILES.get(lang)
+    names = {}
+    for alphabet in (prof.letters.values() if prof else ()):
+        for letter, name in alphabet.items():
+            names.setdefault(name.replace(" ", ""), set()).add(letter)
+    for name, letter in _OTHER_LETTER_NAMES.get(lang, {}).items():
+        names.setdefault(name, set()).add(letter)
+    return names
+
+
+_OTHER_LETTER_NAMES = {
+    "en": {"a": "a", "aye": "a", "cee": "c", "e": "e", "ef": "f", "ell": "l", "are": "r", "es": "s", "u": "u",
+           "doubleu": "w", "wye": "y", "zed": "z", "i": "i", "o": "o"},
+    "ru": {"эль": "л", "эр": "р", "бе": "б", "ве": "в", "ге": "г", "де": "д", "зе": "з", "пе": "п", "те": "т",
+           "це": "ц", "же": "ж", "икс": "x", "игрек": "y", "аш": "h", "жи": "g", "дабл": "w"},
+}

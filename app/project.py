@@ -67,7 +67,8 @@ def _is_structural_text(text):
 # CLAUDE CODE: chunk["check"] = {"state", "take", "reason", "heard", "accepted"} belongs to one take of the line: "take" is
 # the clip_version of the clip that it is about, and a check of another take counts as never made.
 # "pending" / "checking": a job of the ClipChecker hears it (or it waits for the voice settings, _waiting_checks), never
-# otherwise (_settle_checks); "passed" / "failed" / "uncertain": what was heard; "unverified": nobody heard it (checks
+# otherwise (_settle_checks); "passed" / "failed" / "uncertain": what was heard (for the last two "reason" is the kind of
+# the clip_check.CheckResult and "at" the index of the first line word involved); "unverified": nobody heard it (checks
 # off, the checker could not run, or its check did not end; "error" says why the checker could not run); "exempt": the
 # policy of its route does not check such a line. "accepted" {"take", "at", "note", "state"} is the user's word that this
 # take may go into a final, given while its check was in "state". The render's outcome is the row's "status".
@@ -513,7 +514,7 @@ class ProjectManager:
         # CLAUDE CODE: The reference clips that the last _refresh could not read (_LineRoutes.references_in_use).
         self._references_in_use = frozenset()
         # CLAUDE CODE: Check results for clips already in chunks.json: {(uid, clip_version): [job, ok, heard,
-        # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
+        # error, CheckResult or None, reported]}. _read_chunks applies them to every read, so readers see them at
         # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
         # after the first one (save_check_results), instead of a ~5 MB write per result. Results
         # lost in a crash leave the checks of their takes "checking", and resume_interrupted_checks checks them again.
@@ -639,29 +640,29 @@ class ProjectManager:
         for job in jobs:
             self._apply_check_result(job, None, "", None)
 
-    def _apply_check_result(self, job, ok, heard, error, reason=""):
+    def _apply_check_result(self, job, ok, heard, error, result=None):
         """Store a check result on the take that it heard, while the line still has that take (an edit does not end
-        it); `ok` None without an error is a check that was dropped.
+        it); `ok` None without an error is a check that was dropped, `result` the CheckResult of a clip that is not ok.
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
         if job.batch:
             if error is not None:
                 job.batch.errors[job.path] = error
             elif ok is False:
-                job.batch.failed[job.path] = reason or "ends early", heard
+                job.batch.failed[job.path] = result["kind"], heard
             elif ok:
                 job.batch.passed.add(job.path)
         with self._chunks_lock.in_process():
             unsaved = self._unsaved_clips.get(job.uid)
             if unsaved is not None and self._is_checked_clip(unsaved.fields, job):
-                self._set_check_result(unsaved.fields, job, ok, heard, error, reason, f"line {job.uid}")
+                self._set_check_result(unsaved.fields, job, ok, heard, error, result, f"line {job.uid}")
                 return
             if not os.path.exists(self.chunks_path):
                 return
             kept = self._unsaved_checks.get((job.uid, job.take))
             if ok is None and kept and kept[1] is not None:
                 return      # a check that did not end or could not run leaves what one before it heard
-            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, reason, False]
+            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, result, False]
             self._unsaved_version += 1
             self._save_later()
 
@@ -898,12 +899,12 @@ class ProjectManager:
     def _apply_unsaved_checks(self, by_uid):
         """Apply _unsaved_checks to the lines {uid: chunk}; caller holds _chunks_lock."""
         for (uid, _), entry in self._unsaved_checks.items():
-            job, ok, heard, error, reason, reported = entry
+            job, ok, heard, error, result, reported = entry
             chunk = by_uid.get(uid)
             if chunk is None or not self._is_checked_clip(chunk, job):
                 continue
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
-            self._set_check_result(chunk, job, ok, heard, error, reason, line, report=not reported)
+            self._set_check_result(chunk, job, ok, heard, error, result, line, report=not reported)
             entry[5] = True
 
     def save_check_results(self):
@@ -942,7 +943,7 @@ class ProjectManager:
                 and fields.get("clip_version") == job.take)
 
     @staticmethod
-    def _set_check_result(fields, job, ok, heard, error, reason, line, report=True):
+    def _set_check_result(fields, job, ok, heard, error, result, line, report=True):
         """Give the take of `fields` (_is_checked_clip) what its check found. The row's status stays: it is that of
         the render. An acceptance of the take stays too, and a check that was dropped or could not run does not undo one
         that was heard."""
@@ -959,9 +960,9 @@ class ProjectManager:
         elif ok:
             found = {"state": "passed", "reason": None, "heard": heard}
         else:
-            found = {"state": "failed", "reason": reason or "ends early", "heard": heard}
+            found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard}
             if report:
-                print(f"Clip check: {line} {found['reason']}; heard '...{heard[-80:]}'")
+                print(f"Clip check: {line} {found['reason']} ({found['state']}); heard '...{heard[-80:]}'")
         fields["check"] = {**new_check(None, check["take"]), "accepted": check.get("accepted"), **found}
 
     def resume_interrupted_checks(self):
