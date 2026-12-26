@@ -265,7 +265,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
-- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in halves). On by default
+- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in halves). On by default. A final merge or export takes a clip only once its check passed or you accepted it: with the checks off (or when Whisper cannot run) the clips are "unchecked"; turn the checks on, which queues them at once (and every start queues those still unheard; **Cancel** under **Check Clips** stops it), press **Check Clips**, or accept them with a note (**Accept unchecked** in the Editor). An acceptance holds for that clip only: a new render needs a new check
 - **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
 - **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
@@ -361,7 +361,7 @@ Fine-tune your audiobook before export:
 
 A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
 
-Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
+Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check.
 
 ### Render Modes
 
@@ -683,6 +683,12 @@ curl -X POST http://127.0.0.1:4200/api/merge \
 # number of clips "checked", "failed", "unchecked" and "invalidated" (the line was deleted or got another clip before the
 # check, which is no failure); the job is failed when clips could not be checked
 curl -X POST http://127.0.0.1:4200/api/check_clips
+
+# Accept clips as they are (failed, uncertain or unchecked), with a note; each acceptance holds for that clip only.
+# `accepted` and `already` (satisfied before) in the reply; 409 with `refused` {uid: why} changes nothing
+curl -X POST http://127.0.0.1:4200/api/chunks/accept \
+  -H "Content-Type: application/json" \
+  -d '{"uids": ["<uid>", "<uid>"], "note": "listened to them"}'
 ```
 
 ### Projects

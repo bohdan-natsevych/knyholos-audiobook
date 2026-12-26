@@ -47,7 +47,7 @@ from ref_check import reference_problems
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import LineGone, ProjectManager, invalidated_texts, throughput_text
+from project import AcceptRefused, LineGone, ProjectManager, invalidated_texts, throughput_text
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
@@ -679,7 +679,7 @@ def _voices_made(speakers):
 def _project_busy() -> str | None:
     """What reads or writes the working project in the background, else None.
     CLAUDE CODE: A line's status does not tell: after a crash, or with a damaged config.json at
-    startup, it says "generating" or "checking" although nothing works on the line."""
+    startup, a line is "generating" or the check of its take "checking" although nothing works on it."""
     job = project_manager.jobs.active()
     return job.running_text if job else None
 
@@ -1125,11 +1125,27 @@ async def save_config(partial: Dict[str, Any]):
         was_unusable = False
     except config_store.ConfigError:
         was_unusable = True
+    checked_before = not was_unusable and config_store.load(CONFIG_PATH).tts.check_clips
     project_manager.reset_engine(lambda: config_store.save(CONFIG_PATH, partial))
     # CLAUDE CODE: Without usable settings no clip check can be queued again at startup or after an open.
     if was_unusable and not _project_busy():
         _resume_lines("Settings saved")
+    elif not checked_before and config_store.load(CONFIG_PATH).tts.check_clips:
+        _queue_unheard_clips()
     return {"status": "saved"}
+
+def _queue_unheard_clips():
+    """CLAUDE CODE: The checks were turned on: queue those of the current takes that nobody heard
+    (ProjectManager.resume_interrupted_checks), unless a script or review run is about to replace the lines."""
+    try:
+        if project_store.interrupted_open(DATA_DIR) or project_manager.jobs.active("script", "review"):
+            return
+        queued = project_manager.resume_interrupted_checks()
+    except (ProjectFileError, OSError) as e:
+        print(f"Clip checks turned on: {e}")
+        return
+    if queued:
+        print(f"Clip checks turned on: checking {queued} clip(s) that nobody heard yet")
 
 @app.post("/api/config/impact")
 async def config_impact(partial: Dict[str, Any]):
@@ -1887,6 +1903,24 @@ async def restore_chunk(request: ChunkRestoreRequest):
     _require_lines_kept()
     return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk))}
 
+class AcceptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    uids: Annotated[LineUids, Field(min_length=1)]
+    note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+@app.post("/api/chunks/accept")
+async def accept_clips(request: AcceptRequest):
+    """CLAUDE CODE: Let the current takes of these lines go into a final as they are, with a note: clips whose check
+    failed, is uncertain or nobody heard (e.g. Whisper misheard a name, or the checks were off). Each acceptance holds
+    for its take only. `accepted`: the uids accepted now, `already`: those whose check was satisfied already. 409 with
+    `refused` {uid: why}, and nothing changed, while one of them has no take that can be accepted."""
+    _require_lines_kept()
+    try:
+        accepted, already = project_manager.accept_clips(request.uids, request.note)
+    except AcceptRefused as e:
+        return JSONResponse({"detail": str(e), "refused": e.refused}, status_code=409)
+    return {"accepted": accepted, "already": already}
+
 @app.post("/api/chunks/{uid}")
 async def update_chunk(uid: str, update: ChunkUpdate):
     _require_lines_kept()
@@ -2093,7 +2127,8 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         job.log(_failed_clips_text(results["to_review"], row_numbers))
     for why, uids in by_why.items():
         job.log(f"  {len(uids)} line(s) are done, but unchecked{row_numbers(uids)}: {why}")
-    job.log("{requested} line(s) requested: {done} done, {failed} failed, {cancelled} cancelled, {skipped} skipped, "
+    job.log("{requested} line(s) requested: {done} done ({unverified} of them not checked), {failed} failed, "
+            "{cancelled} cancelled, {skipped} skipped, "
             "{invalidated} changed meanwhile; {attempts} render(s)".format(**outputs))
     if error:
         raise jobs.JobFailed(error, outputs)
@@ -2194,7 +2229,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
-    or request.uids). Lines that fail the check become "error"; Render Pending re-renders them."""
+    or request.uids). A line whose clip fails the check has a failed check; Render Pending re-renders it."""
     _require_lines_kept()
     project_manager.jobs.require_free("check_clips")
     if not project_manager.load_chunks():
@@ -2229,15 +2264,6 @@ async def chunk_check_review(uid: str):
     if review is None:
         raise HTTPException(status_code=400, detail=error)
     return review
-
-@app.post("/api/chunks/{uid}/accept")
-async def accept_chunk_clip(uid: str):
-    """CLAUDE CODE: Keep a clip that failed the clip check (e.g. Whisper misheard a name)."""
-    _require_lines_kept()
-    chunk, error = project_manager.accept_clip(uid)
-    if chunk is None:
-        raise HTTPException(status_code=400, detail=error)
-    return chunk
 
 @app.get("/api/speaker_checks")
 async def get_speaker_checks():

@@ -77,8 +77,10 @@ def heard_words(heard):
     return _words(heard or "")
 
 
-def needs_check(text):
-    return len(_words(text)) >= MIN_WORDS
+def needs_check(text, policy):
+    """Whether a clip of `text` is checked under `policy` (Route.check): the ending check needs MIN_WORDS words, the
+    whole-line check one."""
+    return len(_words(text)) >= (MIN_WORDS if policy == "ending" else 1)
 
 
 def has_code(text):

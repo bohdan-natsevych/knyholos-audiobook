@@ -1008,7 +1008,7 @@
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button><button class="btn btn-outline-secondary btn-sm" onclick="relabelSpeaker()" title="Give every line of this speaker another label"><i class="fas fa-tag me-1"></i>Relabel</button></div></td>
                             <td class="align-middle text-muted px-1">|</td>
-                            <td class="text-center align-top" style="min-width:130px;"><button class="btn btn-outline-secondary btn-sm w-100" id="btn-text-check" onclick="toggleTextCheck()" title="Differences between the book and the lines: rendering and export wait until each is fixed or approved" disabled>Text check</button><button class="btn btn-outline-info btn-sm w-100 mt-1" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
+                            <td class="text-center align-top" style="min-width:130px;"><button class="btn btn-outline-secondary btn-sm w-100" id="btn-text-check" onclick="toggleTextCheck()" title="Differences between the book and the lines: rendering and export wait until each is fixed or approved" disabled>Text check</button><button class="btn btn-outline-info btn-sm w-100 mt-1" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button><button class="btn btn-outline-secondary btn-sm w-100 mt-1 d-none" id="btn-accept-unchecked" onclick="acceptUnchecked()" title="Let clips that nobody checked go into the final as they are; asks for a note">Accept unchecked</button><div class="small text-muted mt-1 d-none" id="check-queue"><span id="check-queue-text"></span> <button class="btn btn-link btn-sm p-0 align-baseline" onclick="cancelCheckQueue()">Cancel</button></div></td>
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-warning btn-sm w-100" id="btn-merge"><i class="fas fa-file-audio me-1"></i>Merge All</button></td>
                         </tr>
@@ -2542,24 +2542,50 @@
             return false;
         }
 
-        // CLAUDE CODE: Status badge, plus why the last render failed and the clip check result:
-        // a line whose clip ends early gets a Review button that compares the line with what
-        // Whisper heard.
+        // CLAUDE CODE: The check of a line's take (chunk.check), by the rules of project.take_check, check_state and
+        // check_satisfied: a check of another take or in another shape counts as never made ("unverified").
+        const CHECK_STATES = ['pending', 'checking', 'passed', 'failed', 'uncertain', 'unverified', 'exempt'];
+        function takeCheck(chunk) {
+            const check = chunk.check;
+            return check && CHECK_STATES.includes(check.state) && chunk.clip_version && check.take === chunk.clip_version ? check : null;
+        }
+        const checkState = chunk => takeCheck(chunk)?.state || 'unverified';
+        function checkSatisfied(chunk) {
+            const check = takeCheck(chunk);
+            return !!check && (['passed', 'exempt'].includes(check.state) || check.accepted?.take === check.take);
+        }
+        // A take that failed its check and was not accepted: Render Pending renders it again (an uncertain one it leaves).
+        const checkFailed = chunk => checkState(chunk) === 'failed' && !checkSatisfied(chunk);
+        const isChecking = chunk => chunk.status === 'done' && ['pending', 'checking'].includes(checkState(chunk));
+        const isUnchecked = chunk => chunk.status === 'done' && checkState(chunk) === 'unverified' && !checkSatisfied(chunk);
+
+        // CLAUDE CODE: One badge for what became of the render (status) and of the check of its take, plus why the
+        // render failed or the check is not satisfied: a clip that was heard gets a Review button that compares the line
+        // with what Whisper heard, one that nobody heard an Accept button.
         function statusCellHtml(chunk) {
-            const statusColor = chunk.status === 'done' ? 'success' :
-                              chunk.status === 'generating' ? 'warning' :
-                              chunk.status === 'checking' ? 'info' :
-                              chunk.status === 'error' ? 'danger' : 'secondary';
-            let html = `<span class="badge bg-${statusColor}">${escapeHtml(chunk.status)}</span>`;
-            const check = chunk.check || {};
+            const check = takeCheck(chunk) || {}, state = checkState(chunk), accepted = checkSatisfied(chunk) && check.accepted;
+            let [label, color] = [chunk.status, { generating: 'warning', error: 'danger' }[chunk.status] || 'secondary'];
+            if (chunk.status === 'done') {
+                [label, color] = accepted ? ['accepted', 'success']
+                    : { passed: ['done', 'success'], exempt: ['done', 'success'], pending: ['checking', 'info'],
+                        checking: ['checking', 'info'], failed: ['failed check', 'danger'], uncertain: ['uncertain', 'warning'],
+                        unverified: ['unchecked', 'secondary'] }[state];
+            }
+            const title = chunk.status === 'done' && state === 'exempt' ? ' title="Too short for the clip check of its voice"' : '';
+            let html = `<span class="badge bg-${color}"${title}>${escapeHtml(label)}</span>`;
             const reviewBtn = `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="reviewClip(rowUid(this))" title="Compare the line with what was heard">Review</button>`;
             if (chunk.status === 'error' && chunk.error) {
                 html += `<div class="small text-danger mt-1" title="${escapeHtml(chunk.error)}">${escapeHtml(clipText(chunk.error, 160))}</div>`;
             }
-            if (chunk.status === 'error' && check.ok === false) {
-                html += `<div class="small text-danger mt-1">${escapeHtml(check.reason || 'ends early')}</div>` + reviewBtn;
-            } else if (chunk.status === 'done' && check.accepted) {
-                html += `<div class="small text-muted mt-1">accepted</div>` + reviewBtn;
+            if (chunk.status !== 'done') return html;
+            if (accepted) {
+                html += `<div class="small text-muted mt-1" title="${escapeHtml(check.accepted.note || '')}">${escapeHtml(clipText(check.accepted.note || '', 60))}</div>`
+                    + (check.heard != null ? reviewBtn : '');
+            } else if (state === 'failed' || state === 'uncertain') {
+                html += `<div class="small text-${state === 'failed' ? 'danger' : 'warning'} mt-1">${escapeHtml(check.reason || state)}</div>` + reviewBtn;
+            } else if (state === 'unverified') {
+                html += `<div class="small text-muted mt-1">${escapeHtml(check.reason || 'never checked')}</div>`
+                    + `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="acceptClips([rowUid(this)])" title="Let this clip go into the final as it is; asks for a note">Accept</button>`;
             }
             return html;
         }
@@ -2834,7 +2860,7 @@
             acceptBtn.classList.toggle('d-none', !review.can_accept);
             acceptBtn.onclick = async () => {
                 modal.hide();
-                await acceptClip(uid);
+                await acceptClips([uid]);
             };
             modalEl.addEventListener('hidden.bs.modal', () => {
                 const audio = modalEl.querySelector('audio');
@@ -2844,16 +2870,52 @@
         };
 
         function chunkPollNeeded(chunks) {
-            return chunks.some(c => c.status === 'generating' || c.status === 'checking');
+            return chunks.some(c => c.status === 'generating' || isChecking(c));
         }
 
-        window.acceptClip = async (uid) => {
+        // CLAUDE CODE: The user's word, with a note, that these takes may go into the final as they are; each acceptance
+        // holds for its take only. `question`: asked first.
+        window.acceptClips = async (uids, question = null) => {
+            if (question && !await showConfirm(question)) return;
+            const note = (prompt(uids.length === 1 ? 'Why may this clip go into the final as it is?'
+                                                   : `Why may these ${uids.length} clips go into the final as they are?`) || '').trim();
+            if (!note) return;
             try {
-                await API.post(`/api/chunks/${encodeURIComponent(uid)}/accept`, {});
-                await loadChunks(false);
+                await API.post('/api/chunks/accept', { uids, note });
             } catch (e) {
                 showLineError('Accept failed', e);
             }
+            await loadChunks(false);
+        };
+
+        window.acceptUnchecked = () => {
+            const uids = cachedChunks.filter(c => (c.text || '').trim() && isUnchecked(c)).map(c => c.uid);
+            if (!uids.length) return;
+            acceptClips(uids, `${uids.length} clip(s) were never checked by anyone (the clip checks were off, could not run `
+                + 'or were cancelled). Accept them all as they are? A final export takes accepted clips. Check Clips with the '
+                + 'checks on hears them instead.');
+        };
+
+        // CLAUDE CODE: How many clips wait for their check (the job "clip_check" hears them), with its Cancel, and the
+        // number of clips that nobody heard, for Accept unchecked.
+        function showCheckSummary(chunks) {
+            const waiting = chunks.filter(isChecking).length;
+            const unchecked = chunks.filter(c => (c.text || '').trim() && isUnchecked(c)).length;
+            document.getElementById('check-queue').classList.toggle('d-none', !waiting);
+            document.getElementById('check-queue-text').textContent = `${waiting} clip(s) wait for their check`;
+            const accept = document.getElementById('btn-accept-unchecked');
+            accept.classList.toggle('d-none', !unchecked);
+            accept.textContent = `Accept unchecked (${unchecked})`;
+        }
+
+        window.cancelCheckQueue = async () => {
+            try {
+                const status = await API.get('/api/status/clip_check');
+                if (status.running) await cancelJob(status.job_id);
+            } catch (e) {
+                showToast('Cancel failed: ' + e.message, 'error');
+            }
+            await loadChunks(false);
         };
 
         // CLAUDE CODE: Players load their clip only when played (the Editor holds a player per
@@ -3111,6 +3173,7 @@
                 chunksEtag = redrawn || sameLines ? etag : null;
                 chunksVersion = redrawn || sameLines ? version : null;
                 refreshRegenSpeakerOptions(chunks);
+                showCheckSummary(chunks);
                 reviewNavRefresh();
                 if (redrawn) {
                     loadSpeakerChecks();
@@ -3407,8 +3470,9 @@
             if (edits.length) await saveFields(uid, Object.fromEntries(edits));
         }
 
-        // A line whose clip is of its text and voice of now; the clip of a "checking" line waits for its check.
-        const isFinished = chunk => chunk.status === 'done' || chunk.status === 'checking';
+        // A line whose clip is of its text and voice of now and did not fail its check (one whose check is not done
+        // yet, uncertain or unverified is finished too: Render Pending leaves it).
+        const isFinished = chunk => chunk.status === 'done' && !checkFailed(chunk);
 
         window.generateChunk = async (uid) => {
             try {
@@ -3458,7 +3522,7 @@
                 // The job ends when the clip was checked too.
                 const { done, failed, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
                 const line = cachedChunks.find(c => c.uid === uid);
-                if (failed && line?.status === 'error' && !line.error) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
+                if (failed && line && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
                 else if (job.state === 'failed') showToast(`The render of the line failed: ${reason}`, 'error');
                 else if (cancelled) showToast('The line was not rendered: cancelled', 'info');
                 else if (!done) showToast(`The line has no current clip of this render: ${reason}`, 'warning');
@@ -3484,12 +3548,13 @@
         // CLAUDE CODE: Says how a batch render ended: the server counts each requested line once (`outputs`).
         function showRenderEnd(job) {
             const end = { succeeded: 'Render complete', failed: 'Render failed', cancelled: 'Render cancelled' }[job.state];
-            const { requested, done, failed, cancelled, skipped, invalidated } = job.outputs;
+            const { requested, done, failed, cancelled, skipped, invalidated, unverified } = job.outputs;
             if (requested === undefined) {
                 showToast(`${end}: ${job.error || 'no line was rendered'}`, job.state === 'failed' ? 'error' : 'warning', 8000);
                 return;
             }
-            const counts = [`${done} of ${requested} line(s) done`, failed && `${failed} failed`,
+            const counts = [`${done} of ${requested} line(s) done`, unverified && `${unverified} of them not checked`,
+                            failed && `${failed} failed`,
                             cancelled && `${cancelled} not rendered`, skipped && `${skipped} skipped`,
                             invalidated && `${invalidated} changed while the render ran and have no current clip of it`];
             showToast(`${end}: ${counts.filter(Boolean).join(', ')}.` + (job.error ? ` ${job.error}` : ''),
@@ -3677,8 +3742,8 @@
             }
         };
 
-        // CLAUDE CODE: Check rendered clips that were never checked; lines that end
-        // early turn "error", and Render Pending re-renders them.
+        // CLAUDE CODE: Check rendered clips that nobody heard; a line whose clip fails gets a failed check, and Render
+        // Pending re-renders it.
         window.checkClips = async () => {
             const btn = document.getElementById('btn-check-clips');
             let started;
@@ -3702,21 +3767,26 @@
 
         document.getElementById('btn-merge').addEventListener('click', async () => {
              // The server marks lines whose clip no longer matches their text or voice as pending.
-             let missing = 0;
+             // CLAUDE CODE: A final needs every check satisfied too; a preview takes every clip that can be heard.
+             let missing = 0, unchecked = 0;
              try {
-                 const current = await API.get('/api/chunks');
-                 missing = current.filter(c => (c.text || '').trim() && c.status !== 'done').length;
+                 const current = (await API.get('/api/chunks')).filter(c => (c.text || '').trim());
+                 const heardWrong = c => ['failed', 'uncertain'].includes(checkState(c)) && !checkSatisfied(c);
+                 missing = current.filter(c => c.status !== 'done' || heardWrong(c)).length;
+                 unchecked = current.filter(c => c.status === 'done' && !heardWrong(c) && !checkSatisfied(c)).length;
              } catch (e) {
                  showToast('Merge failed: ' + e.message, 'error');
                  return;
              }
-             const question = missing
-                 ? `${missing} line(s) are not rendered or are out of date. Merge a PARTIAL PREVIEW without them? (Use Render Pending first for the final audiobook.)`
+             const why = [missing && `${missing} line(s) are not rendered, out of date or fail their clip check, and are left out`,
+                          unchecked && `${unchecked} clip(s) are not checked yet (Check Clips, or Accept them)`].filter(Boolean);
+             const question = why.length
+                 ? `${why.join('; ')}. Merge a PARTIAL PREVIEW? (The final audiobook needs every line rendered and every clip checked or accepted.)`
                  : "Merge all audio chunks into the final audiobook?";
              if (!await showConfirm(question)) return;
 
              try {
-                 await API.post('/api/merge', { allow_partial: missing > 0 });
+                 await API.post('/api/merge', { allow_partial: why.length > 0 });
                  // Switch to Result tab and poll
                  document.querySelector('[data-tab="audio"]').click();
                  pollLogs('audio', 'audio-logs');
@@ -4600,8 +4670,8 @@
             modal.show();
         };
 
-        // CLAUDE CODE: Steps through what needs the user, like merge conflicts: Editor lines with
-        // status "error" (failed clip check or failed render), a speaker check, a difference from
+        // CLAUDE CODE: Steps through what needs the user, like merge conflicts: Editor lines whose
+        // render failed or whose clip failed its check or is uncertain, a speaker check, a difference from
         // the book (at the first line it names) or a lost speaker, and Voices
         // cards with an open reference check. The current item is kept per tab as {key, order} (chunk uid / speaker,
         // position in the list), so a step after the item was accepted or fixed continues from
@@ -4617,8 +4687,9 @@
         function reviewNavItems(tab) {
             if (tab === 'editor') {
                 const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-uid]')].map(tr => [tr.dataset.uid, tr]));
-                return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(c.uid), status: c.status }))
-                    .filter(item => (item.status === 'error' || speakerFlags.has(item.key)
+                return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(c.uid), status: c.status,
+                                                         heard: c.status === 'done' && ['failed', 'uncertain'].includes(checkState(c)) && !checkSatisfied(c) }))
+                    .filter(item => (item.status === 'error' || item.heard || speakerFlags.has(item.key)
                                      || rowDiscrepancies.has(item.key) || fallbackRows.has(item.key)) && item.el);
             }
             if (tab === 'voices') {

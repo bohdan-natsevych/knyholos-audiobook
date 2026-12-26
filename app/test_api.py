@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from unittest import mock
 
@@ -1570,8 +1571,9 @@ def write_wav(path):
     sf.write(path, np.full(2400, 1000, dtype=np.int16), 24000)
 
 
-def render_without_tts(data_dir, indices=None):
-    """CLAUDE CODE: Leaves lines of the data root (all without `indices`) as a render leaves them."""
+def render_without_tts(data_dir, indices=None, checked=True):
+    """CLAUDE CODE: Leaves lines of the data root (all without `indices`) as a render leaves them: their clips have
+    passed their check, or with checked=False nobody heard them (the checks were off)."""
     import config_store
     import project
     chunks_path = os.path.join(data_dir, "chunks.json")
@@ -1583,7 +1585,9 @@ def render_without_tts(data_dir, indices=None):
         write_wav(os.path.join(data_dir, path))
         with mock.patch.dict(os.environ, {paths.DATA_DIR_ENV: data_dir}):   # where the reference clips are
             signature = project._LineRoutes(voices, config).signature(chunk)
-        chunk.update(status="done", audio_path=path, check=None, render_sig=signature,
+        take = uuid.uuid4().hex[:12]
+        check = project.new_check("passed", take) if checked else project.new_check("unverified", take, project.CHECKS_OFF)
+        chunk.update(status="done", audio_path=path, check=check, clip_version=take, render_sig=signature,
                      clip_bytes=os.path.getsize(os.path.join(data_dir, path)))
     with open(chunks_path, "w", encoding="utf-8") as f:
         json.dump(chunks, f, ensure_ascii=False)
@@ -1742,7 +1746,8 @@ def test_requests_about_a_line_that_is_gone():
     before = get("/api/chunks").json()
     replies = {"edit": post(gone, json={"text": "nope"}), "delete": delete(gone), "insert": post(f"{gone}/insert"),
                "render": post(f"{gone}/generate", json=with_voices()), "review": get(f"{gone}/check_review"),
-               "accept": post(f"{gone}/accept"), "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
+               "accept": post("/api/chunks/accept", json={"uids": [uid], "note": "x"}),
+               "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
                "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid})}
     for name, r in replies.items():
         assert_status(r, 409, name)
@@ -1845,7 +1850,44 @@ def test_labels_have_no_outer_spaces():
 def test_line_without_a_checked_clip():
     require_chunks()
     assert_status(get(line_url(0, "/check_review")), 400, "reviewing a clip that was never checked must fail")
-    assert_status(post(line_url(0, "/accept"), json={}), 400, "accepting a clip that did not fail its check must fail")
+    uid = get("/api/chunks").json()[0]["uid"]
+    r = post("/api/chunks/accept", json={"uids": [uid], "note": "x"})
+    assert_status(r, 409, "accepting a line without a clip must fail")
+    if r.json().get("refused") != {uid: "it has no clip"}:
+        raise TestFailure(f"The refusal does not name the line: {r.text}")
+
+
+def test_accept_clips():
+    """CLAUDE CODE: Clips that nobody checked are accepted many at once, with a note, for their takes only."""
+    require_chunks()
+    require_local()
+    chunks_path = os.path.join(shared["data_dir"], "chunks.json")
+    original = read(chunks_path)
+    try:
+        save_voices(RYAN)
+        chunks = render_without_tts(shared["data_dir"], [0, 1], checked=False)
+        uids = [c["uid"] for c in chunks[:2]]
+        for body in ({"uids": uids}, {"uids": uids, "note": " "}, {"uids": [], "note": "x"},
+                     {"uids": [uids[0], uids[0]], "note": "x"}):
+            assert_status(post("/api/chunks/accept", json=body), 422, f"accept with {body}")
+        before = read(chunks_path)
+        r = post("/api/chunks/accept", json={"uids": [uids[0], "gone"], "note": "x"})
+        assert_status(r, 409, "accepting a line that is gone")
+        if r.json().get("line_gone") is not True or read(chunks_path) != before:
+            raise TestFailure(f"A refused accept changed the lines: {r.text}")
+        r = post("/api/chunks/accept", json={"uids": uids, "note": f"{TEST_PREFIX}listened"})
+        assert_status(r, 200)
+        if r.json() != {"accepted": uids, "already": []}:
+            raise TestFailure(f"Unexpected reply: {r.json()}")
+        shown = get("/api/chunks").json()[:2]
+        if [(c["check"]["accepted"]["take"], c["check"]["accepted"]["note"]) for c in shown] != [
+                (c["clip_version"], f"{TEST_PREFIX}listened") for c in shown]:
+            raise TestFailure(f"The acceptance is not that of the takes: {[c['check'] for c in shown]}")
+        if post("/api/chunks/accept", json={"uids": uids, "note": "x"}).json() != {"accepted": [], "already": uids}:
+            raise TestFailure("Accepting again changed something")
+    finally:
+        with open(chunks_path, "wb") as f:
+            f.write(original)
 
 
 def test_batches_name_their_lines_by_uid():
@@ -1877,7 +1919,7 @@ def test_batches_name_the_lines_without_text():
             job, reply = ended_job(r), r.json()
             uid = body["uids"][0]
             outputs = {"requested": 1, "done": 0, "failed": 0, "cancelled": 0, "skipped": 1, "invalidated": 0,
-                       "attempts": 0, "reasons": {uid: "it has no text"}}
+                       "unverified": 0, "attempts": 0, "reasons": {uid: "it has no text"}}
             if (reply["total_chunks"], reply["skipped_empty"], job["outputs"]) != (0, [uid], outputs):
                 raise TestFailure(f"{endpoint} with a line without text: {reply}, {job}")
     finally:
@@ -2716,7 +2758,7 @@ def test_interrupted_open_blocks_work():
             (line_url(0), {"json": {"text": f"{TEST_PREFIX}edited"}}),
             (line_url(0, "/insert"), {}),
             ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
-            (line_url(0, "/accept"), {}),
+            ("/api/chunks/accept", {"json": {"uids": [get("/api/chunks").json()[0]["uid"]], "note": "x"}}),
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
@@ -3510,6 +3552,7 @@ def run_all_tests():
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)
     run_test("requests_about_a_line_that_is_gone", test_requests_about_a_line_that_is_gone)
     run_test("line_without_a_checked_clip", test_line_without_a_checked_clip)
+    run_test("accept_clips", test_accept_clips)
     run_test("speaker_checks", test_speaker_checks)
     run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
     run_test("voices_list_similar_speakers", test_voices_list_similar_speakers)
