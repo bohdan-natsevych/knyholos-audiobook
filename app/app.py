@@ -1903,20 +1903,28 @@ async def restore_chunk(request: ChunkRestoreRequest):
     _require_lines_kept()
     return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk))}
 
+class SeenTake(BaseModel):
+    """A line's take (clip_version) and the state of its check, as the user saw them."""
+    model_config = ConfigDict(extra="forbid")
+    take: Annotated[str, StringConstraints(min_length=1)]
+    state: Literal["pending", "checking", "passed", "failed", "uncertain", "unverified", "exempt"]
+
 class AcceptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    uids: Annotated[LineUids, Field(min_length=1)]
+    takes: Annotated[Dict[str, SeenTake], Field(min_length=1)]     # {uid: what the user saw of the line}
     note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 @app.post("/api/chunks/accept")
 async def accept_clips(request: AcceptRequest):
     """CLAUDE CODE: Let the current takes of these lines go into a final as they are, with a note: clips whose check
     failed, is uncertain or nobody heard (e.g. Whisper misheard a name, or the checks were off). Each acceptance holds
-    for its take only. `accepted`: the uids accepted now, `already`: those whose check was satisfied already. 409 with
-    `refused` {uid: why}, and nothing changed, while one of them has no take that can be accepted."""
+    for the take that the request names, and only while the line has it with the check state named. `accepted`: the
+    uids accepted now, `already`: those whose check was satisfied already. 409 with `refused` {uid: why}, and nothing
+    changed, while one of them has another take or check state now or a take that cannot be accepted."""
     _require_lines_kept()
     try:
-        accepted, already = project_manager.accept_clips(request.uids, request.note)
+        accepted, already = project_manager.accept_clips(
+            {uid: (seen.take, seen.state) for uid, seen in request.takes.items()}, request.note)
     except AcceptRefused as e:
         return JSONResponse({"detail": str(e), "refused": e.refused}, status_code=409)
     return {"accepted": accepted, "already": already}
@@ -2242,9 +2250,10 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
         result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set)
         checked, failed, unchecked, gone = (result[key] for key in ("checked", "failed", "unchecked", "invalidated"))
         outputs = {"checked": checked, "failed": len(failed), "unchecked": len(unchecked), "invalidated": len(gone),
-                   "reasons": {**failed, **unchecked, **gone}}
+                   "waiting": result["waiting"], "reasons": {**failed, **unchecked, **gone}}
         job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {unchecked} not checked, "
-                "{invalidated} replaced or deleted meanwhile".format("stopped" if result["stopped"] else "complete", **outputs))
+                "{invalidated} replaced or deleted meanwhile, {waiting} wait in the queue already (the clip_check "
+                "job hears them)".format("stopped" if result["stopped"] else "complete", **outputs))
         if failed:
             job.log(_failed_clips_text(failed, project_manager.row_numbers()))
         if result["stopped"]:

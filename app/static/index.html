@@ -2543,16 +2543,20 @@
         }
 
         // CLAUDE CODE: The check of a line's take (chunk.check), by the rules of project.take_check, check_state and
-        // check_satisfied: a check of another take or in another shape counts as never made ("unverified").
-        const CHECK_STATES = ['pending', 'checking', 'passed', 'failed', 'uncertain', 'unverified', 'exempt'];
+        // check_satisfied: a check of another take counts as never made ("unverified").
         function takeCheck(chunk) {
             const check = chunk.check;
-            return check && CHECK_STATES.includes(check.state) && chunk.clip_version && check.take === chunk.clip_version ? check : null;
+            return check && check.take === chunk.clip_version ? check : null;
         }
         const checkState = chunk => takeCheck(chunk)?.state || 'unverified';
+        // An acceptance given to a clip that nobody had heard does not cover a later failed or uncertain check of the take.
+        const HEARD_WRONG = ['failed', 'uncertain'];
         function checkSatisfied(chunk) {
             const check = takeCheck(chunk);
-            return !!check && (['passed', 'exempt'].includes(check.state) || check.accepted?.take === check.take);
+            if (!check) return false;
+            if (['passed', 'exempt'].includes(check.state)) return true;
+            return check.accepted?.take === check.take
+                && (!HEARD_WRONG.includes(check.state) || HEARD_WRONG.includes(check.accepted.state));
         }
         // A take that failed its check and was not accepted: Render Pending renders it again (an uncertain one it leaves).
         const checkFailed = chunk => checkState(chunk) === 'failed' && !checkSatisfied(chunk);
@@ -2585,7 +2589,7 @@
                 html += `<div class="small text-${state === 'failed' ? 'danger' : 'warning'} mt-1">${escapeHtml(check.reason || state)}</div>` + reviewBtn;
             } else if (state === 'unverified') {
                 html += `<div class="small text-muted mt-1">${escapeHtml(check.reason || 'never checked')}</div>`
-                    + `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="acceptClips([rowUid(this)])" title="Let this clip go into the final as it is; asks for a note">Accept</button>`;
+                    + `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="acceptClips([seenTake(lineOf(rowUid(this)))])" title="Let this clip go into the final as it is; asks for a note">Accept</button>`;
             }
             return html;
         }
@@ -2860,7 +2864,7 @@
             acceptBtn.classList.toggle('d-none', !review.can_accept);
             acceptBtn.onclick = async () => {
                 modal.hide();
-                await acceptClips([uid]);
+                await acceptClips([{ uid, take: review.clip_version, state: review.state }]);
             };
             modalEl.addEventListener('hidden.bs.modal', () => {
                 const audio = modalEl.querySelector('audio');
@@ -2875,25 +2879,38 @@
 
         // CLAUDE CODE: The user's word, with a note, that these takes may go into the final as they are; each acceptance
         // holds for its take only. `question`: asked first.
-        window.acceptClips = async (uids, question = null) => {
+        window.acceptClips = async (seen, question = null) => {
             if (question && !await showConfirm(question)) return;
-            const note = (prompt(uids.length === 1 ? 'Why may this clip go into the final as it is?'
-                                                   : `Why may these ${uids.length} clips go into the final as they are?`) || '').trim();
+            const note = (prompt(seen.length === 1 ? 'Why may this clip go into the final as it is?'
+                                                   : `Why may these ${seen.length} clips go into the final as they are?`) || '').trim();
             if (!note) return;
+            const takes = Object.fromEntries(seen.map(s => [s.uid, { take: s.take, state: s.state }]));
             try {
-                await API.post('/api/chunks/accept', { uids, note });
+                await API.post('/api/chunks/accept', { takes, note });
             } catch (e) {
-                showLineError('Accept failed', e);
+                if (!e.reply?.refused) {
+                    showLineError('Accept failed', e);
+                    return void loadChunks(false);
+                }
+                const refused = Object.entries(e.reply.refused);
+                const rows = refused.slice(0, 5).map(([uid, why]) => `#${cachedChunks.findIndex(c => c.uid === uid) + 1} (${why})`);
+                showToast(`Nothing was accepted: ${refused.length} line(s) are not as you saw them or cannot be accepted: `
+                    + `${rows.join(', ')}${refused.length > 5 ? ' ...' : ''}. The lines were loaded again: listen to them and `
+                    + 'accept again.', 'warning', 12000);
+                return void reloadLines();
             }
             await loadChunks(false);
         };
+        // What the user sees of a line: its take and the state of its check, which the server compares with the line's now.
+        const seenTake = chunk => ({ uid: chunk.uid, take: chunk.clip_version, state: checkState(chunk) });
+        const lineOf = uid => cachedChunks.find(c => c.uid === uid);
 
         window.acceptUnchecked = () => {
-            const uids = cachedChunks.filter(c => (c.text || '').trim() && isUnchecked(c)).map(c => c.uid);
-            if (!uids.length) return;
-            acceptClips(uids, `${uids.length} clip(s) were never checked by anyone (the clip checks were off, could not run `
-                + 'or were cancelled). Accept them all as they are? A final export takes accepted clips. Check Clips with the '
-                + 'checks on hears them instead.');
+            const seen = cachedChunks.filter(c => (c.text || '').trim() && isUnchecked(c)).map(seenTake);
+            if (!seen.length) return;
+            acceptClips(seen, `${seen.length} clip(s) were never checked by anyone (the clip checks were off, could not run `
+                + 'or did not end). Accept them all as they are? A final export takes accepted clips; one that fails a check '
+                + 'later is listed again. Check Clips with the checks on hears them instead.');
         };
 
         // CLAUDE CODE: How many clips wait for their check (the job "clip_check" hears them), with its Cancel, and the
@@ -3522,7 +3539,7 @@
                 // The job ends when the clip was checked too.
                 const { done, failed, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
                 const line = cachedChunks.find(c => c.uid === uid);
-                if (failed && line && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
+                if (failed && line && line.status === 'done' && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
                 else if (job.state === 'failed') showToast(`The render of the line failed: ${reason}`, 'error');
                 else if (cancelled) showToast('The line was not rendered: cancelled', 'info');
                 else if (!done) showToast(`The line has no current clip of this render: ${reason}`, 'warning');
@@ -3758,9 +3775,10 @@
             const job = await followJob(started.job_id, 3000, () => loadChunks(false));
             await loadChunks(false);
             btn.disabled = false;
-            const { checked, failed, invalidated } = job.outputs;
+            const { checked, failed, invalidated, waiting } = job.outputs;
             const counts = checked === undefined ? '' : `${checked} clip(s) checked, ${failed} fail the check`
-                + `${invalidated ? `, ${invalidated} replaced or deleted meanwhile` : ''}. `;
+                + `${invalidated ? `, ${invalidated} replaced or deleted meanwhile` : ''}`
+                + `${waiting ? `, ${waiting} wait in the check queue already and are heard there` : ''}. `;
             const end = { succeeded: 'Clip check finished', failed: 'Clip check failed', cancelled: 'Clip check cancelled' }[job.state];
             showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed ? 'warning' : 'info', 8000);
         };

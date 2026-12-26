@@ -65,14 +65,15 @@ def _is_structural_text(text):
 
 
 # CLAUDE CODE: chunk["check"] = {"state", "take", "reason", "heard", "accepted"} belongs to one take of the line: "take" is
-# the clip_version of the clip that it is about, and a check of another take or in another shape counts as never made.
-# "pending": not checked yet; "checking": in the queue or being heard; "passed" / "failed" / "uncertain": what was heard;
-# "unverified": nobody heard it (checks off, the checker could not run, or its check was dropped; "error" says why the
-# checker could not run); "exempt": the policy of its route does not check such a line. "accepted" {"take", "at", "note"}
-# is the user's word that this take may go into a final. The render's outcome is the row's "status".
-CHECK_STATES = ("pending", "checking", "passed", "failed", "uncertain", "unverified", "exempt")
+# the clip_version of the clip that it is about, and a check of another take counts as never made.
+# "pending" / "checking": a job of the ClipChecker hears it (or it waits for the voice settings, _waiting_checks), never
+# otherwise (_settle_checks); "passed" / "failed" / "uncertain": what was heard; "unverified": nobody heard it (checks
+# off, the checker could not run, or its check did not end; "error" says why the checker could not run); "exempt": the
+# policy of its route does not check such a line. "accepted" {"take", "at", "note", "state"} is the user's word that this
+# take may go into a final, given while its check was in "state". The render's outcome is the row's "status".
+HEARD_WRONG = ("failed", "uncertain")
 CHECKS_OFF = "the clip checks are off"
-NOT_CHECKED = "the check was cancelled"
+NOT_CHECKED = "its check did not end"
 
 
 def new_check(state, take, reason=None, **fields):
@@ -81,10 +82,8 @@ def new_check(state, take, reason=None, **fields):
 
 def take_check(chunk):
     """The check of the line's current take, None when it has none."""
-    check, take = chunk.get("check"), chunk.get("clip_version")
-    if isinstance(check, dict) and check.get("state") in CHECK_STATES and take and check.get("take") == take:
-        return check
-    return None
+    check = chunk.get("check")
+    return check if check and check["take"] == chunk.get("clip_version") else None
 
 
 def check_state(chunk):
@@ -94,10 +93,18 @@ def check_state(chunk):
 
 def check_satisfied(chunk):
     """Whether the check that the line's current take needs is satisfied: it passed, its route does not check it,
-    or the user accepted this take. The one rule for the final exports, the counts and the Editor."""
+    or the user accepted this take. The one rule for the final exports, the counts and the Editor (checkSatisfied
+    in index.html is its copy).
+    CLAUDE CODE: An acceptance given to a clip that nobody had heard does not cover a later "failed" or "uncertain" of
+    the take; one given to a failed or uncertain clip stays through every later result."""
     check = take_check(chunk)
-    return bool(check) and (check["state"] in ("passed", "exempt")
-                            or (check.get("accepted") or {}).get("take") == check["take"])
+    if not check:
+        return False
+    if check["state"] in ("passed", "exempt"):
+        return True
+    accepted = check.get("accepted") or {}
+    return accepted.get("take") == check["take"] and (check["state"] not in HEARD_WRONG
+                                                      or accepted.get("state") in HEARD_WRONG)
 
 
 def check_failed(chunk):
@@ -573,8 +580,8 @@ class ProjectManager:
         return config_store.effective(self.config_path)
 
     # --- Clip checks --------------------------------------------------------
-    # CLAUDE CODE: A rendered clip is "done" with the check of its take (see CHECK_STATES): "checking" until Whisper has
-    # heard it (its ending or the whole line: Route.check), "exempt" when the route does not check such a line, and
+    # CLAUDE CODE: A rendered clip is "done" with the check of its take (see above new_check): "checking" until Whisper
+    # has heard it (its ending or the whole line: Route.check), "exempt" when the route does not check such a line, and
     # "unverified" while tts.check_clips (default on) is off.
 
     @staticmethod
@@ -601,18 +608,19 @@ class ProjectManager:
     @staticmethod
     def _check_job(chunk, route):
         """The check of the current take of a line (its chunk), rendered by `route`, as _submit_checks takes it."""
-        return clip_check.CheckJob(uid=chunk["uid"], path=chunk["audio_path"], take=chunk.get("clip_version"),
+        return clip_check.CheckJob(uid=chunk["uid"], path=chunk["audio_path"], take=chunk["clip_version"],
                                    route=route.engine, language=route.language, policy=route.check,
                                    render_sig=chunk.get("render_sig"), text=chunk.get("text", ""))
 
-    def _submit_checks(self, jobs, config, batch=None, first=False):
-        """Queue clips (_check_job) for the clip check. `batch` is the _Batch that they belong to; `first`: before the
-        clips of batches, for a line that is rendered on its own."""
+    def _submit_checks(self, jobs, config, batch=None, rank=clip_check.BATCH_RANK):
+        """Queue clips (_check_job) for the clip check. `batch` is the _Batch that they belong to; `rank`: see
+        clip_check.LINE_RANK. Call it in the hold of _chunks_lock in which their lines got "checking", so that
+        no read finds such a check without its job (_settle_checks)."""
         for job in jobs:
             if batch:
                 batch.submitted.add(job.path)
             self.clip_checker.submit(replace(job, batch=batch, threads=config["tts"]["check_threads"],
-                                              file=os.path.join(self.root_dir, job.path)), first)
+                                              file=os.path.join(self.root_dir, job.path)), rank)
 
     def _checks_busy(self, busy):
         """The clips that wait for their check are one job, from the first until none is left."""
@@ -650,6 +658,9 @@ class ProjectManager:
                 return
             if not os.path.exists(self.chunks_path):
                 return
+            kept = self._unsaved_checks.get((job.uid, job.take))
+            if ok is None and kept and kept[1] is not None:
+                return      # a check that did not end or could not run leaves what one before it heard
             self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, reason, False]
             self._unsaved_version += 1
             self._save_later()
@@ -741,10 +752,11 @@ class ProjectManager:
         chunk["status"] = self._clip_status(chunk, lines) if lines else "pending"
         return True
 
-    def _end_renders(self, ends):
+    def _end_renders(self, ends, on_recorded=None):
         """The renders of these lines (_RenderEnd) have ended: record what they made, by the rule of _outdated.
         Returns {uid: why} of the lines that get nothing of it. While chunks.json cannot be read or written, the
-        ends wait in _unsaved_ends.
+        ends wait in _unsaved_ends. on_recorded(that dict) is called in the same hold of the lock, for the checks of
+        the clips (_submit_checks).
         CLAUDE CODE: They get there in the hold of the lock in which the write failed: an edit or a check result
         that waits for the lock must find them."""
         ends, outdated, error = list(ends), {}, None
@@ -768,11 +780,15 @@ class ProjectManager:
                 except (OSError, ProjectFileError) as e:
                     error, self._dropped_clips = e, dropped
                     self._keep_ends(ends, outdated)
+                if on_recorded:
+                    on_recorded(outdated)
         except OSError as e:    # the lines are locked by another process
             error = e
             with self._chunks_lock.in_process():
                 self._forget_renders(ends)
                 self._keep_ends(ends, outdated)
+                if on_recorded:
+                    on_recorded(outdated)
         if error:
             print(f"The ends of {len(ends)} render(s) are not saved yet: {error}")
         return outdated
@@ -877,6 +893,10 @@ class ProjectManager:
         by_uid, lines = {c.get("uid"): c for c in chunks}, self._lines_now()
         for end in self._unsaved_ends:
             self._apply_end(by_uid.get(end.row.uid), end, lines)
+        self._apply_unsaved_checks(by_uid)
+
+    def _apply_unsaved_checks(self, by_uid):
+        """Apply _unsaved_checks to the lines {uid: chunk}; caller holds _chunks_lock."""
         for (uid, _), entry in self._unsaved_checks.items():
             job, ok, heard, error, reason, reported = entry
             chunk = by_uid.get(uid)
@@ -924,16 +944,17 @@ class ProjectManager:
     @staticmethod
     def _set_check_result(fields, job, ok, heard, error, reason, line, report=True):
         """Give the take of `fields` (_is_checked_clip) what its check found. The row's status stays: it is that of
-        the render. An acceptance of the take stays too, and a dropped check does not undo one that was heard."""
+        the render. An acceptance of the take stays too, and a check that was dropped or could not run does not undo one
+        that was heard."""
         check = take_check(fields) or new_check("pending", fields["clip_version"])
+        if ok is None and check["state"] in ("passed", "failed", "uncertain", "exempt"):
+            return
         if error is not None:
             # A check that cannot run (e.g. Whisper fails to load) leaves the clip unverified.
             if report:
                 print(f"Clip check could not run for {line}: {error}")
             found = {"state": "unverified", "reason": error, "error": error}
         elif ok is None:
-            if check["state"] in ("passed", "failed", "uncertain", "exempt"):
-                return
             found = {"state": "unverified", "reason": NOT_CHECKED}
         elif ok:
             found = {"state": "passed", "reason": None, "heard": heard}
@@ -952,73 +973,72 @@ class ProjectManager:
         if not os.path.exists(self.chunks_path):
             return 0
         with self._chunks_lock:
-            self._waiting_checks = {c["uid"]: c.get("clip_version") for c in self._read_chunks() if self._unheard(c)}
+            self._waiting_checks = {c["uid"]: c["clip_version"] for c in self._read_chunks() if self._unheard(c)}
         return self._resume_waiting_checks()
 
     @staticmethod
     def _unheard(chunk):
-        """Whether the queue of a start takes up the check of the line's take: a "done" one that is "pending",
-        "checking" or "unverified" and not accepted.
+        """Whether the queue of a start takes up the check of the line's take: a "done" line with a take
+        (clip_version) whose check is "pending", "checking" or "unverified" and not satisfied.
         CLAUDE CODE: Not one whose checker could not run: it would fail again at every start; Check Clips takes it."""
         return (chunk.get("status") == "done" and bool(chunk.get("audio_path"))
                 and check_state(chunk) in ("pending", "checking", "unverified") and not check_satisfied(chunk)
                 and not (take_check(chunk) or {}).get("error"))
 
     def _resume_waiting_checks(self):
-        """resume_interrupted_checks for the clips in _waiting_checks that still wait."""
+        """resume_interrupted_checks for the clips in _waiting_checks that still wait. With checks off none is queued.
+        Call it before _chunks_lock is taken (_LineRoutes.read_references)."""
         config = self._load_config()
+        lines, unreadable = None, None
+        try:
+            lines = _LineRoutes(self._load_voice_config(), config).read_references(self._references_in_use)
+        except (ProjectFileError, OSError) as e:
+            unreadable = e
         with self._chunks_lock:
             queued = {(job.uid, job.take) for job in self.clip_checker.jobs()}
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             waiting, self._waiting_checks = self._waiting_checks, {}
             stuck = [c for c in chunks if c["uid"] in waiting and c.get("clip_version") == waiting[c["uid"]]
-                     and self._unheard(c) and (c["uid"], c.get("clip_version")) not in queued]
-            jobs, changed = self._interrupted_check_jobs(stuck, config) if stuck else ([], False)
+                     and self._unheard(c) and (c["uid"], c["clip_version"]) not in queued]
+            if not stuck or not self._checks_enabled(config):
+                return 0
+            if lines is None:
+                # CLAUDE CODE: Only the voice says whether a clip is current and what its check hears.
+                self._waiting_checks = {c["uid"]: c["clip_version"] for c in stuck}
+                print(f"{len(stuck)} clip check(s) wait for the voice settings: {unreadable}")
+                return 0
+            jobs, changed = self._unheard_check_jobs(stuck, lines)
             if changed:
                 try:
                     self._write_lines(chunks)
                 except OSError:
                     self._waiting_checks = waiting
                     raise
-        self._submit_checks(jobs, config)
+            self._submit_checks(jobs, config, rank=clip_check.QUEUE_RANK)
         if jobs and (job := self._check_job_running):
             job.log(f"{len(jobs)} clip(s) wait for their check: clips that nobody heard yet")
         return len(jobs)
 
-    def _interrupted_check_jobs(self, chunks, config):
-        """(the checks of these lines' takes, which nothing waits for, whether a line was changed). With checks off none
-        is queued and those that waited are unverified; the check of a line that its route does not check is "exempt",
-        and that of a line whose voice has no route now is dropped (refresh_stale makes it pending). Caller holds
-        _chunks_lock.
-        CLAUDE CODE: Only the voice says what a check hears, unless all voices are checked alike:
-        with a voice_config.json that cannot be used the lines wait in _waiting_checks."""
-        if not self._checks_enabled(config):
-            waited = [c for c in chunks if check_state(c) in ("pending", "checking")]
-            for chunk in waited:
-                chunk["check"] = self._with_state(chunk, "unverified", CHECKS_OFF)
-            return [], bool(waited)
-        try:
-            lines = _LineRoutes(self._load_voice_config(), config)
-            route_of = lambda chunk: lines.voice(chunk)[1]
-        except (ProjectFileError, OSError) as e:
-            if not routing.common_check(config):
-                self._waiting_checks.update((c["uid"], c.get("clip_version")) for c in chunks)
-                print(f"{len(chunks)} clip check(s) wait for the voice settings: {e}")
-                return [], False
-            route_of = lambda chunk: routing.clone_route(config)
-        jobs = []
+    def _unheard_check_jobs(self, chunks, lines):
+        """(the checks of these lines' takes, which nothing waits for, whether a line was changed), by `lines`
+        (_LineRoutes of now, read_references done). Only a clip that is current and intact is heard, by the policy of
+        its route, which is the route that made it; the check of a line that this policy does not check is "exempt".
+        A line whose voice's reference is in use waits in _waiting_checks; an outdated one is left to refresh_stale.
+        Caller holds _chunks_lock."""
+        jobs, changed = [], False
         for chunk in chunks:
-            try:
-                route = route_of(chunk)
-            except routing.RouteError:
-                chunk["check"] = self._with_state(chunk, "unverified", NOT_CHECKED)
+            if lines.in_use(chunk):
+                self._waiting_checks[chunk["uid"]] = chunk["clip_version"]
                 continue
+            if not lines.is_current(chunk) or not self._is_intact(chunk["audio_path"], chunk.get("clip_bytes")):
+                continue
+            route, changed = lines.voice(chunk)[1], True
             if not clip_check.needs_check(chunk.get("text", ""), route.check):
                 chunk["check"] = new_check("exempt", chunk["clip_version"])
                 continue
             chunk["check"] = self._with_state(chunk, "checking")
             jobs.append(self._check_job(chunk, route))
-        return jobs, bool(chunks)
+        return jobs, changed
 
     @staticmethod
     def _with_state(chunk, state, reason=None):
@@ -1089,36 +1109,43 @@ class ProjectManager:
                 print(f"The lines whose clips were not checked cannot be read: {e}")
         return {uid: batch.errors.get(clip, "the check was cancelled") for uid, clip in clips.items() if uid not in gone}, gone
 
-    def accept_clips(self, uids, note):
+    def accept_clips(self, takes, note):
         """The user's word, with `note`, that the current takes of these lines may go into a final as they are: a take
-        whose check failed, is uncertain or nobody heard. Returns (the uids accepted now, those whose check was satisfied
-        already). Raises LineGone, or AcceptRefused with nothing changed while one of them has no such take."""
+        whose check failed, is uncertain or nobody heard. `takes` {uid: (take, check state)} names what the user saw of
+        each line; a line that has another take or check state now is refused. Returns (the uids accepted now, those
+        whose check was satisfied already). Raises LineGone, or AcceptRefused with nothing changed while one of them
+        cannot be accepted."""
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 raise LineGone
             chunks = self._read_chunks()
             by_uid = {c["uid"]: c for c in chunks}
-            if any(uid not in by_uid for uid in uids):
+            if any(uid not in by_uid for uid in takes):
                 raise LineGone
-            already = [uid for uid in uids if check_satisfied(by_uid[uid])]
-            refused = {uid: why for uid in uids if uid not in already and (why := self._why_not_acceptable(by_uid[uid]))}
+            refused = {uid: why for uid, (take, state) in takes.items()
+                       if (why := self._why_not_acceptable(by_uid[uid], take, state))}
             if refused:
                 raise AcceptRefused(refused)
-            accepted = [uid for uid in uids if uid not in already]
+            already = [uid for uid in takes if check_satisfied(by_uid[uid])]
+            accepted = [uid for uid in takes if uid not in already]
             at = datetime.now().isoformat(timespec="seconds")
             for uid in accepted:
                 check = take_check(by_uid[uid]) or new_check("unverified", by_uid[uid]["clip_version"],
                                                               "the clip was never checked")
-                by_uid[uid]["check"] = {**check, "accepted": {"take": check["take"], "at": at, "note": note}}
+                by_uid[uid]["check"] = {**check, "accepted": {"take": check["take"], "at": at, "note": note,
+                                                              "state": check["state"]}}
             if accepted:
                 self._write_lines(chunks)
             return accepted, already
 
-    def _why_not_acceptable(self, chunk):
-        """Why the current take of the line cannot be accepted (accept_clips), None when it can."""
+    def _why_not_acceptable(self, chunk, take=None, state=None):
+        """Why the current take of the line cannot be accepted (accept_clips), None when it can; with `take` and
+        `state`, also when the line has another take or check state now than these, which the user saw."""
         status = chunk.get("status")
-        if not chunk.get("audio_path") or not chunk.get("clip_version"):
+        if not chunk.get("audio_path"):
             return "it has no clip"
+        if take is not None and chunk["clip_version"] != take:
+            return "it has another clip now"
         if status == "error":
             return "its last render failed: render it again"
         if status == "generating":
@@ -1129,6 +1156,8 @@ class ProjectManager:
             return "its audio file is missing or was changed"
         if check_state(chunk) in ("pending", "checking"):
             return "its check has not ended yet"
+        if state is not None and check_state(chunk) != state:
+            return f"its check is {check_state(chunk)} now"
         return None
 
     def speaker_checks(self):
@@ -1326,14 +1355,15 @@ class ProjectManager:
         Lines whose clip fails the check have a failed check; Render Pending re-renders
         them. Returns {"checked": how many clips were heard, "failed": {uid: reason} of them, "unchecked": {uid: why it
         was not heard}, "invalidated": {uid: why} of the lines that lost their clip before it was heard, "stopped": whether
-        cancel_check() left clips unchecked}.
+        cancel_check() left clips unchecked, "waiting": how many of these clips wait in the queue already and are not
+        heard by this check}.
         """
         config = self._load_config()
         lines = _LineRoutes(self._load_voice_config(), config)
         if not self.refresh_stale():
-            return {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False}
+            return {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0}
         wanted = None if uids is None else set(uids)
-        jobs, batch = [], _Batch()
+        jobs, batch, queued = [], _Batch(), 0
         with self._chunks_lock:
             # CLAUDE CODE: Taken before the lines: a check that ends in between has its result on its line.
             waiting = {(job.uid, job.take) for job in self.clip_checker.jobs()}
@@ -1343,8 +1373,10 @@ class ProjectManager:
                 if ((wanted is not None and chunk["uid"] not in wanted)
                         or chunk.get("status") != "done"
                         or not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes"))
-                        or check_state(chunk) not in ("pending", "checking", "unverified")
-                        or (chunk["uid"], chunk.get("clip_version")) in waiting):
+                        or check_state(chunk) not in ("pending", "checking", "unverified")):
+                    continue
+                if (chunk["uid"], chunk["clip_version"]) in waiting:
+                    queued += 1
                     continue
                 try:
                     route = lines.voice(chunk)[1]
@@ -1358,14 +1390,15 @@ class ProjectManager:
                 chunk["check"] = self._with_state(chunk, "checking")
             if changed:
                 self._write_lines(chunks)
-        print(f"Checking {len(jobs)} clip(s) with speech recognition...")
-        self._submit_checks(jobs, config, batch)
+            self._submit_checks(jobs, config, batch)
+        print(f"Checking {len(jobs)} clip(s) with speech recognition..."
+              + (f" {queued} more wait in the queue already." if queued else ""))
         stopped = not self.wait_for_checks(batch, cancel_check)
         clips = {job.uid: job.path for job in jobs}
         unchecked, gone = self._why_unheard(clips, batch)
         failed = {uid: batch.failed[clip][0] for uid, clip in clips.items() if clip in batch.failed}
         return {"checked": len(clips) - len(unchecked) - len(gone), "failed": failed, "unchecked": unchecked,
-                "invalidated": gone, "stopped": stopped}
+                "invalidated": gone, "stopped": stopped, "waiting": queued}
 
     def unverified_rows(self):
         """The uids of the "done" lines with text whose current take has a check that is not satisfied
@@ -1397,7 +1430,24 @@ class ProjectManager:
         if changed:
             atomic_json_write(chunks, self.chunks_path)
         self._merge_unsaved(chunks)
+        self._settle_checks(chunks)
         return chunks
+
+    def _settle_checks(self, chunks):
+        """A check is "pending" or "checking" only while a job of the ClipChecker hears its take or it waits in
+        _waiting_checks: any other, left by a stop, an edit that was undone after one, a line brought back by Undo or a
+        request, is unverified (NOT_CHECKED). Caller holds _chunks_lock.
+        CLAUDE CODE: The one place that guarantees it, for every reader; whoever sets "checking" submits its job in the
+        same hold of the lock (_submit_checks), and a job leaves the queue only after its result is in memory."""
+        live = None
+        for chunk in chunks:
+            check = take_check(chunk)
+            if not check or check["state"] not in ("pending", "checking"):
+                continue
+            if live is None:
+                live = {(job.uid, job.take) for job in self.clip_checker.jobs()} | set(self._waiting_checks.items())
+            if (chunk["uid"], check["take"]) not in live:
+                chunk["check"] = {**check, "state": "unverified", "reason": NOT_CHECKED, "heard": None}
 
     def load_chunks(self):
         """The lines of chunks.json, built from annotated_script.json when there is none yet;
@@ -1560,9 +1610,12 @@ class ProjectManager:
         Raises LineGone when that line is gone, or no line is left.
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
-        line was deleted: it comes back with the status of its clip (_release), or its clip is checked again."""
-        checks, config, lines = [], None, None
-        if chunk_data.get("status") == "generating" and (lines := self._lines_now()) is not None:
+        line was deleted: it comes back with the status of its clip (_release), and a check that nobody hears any more
+        is queued again when its clip is current (_unheard_check_jobs), unless that take is in the queue already. Raises
+        ProjectFileError, with nothing changed, while config.json cannot be used for such a check."""
+        cut_off = check_state(chunk_data) in ("pending", "checking")
+        config, lines = self._load_config() if cut_off else None, None
+        if (chunk_data.get("status") == "generating" or cut_off) and (lines := self._lines_now()) is not None:
             lines.read_references(self._references_in_use)
         with self._chunks_lock:
             if after_uid is not None:
@@ -1577,9 +1630,15 @@ class ProjectManager:
                 chunk_data["uid"] = _new_uid()
             if chunk_data.get("status") == "generating":
                 self._release(chunk_data, lines, self._rendering_uids())
-            elif self._unheard(chunk_data) and check_state(chunk_data) == "checking":
-                config = self._load_config()
-                checks = self._interrupted_check_jobs([chunk_data], config)[0]
+            self._apply_unsaved_checks({chunk_data["uid"]: chunk_data})    # heard while the line was deleted
+            requeue = cut_off and self._checks_enabled(config) and self._unheard(chunk_data)
+            if requeue and lines is None:       # the voice settings cannot be read: it waits for them
+                self._waiting_checks[chunk_data["uid"]] = chunk_data["clip_version"]
+            self._settle_checks([chunk_data])
+            queued = {(job.uid, job.take) for job in self.clip_checker.jobs()}
+            jobs = (self._unheard_check_jobs([chunk_data], lines)[0]
+                    if requeue and lines is not None and self._unheard(chunk_data)
+                    and (chunk_data["uid"], chunk_data["clip_version"]) not in queued else [])
             chunks.insert(before + 1, chunk_data)
 
             # Re-number all IDs
@@ -1587,8 +1646,7 @@ class ProjectManager:
                 chunk["id"] = i
 
             self._write_lines(chunks)
-        if checks:
-            self._submit_checks(checks, config)
+            self._submit_checks(jobs, config)
         return chunks
 
     def update_chunk(self, uid, data):
@@ -1926,14 +1984,15 @@ class ProjectManager:
             failed = str(e)
             end.fields = self._failed_fields(e)
         finally:
-            why = self._end_renders([end]).get(uid)
+            rank = clip_check.LINE_RANK if expected is None else clip_check.BATCH_RANK
+            why = self._end_renders([end], lambda outdated: check and uid not in outdated and self._submit_checks(
+                [check], config, results["checks"], rank)).get(uid)
         if why:
             print(f"Line {uid} gets nothing of its render: {why}")
             return INVALIDATED, why, row
         if failed is not None:
             return FAILED, failed, row
-        if check:
-            self._submit_checks([check], config, results["checks"], first=expected is None)
+        self._note_unheard(results, uid, end.fields)
         return RENDERED, end.fields["audio_path"], row
 
     def _render_line(self, row, engine, voice_config, config):
@@ -2133,7 +2192,7 @@ class ProjectManager:
         `lines_digest` (text_integrity.lines_digest) is that of the lines the caller compared
         with the book: other lines are not exported.
 
-        Returns (chunks, problems, total_spoken)."""
+        Returns (chunks, problems, total_spoken, unchecked: those of the chunks whose check is not satisfied)."""
         spoken, problems, digest, unchecked = self.export_plan()
         if digest != lines_digest:
             raise ExportBlocked("The lines changed while the export was starting: start it again.")
@@ -2142,12 +2201,15 @@ class ProjectManager:
         if (problems or unchecked) and not allow_partial:
             raise ExportBlocked(self._final_refusal(problems, unchecked, len(spoken)))
         missing = {id(c) for c, _ in problems}
-        return [c for c in spoken if id(c) not in missing], problems, len(spoken)
+        return ([c for c in spoken if id(c) not in missing], problems, len(spoken),
+                [(c, why) for c, why in unchecked if id(c) not in missing])
 
-    def _partial_note(self, problems, total):
-        if not problems:
-            return ""
-        return " PARTIAL PREVIEW: " + self._problem_summary(problems, total) + "."
+    def _partial_note(self, problems, unchecked, total):
+        """What a preview lacks for a final: the lines it leaves out and the clips in it that no check passed."""
+        parts = [self._problem_summary(problems, total)] if problems else []
+        if unchecked:
+            parts.append(f"{len(unchecked)} of {total} clip(s) were not checked: {self._rows_text(unchecked)}")
+        return " PARTIAL PREVIEW: " + "; ".join(parts) + "." if parts else ""
 
     def merge_audio(self, lines_digest, allow_partial=False, cancel_check=None):
         """Write cloned_audiobook.mp3. Returns (success, message). Raises JobCancelled when
@@ -2157,7 +2219,7 @@ class ProjectManager:
         every line with text has an up-to-date clip, except with allow_partial, which
         merges what exists and says what is missing."""
         try:
-            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
+            chunks, problems, total, unchecked = self._prepare_export(lines_digest, allow_partial)
             output_filename = "cloned_audiobook.mp3"
             output_path = os.path.join(self.root_dir, output_filename)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
@@ -2169,14 +2231,14 @@ class ProjectManager:
                 replace_with_retries(tmp_mp3, output_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
-        return True, output_filename + self._partial_note(problems, total)
+        return True, output_filename + self._partial_note(problems, unchecked, total)
 
     def export_audacity(self, lines_digest, allow_partial=False, cancel_check=None):
         """Export project as an Audacity-compatible zip with per-speaker WAV tracks,
         a LOF file for auto-import, and a labels file for chunk annotations.
         `lines_digest`: see _prepare_export; `cancel_check`: see merge_audio."""
         try:
-            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
+            chunks, problems, total, unchecked = self._prepare_export(lines_digest, allow_partial)
             zip_path = os.path.join(self.root_dir, "audacity_export.zip")
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 timeline, decode_problems, track_files = self._write_timeline(
@@ -2201,7 +2263,7 @@ class ProjectManager:
                 replace_with_retries(tmp_zip, zip_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
-        return True, zip_path + self._partial_note(problems, total)
+        return True, zip_path + self._partial_note(problems, unchecked, total)
 
     def merge_m4b(self, lines_digest, per_chunk_chapters=False, metadata=None, allow_partial=False,
                   cancel_check=None):
@@ -2223,7 +2285,7 @@ class ProjectManager:
         metadata = metadata or {}
         output_path = os.path.join(self.root_dir, "audiobook.m4b")
         try:
-            chunks, problems, total = self._prepare_export(lines_digest, allow_partial)
+            chunks, problems, total, unchecked = self._prepare_export(lines_digest, allow_partial)
             with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
                 wav_path = os.path.join(tmp, "book.wav")
                 timeline, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial,
@@ -2267,7 +2329,7 @@ class ProjectManager:
                 replace_with_retries(tmp_m4b, output_path, max_retries=5)
         except ExportBlocked as e:
             return False, str(e)
-        return True, "audiobook.m4b" + self._partial_note(problems, total)
+        return True, "audiobook.m4b" + self._partial_note(problems, unchecked, total)
 
     @staticmethod
     def _escape_ffmeta(text):
@@ -2330,12 +2392,22 @@ class ProjectManager:
         its clip was not kept,
         "cancelled": [uid], those that a cancel stopped before their turn.
         "unchecked" {uid: why}: those of "completed" whose clip was not heard; "to_review": those of "check_failed" that
-        still have that clip; "retry_errors" {uid: why a retry could not render the line};
-        "clips" {uid: (RowSnapshot, audio_path)}: the last clip that this render gave a line; "attempts": how many times
+        still have that clip and whose last render did not fail; "retry_errors" {uid: why a retry could not render the
+        line};
+        "clips" {uid: (RowSnapshot, audio_path)}: the last clip that this render gave a line; "not_heard" {uid:
+        (audio_path, why)}: clips of it that were made unverified, with the checks off; "attempts": how many times
         a line was rendered; "stopped": whether a cancel left something undone; "audio_seconds", "wall_seconds"."""
         return {"completed": [], "failed": [], "check_failed": {}, "invalidated": {}, "cancelled": [],
-                "unchecked": {}, "to_review": [], "retry_errors": {}, "clips": {}, "checks": checks or _Batch(),
+                "unchecked": {}, "to_review": [], "retry_errors": {}, "clips": {}, "not_heard": {},
+                "checks": checks or _Batch(),
                 "attempts": 0, "stopped": False, "audio_seconds": 0.0, "wall_seconds": 0.0}
+
+    @staticmethod
+    def _note_unheard(results, uid, fields):
+        """Record in `results` a clip (its chunk fields) that was made without a check to hear it."""
+        check = fields.get("check") or {}
+        if check.get("state") == "unverified":
+            results["not_heard"][uid] = fields["audio_path"], check.get("reason") or CHECKS_OFF
 
     @staticmethod
     def _count(results, uid, outcome, detail, row):
@@ -2351,8 +2423,10 @@ class ProjectManager:
     def line_counts(self, requested, skipped, results, error=None):
         """The `outputs` of a job that rendered the lines `requested` but for `skipped` {uid: why}, once it has ended:
         how many are "requested", "done", "failed", "cancelled", "skipped" and "invalidated" (the last five make up the
-        first), "unverified" (those of "done" whose clip was to be heard and was not), "attempts", and "reasons" {uid: why it is failed, skipped, invalidated or done with a clip that was not
-        heard}. A line is counted by what this render (`results`) did with it, whatever another one did meanwhile.
+        first), "unverified" (those of "done" whose clip nobody heard: its check did not end or could not run, or the
+        checks were off), "attempts", and "reasons" {uid: why it is failed, skipped, invalidated or done with a clip that
+        was not heard}. A line is counted by what this render (`results`) did with it, whatever another one did
+        meanwhile.
         `error`: what broke the render off; the lines that it did not come to have failed for that."""
         self._judge_clips(results)
         failed = {**dict(results["failed"]), **results["check_failed"]}
@@ -2386,7 +2460,7 @@ class ProjectManager:
         results["check_failed"], results["to_review"], retry = {}, [], {}
         for uid, (_, clip) in failed.items():
             chunk, why = chunks.get(uid, {}), outdated.get(uid)
-            if chunk.get("audio_path") == clip and (take_check(chunk) or {}).get("accepted"):
+            if chunk.get("audio_path") == clip and check_satisfied(chunk):
                 continue
             if why and why != NEWER_CLIP:
                 results["invalidated"][uid] = why
@@ -2394,14 +2468,16 @@ class ProjectManager:
             not_again = results["retry_errors"].get(uid)
             results["check_failed"][uid] = "; ".join(filter(None, (
                 batch.failed[clip][0], not_again and f"rendering it again failed: {not_again}", why)))
-            if chunk.get("audio_path") == clip and check_failed(chunk):
+            if chunk.get("audio_path") == clip and check_failed(chunk) and chunk.get("status") == "done":
                 results["to_review"].append(uid)
                 if self._shows_failed_clip(chunk, clip):
                     retry[uid] = clip
         results["completed"] = [uid for uid in results["clips"]
                                 if uid not in results["check_failed"] and uid not in results["invalidated"]]
         unchecked, gone = self._why_unheard({uid: results["clips"][uid][1] for uid in results["completed"]}, batch)
-        results["unchecked"] = {**unchecked, **gone}
+        off = {uid: results["not_heard"][uid][1] for uid in results["completed"]
+               if results["not_heard"].get(uid, (None,))[0] == results["clips"][uid][1]}
+        results["unchecked"] = {**off, **unchecked, **gone}
         return retry
 
     def _shows_failed_clip(self, chunk, clip, row=None):
@@ -2512,11 +2588,11 @@ class ProjectManager:
                 f"{len(results['invalidated'])} invalidated, {len(results['cancelled'])} cancelled; "
                 f"{throughput_text(results)}")
 
-    def _end_and_count(self, ends, results):
+    def _end_and_count(self, ends, results, on_recorded=None):
         """_end_renders, and the places in `results` of the lines that were rendered or failed."""
         # CLAUDE CODE: Asked before: an end that waits and is outdated loses its fields.
         rendered = [end for end in ends if end.fields]
-        outdated = self._end_renders(ends)
+        outdated = self._end_renders(ends, on_recorded)
         for end in rendered:
             uid = end.row.uid
             if uid in outdated:
@@ -2524,6 +2600,7 @@ class ProjectManager:
                 print(f"Line {uid} gets nothing of its render: {outdated[uid]}")
             elif end.fields.get("audio_path"):
                 self._count(results, uid, RENDERED, end.fields["audio_path"], end.row)
+                self._note_unheard(results, uid, end.fields)
                 print(f"Line {uid} completed: {end.fields['audio_path']}")
             else:
                 self._count(results, uid, FAILED, end.fields["error"], end.row)
@@ -2654,6 +2731,10 @@ class ProjectManager:
         line_of = {part: uid for uid in parts for part in parts[uid]}
         waiting = {uid: set(parts[uid]) for uid in parts}
 
+        def submit(outdated):
+            """The checks of the clips stored at the end of the call, which their lines got."""
+            self._submit_checks([job for job in checks if job and job.uid not in outdated], config, results["checks"])
+
         def store(uid):
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
             end = ends[uid]
@@ -2704,14 +2785,12 @@ class ProjectManager:
             for uid in requests:
                 if not ends[uid].fields:
                     ends[uid].fields = self._failed_fields(str(e) or type(e).__name__)
-            self._end_and_count(list(ends.values()), results)
+            self._end_and_count(list(ends.values()), results, submit)
             raise
         finally:
             for key in (*line_of, *parts):
                 _remove_unless_in_use(self._temp_batch_path(key))
-        outdated = self._end_and_count(list(ends.values()), results)
-        self._submit_checks([job for job in checks if job and job.uid not in outdated], config,
-                            results["checks"])
+        self._end_and_count(list(ends.values()), results, submit)
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):

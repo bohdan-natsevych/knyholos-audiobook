@@ -18,8 +18,9 @@ from dataclasses import dataclass, field, replace
 import config_store
 import ref_check
 
-# Lines with fewer words are not checked: they practically never end early, and
-# Whisper is unreliable on sub-second clips.
+# Under the ending policy, lines with fewer words are not checked: they practically
+# never end early, and Whisper is unreliable on sub-second clips. The whole-line
+# policy checks every line with a word.
 MIN_WORDS = 3
 # The line's ending is its last TAIL_WORDS words. Whisper writes numbers as
 # digits and mishears invented names, so words are compared fuzzily.
@@ -300,7 +301,7 @@ class CheckJob:
     `render_sig`, the `language` it is heard in and the `policy` of that route (routing.Route.check: "ending" or
     "whole_line"). Its result, failure or cancel applies only to a line that still has this take, path and render_sig.
     `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads (0 leaves PyTorch's setting);
-    `first`: queued before the others (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
+    `rank`: its place in the queue (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
     uid: str
     path: str
     take: str
@@ -311,8 +312,13 @@ class CheckJob:
     text: str
     file: str = ""
     threads: int = 0
-    first: bool = False
+    rank: int = 1
     batch: object = field(default=None, compare=False, repr=False)
+
+
+# The ranks of the queue: the clip of a line rendered on its own, those of batch renders and Check Clips, and the clips
+# that nobody heard, which a start or turning the checks on queues: a render never waits behind thousands of them.
+LINE_RANK, BATCH_RANK, QUEUE_RANK = 0, 1, 2
 
 
 class ClipChecker:
@@ -334,11 +340,11 @@ class ClipChecker:
         self._pending = 0
         self._thread = None
 
-    def submit(self, job, first=False):
-        """Queue a clip; with `first` before those that were submitted without."""
+    def submit(self, job, rank=BATCH_RANK):
+        """Queue a clip after those of its rank and of lower ones, before those of higher ones."""
         with self._cond:
-            ahead = sum(waiting.first for waiting in self._queue) if first else len(self._queue)
-            self._queue.insert(ahead, replace(job, first=first))
+            ahead = sum(waiting.rank <= rank for waiting in self._queue)
+            self._queue.insert(ahead, replace(job, rank=rank))
             self._change_pending(1)
             self._cond.notify_all()
             if self._thread is None or not self._thread.is_alive():

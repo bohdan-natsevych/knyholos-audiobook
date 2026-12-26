@@ -1746,7 +1746,7 @@ def test_requests_about_a_line_that_is_gone():
     before = get("/api/chunks").json()
     replies = {"edit": post(gone, json={"text": "nope"}), "delete": delete(gone), "insert": post(f"{gone}/insert"),
                "render": post(f"{gone}/generate", json=with_voices()), "review": get(f"{gone}/check_review"),
-               "accept": post("/api/chunks/accept", json={"uids": [uid], "note": "x"}),
+               "accept": post("/api/chunks/accept", json={"takes": {uid: {"take": "x", "state": "unverified"}}, "note": "x"}),
                "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
                "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid})}
     for name, r in replies.items():
@@ -1851,14 +1851,22 @@ def test_line_without_a_checked_clip():
     require_chunks()
     assert_status(get(line_url(0, "/check_review")), 400, "reviewing a clip that was never checked must fail")
     uid = get("/api/chunks").json()[0]["uid"]
-    r = post("/api/chunks/accept", json={"uids": [uid], "note": "x"})
+    r = post("/api/chunks/accept", json={"takes": {uid: {"take": "x", "state": "unverified"}}, "note": "x"})
     assert_status(r, 409, "accepting a line without a clip must fail")
     if r.json().get("refused") != {uid: "it has no clip"}:
         raise TestFailure(f"The refusal does not name the line: {r.text}")
 
 
+def seen_takes(chunks):
+    """CLAUDE CODE: The `takes` of an accept request for these lines as they are: the take and the check state shown."""
+    def state(c):
+        check = c.get("check")
+        return check["state"] if check and check.get("take") == c.get("clip_version") else "unverified"
+    return {c["uid"]: {"take": c.get("clip_version") or "none", "state": state(c)} for c in chunks}
+
+
 def test_accept_clips():
-    """CLAUDE CODE: Clips that nobody checked are accepted many at once, with a note, for their takes only."""
+    """CLAUDE CODE: Clips that nobody checked are accepted many at once, with a note, for the takes that were seen only."""
     require_chunks()
     require_local()
     chunks_path = os.path.join(shared["data_dir"], "chunks.json")
@@ -1867,23 +1875,30 @@ def test_accept_clips():
         save_voices(RYAN)
         chunks = render_without_tts(shared["data_dir"], [0, 1], checked=False)
         uids = [c["uid"] for c in chunks[:2]]
-        for body in ({"uids": uids}, {"uids": uids, "note": " "}, {"uids": [], "note": "x"},
-                     {"uids": [uids[0], uids[0]], "note": "x"}):
+        takes = seen_takes(get("/api/chunks").json()[:2])
+        for body in ({"takes": takes}, {"takes": takes, "note": " "}, {"takes": {}, "note": "x"},
+                     {"uids": uids, "note": "x"}, {"takes": {uids[0]: {"take": "t"}}, "note": "x"},
+                     {"takes": {uids[0]: {"take": "t", "state": "fine"}}, "note": "x"}):
             assert_status(post("/api/chunks/accept", json=body), 422, f"accept with {body}")
         before = read(chunks_path)
-        r = post("/api/chunks/accept", json={"uids": [uids[0], "gone"], "note": "x"})
+        r = post("/api/chunks/accept", json={"takes": {**takes, "gone": {"take": "t", "state": "unverified"}}, "note": "x"})
         assert_status(r, 409, "accepting a line that is gone")
         if r.json().get("line_gone") is not True or read(chunks_path) != before:
             raise TestFailure(f"A refused accept changed the lines: {r.text}")
-        r = post("/api/chunks/accept", json={"uids": uids, "note": f"{TEST_PREFIX}listened"})
+        r = post("/api/chunks/accept", json={"takes": {**takes, uids[1]: {"take": "an older take", "state": "unverified"}},
+                                             "note": "x"})
+        assert_status(r, 409, "accepting a take that the line does not have")
+        if r.json().get("refused") != {uids[1]: "it has another clip now"} or read(chunks_path) != before:
+            raise TestFailure(f"A take that nobody saw was accepted, or the lines changed: {r.text}")
+        r = post("/api/chunks/accept", json={"takes": takes, "note": f"{TEST_PREFIX}listened"})
         assert_status(r, 200)
         if r.json() != {"accepted": uids, "already": []}:
             raise TestFailure(f"Unexpected reply: {r.json()}")
         shown = get("/api/chunks").json()[:2]
-        if [(c["check"]["accepted"]["take"], c["check"]["accepted"]["note"]) for c in shown] != [
-                (c["clip_version"], f"{TEST_PREFIX}listened") for c in shown]:
+        if [(c["check"]["accepted"]["take"], c["check"]["accepted"]["note"], c["check"]["accepted"]["state"])
+                for c in shown] != [(c["clip_version"], f"{TEST_PREFIX}listened", "unverified") for c in shown]:
             raise TestFailure(f"The acceptance is not that of the takes: {[c['check'] for c in shown]}")
-        if post("/api/chunks/accept", json={"uids": uids, "note": "x"}).json() != {"accepted": [], "already": uids}:
+        if post("/api/chunks/accept", json={"takes": takes, "note": "x"}).json() != {"accepted": [], "already": uids}:
             raise TestFailure("Accepting again changed something")
     finally:
         with open(chunks_path, "wb") as f:
@@ -1932,7 +1947,8 @@ def test_check_clips_with_no_lines():
     if r.status_code == 400:
         raise TestFailure("SKIP: audio generation is running")
     job = ended_job(r)
-    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "invalidated": 0, "reasons": {}}:
+    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "invalidated": 0, "waiting": 0,
+                          "reasons": {}}:
         raise TestFailure(f"Unexpected outputs of a clip check of no lines: {job['outputs']}")
 
 
@@ -2758,7 +2774,7 @@ def test_interrupted_open_blocks_work():
             (line_url(0), {"json": {"text": f"{TEST_PREFIX}edited"}}),
             (line_url(0, "/insert"), {}),
             ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
-            ("/api/chunks/accept", {"json": {"uids": [get("/api/chunks").json()[0]["uid"]], "note": "x"}}),
+            ("/api/chunks/accept", {"json": {"takes": seen_takes(get("/api/chunks").json()[:1]), "note": "x"}}),
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
