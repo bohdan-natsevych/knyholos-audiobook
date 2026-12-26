@@ -2,17 +2,18 @@
 
 A TTS model can end a clip before the end of its line (sampling can emit the
 end-of-speech token early, more often on long lines). Whisper transcribes the
-last seconds of each clip on the CPU while the GPU keeps rendering; a line
-whose last words are not heard is marked "error", so the render retries it and
-exports refuse it until it passes or is accepted in the Editor.
+last seconds of each clip on the CPU while the GPU keeps rendering; a clip
+whose last words are not heard fails its check, so the render retries it and
+a final export refuses it until a new take passes or this one is accepted in the Editor.
 
-Drama 3 clips get the whole-line check instead (whole=True): Whisper hears the
+Drama 3 clips get the whole-line check instead (whole=True, policy "whole_line"): Whisper hears the
 whole clip, which also catches skipped words, repeated phrases and drawn-out
 sounds or silences that keep the line's ending (whole_line_problem).
 """
 import difflib
 import re
 import threading
+from dataclasses import dataclass, field, replace
 
 import config_store
 import ref_check
@@ -292,12 +293,32 @@ def check_clip(path, text, language, whole=False):
     return False, heard, "ends early"
 
 
-class ClipChecker:
-    """Checks submitted clips one at a time on a background thread.
+@dataclass(frozen=True)
+class CheckJob:
+    """The check of one take of a line: the line `uid`, its clip `path` (relative to the data root, as
+    chunk["audio_path"]), the `take` (the line's clip_version), the engine of the `route` that rendered it with
+    `render_sig`, the `language` it is heard in and the `policy` of that route (routing.Route.check: "ending" or
+    "whole_line"). Its result, failure or cancel applies only to a line that still has this take, path and render_sig.
+    `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads (0 leaves PyTorch's setting);
+    `first`: queued before the others (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
+    uid: str
+    path: str
+    take: str
+    route: str
+    language: str
+    policy: str
+    render_sig: str | None
+    text: str
+    file: str = ""
+    threads: int = 0
+    first: bool = False
+    batch: object = field(default=None, compare=False, repr=False)
 
-    A job is a dict with "path", "text", "language" and "whole" (see check_clip),
-    optionally "threads" (ref_check.set_cpu_threads; 0 or missing leaves PyTorch's setting),
-    plus any keys the caller needs back; on_result(job, ok, heard, error, reason)
+
+class ClipChecker:
+    """Checks submitted clips (CheckJob) one at a time on a background thread.
+
+    on_result(job, ok, heard, error, reason)
     receives each result, with error set (and ok None) when the check itself
     could not run. on_busy(True) is called when the first clip is submitted, on_busy(False)
     when none is left without a result.
@@ -316,8 +337,8 @@ class ClipChecker:
     def submit(self, job, first=False):
         """Queue a clip; with `first` before those that were submitted without."""
         with self._cond:
-            ahead = sum(waiting["first"] for waiting in self._queue) if first else len(self._queue)
-            self._queue.insert(ahead, {**job, "first": first})
+            ahead = sum(waiting.first for waiting in self._queue) if first else len(self._queue)
+            self._queue.insert(ahead, replace(job, first=first))
             self._change_pending(1)
             self._cond.notify_all()
             if self._thread is None or not self._thread.is_alive():
@@ -337,10 +358,9 @@ class ClipChecker:
                 job = self._hearing = self._queue.pop(0)
             try:
                 try:
-                    if job.get("threads"):
-                        ref_check.set_cpu_threads(job["threads"])
-                    ok, heard, reason = self._check_fn(job["path"], job["text"], job["language"],
-                                                       job.get("whole", False))
+                    if job.threads:
+                        ref_check.set_cpu_threads(job.threads)
+                    ok, heard, reason = self._check_fn(job.file, job.text, job.language, job.policy == "whole_line")
                     error = None
                 except Exception as e:
                     ok, heard, reason, error = None, "", "", str(e)

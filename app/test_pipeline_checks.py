@@ -9054,8 +9054,8 @@ class ProjectTests(unittest.TestCase):
                                              _request("One."), _settings(), lines.voice(line)[1])
         uid = line["uid"]
         change_lines(self.pm, {uid: fields})
-        job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
-        self.pm._apply_check_result(job, True, "one", None)
+        self.pm._apply_check_result(self.pm._check_job({"uid": uid, "text": "One.", **fields}, lines.voice(line)[1]),
+                                    True, "one", None)
         self.pm._unsaved_clips["other"] = project._RenderEnd(None, {"status": "done"})
         self.pm._dropped_clips.add("voicelines/y.wav")
         version, _ = self.pm.chunk_list_changes(self.pm.load_chunks())
@@ -12278,8 +12278,8 @@ class ProjectApiTests(ProjectAppCase):
                                                  _request("One."), _settings(), lines.voice(line)[1])
             uid = line["uid"]
             change_lines(self.pm, {uid: fields})
-            job = {"uid": uid, **{k: fields[k] for k in ("audio_path", "render_sig", "clip_version")}}
-            self.pm._apply_check_result(job, True, "one", None)
+            self.pm._apply_check_result(self.pm._check_job({"uid": uid, "text": "One.", **fields}, lines.voice(line)[1]),
+                                        True, "one", None)
             saved = self.saved_chunks(save())
             self.assertEqual([(c["status"], project.check_state(c)) for c in saved],
                              [("done", "passed"), ("pending", "unverified")])
@@ -12287,7 +12287,8 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_unsaved_check_results_do_not_stop_the_recovery_from_unreadable_chunks(self):
         self.save()
-        self.pm._apply_check_result({"uid": "u", "clip_version": "v"}, True, "one", None)
+        self.pm._apply_check_result(clip_check.CheckJob("u", "voicelines/u.wav", "v", "qwen_custom", "English", "ending",
+                                                        None, "One."), True, "one", None)
         with open(self.pm.chunks_path, "w", encoding="utf-8") as f:
             f.write("{broken")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -16604,6 +16605,48 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertTrue(self.wholes)
         self.assertTrue(all(self.wholes))
         self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["ends early"])
+
+    def test_mixed_custom_and_clone_rows_under_drama3_get_the_policy_of_their_route(self):
+        self._config(check_clips=True, clone_engine="drama3")
+        with open(os.path.join(self.root, "ref.wav"), "wb") as f:
+            f.write(b"x")
+        utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
+                                self.pm.voice_config_path)
+        heard = []
+        self.pm.clip_checker = clip_check.ClipChecker(
+            lambda job, *result: (heard.append(job), self.pm._apply_check_result(job, *result)), check_fn=self._check)
+        self._render()
+        chunks = self.pm.load_chunks()
+        self.assertEqual(sorted((job.uid, job.route, job.policy, job.language) for job in heard),
+                         sorted([(chunks[0]["uid"], "qwen_custom", "ending", "English"),
+                                 (chunks[1]["uid"], "drama3", "whole_line", "English"),
+                                 (chunks[2]["uid"], "qwen_custom", "ending", "English")]))
+        self.assertEqual(sorted((job.uid, job.take, job.path, job.render_sig) for job in heard),
+                         sorted((c["uid"], c["clip_version"], c["audio_path"], c["render_sig"]) for c in chunks))
+        self.assertEqual(sorted(self.wholes), [False, False, True])
+
+    def test_old_result_cannot_finish_a_new_take(self):
+        """A check of an old take that ends or is cancelled after the line was rendered again to the same path, with
+        the same render_sig, leaves the check of the new take as it is."""
+        release = threading.Event()
+
+        def check(path, text, language, whole):
+            release.wait(5)
+            return False, "Something else.", "ends early"
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1]), 2)
+        heard, queued = self.pm.clip_checker.jobs()
+        new = {job.uid: f"new-{job.take}" for job in (heard, queued)}
+        change_lines(self.pm, {uid: {"clip_version": take, "check": project.new_check("checking", take)}
+                               for uid, take in new.items()})
+        self.pm.cancel_checks()         # the old check of the second line, which had not begun
+        release.set()                   # the old check of the first line ends: it failed
+        self.assertTrue(self.pm.clip_checker.wait())
+        self.pm.save_check_results()
+        chunks = {c["uid"]: c for c in self.pm.load_chunks()}
+        self.assertEqual({uid: (chunks[uid]["status"], chunks[uid]["check"]) for uid in new},
+                         {uid: ("done", project.new_check("checking", take)) for uid, take in new.items()})
 
     def test_reason_of_a_failed_check_is_kept(self):
         def check(path, text, language, whole):

@@ -600,19 +600,19 @@ class ProjectManager:
 
     @staticmethod
     def _check_job(chunk, route):
-        """The clip of a line (its chunk), rendered by `route`, as _submit_checks takes it."""
-        return {"uid": chunk["uid"], "audio_path": chunk["audio_path"], "render_sig": chunk.get("render_sig"),
-                "clip_version": chunk.get("clip_version"), "text": chunk.get("text", ""),
-                "language": route.language, "whole": route.check == "whole_line"}
+        """The check of the current take of a line (its chunk), rendered by `route`, as _submit_checks takes it."""
+        return clip_check.CheckJob(uid=chunk["uid"], path=chunk["audio_path"], take=chunk.get("clip_version"),
+                                   route=route.engine, language=route.language, policy=route.check,
+                                   render_sig=chunk.get("render_sig"), text=chunk.get("text", ""))
 
     def _submit_checks(self, jobs, config, batch=None, first=False):
         """Queue clips (_check_job) for the clip check. `batch` is the _Batch that they belong to; `first`: before the
         clips of batches, for a line that is rendered on its own."""
         for job in jobs:
             if batch:
-                batch.submitted.add(job["audio_path"])
-            self.clip_checker.submit({**job, "batch": batch, "threads": config["tts"]["check_threads"],
-                                      "path": os.path.join(self.root_dir, job["audio_path"])}, first)
+                batch.submitted.add(job.path)
+            self.clip_checker.submit(replace(job, batch=batch, threads=config["tts"]["check_threads"],
+                                              file=os.path.join(self.root_dir, job.path)), first)
 
     def _checks_busy(self, busy):
         """The clips that wait for their check are one job, from the first until none is left."""
@@ -636,21 +636,21 @@ class ProjectManager:
         it); `ok` None without an error is a check that was dropped.
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
-        if job.get("batch"):
+        if job.batch:
             if error is not None:
-                job["batch"].errors[job["audio_path"]] = error
+                job.batch.errors[job.path] = error
             elif ok is False:
-                job["batch"].failed[job["audio_path"]] = reason or "ends early", heard
+                job.batch.failed[job.path] = reason or "ends early", heard
             elif ok:
-                job["batch"].passed.add(job["audio_path"])
+                job.batch.passed.add(job.path)
         with self._chunks_lock.in_process():
-            unsaved = self._unsaved_clips.get(job["uid"])
+            unsaved = self._unsaved_clips.get(job.uid)
             if unsaved is not None and self._is_checked_clip(unsaved.fields, job):
-                self._set_check_result(unsaved.fields, job, ok, heard, error, reason, f"line {job['uid']}")
+                self._set_check_result(unsaved.fields, job, ok, heard, error, reason, f"line {job.uid}")
                 return
             if not os.path.exists(self.chunks_path):
                 return
-            self._unsaved_checks[job["uid"], job["clip_version"]] = [job, ok, heard, error, reason, False]
+            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, reason, False]
             self._unsaved_version += 1
             self._save_later()
 
@@ -917,9 +917,9 @@ class ProjectManager:
     def _is_checked_clip(fields, job):
         """True when `fields` (a chunk) still have the take that `job` heard.
         CLAUDE CODE: A re-render of an unchanged line keeps the render_sig, never the clip_version."""
-        return (fields.get("audio_path") == job["audio_path"]
-                and fields.get("render_sig") == job["render_sig"]
-                and fields.get("clip_version") == job["clip_version"])
+        return (fields.get("audio_path") == job.path
+                and fields.get("render_sig") == job.render_sig
+                and fields.get("clip_version") == job.take)
 
     @staticmethod
     def _set_check_result(fields, job, ok, heard, error, reason, line, report=True):
@@ -968,7 +968,7 @@ class ProjectManager:
         """resume_interrupted_checks for the clips in _waiting_checks that still wait."""
         config = self._load_config()
         with self._chunks_lock:
-            queued = {(job["uid"], job["clip_version"]) for job in self.clip_checker.jobs()}
+            queued = {(job.uid, job.take) for job in self.clip_checker.jobs()}
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             waiting, self._waiting_checks = self._waiting_checks, {}
             stuck = [c for c in chunks if c["uid"] in waiting and c.get("clip_version") == waiting[c["uid"]]
@@ -1065,7 +1065,7 @@ class ProjectManager:
         """Wait for the clip checks of this _Batch and no others; on cancel drop those that have not begun. False when
         cancelled, here or by the cancel of the checks' own job."""
         def mine(job):
-            return job["batch"] is batch
+            return job.batch is batch
         checks = self._check_job_running
         cancelled_before = checks is None or checks.cancel.is_set()
         if self.clip_checker.wait(cancel_check, mine):
@@ -1336,7 +1336,7 @@ class ProjectManager:
         jobs, batch = [], _Batch()
         with self._chunks_lock:
             # CLAUDE CODE: Taken before the lines: a check that ends in between has its result on its line.
-            waiting = {(job["uid"], job["clip_version"]) for job in self.clip_checker.jobs()}
+            waiting = {(job.uid, job.take) for job in self.clip_checker.jobs()}
             chunks = self._read_chunks()
             changed = False
             for chunk in chunks:
@@ -1361,7 +1361,7 @@ class ProjectManager:
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
         self._submit_checks(jobs, config, batch)
         stopped = not self.wait_for_checks(batch, cancel_check)
-        clips = {job["uid"]: job["audio_path"] for job in jobs}
+        clips = {job.uid: job.path for job in jobs}
         unchecked, gone = self._why_unheard(clips, batch)
         failed = {uid: batch.failed[clip][0] for uid, clip in clips.items() if clip in batch.failed}
         return {"checked": len(clips) - len(unchecked) - len(gone), "failed": failed, "unchecked": unchecked,
@@ -2710,7 +2710,7 @@ class ProjectManager:
             for key in (*line_of, *parts):
                 _remove_unless_in_use(self._temp_batch_path(key))
         outdated = self._end_and_count(list(ends.values()), results)
-        self._submit_checks([job for job in checks if job and job["uid"] not in outdated], config,
+        self._submit_checks([job for job in checks if job and job.uid not in outdated], config,
                             results["checks"])
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
