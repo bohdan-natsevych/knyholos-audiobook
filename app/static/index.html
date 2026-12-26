@@ -3524,7 +3524,8 @@
 
         window.regenerateAll = () => startRender({ pick: chunks => chunks, what: count => `all ${count} line(s)` });
 
-        // CLAUDE CODE: Renders the lines that are not finished, or those that `regenerate` picks from the lines of now:
+        // CLAUDE CODE: Renders the lines that are neither finished nor being rendered (the render that works on a line
+        // gives it its clip), or those that `regenerate` picks from the lines of now:
         // {pick(chunks), what(their number)}. Then it asks first and names the finished clips that this replaces.
         window.startRender = async (regenerate = null) => {
             if (batchRender) return;
@@ -3533,7 +3534,8 @@
             try {
                 if (!await readyToRender()) return;
                 const { lines: chunks, version } = await fetchLines();
-                const toProcess = (regenerate ? regenerate.pick(chunks) : chunks.filter(c => !isFinished(c)))
+                const toProcess = (regenerate ? regenerate.pick(chunks)
+                    : chunks.filter(c => !isFinished(c) && c.status !== 'generating'))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {

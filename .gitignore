@@ -48,6 +48,7 @@ persona_progress.json
 persona_lines.json
 temp_merge_*/
 temp_batch_*.wav
+temp_chunk_*.wav
 app/flash-attention/
 error_screenshot.png
 app/error_screenshot.png

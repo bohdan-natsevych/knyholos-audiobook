@@ -231,7 +231,7 @@ def _resume_lines(when: str):
     try:
         reset = project_manager.reset_interrupted_renders()
         if reset:
-            print(f"{when}: reset {reset} stuck 'generating' chunk(s) to 'pending'")
+            print(f"{when}: {reset} line(s) left 'generating' have the status of their clips again")
         # CLAUDE CODE: The queue of the clip checks lives only in memory.
         resumed = project_manager.resume_interrupted_checks()
         if resumed:

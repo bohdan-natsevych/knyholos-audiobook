@@ -8,6 +8,7 @@ import subprocess
 import threading
 import zipfile
 import re
+import shutil
 import time
 import uuid
 import hashlib
@@ -642,7 +643,7 @@ class ProjectManager:
 
     def _apply_end(self, chunk, end, lines):
         """Give the line what its render made, unless that is outdated: returns why (_outdated). A line that is
-        left "generating" is released, unless another render works on it. Caller holds _chunks_lock.
+        left "generating" is released (_release). Caller holds _chunks_lock.
         CLAUDE CODE: An end that waits (_unsaved_ends) is applied to each new read of the file, so this keeps
         nothing that would change the outcome of the next time."""
         clip = (end.fields or {}).get("audio_path")
@@ -656,10 +657,27 @@ class ProjectManager:
             return None
         if clip:
             self._dropped_clips.add(clip)
-        if chunk is not None and chunk.get("status") == "generating" \
-                and all(row.uid != end.row.uid for row in self._rendering):
-            chunk["status"] = self._clip_status(chunk, lines) if why and lines else "pending"
+        if chunk is not None and chunk.get("status") == "generating":
+            self._release(chunk, lines, self._rendering_uids())
         return why
+
+    def _rendering_uids(self):
+        """The uids of the lines that a render works on; caller holds _chunks_lock or its in_process()."""
+        return {row.uid for row in self._rendering}
+
+    def _release(self, chunk, lines, rendering):
+        """Give a line that is left "generating", and that no render works on (`rendering`: _rendering_uids), the status
+        of its clip (_clip_status). While nobody can tell whether the clip that it has is current (`lines` None: the
+        voices or the settings cannot be read, or the reference of its voice is in use) it stays "generating", and
+        _refresh releases it. Returns whether it was released. Caller holds _chunks_lock.
+        CLAUDE CODE: A render that did not get to a line takes nothing from it: a cancelled Regenerate All leaves
+        every current clip done."""
+        if chunk.get("status") != "generating" or chunk["uid"] in rendering:
+            return False
+        if (lines is None or lines.in_use(chunk)) and self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes")):
+            return False
+        chunk["status"] = self._clip_status(chunk, lines) if lines else "pending"
+        return True
 
     def _end_renders(self, ends):
         """The renders of these lines (_RenderEnd) have ended: record what they made, by the rule of _outdated.
@@ -767,16 +785,18 @@ class ProjectManager:
         return deleted
 
     def remove_render_leftovers(self):
-        """Delete what a render of an earlier run of the app left when it was stopped: its temporary files, and
-        clips of lines that name another one. A clip whose line is gone stays: Undo may bring the line back.
-        Call it as resume_interrupted_checks. Returns the number of clips deleted. Raises OSError, with every
-        clip left, while ends of renders wait that cannot be written."""
+        """Delete what a render or an export of an earlier run of the app left when it was stopped: their temporary
+        files and folders, and clips of lines that name another one. A clip whose line is gone stays: Undo may bring
+        the line back. Call it as resume_interrupted_checks, while no export runs. Returns the number of clips deleted.
+        Raises OSError, with every clip left, while ends of renders wait that cannot be written."""
         with self._chunks_lock:
             if self._rendering:
                 return 0
             for name in os.listdir(self.root_dir):
                 if name.startswith(("temp_batch_", "temp_chunk_")) and name.endswith(".wav"):
                     _remove_unless_in_use(os.path.join(self.root_dir, name))
+                elif name.startswith("temp_merge_") and os.path.isdir(os.path.join(self.root_dir, name)):
+                    shutil.rmtree(os.path.join(self.root_dir, name), ignore_errors=True)
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
             if chunks and self._unsaved_ends:
                 self._write_lines(chunks)       # until then the file names the clips of before
@@ -918,19 +938,19 @@ class ProjectManager:
         return jobs
 
     def reset_interrupted_renders(self):
-        """Lines an earlier run of the app left "generating" go back to pending. Call it as
-        resume_interrupted_checks. Returns their number."""
+        """Lines that an earlier run of the app left "generating" get the status of their clips (_release); those
+        that cannot be judged now wait for _refresh. Call it as resume_interrupted_checks. Returns the number released."""
         if not os.path.exists(self.chunks_path):
             return 0
+        lines = self._lines_now()
+        if lines is not None:
+            lines.read_references(self._references_in_use)
         with self._chunks_lock:
-            chunks = self._read_chunks()
-            stuck = [c for c in chunks if c.get("status") == "generating"
-                     and all(row.uid != c["uid"] for row in self._rendering)]
-            for chunk in stuck:
-                chunk["status"] = "pending"
-            if stuck:
+            chunks, rendering = self._read_chunks(), self._rendering_uids()
+            released = [c for c in chunks if self._release(c, lines, rendering)]
+            if released:
                 self._write_lines(chunks)
-        return len(stuck)
+        return len(released)
 
     def reset_after_open(self):
         """Forget what is in memory about the project that was open: call it after
@@ -1365,10 +1385,6 @@ class ProjectManager:
             self._write_lines(self._numbered(rows))
         return rows, put
 
-    def save_chunks(self, chunks):
-        with self._chunks_lock:
-            atomic_json_write(chunks, self.chunks_path)
-
     def insert_chunk(self, after_uid):
         """Insert an empty line after the line `after_uid`. Returns the new list. Raises LineGone."""
         with self._chunks_lock:
@@ -1419,8 +1435,10 @@ class ProjectManager:
         Raises LineGone when that line is gone, or no line is left.
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
-        line was deleted: it comes back pending, or its clip is checked again."""
-        checks, config = [], None
+        line was deleted: it comes back with the status of its clip (_release), or its clip is checked again."""
+        checks, config, lines = [], None, None
+        if chunk_data.get("status") == "generating" and (lines := self._lines_now()) is not None:
+            lines.read_references(self._references_in_use)
         with self._chunks_lock:
             if after_uid is not None:
                 chunks, before = self._find_line(after_uid)
@@ -1433,7 +1451,7 @@ class ProjectManager:
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
                 chunk_data["uid"] = _new_uid()
             if chunk_data.get("status") == "generating":
-                chunk_data["status"] = "pending"
+                self._release(chunk_data, lines, self._rendering_uids())
             elif chunk_data.get("status") == "checking":
                 config = self._load_config()
                 checks = self._interrupted_check_jobs([chunk_data], config)
@@ -1483,10 +1501,6 @@ class ProjectManager:
             return chunk
 
     # --- Render provenance ---------------------------------------------------
-
-    def render_signature(self, chunk, voice_config, config):
-        """_LineRoutes.signature of one line. Raises RouteError when nothing renders it."""
-        return _LineRoutes(voice_config, config).signature(chunk)
 
     def route_errors(self, speakers=None, config=None):
         """{speaker: reason} of those of `speakers` (default: of all lines) that nothing renders, for
@@ -1586,8 +1600,9 @@ class ProjectManager:
     def refresh_stale(self):
         """Mark done chunks whose clip no longer matches their current text,
         voice or route, or is missing or damaged, as pending (the old audio stays until
-        re-rendered). Lines whose voice has a reference that cannot be read now keep their
-        status. Returns the chunk list."""
+        re-rendered), and give lines left "generating" the status of their clips (_release).
+        Lines whose voice has a reference that cannot be read now keep their status. Returns the
+        chunk list."""
         return self._refresh()[0]
 
     def _refresh(self, every_clip=False):
@@ -1606,13 +1621,15 @@ class ProjectManager:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else None
             if chunks is None:
                 return self._build_chunks(), set(), None
+            rendering = self._rendering_uids()
+            released = [c for c in chunks if c.get("status") == "generating" and self._release(c, lines, rendering)]
             done = self._clips_of_done(chunks)
             damaged = {clip for clip in done if not self._is_intact(*clip)} if every_clip else self._damaged_clips(done)
             stale = [c for c in chunks if c.get("status") == "done"
                      and ((c.get("audio_path"), c.get("clip_bytes")) in damaged or not lines.is_current(c))]
             for chunk in stale:
                 chunk["status"] = "pending"
-            if stale:
+            if stale or released:
                 self._write_lines(chunks)
             else:
                 self._done_clips = done

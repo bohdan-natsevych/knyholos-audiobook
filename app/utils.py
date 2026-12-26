@@ -302,9 +302,35 @@ def lines_lock(chunks_path):
 
 def replace_with_retries(tmp_path, target_path, max_retries):
     """os.replace with exponential backoff for Windows file locks (Access is denied / file in use)."""
+    _retry_while_in_use(lambda: os.replace(tmp_path, target_path), max_retries)
+
+
+def remove_with_retries(path, max_retries=5):
+    """os.remove as replace_with_retries does it: another program may read the file for a moment. A file that is not
+    there is no error."""
+    with contextlib.suppress(FileNotFoundError):
+        _retry_while_in_use(lambda: os.remove(path), max_retries)
+
+
+def clear_lines_or_exit(chunks_path):
+    """Delete chunks.json, so that the Editor makes its lines from the new script: for a script or review process at its
+    end, under lines_lock and before it writes anything. While another program keeps the file open, the process ends
+    with exit code 1 and the old script keeps its lines."""
+    if not os.path.exists(chunks_path):
+        return
+    try:
+        remove_with_retries(chunks_path)
+    except OSError as e:
+        print(f"Error: chunks.json is in use by another program, so the new script is not written ({e}). "
+              "Close what uses it and run again: a run with an LLM goes on from its checkpoint.")
+        sys.exit(1)
+    print("Cleared old chunks.json")
+
+
+def _retry_while_in_use(action, max_retries):
     for attempt in range(max_retries):
         try:
-            os.replace(tmp_path, target_path)
+            action()
             return
         except OSError as e:
             # CLAUDE CODE: The message is in the language of Windows; the codes are not.

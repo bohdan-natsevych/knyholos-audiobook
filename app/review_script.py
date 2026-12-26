@@ -18,8 +18,8 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_in_chunks,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_differences, word_spans, words, words_beyond)
-from utils import (atomic_json_write, fix_mixed_script_speakers, get_speaker, is_gemini_model, lines_lock,
-                   multi_voice_or_exit, read_json_object, read_or_exit, save_narration)
+from utils import (atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker, is_gemini_model,
+                   lines_lock, multi_voice_or_exit, read_json_object, read_or_exit, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
 from speaker_checks import check_lines, load_inputs, undecided_note, unnamed_labels
@@ -806,11 +806,8 @@ def main():
     # can only cause the review to be redone.
     chunks_path = data_path("chunks.json")
     with lines_lock(chunks_path):
+        clear_lines_or_exit(chunks_path)
         atomic_json_write(output, script_path)
-        # The Editor makes its lines from the new script.
-        if os.path.exists(chunks_path):
-            os.remove(chunks_path)
-            print("Cleared old chunks.json")
     if failed_ranges:
         atomic_json_write({"script_sha": _sha(output), "settings_sha": settings_sha,
                            "ranges": failed_ranges}, REVIEW_FAILED_PATH)

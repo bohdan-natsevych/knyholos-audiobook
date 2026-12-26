@@ -17,8 +17,8 @@ from jobs import stage_run
 from paths import config_path, data_dir, data_path
 from speaker_checks import undecided_note
 from speaker_names import label_text
-from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, fix_mixed_script_speakers, get_speaker,
-                   is_gemini_model, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
+from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers,
+                   get_speaker, is_gemini_model, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
                    source_id, without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -617,17 +617,16 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
     the review, and the project's narration mode, see utils.read_narration), clear stale
     chunks.json and print the comparison of the script with the whole book."""
     output_path = data_path("annotated_script.json")
-    # CLAUDE CODE: The mode changes together with the script, so a run that is refused or
-    # fails leaves the old script its mode. First, since the app can have state.json open for a
-    # moment: the old script then keeps its book passages too.
-    save_narration(data_dir(), **narration)
     chunks_path = data_path("chunks.json")
     with lines_lock(chunks_path):
+        # CLAUDE CODE: The old lines go first, since the app can have chunks.json open for a moment: a run that ends
+        # here leaves the old script with its lines. The mode changes together with the script, so a run that is
+        # refused or fails leaves the old script its mode; before the book passages, since the app can have
+        # state.json open for a moment too.
+        clear_lines_or_exit(chunks_path)
+        save_narration(data_dir(), **narration)
         atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
         atomic_json_write(all_entries, output_path)
-        if os.path.exists(chunks_path):
-            os.remove(chunks_path)
-            print("Cleared old chunks.json")
 
     spoken = [e for e in all_entries if e.get("structure") != SCENE_BREAK]
     speakers = set(entry.get("speaker") or entry.get("type") or "UNKNOWN" for entry in spoken)

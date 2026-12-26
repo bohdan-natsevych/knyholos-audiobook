@@ -1577,13 +1577,12 @@ def render_without_tts(data_dir, indices=None):
     chunks_path = os.path.join(data_dir, "chunks.json")
     chunks, voices = (json.loads(read(os.path.join(data_dir, name))) for name in ("chunks.json", "voice_config.json"))
     config = config_store.effective(os.path.join(data_dir, "config.json"))
-    pm = project.ProjectManager(data_dir)
     os.makedirs(os.path.join(data_dir, "voicelines"), exist_ok=True)
     for chunk in chunks if indices is None else [chunks[i] for i in indices]:
         path = f"voicelines/{TEST_PREFIX}{chunk['uid']}.wav"
         write_wav(os.path.join(data_dir, path))
         with mock.patch.dict(os.environ, {paths.DATA_DIR_ENV: data_dir}):   # where the reference clips are
-            signature = pm.render_signature(chunk, voices, config)
+            signature = project._LineRoutes(voices, config).signature(chunk)
         chunk.update(status="done", audio_path=path, check=None, render_sig=signature,
                      clip_bytes=os.path.getsize(os.path.join(data_dir, path)))
     with open(chunks_path, "w", encoding="utf-8") as f:
