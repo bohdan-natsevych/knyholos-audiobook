@@ -26,10 +26,13 @@ class Profile:
     letter, by alphabet; `weak_zero`: words for 0 that are also a letter or a sound ("oh"), a digit only beside other
     numbers; `marks`: (sign, words) of the signs said after a number ("%": "percent"), matched by stem
     (`stem_marks`, Russian case forms) or as the word with or without a plural "s"; `number_sign`, `sign_words`: words
-    for "№" and minus before a number; `range_words`: a word between two numbers that makes them a pair ("ten to
-    twelve"), `range_from` one before it; `pair_words`: other words that may stand between the two numbers of a pair
-    written in digits ("2-3": "two or three"); `time_words`: words that may follow the hour of a time; `point_words`:
-    words between the whole part and the decimals of a decimal said by its digits ("six point seventy"); `article`: the
+    for "№" and minus before a number; `mark_abbreviations`: {abbreviation, normalized with its dot: sign} of signs
+    written after a number («40 руб.»); `minor_units`: {sign of money: sign of its hundredth part} ("$": "¢");
+    `range_words`: a word between two numbers that makes them a pair ("ten to twelve"; "from" before it is a word of
+    its own); `pair_words`: other words that may stand between the two numbers of a pair written in digits ("2-3":
+    "two or three"); `time_words`: words that may follow the hour of a time; `point_words`: words between the whole
+    part and the decimals of a decimal said by its digits ("six point seventy"); `fraction_joiners`: a word between a
+    whole number and a fraction below one that add up («два и пять десятых»); `article`: the
     words around an ordinal said with them ("the fourth of July"); `denominators`: {word: n} of fractions ("half",
     «треть»); `decimal_comma`: whether "1,5" is a decimal; `roman_letter`: whether a lone I, V or X is a Roman
     numeral (in a Cyrillic text it is no word of its own)."""
@@ -40,11 +43,13 @@ class Profile:
     marks: tuple
     number_sign: tuple
     sign_words: tuple
+    mark_abbreviations: dict
+    minor_units: dict
     range_words: tuple
-    range_from: tuple
     pair_words: tuple
     time_words: tuple
     point_words: tuple
+    fraction_joiners: tuple
     article: tuple
     denominators: dict
     decimal_comma: bool
@@ -109,9 +114,10 @@ PROFILES = {
         marks=(("%", ("percent",)), ("%", ("per", "cent")), ("°C", ("degree", "celsius")),
                ("°F", ("degree", "fahrenheit")), ("°", ("degree",)), ("$", ("dollar",)), ("€", ("euro",)),
                ("£", ("pound",)), ("₽", ("ruble",)), ("₽", ("rouble",)), ("am", ("a", "m")), ("am", ("am",)),
-               ("pm", ("p", "m")), ("pm", ("pm",))),
-        number_sign=("number", "numbers"), sign_words=("minus",), range_words=("to", "through"), range_from=("from",),
-        pair_words=("or",), time_words=("oclock", "hours"), point_words=("point", "dot"), article=("the", "of"),
+               ("pm", ("p", "m")), ("pm", ("pm",)), ("¢", ("cent",)), ("p", ("penny",)), ("p", ("pence",))),
+        number_sign=("number", "numbers"), sign_words=("minus",), mark_abbreviations={},
+        minor_units={"$": "¢", "€": "¢", "£": "p"}, range_words=("to", "through"), pair_words=("or",),
+        time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
         decimal_comma=False, roman_letter=False, stem_marks=False),
     "ru": Profile(
@@ -121,7 +127,7 @@ PROFILES = {
             ("т. к.", ("так как",)), ("н. э.", ("нашей эры",)), ("г.", ("год", "город")), ("гг.", ("годы",)),
             ("в.", ("век",)), ("вв.", ("века",)), ("др.", ("другие",)), ("см.", ("смотри",)),
             ("стр.", ("страница",)), ("ул.", ("улица",)), ("д.", ("дом",)), ("кв.", ("квартира",)),
-            ("руб.", ("рублей", "рубль")), ("коп.", ("копеек",)), ("км", ("километров", "километр")),
+            ("руб.", ("рублей", "рубль")), ("коп.", ("копеек",)), ("проц.", ("процентов", "процент")), ("км", ("километров", "километр")),
             ("кг", ("килограммов", "килограмм")), ("ч.", ("час", "часть")), ("мин.", ("минут",)),
             ("сек.", ("секунд",)), ("им.", ("имени",)), ("св.", ("святой",)), ("проф.", ("профессор",)),
             ("акад.", ("академик",)), ("ст.", ("станция", "статья", "старший")), ("обл.", ("область",)),
@@ -130,9 +136,13 @@ PROFILES = {
             ("км/ч", ("километров в час", "километра в час")), ("&", ("и",))], _RU_UNITS_AFTER_NUMBER),
         letters={"latin": _RU_LATIN_LETTERS, "cyrillic": _RU_LETTERS}, weak_zero=(),
         marks=(("%", ("процент",)), ("°C", ("градус", "цельси")), ("°F", ("градус", "фаренгейт")), ("°", ("градус",)),
-               ("$", ("доллар",)), ("€", ("евро",)), ("£", ("фунт",)), ("₽", ("рубл",))),
-        number_sign=("номер",), sign_words=("минус",), range_words=("до",), range_from=("от",), pair_words=("или",),
-        time_words=("час", "часа", "часов"), point_words=("запятая", "точка", "и", "целых", "целая"), article=(),
+               ("$", ("доллар",)), ("€", ("евро",)), ("£", ("фунт",)), ("₽", ("рубл",)), ("коп", ("копе",)),
+               ("¢", ("цент",))),
+        number_sign=("номер",), sign_words=("минус",),
+        mark_abbreviations={"руб.": "₽", "р.": "₽", "проц.": "%", "коп.": "коп"},
+        minor_units={"₽": "коп", "$": "¢", "€": "¢"}, range_words=("до",), pair_words=("или",),
+        time_words=("час", "часа", "часов"), point_words=("запятая", "точка", "целых", "целая"),
+        fraction_joiners=("и",), article=(),
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
                       **dict.fromkeys(("треть", "трети", "третью", "третей"), 3),
                       **dict.fromkeys(("четверть", "четверти", "четвертью", "четвертей"), 4)},
@@ -267,8 +277,9 @@ _OTHER_LETTER_NAMES = {
 
 # --- Numbers --------------------------------------------------------------------------------------------------------
 
-# A piece of a number said in parts: the words or the dash between the two numbers of a pair.
-JOIN = "-"
+# Pieces of a number said in parts: the words or the dash between the two numbers of a pair, and the word for the
+# decimal point.
+JOIN, POINT = "-", "."
 
 
 @dataclass(frozen=True)
@@ -277,7 +288,8 @@ class Num:
     `digits`: how the text writes it in digits ("0023", "5.30"), "" for words; `kind` "num", "pair" (two numbers joined
     by a dash or a range word, `parts`), "time" (`parts` hour and minutes) or "groups" (three digit groups or more);
     `mark` a sign said with it ("%", "$", "№", "°C", "am", "s" of a decade); `glued` a Russian word fused to it
-    («5-летний»); `ending` the letters of its ending as written ("st", «м» of «5-м»), which say nothing of its value; `time`: a decimal in digits that may be a time ("5.30"); `weak`: a weak zero ("oh"); `code`: a
+    («5-летний»); `ending` the letters of its ending as written ("st", «м» of «5-м»), which say nothing of its value;
+    `after_dash`: the second number of a transcript's pair, which it has as two numbers ("1-2": clip_check._units); `time`: a decimal in digits that may be a time ("5.30"); `weak`: a weak zero ("oh"); `code`: a
     pair of digit groups that is no range ("12-12")."""
     value: Fraction = None
     digits: str = ""
@@ -287,6 +299,7 @@ class Num:
     mark: str = ""
     glued: str = ""
     ending: str = ""
+    after_dash: bool = False
     ordinal: bool = False
     time: bool = False
     weak: bool = False
@@ -319,9 +332,15 @@ def _parts_of(text, prof):
     if ":" in text:
         hour, minutes = text.split(":")
         return Num(kind="time", parts=(_whole(hour), _whole(minutes)), digits=text)
+    if text[-1] in _VULGAR:
+        return Num(int(text[:-1] or 0) + _VULGAR[text[-1]])
+    if " " in text and "/" in text:
+        whole, fraction = text.split()
+        a, b = fraction.split("/")
+        return Num(int(whole) + Fraction(int(a), int(b)))
     if "/" in text:
         a, b = text.split("/")
-        return Num(Fraction(int(a), int(b))) if int(b) else _whole(a + b)
+        return Num(Fraction(int(a), int(b)), text) if int(b) else _whole(a + b)
     if re.fullmatch(r"\d{1,3}(?:[,\u00a0\u202f ]\d{3})+", text):
         return _whole(re.sub(r"\D", "", text))
     m = re.fullmatch(r"(\d+)[.,](\d+)", text)
@@ -333,7 +352,12 @@ def _parts_of(text, prof):
     return _whole(text)
 
 
-_NUMBER = r"(?:[1-9]\d{0,2}(?:[,\u00a0\u202f ]\d{3})+(?!\d|[.,]\d)|\d{1,2}:\d{2}(?!\d)|\d+/\d+|\d+(?:{sep}\d+)?)"
+# The fractions written as one character ("2½"), and a whole number with a fraction after a space ("3 1/2").
+_VULGAR = {"½": Fraction(1, 2), "¼": Fraction(1, 4), "¾": Fraction(3, 4), "⅓": Fraction(1, 3), "⅔": Fraction(2, 3),
+           "⅛": Fraction(1, 8), "⅜": Fraction(3, 8), "⅝": Fraction(5, 8), "⅞": Fraction(7, 8)}
+VULGAR_FRACTION = re.compile(rf"\d*[{''.join(_VULGAR)}]")
+_NUMBER = (r"(?:[1-9]\d{0,2}(?:[,\u00a0\u202f ]\d{3})+(?!\d|[.,]\d)|\d{1,2}:\d{2}(?!\d)|\d*[" + "".join(_VULGAR)
+           + r"]|\d+ [1-9]/\d{1,2}(?![\d/])|\d+/\d+|\d+(?:{sep}\d+)?)")
 _DASH = r"(?:\s?[-\u2010\u2011\u2013\u2014]\s?|:(?!\d{2}(?!\d)))"
 
 
@@ -343,7 +367,7 @@ def _digits_pattern(prof):
         r"(?P<sign>(?<![\w.,\d])[-\u2212\u2013](?=[$€£₽]?\d))?"
         r"(?P<pre>[$€£₽]|№\s?|#(?=\d)|Nos?\.\s?)?"
         rf"(?<![^\W_])(?P<body>{number}(?:{_DASH}{number})*)"
-        r"(?P<suffix>-?[^\W\d_]+)?"
+        r"(?P<suffix>-?[^\W\d_]+|['\u2019]s(?![^\W\d_]))?"
         r"(?P<post>\s?(?:%|°\s?[CF](?![^\W\d_])|°|€|₽" + (r"|(?i:[ap]\.?m\.?)(?![^\W_])" if prof.code == "en" else "")
         + r"))?")
 
@@ -378,7 +402,7 @@ def digit_numbers(text, language):
             consumed = False    # a unit glued to the number («100м»)
         elif suffix and prof.code == "en" and letters in ("st", "nd", "rd", "th"):
             num = replace(num, ordinal=True, ending=letters)
-        elif suffix and prof.code == "en" and letters == "s":
+        elif suffix and prof.code == "en" and letters in ("s", "'s", "\u2019s"):
             num = replace(num, mark="s")
         elif suffix and prof.code == "en" and letters in ("am", "pm"):
             num = replace(num, mark=letters)
@@ -494,6 +518,10 @@ _DECIMAL_POINT = {"en": {"point"}, "ru": {"запятая"}}
 _WHOLE_WORDS = {"ru": {"целая", "целых", "целой", "целую"}, "en": set()}
 _FRACTION_PLACES = {"ru": {"десят": 1, "сот": 2, "тысячн": 3, "десятитысячн": 4}, "en": {}}
 _HALF_AFTER = {"ru": [("с", "половиной")], "en": [("and", "a", "half")]}
+# The forms of a Russian ordinal that name parts of a whole after a cardinal (Reader.denominator).
+_RU_FRACTION_ENDINGS = ("ых", "ая", "ой", "ую", "ыми", "ым")
+# Scale words written short, with a dot after them that is no stop («5 тыс. рублей»).
+_SCALE_ABBREVIATIONS = {"ru": {"тыс", "млн", "млрд"}}
 # Which kinds may follow which inside one group below a thousand.
 _FOLLOWS = {None: {"hundreds", "tens", "teen", "unit", "half"}, "hundreds": {"tens", "teen", "unit"},
             "hundred": {"tens", "teen", "unit"}, "tens": {"unit"}, "teen": set(), "unit": set(), "half": set()}
@@ -512,13 +540,15 @@ def numbers(items, gaps, lang, weak=False):
     "the" and "of" of an ordinal, a scale word ("5 тысяч"), a denominator ("two thirds"), the words of its mark ("five
     percent"), and joins a second number by a range word into a pair (two number words joined by a dash are two
     numbers, «девять – девять», as written in digits they are a pair: digit_numbers). `weak`: the text is a transcript: a weak
-    zero ("oh") beside a number is 0, and it has no pairs (a pair of the line is said by two numbers, says_number)."""
+    zero ("oh") beside a number is 0, it has no pairs (a pair of the line is said by two numbers, says_number), and
+    "point" without a whole number before it is a word ("at that point two men"). The dot after a scale word written
+    short («5 тыс. рублей») is no stop."""
     prof = PROFILES.get(lang)
     if prof is None:
         return [(n, n, item) for n, item in enumerate(items) if isinstance(item, Num)]
-    stops = {k for k, gap in enumerate(gaps) if gap == "stop" or gap == "comma" and not (
-        _scale(items, k, lang) or _scale(items, k - 1, lang))}
-    reader = _Reader(items, gaps, stops, prof, pairs=not weak)
+    stops = {k for k, gap in enumerate(gaps) if gap == "stop" and not (k and items[k - 1] in _SCALE_ABBREVIATIONS.get(
+        lang, ())) or gap == "comma" and not (_scale(items, k, lang) or _scale(items, k - 1, lang))}
+    reader = _Reader(items, gaps, stops, prof, weak)
     out, n = [], 0
     while n < len(items):
         found = reader.number_at(n)
@@ -541,10 +571,11 @@ def _scale(items, k, lang):
 
 
 class _Reader:
-    """Reads the numbers of `items` (numbers)."""
+    """Reads the numbers of `items` (numbers); `weak`: of a transcript."""
 
-    def __init__(self, items, gaps, stops, prof, pairs=True):
-        self.items, self.gaps, self.stops, self.prof, self.lang, self.pairs = items, gaps, stops, prof, prof.code, pairs
+    def __init__(self, items, gaps, stops, prof, weak=False):
+        self.items, self.gaps, self.stops, self.prof, self.lang = items, gaps, stops, prof, prof.code
+        self.weak = weak
 
     def word(self, i):
         return self.items[i] if 0 <= i < len(self.items) and isinstance(self.items[i], str) else None
@@ -556,8 +587,6 @@ class _Reader:
     def number_at(self, n):
         """(n, last item, Num) of the number that begins at items[n], None for none."""
         prof, i = self.prof, n
-        from_ = self.word(i) in prof.range_from
-        i += from_
         sign = self.word(i) in prof.sign_words and self.joined(i + 1)
         i += sign
         number_sign = self.word(i) in prof.number_sign and self.joined(i + 1)
@@ -572,7 +601,8 @@ class _Reader:
         last, num = core
         if not num.ordinal and num.kind == "num":
             last, num = self.denominator(last, num)
-        if self.pairs and num.kind != "pair" and self.joined(last + 1):
+            last, num = self.fraction_added(last, num)
+        if not self.weak and num.kind != "pair" and self.joined(last + 1):
             j = last + 2 if self.word(last + 1) in prof.range_words and self.joined(last + 2) else None
             second = self.core(j) if j is not None else None
             if second:
@@ -580,7 +610,7 @@ class _Reader:
         last, num = self.marks(last, num)
         if article and self.word(last + 1) == prof.article[1] and self.joined(last + 1):
             last += 1
-        if (from_ and num.kind != "pair") or (article and not num.ordinal):
+        if article and not num.ordinal:
             return None
         if sign:
             num = replace(num, sign="-")
@@ -621,10 +651,31 @@ class _Reader:
             entry = number_word(word[:-1] if word.endswith("s") else word, self.lang)
             d = entry.value if entry and entry.ordinal and entry.kind in ("unit", "teen", "tens") and entry.value > 2 \
                 else None
+        elif d is None and self.lang == "ru" and word.endswith(_RU_FRACTION_ENDINGS):
+            # «две пятых», «одна пятая», «пять десятых»: an ordinal in these forms after a cardinal names its parts.
+            entry = number_word(word, self.lang)
+            d = entry.value if entry and entry.ordinal and entry.value > 2 else None
         return (last + 1, replace(num, value=num.value / d, digits="")) if d else (last, num)
 
+    def fraction_added(self, last, num):
+        """A whole number and a fraction below one joined by a word that adds them («два и пять десятых", "two and
+        three quarters")."""
+        k = last + 1
+        if num.value.denominator != 1 or self.word(k) not in self.prof.fraction_joiners or not self.joined(k + 1):
+            return last, num
+        second = self.core(k + 1)
+        if second is None or second[1].kind != "num" or second[1].ordinal:
+            return last, num
+        end, part = self.denominator(*second)
+        if not 0 < part.value < 1:
+            return last, num
+        return end, replace(num, value=num.value + part.value, digits="")
+
     def marks(self, last, num):
-        """The number with the sign said after it ("five percent", "seven p m")."""
+        """The number with the sign said or written after it ("five percent", "seven p m", «40 руб.»)."""
+        written = self.prof.mark_abbreviations.get(self.word(last + 1)) if self.joined(last + 1) else None
+        if written:
+            return last + 1, replace(num, mark=num.mark or written)
         for mark, words in self.prof.marks:
             k = last + 1
             # A sign spelled by letters ("p.m.") has a dot between them.
@@ -654,7 +705,7 @@ class _Reader:
                     entry = NumberWord(1, "unit")
                 else:
                     return i, Num(Fraction(1))
-            elif word(i) in _DECIMAL_POINT.get(lang, ()):
+            elif word(i) in _DECIMAL_POINT.get(lang, ()) and not self.weak:
                 value, k = self.fraction_after(i, Fraction(0))
                 return (k - 1, Num(value)) if k > i else None
             else:
@@ -731,9 +782,11 @@ def _says_pieces(num, pieces):
     """Whether the heard `pieces` (digit strings, JOIN, ("value", v); a tuple) read the number `num` written in digits
     by its digits: as a whole, one by one, in pairs after a first group of one or two digits ("nineteen forty-one", "two
     fourteen"; a pair with a leading zero is said digit by digit, "nineteen oh five"); a time as its hour and minutes
-    ("seven oh five", nothing for ":00"); a pair as both numbers, its second year also in full ("1914-18": "1914 to
-    1918"), with or without a word between them; groups one after another; a decimal as its whole part and then its
-    decimals ("six seventy" for "6.70")."""
+    ("seven oh five", nothing for ":00", "fourteen hundred" for "14:00"); a pair, or two numbers joined by a slash
+    ("24/7"), as both numbers, its second year also in full ("1914-18": "1914 to 1918"), with or without a word between
+    them; groups one after another; leading zeros and then the rest ("0600": "oh six hundred"); a decimal as its whole
+    part, the point word (POINT) and its decimals, or without the point when it has two decimals or more ("six
+    seventy" for "6.70")."""
     if num.kind == "pair":
         lo, hi = num.parts
         his = [hi]
@@ -757,9 +810,15 @@ def _says_pieces(num, pieces):
     elif len(pieces) == 1 and pieces[0] == (num.digits if num.digits.isdigit() else str(num.value)):
         return True
     digits = num.digits
+    slash = re.fullmatch(r"(\d+)/(\d+)", digits)
+    if slash:   # "24/7", "9/11", "1941/42" said as two numbers
+        return _says_pieces(Num(kind="pair", parts=(_whole(slash[1]), _whole(slash[2])), digits=digits), pieces)
     if digits.isdigit() and len(digits) >= 2:
         if pieces == tuple(digits):
             return True
+        rest = digits.lstrip("0")
+        if rest and len(rest) < len(digits) and pieces == ("0",) * (len(digits) - len(rest)) + (rest,):
+            return True     # "0600": "oh six hundred"
         if len(digits) >= 3:
             first = len(digits) % 2 or 2
             groups = [digits[:first]] + [digits[k:k + 2] for k in range(first, len(digits), 2)]
@@ -768,7 +827,14 @@ def _says_pieces(num, pieces):
     decimal = re.fullmatch(r"(\d+)[.,](\d+)", digits)
     if decimal:
         whole, fraction = decimal.groups()
-        return (num.time and _says_time(_whole(whole), fraction, pieces)) or any(
+        if num.time and _says_time(_whole(whole), fraction, pieces):
+            return True
+        if POINT in pieces:
+            k = pieces.index(POINT)
+            return (_says_pieces(_whole(whole), pieces[:k]) or not pieces[:k] and int(whole) == 0) \
+                and _says_pieces(_whole(fraction), pieces[k + 1:])
+        # Without the point only two decimals or more: "six seventy" is a price, "one five" no 1.5.
+        return len(fraction) >= 2 and any(
             _says_pieces(_whole(whole), pieces[:k]) and _says_pieces(_whole(fraction), pieces[k:])
             for k in range(1, len(pieces)))
     return False
@@ -786,6 +852,9 @@ def digit_window(num):
     if num.kind == "groups":
         windows = [digit_window(part) for part in num.parts]
         return None if None in windows else (sum(w[0] for w in windows), sum(w[1] for w in windows))
+    slash = re.fullmatch(r"(\d+)/(\d+)", num.digits)
+    if slash:
+        return len(slash[1]) + len(slash[2]), len(slash[1]) + max(len(slash[1]), len(slash[2]))
     if num.time or not num.digits.isdigit():
         return None
     return len(num.digits), len(num.digits)
@@ -802,6 +871,8 @@ def heard_digits(num):
 
 def _says_time(hour, minutes, pieces):
     """Whether `pieces` (_says_pieces) read a time: its hour, then its minutes (_minute_readings)."""
+    if minutes == "00" and hour.digits.isdigit() and pieces == (str(int(hour.digits) * 100),):
+        return True
     return any(_says_pieces(hour, pieces[:k]) and list(pieces[k:]) in _minute_readings(minutes)
                for k in range(1, len(pieces) + 1))
 
@@ -844,8 +915,9 @@ def _heard_pieces(num):
 def says_number(num, heard, lang):
     """Whether the heard stretch `heard` (normalized words and Nums, in order) says the number `num` of the line: the
     same number (key), or, for a number written in digits, its digits in one of their readings (_says_pieces), the
-    sign and the marks the same. A number in words must be heard as the same number; Whisper's comma inside one
-    («сто, двадцать») is no break."""
+    sign and the marks the same; money with two decimals also by its whole part, its sign and its hundredths with
+    their sign ("five dollars and seventy-five cents"), or by its digits without the sign ("five seventy-five"). A
+    number in words must be heard as the same number (clip_check._says reads its words again)."""
     prof = PROFILES.get(lang)
     if prof is None:
         return len(heard) == 1 and isinstance(heard[0], Num) and heard[0].key == num.key
@@ -854,30 +926,43 @@ def says_number(num, heard, lang):
     if num.glued:
         return _says_glued(num, heard, lang)
     nums = [x for x in heard if isinstance(x, Num)]
-    if not nums or any(x.glued for x in nums) or nums[0].sign != num.sign \
-            or {x.mark for x in nums} - {""} != {num.mark} - {""}:
+    if not nums or any(x.glued for x in nums) or nums[0].sign != num.sign:
+        return False
+    marks = {x.mark for x in nums} - {""}
+    money = num.mark in prof.minor_units and re.fullmatch(r"\d+[.,]\d\d", num.digits)
+    if money and _says_money(num, heard, prof):
+        return True
+    if marks != {num.mark} - {""} and not (money and not marks):
         return False
     timed = num.kind == "time" or num.time
     stretches = [[]]
     for x in heard:
         if isinstance(x, Num):
-            options = _heard_pieces(x)
+            options = _heard_pieces(x) + ([[JOIN] + p for p in _heard_pieces(x)] if x.after_dash else [])
         elif x in prof.range_words or (num.digits and x in prof.pair_words):
             options = [[JOIN]]
-        elif (timed and x in prof.time_words) or (x in prof.point_words and re.fullmatch(r"\d+[.,]\d+", num.digits)):
+        elif timed and x in prof.time_words:
             options = [[]]
+        elif x in prof.point_words and re.fullmatch(r"\d+[.,]\d+", num.digits):
+            options = [[POINT]]
         else:
             return False
         stretches = [a + b for a in stretches for b in options]
         if len(stretches) > 64:
             return False
-    if any(_says_pieces(num, tuple(p for p in pieces if p != JOIN) if timed else tuple(pieces)) for pieces in stretches):
-        return True
-    if not num.digits and all(isinstance(x, Num) and not x.digits for x in heard) and len(heard) > 1:
-        words = [w for x in heard for w in _number_words(x, lang)]
-        found = numbers(words, [""] * len(words), lang)
-        return len(found) == 1 and found[0][:2] == (0, len(words) - 1) and found[0][2].key == num.key
-    return False
+    return any(_says_pieces(num, tuple(p for p in pieces if p != JOIN) if timed else tuple(pieces))
+               for pieces in stretches)
+
+
+def _says_money(num, heard, prof):
+    """Whether `heard` says the money `num` ("$5.75") by its whole part with its sign, a joining word or none, and its
+    hundredths with the sign of the hundredth part ("five dollars and seventy-five cents")."""
+    whole, cents = re.split(r"[.,]", num.digits)
+    if len(heard) == 3 and isinstance(heard[1], str) and heard[1] in prof.fraction_joiners:
+        heard = [heard[0], heard[2]]
+    return len(heard) == 2 and all(isinstance(x, Num) and x.kind == "num" and not x.ordinal for x in heard) \
+        and heard[0].value == int(whole) and heard[0].mark == num.mark \
+        and heard[1].value == int(cents) and heard[1].mark == prof.minor_units[num.mark]
 
 
 def written(num):
@@ -886,15 +971,6 @@ def written(num):
     if num.kind != "num" or not (num.value.denominator != 1 or re.match(r"0\d", num.digits)):
         return None
     return re.sub(r"\D", ".", num.digits)
-
-
-def _number_words(num, lang):
-    """A heard number in words, said again (for a number that a comma broke in two)."""
-    from num2words import num2words
-    try:
-        return num2words(int(num.value), lang=lang).replace("-", " ").replace(",", "").split()
-    except (TypeError, ValueError, OverflowError, NotImplementedError):
-        return ["?"]
 
 
 # The stems that Russian joins a number with to a word («пятилетний», «трехэтажный», «стометровый»).

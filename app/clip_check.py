@@ -87,11 +87,13 @@ _NOT_CONTRACTION = {"en": re.compile(r"n['\u2019]t\b|\bcannot\b", re.IGNORECASE)
 _NEGATION_FORMS = {"ru": {"ни": "не", "нету": "нет", "безо": "без"}}
 # A negation glued to the word after it, as Russian writes «не» before many words and Whisper often does, or a
 # negating prefix ("impossible", «безопасный»): it counts where the other text has that word without it
-# (_NEGATION_REST_MATCH alike) and at least _NEGATION_REST_LETTERS letters remain. {prefix: the negation it is}.
+# (_NEGATION_REST_MATCH alike, a rest under _NEGATION_FUZZY_LETTERS letters the same) and at least
+# _NEGATION_REST_LETTERS letters remain. {prefix: the negation it is}.
 _NEGATION_PREFIXES = {"ru": {"не": "не", "ни": "не", "без": "без", "бес": "без"},
                       "en": {p: "not" for p in ("un", "in", "im", "il", "ir", "dis", "non")}}
 _NEGATION_REST_LETTERS = 3
 _NEGATION_REST_MATCH = 0.8
+_NEGATION_FUZZY_LETTERS = 5
 # The tokens of units in the compared words (_compared): no normalized word begins with these characters. A number
 # that the transcript has and the line does not keeps _NUMBER and its key; the line's units are _UNIT and their place.
 _NUMBER, _UNIT = "\x01", "\x02"
@@ -214,11 +216,15 @@ def _units(text, language, line):
         # A transcript has no pairs (spoken_forms.numbers): its two numbers joined by a dash are two units.
         items = [part for item in items for part in (
             [(item[0], item[1], "num", replace(item[3].parts[0], sign=item[3].sign), [_digits_of(item[3].parts[0])]),
-             (item[1], item[1], "num", replace(item[3].parts[1], mark=item[3].mark), [_digits_of(item[3].parts[1])])]
+             (item[1], item[1], "num", replace(item[3].parts[1], mark=item[3].mark, after_dash=True),
+              [_digits_of(item[3].parts[1])])]
             if item[2] == "num" and item[3].kind == "pair" else [item])]
     gaps = [_gap(work[items[k - 1][1]:item[0]]) if k else "" for k, item in enumerate(items)]
+    # A sign written short after a number («40 руб.») is read as its word.
+    signs = spoken_forms.PROFILES[lang].mark_abbreviations if lang in spoken_forms.PROFILES else {}
     found = {first: (last, num) for first, last, num in spoken_forms.numbers(
-        [payload if kind in ("word", "num") else None for _, _, kind, payload, _ in items], gaps, lang, weak=not line)}
+        [payload if kind in ("word", "num") else surface[0] + "." if kind == "abbreviation" and len(surface) == 1
+         and surface[0] + "." in signs else None for _, _, kind, payload, surface in items], gaps, lang, weak=not line)}
     units, k = [], 0
     while k < len(items):
         if k in found:
@@ -456,12 +462,19 @@ def _is_code(unit):
 
 def _most_words(unit):
     """How many units of a transcript a unit of the line may be heard as: an identifier or acronym by its letters and
-    digits one by one, a number by its digits, an abbreviation by its longest reading."""
+    digits one by one, a number by its words or by its digits with a word between its parts, an abbreviation by its
+    longest reading."""
     if unit.kind in ("id", "acronym"):
         return len(unit.key)
     if unit.kind == "num":
-        return max(1, len(re.sub(r"\D", "", unit.num.digits)))
+        return max(1, len(unit.surface), _digit_count(unit.num))
     return max(map(len, unit.readings), default=1)
+
+
+def _digit_count(num):
+    if num.kind in ("pair", "time", "groups"):
+        return sum(map(_digit_count, num.parts)) + len(num.parts) - 1
+    return len(re.sub(r"\D", "", num.digits)) or 1
 
 
 def _edges(said, bounds, line, line_bounds, p):
@@ -524,11 +537,23 @@ def _says(unit, stretch, lang):
         if not unit.num.digits and "".join(w for u in stretch for w in u.surface) == "".join(unit.surface):
             return True     # the same words with other boundaries («пятью-десятью»)
         heard = [u.num if u.kind == "num" else u.token if u.kind == "word" else None for u in stretch]
-        return None not in heard and spoken_forms.says_number(unit.num, heard, lang)
+        if None not in heard and spoken_forms.says_number(unit.num, heard, lang):
+            return True
+        return len(stretch) > 1 and not unit.num.digits and _read_again(unit.num, stretch, lang)
     words = [w for u in stretch for w in u.surface]
     return any(len(reading) == len(words) and all(_ratio(x, y) >= (LAST_WORD_MATCH if len(reading) == 1 else 0.8)
                                                   for x, y in zip(reading, words))
                for reading in (*unit.readings, unit.surface))
+
+
+def _read_again(num, stretch, lang):
+    """Whether the words of a heard stretch, read again as one text of the line, are the number `num` in words:
+    Whisper's comma inside a number («сто, двадцать») or a number that the transcript reads otherwise ("point five")."""
+    words = [w for u in stretch for w in u.surface]
+    if not all(re.fullmatch(r"[^\W\d_]+", w) for w in words):
+        return False
+    found = spoken_forms.numbers(words, [""] * len(words), lang)
+    return len(found) == 1 and found[0][:2] == (0, len(words) - 1) and found[0][2].key == num.key
 
 
 def _letters_span(key, units, a, b, lang, confirmed_keys, starts, ends):
@@ -603,6 +628,7 @@ def _is_identifier(token, dot=False):
     """Whether a token of letters and digits joined by dashes, slashes or dots is an identifier (find_identifiers);
     `dot`: a dot follows it. A unit glued to a number («5км», «1941г.», spoken_forms.glued_unit) is none."""
     parts = [part.strip("()") for part in _ID_SEPARATOR.split(token)]
+    parts = ["0" if spoken_forms.VULGAR_FRACTION.fullmatch(part) else part for part in parts]
     if all(part.isdigit() for part in parts):
         return len(parts) >= 3 or (len(parts) == 2 and bool(_DIGIT_PAIR.fullmatch(token.strip("()")))
                                    and not spoken_forms.is_range(*parts))
@@ -899,7 +925,7 @@ def _negations(words, owners, raw, lang, others=()):
     the one that each stands for (_NEGATION_FORMS): the words of NEGATIONS; "not" for a token with "n't" or "cannot"
     none of whose words is "not"; a word that begins with a negation or a negating prefix (_NEGATION_PREFIXES) glued
     to a word that the words `others` of the other text have without it ("неспособных" for "способных", "impossible"
-    for "possible")."""
+    for "possible"; a short rest only as it is: "until" is no "till")."""
     forms = _NEGATION_FORMS.get(lang, {})
     listed = NEGATIONS.get(lang, set())
     found = collections.Counter(forms.get(w, w) for w in words if w in listed or w in forms)
@@ -908,7 +934,9 @@ def _negations(words, owners, raw, lang, others=()):
             continue
         for prefix, negation in _NEGATION_PREFIXES.get(lang, {}).items():
             rest = w[len(prefix):] if w.startswith(prefix) else ""
-            if len(rest) >= _NEGATION_REST_LETTERS and any(_ratio(rest, o) >= _NEGATION_REST_MATCH for o in others):
+            if len(rest) >= _NEGATION_REST_LETTERS and any(
+                    rest == o or len(rest) >= _NEGATION_FUZZY_LETTERS and _ratio(rest, o) >= _NEGATION_REST_MATCH
+                    for o in others):
                 found[negation] += 1
                 break
     contraction = _NOT_CONTRACTION.get(lang)
