@@ -103,10 +103,6 @@ _NEGATION_FUZZY_LETTERS = 5
 # that the transcript has and the line does not keeps _NUMBER and its key; the line's units are _UNIT and their place.
 _NUMBER, _UNIT = "\x01", "\x02"
 _WORD = re.compile(r"[^\W_]+(?:['\u2019\u02bc][^\W_]+)*")
-# CLAUDE CODE: How many times a render renders a line again whose take failed confirmed (ClipChecker: both hearings
-# found the same kind), by kind; tts.check_retry_passes caps it, and the last one renders the line in parts. Kinds
-# not listed ("identifier", "protected word", "latin word", and every "uncertain") are never rendered again.
-RETRIES = {"ends early": 3, "misses words": 3, "repeats words": 3, "extra words": 3, "too long": 3}
 # Kinds that do not come from the words heard: a second hearing cannot change them.
 _NOT_HEARD = ("too long",)
 # CLAUDE CODE: The project file of the hearings of identifiers confirmed for the book (M09): {identifier as the line
@@ -1252,10 +1248,6 @@ def compare_words(expected, heard, language=None, whole=True, confirmed=None):
             per_token(got_display, got_owner, got_state, unsure_heard))
 
 
-def retries(kind, passes):
-    """How many times a line whose take failed confirmed with `kind` is rendered again, of tts.check_retry_passes."""
-    return min(RETRIES.get(kind, 0), passes)
-
 
 def hears_again(result):
     """Whether a take whose first hearing found `result` (a CheckResult) is heard a second time: every failed or
@@ -1265,11 +1257,12 @@ def hears_again(result):
 
 def second_verdict(first, ok, heard, result):
     """(ok, heard, CheckResult) of a take that the first hearing found `first` (a CheckResult) and the second hearing
-    (ok, heard, result): a pass of the second passes the take; the same kind twice is that result; another kind is
-    uncertain, since the hearings cannot tell what is wrong, and nothing renders it again."""
+    (ok, heard, result): a pass of the second passes the take; the same kind twice, or one that is measured (_NOT_HEARD),
+    is that result; another kind is uncertain, since the hearings cannot tell what is wrong, and nothing renders it
+    again."""
     if ok:
         return True, heard, None
-    if result["kind"] == first["kind"]:
+    if result["kind"] == first["kind"] or result["kind"] in _NOT_HEARD:
         return False, heard, result
     return False, heard, check_result("uncertain", result["kind"], result["at"])
 

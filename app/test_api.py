@@ -532,7 +532,7 @@ def test_save_tts_render_settings_roundtrip():
     try:
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
                                                       "max_chunk_chars": 350, "max_new_tokens": 1536,
-                                                      "check_clips": False, "check_retry_passes": 5,
+                                                      "check_clips": False, "check_retry_passes": 2,
                                                       "clone_engine": "drama3",
                                                       "drama3_url": "http://127.0.0.1:8099"}})
         assert_status(r, 200)
@@ -540,14 +540,14 @@ def test_save_tts_render_settings_roundtrip():
         got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"),
                saved.get("check_clips"), saved.get("check_retry_passes"), saved.get("clone_engine"),
                saved.get("drama3_url"))
-        if got != ("reference_only", 350, 1536, False, 5, "drama3", "http://127.0.0.1:8099"):
+        if got != ("reference_only", 350, 1536, False, 2, "drama3", "http://127.0.0.1:8099"):
             raise TestFailure(f"TTS render settings not persisted: {got}")
         r = post("/api/config", json={**base, "tts": {**tts, "clone_engine": "_bad_"}})
         assert_status(r, 422, "an unknown clone_engine must be rejected")
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "_bad_mode_"}})
         assert_status(r, 422, "an unknown clone_instruct_mode must be rejected")
-        r = post("/api/config", json={**base, "tts": {**tts, "check_retry_passes": 11}})
-        assert_status(r, 422, "check_retry_passes above 10 must be rejected")
+        r = post("/api/config", json={**base, "tts": {**tts, "check_retry_passes": 4}})
+        assert_status(r, 422, "check_retry_passes above 3 must be rejected")
     finally:
         post("/api/config", json={**base, "tts": tts})
 
@@ -2005,7 +2005,7 @@ def test_check_clips_with_no_lines():
     if r.status_code == 400:
         raise TestFailure("SKIP: audio generation is running")
     job = ended_job(r)
-    if job["outputs"] != {"checked": 0, "failed": 0, "unchecked": 0, "invalidated": 0, "waiting": 0,
+    if job["outputs"] != {"checked": 0, "failed": 0, "uncertain": 0, "unchecked": 0, "invalidated": 0, "waiting": 0,
                           "reasons": {}}:
         raise TestFailure(f"Unexpected outputs of a clip check of no lines: {job['outputs']}")
 

@@ -2168,10 +2168,8 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         job.log(f"  {len(uids)} line(s) failed{row_numbers(uids)}: {reason}")
     if results["to_review"]:
         job.log(_failed_clips_text(results["to_review"], row_numbers))
-    for kind in dict.fromkeys(uncertain.values()):
-        uids = [uid for uid, k in uncertain.items() if k == kind]
-        job.log(f"  {len(uids)} line(s) are uncertain ({kind}){row_numbers(uids)}: the check cannot tell; listen to "
-                "them in the Editor and press Accept if the line is complete, or render them again.")
+    for text in _uncertain_clips_texts(uncertain, row_numbers):
+        job.log(f"  {text}")
     for why, uids in by_why.items():
         job.log(f"  {len(uids)} line(s) are done, but unchecked{row_numbers(uids)}: {why}")
     job.log("{requested} line(s) requested: {done} done ({unverified} of them not checked), {failed} failed, "
@@ -2191,6 +2189,14 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
 def _failed_clips_text(uids, row_numbers) -> str:
     return (f"{len(uids)} line(s) fail the clip check{row_numbers(uids)}. Listen to them in the Editor and press Accept "
             "if the line is complete, or render them again.")
+
+def _uncertain_clips_texts(uncertain: Dict[str, str], row_numbers) -> List[str]:
+    """One text for each kind of the lines `uncertain` {uid: kind}."""
+    by_kind = collections.defaultdict(list)
+    for uid, kind in uncertain.items():
+        by_kind[kind].append(uid)
+    return [f"{len(uids)} line(s) are uncertain ({kind}){row_numbers(uids)}: the check cannot tell; listen to them in "
+            "the Editor and press Accept if the line is complete, or render them again." for kind, uids in by_kind.items()]
 
 def _start_render(background_tasks: BackgroundTasks, kind: str, requested: List[str], skipped: Dict[str, str], render,
                   scope: str = "project") -> jobs.Job:
@@ -2277,7 +2283,8 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
-    or request.uids). A line whose clip fails the check has a failed check; Render Pending re-renders it."""
+    or request.uids). Render Pending renders the lines again whose clip fails the check, never those whose check is
+    uncertain: the user listens to them."""
     _require_lines_kept()
     project_manager.jobs.require_free("check_clips")
     if not project_manager.load_chunks():
@@ -2288,14 +2295,20 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
     def work(job):
         job.log("Checking rendered clips with speech recognition...")
         result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set)
-        checked, failed, unchecked, gone = (result[key] for key in ("checked", "failed", "unchecked", "invalidated"))
-        outputs = {"checked": checked, "failed": len(failed), "unchecked": len(unchecked), "invalidated": len(gone),
-                   "waiting": result["waiting"], "reasons": {**failed, **unchecked, **gone}}
-        job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {unchecked} not checked, "
-                "{invalidated} replaced or deleted meanwhile, {waiting} wait in the queue already (the clip_check "
-                "job hears them)".format("stopped" if result["stopped"] else "complete", **outputs))
+        checked, failed, uncertain, unchecked, gone = (
+            result[key] for key in ("checked", "failed", "uncertain", "unchecked", "invalidated"))
+        outputs = {"checked": checked, "failed": len(failed), "uncertain": len(uncertain), "unchecked": len(unchecked),
+                   "invalidated": len(gone), "waiting": result["waiting"], "reasons": {
+                       **failed, **{uid: f"its check is uncertain: {kind}" for uid, kind in uncertain.items()},
+                       **unchecked, **gone}}
+        job.log("Clip check {}: {checked} clip(s) checked, {failed} fail the clip check, {uncertain} uncertain, "
+                "{unchecked} not checked, {invalidated} replaced or deleted meanwhile, {waiting} wait in the queue "
+                "already (the clip_check job hears them)".format("stopped" if result["stopped"] else "complete", **outputs))
+        row_numbers = project_manager.row_numbers()
         if failed:
-            job.log(_failed_clips_text(failed, project_manager.row_numbers()))
+            job.log(_failed_clips_text(failed, row_numbers))
+        for text in _uncertain_clips_texts(uncertain, row_numbers):
+            job.log(text)
         if result["stopped"]:
             raise jobs.JobCancelled(outputs)
         if unchecked:

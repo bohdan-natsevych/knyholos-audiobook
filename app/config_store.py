@@ -107,7 +107,7 @@ class TTSConfig(_Settings):
     # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
     # early are re-rendered after the others, up to check_retry_passes times (the last time in halves).
     check_clips: bool = True
-    check_retry_passes: int = Field(default=3, ge=0, le=10)
+    check_retry_passes: int = Field(default=3, ge=0, le=3)
     # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
     # the CPU to a TTS server that keeps part of its model in RAM. PyTorch also applies it to threads
     # started later, so it limits local TTS running on the CPU too.

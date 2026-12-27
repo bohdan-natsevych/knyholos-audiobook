@@ -246,8 +246,8 @@
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Retry Passes</label>
-                                <input type="number" class="form-control" id="check-retry-passes" min="0" max="10" step="1">
-                                <div class="form-text">Times lines that fail the check are re-rendered after the others; the last time in halves.</div>
+                                <input type="number" class="form-control" id="check-retry-passes" min="0" max="3" step="1">
+                                <div class="form-text">Times (0-3) lines that fail the check are re-rendered after the others; the last time in halves.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check CPU Threads</label>
@@ -3819,12 +3819,13 @@
             const job = await followJob(started.job_id, 3000, () => loadChunks(false));
             await loadChunks(false);
             btn.disabled = false;
-            const { checked, failed, invalidated, waiting } = job.outputs;
+            const { checked, failed, uncertain, invalidated, waiting } = job.outputs;
             const counts = checked === undefined ? '' : `${checked} clip(s) checked, ${failed} fail the check`
+                + `${uncertain ? `, ${uncertain} uncertain (listen to them)` : ''}`
                 + `${invalidated ? `, ${invalidated} replaced or deleted meanwhile` : ''}`
                 + `${waiting ? `, ${waiting} wait in the check queue already and are heard there` : ''}. `;
             const end = { succeeded: 'Clip check finished', failed: 'Clip check failed', cancelled: 'Clip check cancelled' }[job.state];
-            showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed ? 'warning' : 'info', 8000);
+            showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed || uncertain ? 'warning' : 'info', 8000);
         };
 
         document.getElementById('btn-merge').addEventListener('click', async () => {

@@ -10510,7 +10510,7 @@ class ProjectTests(unittest.TestCase):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         self.assertEqual(project.ProjectManager(root).check_existing_clips([]),
-                         {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
+                         {"checked": 0, "failed": {}, "uncertain": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
         self.assertFalse(os.path.exists(os.path.join(root, "chunks.json")))
 
     def test_unreadable_chunks_file_is_kept_and_reported(self):
@@ -15310,9 +15310,13 @@ class RenderByUidTests(ProjectAppCase):
             return True, text, None
         for name, check, end in (
                 ("one fails", lambda text: (not text.endswith("1."), text, _failed("ends early")),
-                 ("succeeded", None, {"checked": 3, "failed": 1, "unchecked": 0, "invalidated": 0, "waiting": 0, "reasons": {"u1": "ends early"}})),
+                 ("succeeded", None, {"checked": 3, "failed": 1, "uncertain": 0, "unchecked": 0, "invalidated": 0, "waiting": 0, "reasons": {"u1": "ends early"}})),
+                ("one is uncertain", lambda text: (not text.endswith("1."), text,
+                                                   clip_check.check_result("uncertain", "identifier", 1)),
+                 ("succeeded", None, {"checked": 3, "failed": 0, "uncertain": 1, "unchecked": 0, "invalidated": 0,
+                                      "waiting": 0, "reasons": {"u1": "its check is uncertain: identifier"}})),
                 ("one is not heard", broken, ("failed", "1 of 3 clip(s) could not be checked: no Whisper", {
-                    "checked": 2, "failed": 0, "unchecked": 1, "invalidated": 0, "waiting": 0, "reasons": {"u1": "no Whisper"}}))):
+                    "checked": 2, "failed": 0, "uncertain": 0, "unchecked": 1, "invalidated": 0, "waiting": 0, "reasons": {"u1": "no Whisper"}}))):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 self.whisper(check)
                 utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
@@ -15320,6 +15324,8 @@ class RenderByUidTests(ProjectAppCase):
                 utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
                 job = self.pm.jobs.get(self.request("POST", "/api/check_clips", {}).json()["job_id"])
                 self.assertEqual((job.state, job.error, job.outputs), end, job.logs)
+                self.assertEqual(any("uncertain (identifier) (#2)" in line for line in job.logs),
+                                 name == "one is uncertain", job.logs)
 
     def test_a_render_says_which_of_its_clips_could_not_be_checked(self):
         def broken(text):
@@ -15510,7 +15516,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
                 job = self.pm.jobs.get(self.request("POST", "/api/check_clips", {}).json()["job_id"])
                 self.assertEqual((job.state, job.error, job.outputs), ("succeeded", None, {
-                    "checked": 2, "failed": 0, "unchecked": 0, "invalidated": 1, "waiting": 0, "reasons": {"u1": why}}), job.logs)
+                    "checked": 2, "failed": 0, "uncertain": 0, "unchecked": 0, "invalidated": 1, "waiting": 0, "reasons": {"u1": why}}), job.logs)
 
     def test_the_job_of_one_line_has_the_same_outputs(self):
         def no_sound():
@@ -19011,6 +19017,25 @@ class ClipCheckRenderTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["check_failed"], {})
 
+    def test_a_defect_without_a_place_is_the_same_by_its_transcript(self):
+        """Batch C, M4: "too long" and the "repeats words" of the word count name no word, so two takes are alike only
+        when they were heard alike."""
+        for heard, renders in ((("Second line ends", "Second line ends"), 2), (("Second line ends", "Second line"), 4)):
+            with self.subTest(heard=heard):
+                change_lines(self.pm, {c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                self.pm.engine = _RecordingEngine()
+                self._hearings_of_line_two(*((False, text, clip_check.check_result("failed", "too long"))
+                                             for text in (*heard, "Second line ends early.")))
+                self._render_logged()
+                self.assertEqual(len(self.pm.engine.calls), renders)
+
+    def test_a_measured_kind_in_the_second_hearing_is_the_result(self):
+        """Batch C, M5: the length of a clip is measured, not heard, so it needs no second word."""
+        self._hearings_of_line_two((False, "Second line ends", clip_check.check_result("failed", "misses words", 2)),
+                                   (False, self.LINES[1], clip_check.check_result("failed", "too long")))
+        result, _ = self._render_logged()
+        self.assertEqual((len(self.pm.engine.calls), result["uncertain"], result["check_failed"]), (2, {}, {}))
+
     def test_uncertain_identifier_gets_no_retry(self):
         unsure = clip_check.check_result("uncertain", "identifier", 2)
         decodings = self._hearings_of_line_two((False, "Second line ends early.", unsure),
@@ -19023,10 +19048,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         check = project.take_check(self.pm.load_chunks()[1])
         self.assertEqual((check["state"], check["reason"], check["hearings"]), ("uncertain", "identifier", 2))
 
-    def test_retries_by_kind_are_capped_by_the_setting(self):
-        self.assertEqual(clip_check.RETRIES, {"ends early": 3, "misses words": 3, "repeats words": 3,
-                                              "extra words": 3, "too long": 3})
-        self._config(check_clips=True, check_retry_passes=1)
+    def test_the_setting_says_how_often_a_line_is_rendered_again(self):
         heard = iter(range(100))
 
         def check(path, text, language, whole, decoding="default", **kwargs):
@@ -19034,10 +19056,34 @@ class ClipCheckRenderTests(unittest.TestCase):
                 return True, text, None
             return False, f"Second line {next(heard)}.", clip_check.check_result("failed", "ends early", next(heard))
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
-        with mock.patch.object(self.pm, "generate_chunks_batch", wraps=self.pm.generate_chunks_batch) as render:
-            self._render_logged()
-        # One retry, and that is the last one: the line in parts.
-        self.assertEqual([call.kwargs.get("split_parts", False) for call in render.call_args_list], [False, True])
+        # The last retry renders the line in parts.
+        for passes, renders in ((0, [False]), (1, [False, True]), (3, [False, False, False, True])):
+            self._config(check_clips=True, check_retry_passes=passes)
+            with self.subTest(passes=passes), \
+                    mock.patch.object(self.pm, "generate_chunks_batch", wraps=self.pm.generate_chunks_batch) as render:
+                self._render_logged()
+                self.assertEqual([call.kwargs.get("split_parts", False) for call in render.call_args_list], renders)
+        self._config(check_clips=True, check_retry_passes=4)
+        with self.assertRaises(config_store.ConfigError):
+            self.pm._load_config()
+
+    def test_check_clips_tells_uncertain_lines_from_failed_ones(self):
+        """Batch C, M8: as the end of a render does; one that passes by a confirmed hearing is neither."""
+        code = "The code KRRJ-1211 opened the gate."
+        found = {self.LINES[0]: (False, "The first", clip_check.check_result("failed", "ends early", 2)),
+                 self.LINES[1]: (False, "Second lime.", clip_check.check_result("uncertain", "protected word", 1)),
+                 code: (False, "The code care twelve opened the gate.", clip_check.check_result("uncertain", "identifier", 2))}
+        self._config(check_clips=False)
+        change_lines(self.pm, {uid_at(self.pm, 2): {"text": code}})
+        self._render_logged()
+        self._config(check_clips=True)
+        utils.atomic_json_write({"KRRJ-1211": ["care twelve"]}, self.pm.confirmed_path)
+        self.pm.clip_checker._check_fn = lambda path, text, *args, **kwargs: found[text]
+        uids = uids_at(self.pm, [0, 1, 2])
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.check_existing_clips()
+        self.assertEqual((result["checked"], result["failed"], result["uncertain"]),
+                         (3, {uids[0]: "ends early"}, {uids[1]: "protected word"}))
 
     def test_a_kind_not_heard_from_the_words_is_not_heard_again(self):
         decodings = self._hearings_of_line_two(
@@ -19275,8 +19321,8 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.bad_checks_left = 1
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips(), {
-                "checked": 3, "failed": {uid_at(self.pm, 1): "ends early"}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
+                "checked": 3, "failed": {uid_at(self.pm, 1): "ends early"}, "uncertain": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": {}, "uncertain": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
         self.assertEqual([(c["status"], project.check_state(c)) for c in self.pm.load_chunks()],
                          [("done", "passed"), ("done", "failed"), ("done", "passed")])
 
@@ -19397,7 +19443,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                 repairs.append(self._damage("config.json"))
 
         with mock.patch.object(project, "atomic_json_write", write), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": {}, "uncertain": {}, "unchecked": {}, "invalidated": {}, "stopped": False, "waiting": 0})
         repairs[0]()
         self._assert_all_done()
 
