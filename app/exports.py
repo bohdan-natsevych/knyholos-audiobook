@@ -1,0 +1,147 @@
+"""CLAUDE CODE: The merged files of the book: exports/ in the data root and their list, exports.json.
+
+A final holds the whole verified book, a preview what can be heard of it; each kind has one of both at most. An export
+is a new file under a new name and is never written into, so neither a player that holds the old file nor a run that
+stops half way can damage one. The list is written after the file is in its place, and what it names no more is deleted
+after that."""
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import uuid
+from datetime import datetime
+
+import utils
+
+EXPORTS_DIR = "exports"
+LIST_FILE = "exports.json"
+# CLAUDE CODE: {kind: the extension of its files}.
+KINDS = {"mp3": "mp3", "m4b": "m4b", "audacity": "zip"}
+ROLES = ("final", "preview")
+_TEMP_PREFIX = ".tmp-"
+_ENTRY_FIELDS = {"path": str, "timeline": str, "complete": bool, "created_at": str, "duration_s": (int, float),
+                 "format": str, "size": int}
+
+
+def timeline_digest(chunks: list[dict], pauses: list[int]) -> str:
+    """Which audio, of whom, in which order: a digest of each row's uid, take, render signature and speaker (the name
+    of its track), and of the pauses in ms between the rows, one less than there are rows."""
+    rows = [[c["uid"], c.get("clip_version"), c.get("render_sig"), c["speaker"]] for c in chunks]
+    return hashlib.sha256(json.dumps([rows, list(pauses)]).encode("ascii")).hexdigest()[:32]
+
+
+def listed_files(listed) -> list[str]:
+    """The files that the content of exports.json names."""
+    return [entry["path"] for role in ROLES for entry in listed.get(role, {}).values()]
+
+
+def usable(listed) -> bool:
+    """Whether `listed`, an object, can be the content of exports.json."""
+    def is_entry(kind, entry):
+        return (kind in KINDS and isinstance(entry, dict)
+                and all(isinstance(entry.get(key), what) for key, what in _ENTRY_FIELDS.items())
+                and re.fullmatch(rf"{EXPORTS_DIR}/{kind}/[\w-]+\.{KINDS[kind]}", entry["path"]))
+    return set(listed) <= set(ROLES) and all(
+        isinstance(entries, dict) and all(is_entry(*item) for item in entries.items()) for entries in listed.values())
+
+
+class Exports:
+    """The exports of the project in a data root. One object for all jobs: MP3, M4B and Audacity exports may end at
+    the same time, and `lock` keeps one from replacing the list, or deleting the new file, of another."""
+
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+        self.folder = os.path.join(data_dir, EXPORTS_DIR)
+        self.list_path = os.path.join(data_dir, LIST_FILE)
+        self.lock = threading.RLock()
+
+    def path(self, entry: dict) -> str:
+        return os.path.join(self.data_dir, *entry["path"].split("/"))
+
+    def read(self) -> dict:
+        """{"final": {kind: entry}, "preview": {kind: entry}}; an entry is {"path", "timeline" (timeline_digest),
+        "complete": it holds every line with text, "created_at", "duration_s", "format", "size"}. Raises
+        ProjectFileError for a damaged list."""
+        listed = utils.read_json_object(self.list_path)
+        if not usable(listed):
+            raise utils.ProjectFileError(self.list_path, "not a list of exports")
+        return {role: listed.get(role, {}) for role in ROLES}
+
+    def is_there(self, entry: dict) -> bool:
+        """Whether the file of an entry is still the one that was exported."""
+        try:
+            return os.path.getsize(self.path(entry)) == entry["size"]
+        except OSError:
+            return False
+
+    @contextlib.contextmanager
+    def temp_folder(self):
+        """A folder for a file that is being made; a run that is killed leaves it for remove_leftovers."""
+        os.makedirs(self.folder, exist_ok=True)
+        folder = os.path.join(self.folder, _TEMP_PREFIX + uuid.uuid4().hex)
+        os.makedirs(folder)
+        try:
+            yield folder
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def publish(self, made: str, role: str, kind: str, timeline: str, complete: bool, duration_s: float,
+                current) -> tuple[dict | None, str | None]:
+        """Make the finished and checked file `made` the `role` of its kind. current() is the timeline of the lines
+        as they are now, asked for at the last moment. The file of lines that have changed since takes the place of an
+        older one too, but never of one that is current. Returns (its entry, None when it is not kept; that timeline)."""
+        with self.lock:
+            now = current()
+            listed = self.read()
+            old = listed[role].get(kind)
+            if timeline != now and old and old["timeline"] == now and self.is_there(old):
+                return None, now
+            rel = f"{EXPORTS_DIR}/{kind}/{timeline}-{uuid.uuid4().hex[:8]}.{KINDS[kind]}"
+            entry = {"path": rel, "timeline": timeline, "complete": complete,
+                     "created_at": datetime.now().isoformat(timespec="seconds"), "duration_s": round(duration_s, 3),
+                     "format": KINDS[kind], "size": os.path.getsize(made)}
+            target = self.path(entry)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            utils.replace_with_retries(made, target, max_retries=5)
+            listed[role] = {**listed[role], kind: entry}
+            try:
+                utils.atomic_json_write(listed, self.list_path)
+            except BaseException:
+                _remove_unless_in_use(target)
+                raise
+            self._remove_unlisted(listed)
+            return entry, now
+
+    def _remove_unlisted(self, listed):
+        """Delete the exports that the list does not name; one that is in use stays for the next time."""
+        kept = {os.path.normcase(rel) for rel in listed_files(listed)}
+        for kind in KINDS:
+            folder = os.path.join(self.folder, kind)
+            for name in os.listdir(folder) if os.path.isdir(folder) else []:
+                if os.path.normcase(f"{EXPORTS_DIR}/{kind}/{name}") not in kept:
+                    _remove_unless_in_use(os.path.join(folder, name))
+
+    def remove_leftovers(self):
+        """Delete what a killed run left: its temporary folder, and a file that never got into the list or whose
+        deletion was still to come. Call it while no export runs. Without a list that can be read no finished file is
+        deleted: nobody knows which ones it named."""
+        with self.lock:
+            for name in os.listdir(self.folder) if os.path.isdir(self.folder) else []:
+                if name.startswith(_TEMP_PREFIX):
+                    shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
+            if os.path.exists(self.list_path):
+                self._remove_unlisted(self.read())
+
+    def forget(self):
+        """Drop the exports of a book that another one replaces. Call it only after the backup."""
+        with self.lock:
+            utils.remove_with_retries(self.list_path)
+            self._remove_unlisted({})
+
+
+def _remove_unless_in_use(path):
+    with contextlib.suppress(OSError):
+        os.remove(path)

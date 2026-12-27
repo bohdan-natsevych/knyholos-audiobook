@@ -461,8 +461,12 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 
 ## Output Files
 
-**Final Audiobook:**
-- `cloned_audiobook.mp3` - Combined audiobook with natural pauses
+**Final Audiobook and previews** (folder `exports/`, listed in `exports.json`):
+- `exports/mp3/<name>.mp3` - Combined audiobook with natural pauses
+- `exports/m4b/<name>.m4b` - The same with chapters (see below)
+- `exports/audacity/<name>.zip` - One track per speaker (see below)
+
+There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. Copy an audiobook that you want to keep out of the folder: the next export of its kind deletes it.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -482,7 +486,7 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 
 **Audacity Export (per-speaker tracks):**
 ```
-audacity_export.zip
+exports/audacity/<name>.zip
 ├── project.lof       # Open this in Audacity to import all tracks
 ├── labels.txt        # Import via File > Import > Labels for chunk annotations
 ├── narrator.wav      # Full-length track with only NARRATOR audio
@@ -494,7 +498,7 @@ audacity_export.zip
 Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
 
 **M4B Audiobook (chaptered):**
-- `audiobook.m4b` - AAC audiobook with embedded chapter markers
+- `exports/m4b/<name>.m4b` - AAC audiobook with embedded chapter markers
 - Chapters auto-detected from script headings, or per-chunk when toggled
 - Compatible with Audiobookshelf, Apple Books, VLC, Haruna, and most audiobook players
 
@@ -671,7 +675,7 @@ curl -X POST http://127.0.0.1:4200/api/generate_batch_fast \
   -H "Content-Type: application/json" \
   -d '{"uids": ["<uid>", "<uid>"], "chunks_version": "<X-Chunks-Version>", "voice_revision": "<X-Voices-Revision>"}'
 
-# Merge all chunks into final audiobook (fails while lines are missing or out of date)
+# Merge all chunks into final audiobook (409 while lines are missing, out of date or not checked: "unready" names them)
 curl -X POST http://127.0.0.1:4200/api/merge
 
 # Merge a partial preview without the missing lines
@@ -695,7 +699,7 @@ curl -X POST http://127.0.0.1:4200/api/chunks/accept \
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, merged outputs and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them.
+A saved project holds the book, script, voices, rendered clips, exports and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them.
 
 ```bash
 # List saved projects
@@ -783,8 +787,14 @@ The endpoints of features that are not available in this release (`/api/lora/*`,
 
 ### Audio Download
 ```bash
-# Download audiobook (after its merge has succeeded)
+# Download audiobook (404 without a final merge; 409 when the book changed since, or cannot be a final any more)
 curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
+
+# The same for the M4B audiobook
+curl http://127.0.0.1:4200/api/audiobook_m4b --output audiobook.m4b
+
+# A partial preview (of "allow_partial"), only for listening: mp3, m4b or audacity
+curl http://127.0.0.1:4200/api/exports/preview/mp3 --output preview.mp3
 
 # Export to Audacity (per-speaker tracks + LOF + labels)
 curl -X POST http://127.0.0.1:4200/api/export_audacity

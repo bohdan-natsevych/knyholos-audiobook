@@ -2,11 +2,11 @@
 
 A revision holds everything the working project needs to continue: copies of its JSON
 files, persona references, the voices' reference clips, the book and config.json, and
-hard links to its rendered clips and merged outputs, which take no space of their own.
+hard links to its rendered clips and exports, which take no space of their own.
 
 CLAUDE CODE: A hard link is the same file under a second name, so writing into a clip or
-an output would change the saved revisions too. Every writer of CLIPS_DIR and
-LINKED_OUTPUTS must write a new file and os.replace the old one with it.
+an export would change the saved revisions too. Every writer of CLIPS_DIR and
+EXPORTS_DIR must write a new file.
 """
 import contextlib
 import errno
@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import clip_check
+import exports
 import utils
 import voice_assets
 
@@ -33,9 +34,9 @@ TEXT_CHECK = "text_check.json"
 PERSONA_FILES = ("persona_lines.json", "persona_progress.json")
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", *PERSONA_FILES, TEXT_CHECK, clip_check.CONFIRMED_FILE, "m4b_cover.jpg")
+                "review_failed.json", *PERSONA_FILES, TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE,
+                "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
-LINKED_OUTPUTS = ("cloned_audiobook.mp3", "audiobook.m4b", "audacity_export.zip")
 CLIPS_DIR = "voicelines"
 
 STATE_FILE = "state.json"
@@ -44,11 +45,11 @@ CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict,
-           TEXT_CHECK: dict, clip_check.CONFIRMED_FILE: dict, **dict.fromkeys(PERSONA_FILES, dict)}
+           TEXT_CHECK: dict, clip_check.CONFIRMED_FILE: dict, exports.LIST_FILE: dict, **dict.fromkeys(PERSONA_FILES, dict)}
 # CLAUDE CODE: Those that the app makes again or that only keep the user's word. A damaged one is left out of a
 # revision, which then opens without it; all that is lost is what nobody can read any more (text_check.json: the
-# approvals, recognition_variants.json: the confirmed hearings).
-_REMADE = (TEXT_CHECK, clip_check.CONFIRMED_FILE, *PERSONA_FILES)
+# approvals, recognition_variants.json: the confirmed hearings, exports.json: which of the exports is which).
+_REMADE = (TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE, *PERSONA_FILES)
 _MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
                     "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
                     "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
@@ -129,7 +130,11 @@ def _path(folder, rel):
 def _is_linked(rel):
     """True for the files whose writers only ever replace them. Any other file, such as a
     voice's reference clip, may be written in place and is copied."""
-    return rel in LINKED_OUTPUTS or rel.startswith(CLIPS_DIR + "/")
+    return _is_export(rel) or rel.startswith(CLIPS_DIR + "/")
+
+
+def _is_export(rel):
+    return rel.startswith(exports.EXPORTS_DIR + "/")
 
 
 def _revision_names(data_dir):
@@ -156,6 +161,12 @@ def _working_clips(data_dir):
             if name.lower().endswith(".wav") and os.path.isfile(os.path.join(folder, name))]
 
 
+def _working_exports(data_dir):
+    """Every finished file in exports/, for the reason of _working_clips."""
+    return [rel for kind in exports.KINDS for rel in _files_under(data_dir, f"{exports.EXPORTS_DIR}/{kind}")
+            if not _LINK_TEMP.fullmatch(rel)]
+
+
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
     can_delete = rel != "voice_config.json"
@@ -165,6 +176,8 @@ def _parse(rel, data):
         raise utils.ProjectFileError(rel, str(e), can_delete) from e
     if not isinstance(value, _PARSED[rel]):
         raise utils.ProjectFileError(rel, "not a list" if _PARSED[rel] is list else "not an object", can_delete)
+    if rel == exports.LIST_FILE and not exports.usable(value):
+        raise utils.ProjectFileError(rel, "not a list of exports", can_delete)
     return value
 
 
@@ -173,9 +186,9 @@ def _parse(rel, data):
 def has_work(data_dir: str) -> bool:
     """True when the data root holds any project file, which opening a revision may delete."""
     return (any(os.path.exists(os.path.join(data_dir, name))
-                for name in (STATE_FILE, *COPIED_FILES, *LINKED_OUTPUTS))
+                for name in (STATE_FILE, *COPIED_FILES))
             or any(_files_under(data_dir, name) for name in COPIED_DIRS)
-            or bool(_working_clips(data_dir)))
+            or bool(_working_clips(data_dir)) or bool(_working_exports(data_dir)))
 
 
 class _Writer:
@@ -310,11 +323,11 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
             writer.add(rel, link=_is_linked(rel))
         else:
             missing.append(rel)
-    if allow_damaged:
-        for rel in _working_clips(data_dir):
+    for rel in exports.listed_files(parsed.get(exports.LIST_FILE, {})):
+        if os.path.isfile(_path(data_dir, rel)):
             writer.add(rel, link=True)
-    for rel in LINKED_OUTPUTS:
-        if os.path.isfile(os.path.join(data_dir, rel)):
+    if allow_damaged:
+        for rel in [*_working_clips(data_dir), *_working_exports(data_dir)]:
             writer.add(rel, link=True)
 
     if opening:
@@ -355,7 +368,7 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     persona_lines.json or persona_progress.json is left out without an error. `allow_damaged` saves what there is: a
     project file or config that does not parse is kept as it is and listed in the manifest's
     "damaged", a book, reference or clip outside the data root is left out and its path
-    listed in "outside", and every WAV in voicelines/ is saved, also one no line names
+    listed in "outside", and every WAV in voicelines/ and every export is saved, also one that nothing names
     ("clips" counts only those the lines name). The revision appears only when it is
     finished; after an error there is no new one and the old one is intact."""
     return _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_damaged)
@@ -450,9 +463,8 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
 
     clips_dir = os.path.join(data_dir, CLIPS_DIR)
     clips = os.listdir(clips_dir) if os.path.isdir(clips_dir) else []
-    for rel in [*os.listdir(data_dir), *(f"{CLIPS_DIR}/{name}" for name in clips)]:
-        link = _LINK_TEMP.fullmatch(rel)
-        if link and _is_linked(link[1]):
+    for rel in [*(f"{CLIPS_DIR}/{name}" for name in clips), *_files_under(data_dir, exports.EXPORTS_DIR)]:
+        if _LINK_TEMP.fullmatch(rel):
             with contextlib.suppress(OSError):
                 os.remove(_path(data_dir, rel))
     return restored
@@ -569,15 +581,15 @@ _OTHER_SIZE = "size differs"
 
 def validate_revision(data_dir: str, name: str) -> dict:
     """The manifest of a revision that can be opened. Raises FileNotFoundError when there is
-    none of that name, and RevisionError listing every problem. A missing or changed merged
-    output is not a problem: it can be made again from the clips. Nor is a clip of another size:
+    none of that name, and RevisionError listing every problem. A missing or changed export
+    is not a problem: it can be made again from the clips. Nor is a clip of another size:
     its line can be rendered again. Nor is a config that was
     damaged when it was saved: the lines and clips are good work without it."""
     return _validate(data_dir, name)[0]
 
 
 def _validate(data_dir, name):
-    """(validate_revision's manifest, its merged outputs that cannot be used, its clips that
+    """(validate_revision's manifest, its exports that cannot be used, its clips that
     were changed after they were saved)."""
     folder = _revision_folder(data_dir, name)
     manifest = _read_manifest(folder)
@@ -585,7 +597,7 @@ def _validate(data_dir, name):
     unusable_outputs, changed_clips = [], []
     for rel, entry in manifest["files"].items():
         problem = _file_problem(data_dir, folder, rel, entry, rel in manifest["damaged"])
-        if problem and rel in LINKED_OUTPUTS and problem != _NOT_A_PROJECT_PATH:
+        if problem and _is_export(rel) and problem != _NOT_A_PROJECT_PATH:
             unusable_outputs.append(rel)
         elif problem == _OTHER_SIZE and entry["link"]:
             # CLAUDE CODE: A program that wrote into the working clip wrote into this one too: it is the same file.
@@ -665,8 +677,8 @@ def interrupted_open(data_dir: str) -> dict | None:
 
 def open_revision(data_dir: str, config_file: str, name: str, backup: str | None = None) -> dict:
     """Make the revision the working project and return its manifest, with "left_files":
-    working clips and outputs it does not have that could not be deleted, and outputs that
-    could not be replaced by its own, and "skipped_outputs": its merged outputs that are
+    working clips and exports it does not have that could not be deleted, and exports that
+    could not be replaced by its own, and "skipped_outputs": its exports that are
     missing or changed. Those are not restored, and the working files of that name go like
     others the revision lacks. "config_damaged" is True when its config was saved damaged:
     the working one then stays as it is. "changed_clips" is the number of its lines whose clip
@@ -709,9 +721,9 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
                 try:
                     _link_into_place(source, target)
                 except OSError:
-                    # CLAUDE CODE: A player or browser can hold a merged output for hours, and
+                    # CLAUDE CODE: A player or browser can hold an export for hours, and
                     # it can be made again from the clips, so it does not stop the open.
-                    if rel not in LINKED_OUTPUTS:
+                    if not _is_export(rel):
                         raise
                     left_files.append(rel)
     left_files += _remove_other_audio(data_dir, files)
@@ -764,10 +776,10 @@ def _file_ids(data_dir, files):
 
 
 def _remove_other_audio(data_dir, files):
-    """Delete the working clips and outputs that are not in `files`; returns those in use."""
+    """Delete the working clips and exports that are not in `files`; returns those in use."""
     kept = _file_ids(data_dir, files)
     left = []
-    for rel in [*_working_clips(data_dir), *LINKED_OUTPUTS]:
+    for rel in [*_working_clips(data_dir), *_working_exports(data_dir)]:
         path = _path(data_dir, rel)
         try:
             if os.path.isfile(path) and _file_id(path) not in kept:

@@ -2757,24 +2757,34 @@ def test_project_open_resets_editor_versions():
         raise TestFailure(f"The saved line did not come back: {chunks[0]}")
 
 
+def put_export(data_dir, role, size):
+    """Put an MP3 of so many zero bytes into the data root as its only export; returns the path it is listed with."""
+    path = f"exports/mp3/{uuid.uuid4().hex}.mp3"
+    os.makedirs(os.path.join(data_dir, "exports", "mp3"), exist_ok=True)
+    with open(os.path.join(data_dir, path), "wb") as f:
+        f.truncate(size)
+    entry = {"path": path, "timeline": "x", "complete": False, "created_at": "2026-01-01T00:00:00", "duration_s": 1.0,
+             "format": "mp3", "size": size}
+    with open(os.path.join(data_dir, "exports.json"), "w", encoding="utf-8") as f:
+        json.dump({role: {"mp3": entry}}, f)
+    return path
+
+
 def test_open_after_a_stopped_player():
     require_chunks()
     require_local()
     name = f"{TEST_PREFIX}no_mp3"
     assert_status(save_project(name), 200)
-    # CLAUDE CODE: A new file, as every writer of the merged output makes, and too long for the
-    # connection's buffers, so the server is still sending it when the player stops.
-    path = os.path.join(shared["data_dir"], "cloned_audiobook.mp3")
-    if os.path.exists(path):
-        os.remove(path)
-    with open(path, "wb") as f:
-        f.truncate(256 * 1024 * 1024)
-    with requests.get(f"{BASE_URL}/api/audiobook", stream=True, timeout=30) as player:
+    # CLAUDE CODE: Too long for the connection's buffers, so the server is still sending it when the player stops.
+    put_export(shared["data_dir"], "preview", 256 * 1024 * 1024)
+    with requests.get(f"{BASE_URL}/api/exports/preview/mp3", stream=True, timeout=30) as player:
+        assert_status(player, 200)
         next(player.iter_content(1))
     r = post(f"/api/projects/{name}/open")
     assert_status(r, 200)
     if r.json()["left_files"]:
         raise TestFailure(f"Files of a stopped player are still in use: {r.json()['left_files']}")
+    assert_status(get("/api/exports/preview/mp3"), 404)
 
 
 def test_generate_script_saves_a_backup():
@@ -2988,8 +2998,7 @@ def test_project_survives_another_project_and_a_restart():
         ok(post(line_url(0), json={"text": "An edited line.", "instruct": "Whispers."}))
         ok(post(line_url(1), json={"pause_after": 0}))
         render_without_tts(root, [0])
-        with open(os.path.join(root, "cloned_audiobook.mp3"), "wb") as f:
-            f.write(b"the merged audiobook of A")
+        put_export(root, "preview", 100)
         shown_a, files_a = answers(), project_files(root)
         lines = shown_a["/api/chunks"]
         if (lines[0]["text"], lines[0]["status"], lines[1]["pause_after"]) != ("An edited line.", "done", 0):
@@ -2997,7 +3006,7 @@ def test_project_survives_another_project_and_a_restart():
 
         backup = ok(post("/api/projects/b/open"))["backup"]
         files_b, shown_b = project_files(root), answers()
-        left = [name for name in files_b if name.startswith(("voice", "cloned"))]
+        left = [name for name in files_b if name.startswith(("voice", "exports"))]
         if left or shown_b["/api/config"]["tts"]["pause_between_speakers_ms"] != 111 \
                 or {line["speaker"] for line in shown_b["/api/chunks"]} != {"Bob"}:
             raise TestFailure(f"Project B is not the working project; left from A: {left}")
@@ -3048,6 +3057,10 @@ def test_zero_pause_round_trip():
         gaps = [start - end for (_, end), (start, _) in zip(times, times[1:])]
         if gaps != [0, 300, 500]:
             raise TestFailure(f"Expected the pauses 0, 300 and 500 ms, got {gaps}: {times}")
+        ok(post(line_url(0), json={"pause_after": 10}))
+        changed = get("/api/export_audacity")
+        if changed.status_code != 409 or "export again" not in changed.json()["detail"]:
+            raise TestFailure(f"The export of the old pauses is still served: {changed.status_code} {changed.text[:200]}")
     finally:
         BASE_URL = shared_url
         stop_server(process)
@@ -3418,6 +3431,11 @@ def test_get_audiobook_m4b():
     assert_status(r, 200)
 
 
+def test_get_preview():
+    assert_status(get("/api/exports/preview/mp3"), 404)
+    assert_status(get("/api/exports/preview/other"), 422)
+
+
 def test_get_audacity_export():
     r = get("/api/export_audacity")
     if r.status_code == 404:
@@ -3714,6 +3732,7 @@ def run_all_tests():
     run_test("get_audiobook", test_get_audiobook)
     run_test("get_audiobook_m4b", test_get_audiobook_m4b)
     run_test("get_audacity_export", test_get_audacity_export)
+    run_test("get_preview", test_get_preview)
 
     section("Generation (TTS/LLM)")
     run_test("generate_script", test_generate_script, requires_full=True)

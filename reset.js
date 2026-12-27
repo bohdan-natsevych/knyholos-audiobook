@@ -37,7 +37,12 @@ module.exports = {
   }, {
     method: "fs.rm",
     params: {
-      path: "cloned_audiobook.mp3"
+      path: "exports.json"
+    }
+  }, {
+    method: "fs.rm",
+    params: {
+      path: "exports"
     }
   }, {
     method: "fs.rm",

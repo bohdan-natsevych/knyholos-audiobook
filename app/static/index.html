@@ -481,7 +481,7 @@
                     <h5 class="m-0">Projects</h5>
                 </div>
                 <div class="card-body">
-                    <p class="small text-muted">A project holds the book, script, voices, rendered clips, merged audiobook and settings. Backups marked <span class="badge bg-secondary">auto</span> are saved before work is replaced; the 10 newest are kept.</p>
+                    <p class="small text-muted">A project holds the book, script, voices, rendered clips, exports and settings. Backups marked <span class="badge bg-secondary">auto</span> are saved before work is replaced; the 10 newest are kept.</p>
                     <div class="d-flex gap-2 mb-3">
                         <div class="input-group">
                             <input type="text" class="form-control" id="project-name" placeholder="Project name (e.g. The Great Gatsby)">
@@ -3828,6 +3828,8 @@
             showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed || uncertain ? 'warning' : 'info', 8000);
         };
 
+        let mergedUrl = null;     // what the merge that runs makes
+
         document.getElementById('btn-merge').addEventListener('click', async () => {
              // The server marks lines whose clip no longer matches their text or voice as pending.
              // CLAUDE CODE: A final needs every check satisfied too; a preview takes every clip that can be heard.
@@ -3850,6 +3852,7 @@
 
              try {
                  await API.post('/api/merge', { allow_partial: why.length > 0 });
+                 mergedUrl = why.length ? '/api/exports/preview/mp3' : '/api/audiobook';
                  // Switch to Result tab and poll
                  document.querySelector('[data-tab="audio"]').click();
                  pollLogs('audio', 'audio-logs');
@@ -3984,7 +3987,7 @@
                         if (taskName === 'audio' && status.state === 'succeeded') {
                             // Load audio player
                             const audio = document.getElementById('main-audio');
-                            audio.src = `/api/audiobook?t=${new Date().getTime()}`;
+                            audio.src = `${mergedUrl}?t=${new Date().getTime()}`;
                             document.getElementById('audio-player-container').style.display = 'block';
                             document.getElementById('download-link').href = audio.src;
                         }
@@ -4255,14 +4258,10 @@
             players.filter(([audio]) => audio.isConnected).forEach(([audio, src]) => { audio.src = src; });
         }
 
-        const MERGED_OUTPUTS = ['cloned_audiobook.mp3', 'audiobook.m4b', 'audacity_export.zip'];
-
         // CLAUDE CODE: What an open did not restore or replace (config_damaged, skipped_outputs and
         // left_files of its reply).
         function showOpenNotes({ config_damaged: configDamaged, skipped_outputs: skipped, left_files: left, changed_clips: changedClips }) {
             const names = files => files.slice(0, 5).join(', ') + (files.length > 5 ? ` and ${files.length - 5} more` : '');
-            const leftOutputs = left.filter(file => MERGED_OUTPUTS.includes(file));
-            const leftClips = left.filter(file => !MERGED_OUTPUTS.includes(file));
             const notes = [];
             if (configDamaged) {
                 notes.push("The settings were not restored, because the backup's copy of config.json is damaged. The settings of the project that was open before stay.");
@@ -4273,11 +4272,8 @@
             if (skipped.length) {
                 notes.push(`Not restored, because the saved copy is missing or changed: ${names(skipped)}. Merge or export again to get a new one.`);
             }
-            if (leftOutputs.length) {
-                notes.push(`In use, so still from the project that was open before: ${names(leftOutputs)}. Close what uses it, then merge or export again.`);
-            }
-            if (leftClips.length) {
-                notes.push(`In use, so not deleted with the project that was open before: ${names(leftClips)}. Close what uses them.`);
+            if (left.length) {
+                notes.push(`In use, so not deleted with the project that was open before: ${names(left)}. Close what uses them.`);
             }
             document.getElementById('project-open-notes').classList.toggle('d-none', !notes.length);
             document.getElementById('project-open-notes-text').innerHTML = notes.map(n => `<div>${escapeHtml(n)}</div>`).join('');

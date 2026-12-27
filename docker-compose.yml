@@ -21,6 +21,7 @@ services:
       - ./data/config:/alexandria/config
       # Persist audiobook output
       - ./data/output:/alexandria/voicelines
+      - ./data/exports:/alexandria/exports
     deploy:
       resources:
         reservations:

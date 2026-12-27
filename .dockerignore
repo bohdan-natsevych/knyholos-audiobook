@@ -12,6 +12,8 @@ node_modules/
 *.wav
 *.zip
 voicelines/
+exports/
+exports.json
 scripts/
 designed_voices/
 clone_voices/

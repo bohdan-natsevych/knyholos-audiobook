@@ -19,6 +19,7 @@ COPY builtin_lora/ /alexandria/builtin_lora/
 
 # Create directories for runtime data
 RUN mkdir -p /alexandria/projects \
+    /alexandria/exports \
     /alexandria/designed_voices \
     /alexandria/clone_voices \
     /alexandria/lora_models \

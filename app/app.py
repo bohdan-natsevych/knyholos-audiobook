@@ -79,8 +79,6 @@ if __name__ == "__main__":
 
 VOICE_CONFIG_PATH = os.path.join(DATA_DIR, "voice_config.json")
 SCRIPT_PATH = os.path.join(DATA_DIR, "annotated_script.json")
-AUDIOBOOK_PATH = os.path.join(DATA_DIR, "cloned_audiobook.mp3")
-M4B_PATH = os.path.join(DATA_DIR, "audiobook.m4b")
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
 CHUNKS_PATH = os.path.join(DATA_DIR, "chunks.json")
 DESIGNED_VOICES_DIR = os.path.join(DATA_DIR, "designed_voices")
@@ -778,13 +776,30 @@ def _require_lines_of_this_book():
         raise HTTPException(status_code=409, detail=text_integrity.OTHER_BOOK)
 
 
-def _require_speakers(allow_partial: bool):
-    """409 for a final merge or export while lines have lost their speakers
-    (ProjectManager.fallback_rows): renders skip them, so only a preview can do without them."""
+def _require_final() -> tuple[str, str]:
+    """409 unless the lines can make a final export: the one rule for making one, for its download and for what the
+    Results view shows. After the text gate no line may lack its speaker (ProjectManager.fallback_rows: renders skip
+    them, so only a preview can do without them), and every line needs a current clip whose check is satisfied
+    (ProjectManager.final_refusal; `unready`: {uid: why}). Returns (the lines_digest of _require_text_integrity, the
+    timeline of that final)."""
+    lines_digest = _require_text_integrity()
     rows = project_manager.fallback_rows()
-    if rows and not allow_partial:
+    if rows:
         raise LinesNotReady(f"{len(rows)} lines lost their speakers in a failed script chunk: relabel them or mark "
                             "Speaker is fine, or generate the script again.", fallback_rows=rows[:5])
+    plan = project_manager.export_plan()
+    refusal = project_manager.final_refusal(plan)
+    if refusal:
+        raise LinesNotReady(refusal, unready={c["uid"]: why for c, why in plan.problems + plan.unchecked})
+    return lines_digest, plan.timeline(allow_partial=False)
+
+
+def _require_export(kind: str, allow_partial: bool) -> str:
+    """409 unless a job of this kind may start to export the lines now, as a final or a preview; returns their
+    lines_digest, which the job must compare (_require_text_integrity)."""
+    _require_project_ready()
+    project_manager.jobs.require_free(kind)
+    return _require_text_integrity() if allow_partial else _require_final()[0]
 
 
 def _require_lines(uids: List[str]):
@@ -1487,6 +1502,7 @@ async def upload_file(file: UploadFile = File(...)):
         state.pop("narration", None)
         _clear_voices()
         project_manager.forget_confirmed_hearings()
+        project_manager.exports.forget()
     # The book becomes current only once its text is in place.
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
@@ -1864,11 +1880,32 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
             "voice_revision": voice_assets.voices_revision(voice_config)}
 
 
+# CLAUDE CODE: {kind of export: (its name for the user, the name and the type of its download)}.
+_EXPORTS = {"mp3": ("audiobook", "audiobook.mp3", "audio/mpeg"),
+            "m4b": ("M4B audiobook", "audiobook.m4b", "audio/mp4"),
+            "audacity": ("Audacity export", "audacity_export.zip", "application/zip")}
+
+def _send_export(role: str, kind: str):
+    """The file of an export; 404 without one, and for a final 409 while _require_final refuses one or the book is not
+    the one that it was made from. A preview is sent as it is: it is only for listening."""
+    _require_project_ready()
+    what, name, media_type = _EXPORTS[kind]
+    entry = project_manager.exports.read()[role].get(kind)
+    if entry is None or not project_manager.exports.is_there(entry):
+        raise HTTPException(status_code=404, detail=f"There is no {what}{' preview' if role == 'preview' else ''} yet: "
+                                                    "export it first.")
+    if role == "final" and _require_final()[1] != entry["timeline"]:
+        raise HTTPException(status_code=409, detail="The book changed since this export: export again.")
+    return FileResponse(project_manager.exports.path(entry), filename=f"{'preview_' if role == 'preview' else ''}{name}",
+                        media_type=media_type)
+
 @app.get("/api/audiobook")
 async def get_audiobook():
-    if not os.path.exists(AUDIOBOOK_PATH):
-        raise HTTPException(status_code=404, detail="Audiobook not found")
-    return FileResponse(AUDIOBOOK_PATH, filename="audiobook.mp3", media_type="audio/mpeg")
+    return _send_export("final", "mp3")
+
+@app.get("/api/exports/preview/{kind}")
+async def get_preview(kind: Literal["mp3", "m4b", "audacity"]):
+    return _send_export("preview", kind)
 
 # --- Chunk Management Endpoints ---
 
@@ -2020,10 +2057,7 @@ def _export(job: jobs.Job, name: str, export):
 
 @app.post("/api/merge")
 async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
-    _require_project_ready()
-    project_manager.jobs.require_free("merge")
-    lines_digest = _require_text_integrity()
-    _require_speakers(request.allow_partial)
+    lines_digest = _require_export("merge", request.allow_partial)
 
     def work(job):
         try:
@@ -2055,10 +2089,7 @@ async def unload_models_endpoint():
 
 @app.post("/api/export_audacity")
 async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
-    _require_project_ready()
-    project_manager.jobs.require_free("audacity_export")
-    lines_digest = _require_text_integrity()
-    _require_speakers(request.allow_partial)
+    lines_digest = _require_export("audacity_export", request.allow_partial)
 
     def work(job):
         _export(job, "Audacity export", lambda cancel_check: project_manager.export_audacity(
@@ -2069,10 +2100,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
 
 @app.get("/api/export_audacity")
 async def get_audacity_export():
-    zip_path = os.path.join(DATA_DIR, "audacity_export.zip")
-    if not os.path.exists(zip_path):
-        raise HTTPException(status_code=404, detail="Audacity export not found. Generate it first.")
-    return FileResponse(zip_path, filename="audacity_export.zip", media_type="application/zip")
+    return _send_export("final", "audacity")
 
 class M4bExportRequest(BaseModel):
     per_chunk_chapters: bool = False
@@ -2085,10 +2113,7 @@ class M4bExportRequest(BaseModel):
 
 @app.post("/api/merge_m4b")
 async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: BackgroundTasks):
-    _require_project_ready()
-    project_manager.jobs.require_free("m4b_export")
-    lines_digest = _require_text_integrity()
-    _require_speakers(request.allow_partial)
+    lines_digest = _require_export("m4b_export", request.allow_partial)
 
     def work(job):
         cover = os.path.join(DATA_DIR, "m4b_cover.jpg")
@@ -2109,9 +2134,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
 
 @app.get("/api/audiobook_m4b")
 async def get_audiobook_m4b():
-    if not os.path.exists(M4B_PATH):
-        raise HTTPException(status_code=404, detail="M4B audiobook not found. Export it first.")
-    return FileResponse(M4B_PATH, filename="audiobook.m4b", media_type="audio/mp4")
+    return _send_export("final", "m4b")
 
 @app.post("/api/m4b_cover")
 async def upload_m4b_cover(file: UploadFile = File(...)):
@@ -2490,7 +2513,7 @@ async def get_project_status():
         source = _current_source()
         load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
     for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_json_object(VOICE_CONFIG_PATH), read_guide,
-                 lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings):
+                 lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings, project_manager.exports.read):
         try:
             read()
         except (ProjectFileError, OSError) as e:

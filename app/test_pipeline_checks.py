@@ -17,6 +17,7 @@ import hashlib
 import http.server
 import inspect
 import io
+import itertools
 import json
 import logging
 import os
@@ -44,6 +45,7 @@ import numpy as np
 import openai
 import soundfile as sf
 from num2words import num2words
+from pydub import AudioSegment
 
 import book_structure
 import character_guide
@@ -52,6 +54,7 @@ import config_store
 import audiocpp_design
 import default_prompts
 import drama3_tts
+import exports
 import failed_parts
 import generate_personas
 import generate_script
@@ -10723,11 +10726,10 @@ class ProjectTests(unittest.TestCase):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
         digest = text_integrity.lines_digest(self.pm.load_chunks())
-        for name, export in (("cloned_audiobook.mp3", self.pm.merge_audio), ("audiobook.m4b", self.pm.merge_m4b),
-                             ("audacity_export.zip", self.pm.export_audacity)):
-            with self.subTest(name), _files_in_use_once(".mp3", ".m4b", ".zip"):
+        for kind, export in (("mp3", self.pm.merge_audio), ("m4b", self.pm.merge_m4b), ("audacity", self.pm.export_audacity)):
+            with self.subTest(kind), _files_in_use_once(".mp3", ".m4b", ".zip"):
                 self.assertTrue(export(digest)[0])
-                self.assertTrue(os.path.getsize(os.path.join(self.root, name)))
+                self.assertTrue(self.pm.exports.is_there(self.pm.exports.read()["final"][kind]))
 
     def test_a_damaged_seed_stops_only_its_voice(self):
         utils.atomic_json_write({"language": "Russian"}, self.pm.config_path)
@@ -10998,20 +11000,23 @@ class ProjectTests(unittest.TestCase):
             with open(os.path.join(self.root, clip), "rb") as f:
                 self.assertEqual(f.read(), data)
 
-    def test_audacity_export_replaces_its_zip(self):
+    def test_a_new_export_never_writes_into_the_old_one(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
-        self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
-        first, kept = os.path.join(self.root, "audacity_export.zip"), os.path.join(self.root, "keep.zip")
-        with open(first, "rb") as f:
-            before = f.read()
-        os.link(first, kept)
-        self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 3000})
-        self.assertTrue(self.pm.export_audacity(text_integrity.lines_digest(self.pm.load_chunks()))[0])
-        with open(kept, "rb") as f:
-            self.assertEqual(f.read(), before)
-        with open(first, "rb") as f:
-            self.assertNotEqual(f.read(), before)
+        for kind, export in (("mp3", self.pm.merge_audio), ("m4b", self.pm.merge_m4b), ("audacity", self.pm.export_audacity)):
+            with self.subTest(kind):
+                kept, contents = os.path.join(self.root, f"keep.{kind}"), []
+                for pause in (2000, 3000):
+                    self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": pause})
+                    self.assertTrue(export(text_integrity.lines_digest(self.pm.load_chunks()))[0])
+                    path = self.pm.exports.path(self.pm.exports.read()["final"][kind])
+                    if not contents:
+                        os.link(path, kept)
+                    for file in (path, kept):
+                        with open(file, "rb") as f:
+                            contents.append(f.read())
+                self.assertEqual(contents[0], contents[3])      # of the saved project
+                self.assertNotEqual(contents[0], contents[2])
 
     def test_reset_after_open_forgets_the_previous_project(self):
         self.pm.load_chunks()
@@ -11623,6 +11628,12 @@ def command_of(task):
     return task.args[1].args[0]
 
 
+def _export_entry(kind, name, data, timeline="t"):
+    """The entry of exports.json for a file with these bytes."""
+    return {"path": f"exports/{kind}/{name}.{exports.KINDS[kind]}", "timeline": timeline, "complete": True,
+            "created_at": "2026-01-01T00:00:00", "duration_s": 1.0, "format": exports.KINDS[kind], "size": len(data)}
+
+
 class ProjectAppCase(unittest.TestCase):
     """A small project of its own with the app. Endpoints are called as the event loop calls them:
     a started task stays in `tasks` and has not run yet."""
@@ -11794,9 +11805,9 @@ class ProjectApiTests(ProjectAppCase):
                 "review": app.review_script,
                 "contextual review": lambda tasks: app.review_script_contextual(app.ContextualReviewRequest(), tasks),
                 "persona": app.generate_personas,
-                "merge": app.merge_audio_endpoint,
-                "audacity_export": app.export_audacity_endpoint,
-                "m4b_export": lambda tasks: app.merge_m4b_endpoint(app.M4bExportRequest(), tasks),
+                "merge": lambda tasks: app.merge_audio_endpoint(tasks, app.ExportRequest(allow_partial=True)),
+                "audacity_export": lambda tasks: app.export_audacity_endpoint(tasks, app.ExportRequest(allow_partial=True)),
+                "m4b_export": lambda tasks: app.merge_m4b_endpoint(app.M4bExportRequest(allow_partial=True), tasks),
                 "batch": lambda tasks: app.generate_batch_endpoint(batch, tasks),
                 "fast batch": lambda tasks: app.generate_batch_fast_endpoint(batch, tasks),
                 "check clips": lambda tasks: app.check_clips_endpoint(app.CheckClipsRequest(), tasks),
@@ -12046,7 +12057,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.request("GET", "/api/status/audio").json(), none)
         self.assertEqual(self.request("GET", "/api/jobs/nothing").status_code, 404)
         self.assertEqual(self.request("POST", "/api/jobs/nothing/cancel").status_code, 404)
-        reply = self.request("POST", "/api/merge", {}).json()       # no line is rendered
+        reply = self.request("POST", "/api/merge", {"allow_partial": True}).json()     # no line is rendered
         status = self.request("GET", "/api/status/audio").json()
         self.assertEqual((status["job_id"], status["running"], status["state"]), (reply["job_id"], False, "failed"))
         self.assertRegex(status["error"], "2 of 2 lines have no up-to-date audio")
@@ -12206,36 +12217,41 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_a_cancelled_export_leaves_the_old_file(self):
         self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
-        starts = {"cloned_audiobook.mp3": lambda tasks: self.app.merge_audio_endpoint(tasks),
-                  "audiobook.m4b": lambda tasks: self.app.merge_m4b_endpoint(self.app.M4bExportRequest(), tasks),
-                  "audacity_export.zip": lambda tasks: self.app.export_audacity_endpoint(tasks)}
-        for name, start in starts.items():
-            for step in ("_write_timeline", "_run_ffmpeg"):
-                if name.endswith(".zip") and step == "_run_ffmpeg":
-                    continue
-                with self.subTest(name, step=step):
-                    path = os.path.join(self.root, name)
-                    with open(path, "w") as f:
-                        f.write("old")
+        starts = {"mp3": lambda tasks: self.app.merge_audio_endpoint(tasks),
+                  "m4b": lambda tasks: self.app.merge_m4b_endpoint(self.app.M4bExportRequest(), tasks),
+                  "audacity": lambda tasks: self.app.export_audacity_endpoint(tasks)}
+        for kind, start in starts.items():
+            for step in ("_write_timeline", "_check_tracks") if kind == "audacity" else (
+                    "_write_timeline", "_run_ffmpeg", "_check_length"):
+                with self.subTest(kind, step=step):
+                    path = os.path.join(self.root, "exports", kind, f"old.{exports.KINDS[kind]}")
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "wb") as f:
+                        f.write(b"old")
+                    listed = {"final": {kind: _export_entry(kind, "old", b"old")}, "preview": {}}
+                    utils.atomic_json_write(listed, self.pm.exports.list_path)
                     tasks = self.app.BackgroundTasks()
                     job = self.pm.jobs.get(asyncio.run(start(tasks))["job_id"])
                     owner = self.pm if step == "_write_timeline" else project
                     real = getattr(owner, step)
 
+                    cancelled = []
+
                     def cancel_first(*args, **kwargs):
-                        self.pm.jobs.cancel(job.id)
+                        cancelled.append(self.pm.jobs.cancel(job.id))
                         return real(*args, **kwargs)
                     popen = subprocess.Popen
                     # A process that would go on for a minute stands for a long encoding.
                     slow = [sys.executable, "-c", "import time; time.sleep(60)"]
                     with mock.patch.object(owner, step, cancel_first), \
                             mock.patch.object(project.subprocess, "Popen", lambda cmd, **kw: popen(
-                                slow if step == "_run_ffmpeg" else cmd, **kw)):
+                                slow if step in ("_run_ffmpeg", "_check_length") and cancelled else cmd, **kw)):
                         asyncio.run(tasks())
                     self.assertEqual(job.state, "cancelled", job.logs)
+                    self.assertEqual(self.pm.exports.read(), listed)
                     with open(path) as f:
                         self.assertEqual(f.read(), "old")
-                    self.assertEqual([n for n in os.listdir(self.root) if n.startswith("temp_merge_")], [])
+                    self.assertEqual([n for n in os.listdir(self.pm.exports.folder) if n.startswith(".tmp-")], [])
 
     def stage_job(self, url, body, exit_code, work=lambda: None):
         """The ended job of a request whose process does `work` and ends with this exit code."""
@@ -12742,6 +12758,9 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(checked["unresolved"], 0)
         for name, call in calls.items():
             with self.subTest(name, approved=True):
+                if name in self.exports(False):     # no line is rendered yet
+                    self.assertEqual(sorted(self.refused_reply(call)["unready"]), sorted(uids_at(self.pm, [0, 1])))
+                    continue
                 self.assertEqual(call()["status"], "started")
                 self.end_jobs()
 
@@ -13076,11 +13095,10 @@ class ProjectApiTests(ProjectAppCase):
         tasks = self.app.BackgroundTasks()
         self.renders(tasks)["batch"]()
         self.run_tasks(tasks)
-        logs = {"merge": ("audio", "Merge failed: ", "cloned_audiobook.mp3"),
-                "audacity": ("audacity_export", "Export failed: ", "audacity_export.zip"),
-                "m4b": ("m4b_export", "Export failed: ", "audiobook.m4b")}
+        logs = {"merge": ("audio", "Merge failed: ", "mp3"), "audacity": ("audacity_export", "Export failed: ", "audacity"),
+                "m4b": ("m4b_export", "Export failed: ", "m4b")}
         for allow_partial in (False, True):
-            for name, (task, failed, output) in logs.items():
+            for name, (task, failed, _) in logs.items():
                 with self.subTest(name, allow_partial=allow_partial):
                     tasks = self.app.BackgroundTasks()
                     self.assertEqual(self.exports(allow_partial, tasks)[name]()["status"], "started")
@@ -13090,17 +13108,18 @@ class ProjectApiTests(ProjectAppCase):
                         chunk=reply["deleted"], after_uid=reply["after_uid"])))
                     self.assertIn(failed + "The lines changed while the export was starting: start it again.",
                                   self.logs(task))
-                    self.assertFalse(os.path.exists(os.path.join(self.root, output)))
-        for name, (task, _, output) in logs.items():
+                    self.assertEqual(self.pm.exports.read(), {"final": {}, "preview": {}})
+        for name, (task, _, kind) in logs.items():
             with self.subTest(name, unchanged=True):
                 tasks = self.app.BackgroundTasks()
                 self.exports(False, tasks)[name]()
                 self.run_tasks(tasks)
-                self.assertTrue(os.path.exists(os.path.join(self.root, output)), self.logs(task))
+                self.assertIn(kind, self.pm.exports.read()["final"], self.logs(task))
         for path in (self.app.CHUNKS_PATH, self.app.SCRIPT_PATH):
             os.remove(path)
+        self.assertEqual(self.refused_reply(self.exports(False)["m4b"])["detail"], "The script has no lines")
         tasks = self.app.BackgroundTasks()
-        self.exports(False, tasks)["m4b"]()
+        self.exports(True, tasks)["m4b"]()
         self.run_tasks(tasks)
         self.assertEqual(self.logs("m4b_export")[-1], "Export failed: The script has no lines")
 
@@ -13108,9 +13127,6 @@ class ProjectApiTests(ProjectAppCase):
         unusable = {"unassigned": None, "preset without a name": {"type": "custom"}, "no type": {"voice": "Ryan"},
                     "unknown type": {"type": "robot", "voice": "Ryan"}, "unresolved alias": {"alias_of": "GHOST"},
                     "clone without a reference": {"type": "clone"}}
-        outputs = {"merge": ("audio", "cloned_audiobook.mp3"), "audacity": ("audacity_export", "audacity_export.zip"),
-                   "m4b": ("m4b_export", "audiobook.m4b")}
-        self.assertEqual(set(outputs), set(self.exports(False)))
         for case, voice in unusable.items():
             voices = _custom_voices("A") if voice is None else {**_custom_voices("A"), "B": voice}
             utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
@@ -13123,16 +13139,10 @@ class ProjectApiTests(ProjectAppCase):
                         self.assertEqual(list(self.refused_reply(call)["route_errors"]), ["B"])
                         self.assertEqual((self.tasks.tasks, self.app._project_busy(), self.read("chunks.json")),
                                          ([], None, before))
-            for name, (task, output) in outputs.items():
+            for name, call in self.exports(False).items():
                 with self.subTest(case, export=name):
-                    path = os.path.join(self.root, output)
-                    if os.path.exists(path):
-                        os.remove(path)
-                    tasks = self.app.BackgroundTasks()
-                    self.exports(False, tasks)[name]()
-                    self.run_tasks(tasks)
-                    self.assertEqual(self.pm.jobs.latest(task).state, "failed")
-                    self.assertFalse(os.path.exists(path))
+                    self.assertIn(uid_at(self.pm, 1), self.refused_reply(call)["unready"])
+                    self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
 
     def test_a_preset_that_was_chosen_renders(self):
         utils.atomic_json_write({name: {"type": "custom", "voice": "Ryan"} for name in "AB"}, self.app.VOICE_CONFIG_PATH)
@@ -13617,7 +13627,7 @@ class ProjectApiTests(ProjectAppCase):
                 tasks = self.app.BackgroundTasks()
                 self.assertEqual(self.exports(False, tasks)["merge"]()["status"], "started")
                 self.run_tasks(tasks)
-                self.assertIn("Merge complete: cloned_audiobook.mp3", self.logs("audio"))
+                self.assertIn(f"Merge complete: {self.pm.exports.read()['final']['mp3']['path']}", self.logs("audio"))
 
     def test_at_most_five_fallback_rows_are_named(self):
         uids = [str(n) for n in range(7)]
@@ -14275,10 +14285,10 @@ class ProjectApiTests(ProjectAppCase):
                                   "skipped_outputs": [], "left_files": [], "config_damaged": False, "changed_clips": 0,
                                   "voice_revision": self.revision()})
         with mock.patch.object(project_store, "open_revision", return_value={
-                "skipped_outputs": ["audiobook.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True, "changed_clips": 0}):
+                "skipped_outputs": ["exports/m4b/x.m4b"], "left_files": ["voicelines/x.wav"], "config_damaged": True, "changed_clips": 0}):
             result = self.open()
         self.assertEqual((result["skipped_outputs"], result["left_files"], result["config_damaged"]),
-                         (["audiobook.m4b"], ["voicelines/x.wav"], True))
+                         (["exports/m4b/x.m4b"], ["voicelines/x.wav"], True))
 
     def test_a_clip_that_was_edited_in_place_makes_its_line_pending(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -14396,6 +14406,392 @@ class _TakeEngine(_Engine):
             happens()
         sf.write(output_path, np.full(2400, level, dtype=np.int16), 24000)
         return True
+
+
+class ExportTests(ProjectAppCase):
+    """Merge and exports: exports/, its list exports.json, and the downloads."""
+
+    POST = {"mp3": "/api/merge", "m4b": "/api/merge_m4b", "audacity": "/api/export_audacity"}
+    GET = {"mp3": "/api/audiobook", "m4b": "/api/audiobook_m4b", "audacity": "/api/export_audacity"}
+    CHANGED = "The book changed since this export: export again."
+
+    def setUp(self):
+        super().setUp()
+        self.configure()
+        self.seconds, levels = {"One.": 1.25, "Two.": 0.75}, itertools.count(step=1000)   # every take is another sound
+
+        def generate_voice(request, speaker, voice_config, output_path):
+            _write_tone(output_path, next(levels), self.seconds.get(request.text, 1))
+            return True
+        self.pm.engine.generate_voice = generate_voice
+        self.render()
+
+    def configure(self, **tts):
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "pause_between_speakers_ms": 500, **tts}},
+                                self.config)
+
+    def render(self, *indices):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(uids_at(self.pm, indices or range(len(self.pm.load_chunks()))), 4)
+
+    def export(self, kind="mp3", allow_partial=False):
+        """The ended job of an export."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            reply = self.request("POST", self.POST[kind], {"allow_partial": allow_partial})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return self.pm.jobs.get(reply.json()["job_id"])
+
+    def exported(self, kind="mp3", role="final"):
+        """The entry of a new export that succeeded."""
+        job = self.export(kind, role == "preview")
+        self.assertEqual(job.state, "succeeded", job.logs)
+        return self.listed()[role][kind]
+
+    def listed(self):
+        return self.pm.exports.read()
+
+    def files(self):
+        """Everything in exports/ but empty folders."""
+        return sorted(os.path.relpath(os.path.join(folder, name), self.root).replace(os.sep, "/")
+                      for folder, _, names in os.walk(os.path.join(self.root, "exports")) for name in names)
+
+    def named(self):
+        return sorted(entry["path"] for entries in self.listed().values() for entry in entries.values())
+
+    def content(self, kind="mp3", preview=False):
+        reply = self.request("GET", f"/api/exports/preview/{kind}" if preview else self.GET[kind])
+        self.assertEqual(reply.status_code, 200, reply.text if reply.status_code != 200 else "")
+        return reply.content
+
+    def download(self, kind="mp3", preview=False):
+        """(status, digest of the file or why there is none) of a download."""
+        reply = self.request("GET", f"/api/exports/preview/{kind}" if preview else self.GET[kind])
+        ok = reply.status_code == 200
+        return reply.status_code, hashlib.sha256(reply.content).hexdigest() if ok else reply.json()["detail"]
+
+    def lengths(self, kind, data):
+        """The decoded length of each audio file in an export."""
+        if kind == "audacity":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                return [sf.info(io.BytesIO(z.read(name))).duration for name in z.namelist() if name.endswith(".wav")]
+        return [AudioSegment.from_file(io.BytesIO(data), format="mp4" if kind == "m4b" else "mp3").duration_seconds]
+
+    def test_every_kind_is_as_long_as_the_timeline(self):
+        for kind in self.POST:
+            with self.subTest(kind):
+                self.assertEqual(self.download(kind)[0], 404)
+                entry = self.exported(kind)
+                self.assertEqual((entry["duration_s"], entry["complete"], entry["format"]),
+                                 (2.5, True, {"audacity": "zip"}.get(kind, kind)))
+                self.assertRegex(entry["path"], rf"^exports/{kind}/{entry['timeline']}-[0-9a-f]{{8}}\.{entry['format']}$")
+                data = self.content(kind)
+                self.assertEqual(len(data), entry["size"])
+                for length in self.lengths(kind, data):
+                    self.assertAlmostEqual(length, 2.5, delta=0.05)
+                self.assertEqual(self.download(kind, preview=True)[0], 404)
+        self.assertEqual(self.files(), self.named())
+
+    def test_the_timeline_digest_names_the_audio_the_order_and_the_pauses(self):
+        def row(uid, take="t", sig="s", speaker="A", **more):
+            return {"uid": uid, "clip_version": take, "render_sig": sig, "speaker": speaker, **more}
+        first = exports.timeline_digest([row("a"), row("b")], [500])
+        self.assertEqual(exports.timeline_digest([row("a", status="done"), row("b", id=3)], [500]), first)
+        others = [exports.timeline_digest(*case) for case in (
+            ([row("b"), row("a")], [500]), ([row("a"), row("b")], [250]), ([row("a", take="t2"), row("b")], [500]),
+            ([row("a"), row("b", sig="s2")], [500]), ([row("a"), row("b", speaker="B")], [500]), ([row("a")], []))]
+        self.assertEqual(len({first, *others}), 7)
+
+    def test_failed_encoding_keeps_the_previous_final(self):
+        old = {kind: self.exported(kind) for kind in self.POST}
+        data = {kind: self.download(kind) for kind in self.POST}
+        run, real_write = project._run_ffmpeg, sf.SoundFile.write
+
+        def fails(args, cancel_check=None):
+            raise project.ExportBlocked("FFmpeg failed (exit 1)")
+
+        def cut(args, cancel_check=None):
+            """The encoder lost the end of the book and says nothing."""
+            run(args[:-1] + ["-t", "1.2", args[-1]] if args[0] == "-i" else args, cancel_check)
+
+        def half(args, cancel_check=None):
+            """The file was not written to its end."""
+            run(args, cancel_check)
+            if args[0] == "-i":
+                with open(args[-1], "r+b") as f:
+                    f.truncate(os.path.getsize(args[-1]) // 2)
+
+        def full(self, data):
+            raise OSError(28, "No space left on device")
+
+        def short_track(zf, path, name):
+            with open(path, "rb") as f:
+                zf.writestr(name, f.read()[:-4800])
+
+        def full_zip(zf, path, name):
+            raise OSError(28, "No space left on device")
+        ffmpeg = lambda fake: mock.patch.object(project, "_run_ffmpeg", fake)
+        for what, broken, kinds in (
+                ("ffmpeg fails", ffmpeg(fails), ("mp3", "m4b")), ("no file", ffmpeg(lambda *args: None), ("mp3", "m4b")),
+                ("cut", ffmpeg(cut), ("mp3", "m4b")), ("half", ffmpeg(half), ("mp3", "m4b")),
+                ("disk full", mock.patch.object(sf.SoundFile, "write", full), tuple(self.POST)),
+                ("disk full at the zip", mock.patch.object(zipfile.ZipFile, "write", full_zip), ("audacity",)),
+                ("short track", mock.patch.object(zipfile.ZipFile, "write", short_track), ("audacity",))):
+            for kind in kinds:
+                with self.subTest(what, kind=kind), broken:
+                    logging.disable(logging.ERROR)
+                    job = self.export(kind)
+                    self.assertEqual(job.state, "failed", job.logs)
+                    self.assertTrue(job.error)
+                self.assertEqual(self.listed()["final"], old)
+                self.assertEqual(self.download(kind), data[kind])
+                self.assertEqual(self.files(), self.named())
+
+    def test_preview_never_replaces_the_final(self):
+        for kind in self.POST:
+            with self.subTest(kind):
+                final = self.exported(kind)
+                data = self.download(kind)
+                change_lines(self.pm, {uid_at(self.pm, 1): {"status": "pending"}})
+                preview = self.exported(kind, "preview")
+                self.assertEqual((preview["duration_s"], preview["complete"]), (1.25, False))
+                self.assertAlmostEqual(self.lengths(kind, self.content(kind, preview=True))[0], 1.25, delta=0.05)
+                self.assertEqual(self.listed()["final"][kind], final)
+                change_lines(self.pm, {uid_at(self.pm, 1): {"status": "done"}})
+                self.assertEqual(self.download(kind), data)
+
+    def test_a_preview_of_every_line_is_still_no_final(self):
+        preview = self.exported("mp3", "preview")
+        self.assertEqual((preview["complete"], self.listed()["final"], self.download()[0]), (True, {}, 404))
+
+    def test_a_final_needs_every_line(self):
+        uid = uid_at(self.pm, 1)
+        change_lines(self.pm, {uid: {"status": "pending"}})
+        for kind, url in self.POST.items():
+            with self.subTest(kind):
+                reply = self.request("POST", url, {})
+                self.assertEqual((reply.status_code, reply.json()["unready"]), (409, {uid: "out of date"}))
+                self.assertIn("1 of 2 lines have no up-to-date audio: #2 (out of date)", reply.json()["detail"])
+        self.assertEqual(self.pm.jobs.active(), None)
+        self.assertEqual(self.files(), [])
+
+    def test_download_after_an_edit_is_refused(self):
+        self.exported()
+        data = self.download()
+        uid = uid_at(self.pm, 0)
+        self.pm.update_chunk(uid, {"pause_after": 900})
+        self.assertEqual(self.download(), (409, self.CHANGED))
+        self.pm.update_chunk(uid, {"pause_after": None})
+        self.assertEqual(self.download(), data)     # the edit was undone
+        self.configure(pause_between_speakers_ms=400)
+        self.assertEqual(self.download(), (409, self.CHANGED))
+
+    def test_regenerated_take_makes_the_export_outdated(self):
+        first = self.exported()
+        self.render(0)
+        self.assertEqual(self.download(), (409, self.CHANGED))
+        second = self.exported()
+        self.assertNotEqual(second["timeline"], first["timeline"])
+        self.assertEqual(self.files(), [second["path"]])
+        self.assertEqual(len(self.content()), second["size"])
+
+    def test_download_rechecks_eligibility(self):
+        self.exported()
+        size = len(self.content())
+        uid = uid_at(self.pm, 1)
+        self.pm.update_chunk(uid, {"text": "Three."})
+        self.render(1)
+        self.assertIn("text discrepancies are unresolved", self.download()[1])
+        self.pm.update_chunk(uid, {"text": "Two."})
+        self.assertIn("1 of 2 lines have no up-to-date audio", self.download()[1])
+        self.render(1)
+        self.assertEqual(self.download(), (409, self.CHANGED))
+        self.exported()
+        take = self.pm.load_chunks()[1]["clip_version"]
+        change_lines(self.pm, {uid: {"check": project.new_check("failed", take, "ends early")}})
+        self.assertIn("have a clip that no check passed: #2 (ends early)", self.download()[1])
+        change_lines(self.pm, {uid: {"check": project.new_check("passed", take)}})
+        self.assertEqual(len(self.content()), size)
+        change_lines(self.pm, {uid: {"speaker": "NARRATOR", "fallback": True}})
+        self.assertIn("1 lines lost their speakers", self.download()[1])
+        change_lines(self.pm, {uid: {"speaker": "B", "fallback": None}})
+        utils.atomic_json_write({"revision": "r", "backup": None}, os.path.join(self.root, project_store.OPEN_JOURNAL))
+        self.assertEqual(self.download(), (409, "Opening project r was interrupted: open it again."))
+
+    def test_a_clip_that_was_damaged_since_the_export(self):
+        self.exported()
+        os.remove(os.path.join(self.root, self.pm.load_chunks()[0]["audio_path"]))
+        self.assertIn("#1 (audio file missing)", self.download()[1])
+
+    def test_a_missing_or_changed_file_is_not_sent(self):
+        path = os.path.join(self.root, self.exported()["path"])
+        with open(path, "ab") as f:
+            f.write(b"x")
+        self.assertEqual(self.download()[0], 404)
+        os.remove(path)
+        self.assertEqual(self.download()[0], 404)
+
+    def during(self, kind, step, change):
+        """An export of this kind; `change` runs when its book is encoded or, for "publish", when it gets its place."""
+        owner = self.pm.exports if step == "publish" else self.pm
+        real = getattr(owner, step)
+
+        def changed(*args, **kwargs):
+            if step != "publish":
+                made = real(*args, **kwargs)
+                change()
+                return made
+            change()
+            return real(*args, **kwargs)
+        with mock.patch.object(owner, step, changed):
+            return self.export(kind)
+
+    def test_lines_that_change_during_an_export_make_it_outdated(self):
+        uid = uid_at(self.pm, 0)
+        for step, pause in (("_write_timeline", 700), ("publish", 900)):
+            with self.subTest(step):
+                before = self.pm.export_plan().timeline(False)
+                job = self.during("mp3", step, lambda: self.pm.update_chunk(uid, {"pause_after": pause}))
+                self.assertEqual((job.state, job.error), (
+                    "failed", "The book changed during the export, so its result is outdated: export again."))
+                self.assertEqual(self.listed()["final"]["mp3"]["timeline"], before)     # of the audio that is in it
+                self.assertEqual(self.download(), (409, self.CHANGED))
+        self.exported()
+        self.assertEqual(self.files(), self.named())
+
+    def test_an_outdated_result_never_replaces_the_current_final(self):
+        """An edit was undone while the edited lines were exported."""
+        uid = uid_at(self.pm, 0)
+        old = self.exported()
+        data = self.download()
+        self.pm.update_chunk(uid, {"pause_after": 900})
+        job = self.during("mp3", "publish", lambda: self.pm.update_chunk(uid, {"pause_after": None}))
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(self.listed()["final"]["mp3"], old)
+        self.assertEqual((self.download(), self.files()), (data, [old["path"]]))
+
+    def test_a_list_that_cannot_be_written_keeps_the_old_export(self):
+        old = self.exported()
+        data = self.download()
+        self.render(0)
+        real = utils.atomic_json_write
+
+        def refused(content, path, *args, **kwargs):
+            if path.endswith("exports.json"):
+                raise OSError(28, "No space left on device")
+            return real(content, path, *args, **kwargs)
+        for name, target in (("list", "atomic_json_write"), ("file", "replace_with_retries")):
+            fake = refused if name == "list" else mock.Mock(side_effect=OSError(28, "No space left on device"))
+            with self.subTest(name), mock.patch.object(exports.utils, target, fake):
+                logging.disable(logging.ERROR)
+                self.assertEqual(self.export().state, "failed")
+            self.assertEqual((self.listed()["final"]["mp3"], self.files()), (old, [old["path"]]))
+        with open(os.path.join(self.root, old["path"]), "rb") as f:
+            self.assertEqual((200, hashlib.sha256(f.read()).hexdigest()), data)
+
+    def test_a_damaged_list_stops_an_export_before_the_encoding(self):
+        old = self.exported()
+        for content in ("{broken", "[]", '{"final": []}', '{"other": {}}', '{"final": {"mp3": {}}}',
+                        json.dumps({"final": {"mp3": {**old, "path": "exports/mp3/../../state.json"}}}),
+                        json.dumps({"final": {"mp3": {**old, "path": "state.json"}}}),
+                        json.dumps({"final": {"mp3": {**old, "path": "exports/m4b/x.m4b"}}})):
+            with self.subTest(content):
+                with open(self.pm.exports.list_path, "w") as f:
+                    f.write(content)
+                with mock.patch.object(self.pm, "_write_timeline", side_effect=AssertionError("encoded")):
+                    logging.disable(logging.ERROR)
+                    self.assertIn("exports.json is unreadable", self.export().error)
+                self.assertIn("exports.json is unreadable", self.download()[1])
+                self.assertIn("exports.json is unreadable", self.request("GET", "/api/project/status").json()["error"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.app._resume_lines("Startup")
+                self.assertEqual(self.files(), [old["path"]])   # nobody knows that it is an old one
+
+    def test_what_a_killed_export_left_goes_at_the_next_start(self):
+        final = self.exported()
+        for rel in ("exports/.tmp-0f/book.wav", f"exports/mp3/{'0' * 32}-00000000.mp3", "exports/m4b/x.m4b"):
+            os.makedirs(os.path.dirname(os.path.join(self.root, rel)), exist_ok=True)
+            with open(os.path.join(self.root, rel), "wb") as f:
+                f.write(b"x")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app._resume_lines("Startup")
+        self.assertEqual((self.files(), os.listdir(os.path.join(self.root, "exports"))),
+                         ([final["path"]], ["m4b", "mp3"]))
+        self.assertEqual(len(self.content()), final["size"])
+
+    def test_an_export_that_a_player_holds(self):
+        """Windows neither replaces nor deletes an open file."""
+        old = self.exported()
+        remove = os.remove
+
+        def held(path, *args, **kwargs):
+            if os.path.basename(path) == os.path.basename(old["path"]):
+                raise PermissionError(13, "in use")
+            remove(path, *args, **kwargs)
+        self.render(0)
+        with mock.patch.object(os, "remove", held):
+            new = self.exported()
+            self.assertEqual(self.files(), sorted([old["path"], new["path"]]))
+            self.assertEqual(len(self.content()), new["size"])
+        self.exported("m4b")
+        self.assertEqual(self.files(), self.named())
+
+    def test_exports_that_end_at_once_keep_each_other(self):
+        """The list is read, written and cleaned up by one export at a time."""
+        made, errors = [], []
+        for n in range(24):
+            made.append(os.path.join(self.root, f"made{n}"))
+            with open(made[-1], "wb") as f:
+                f.write(b"x" * (n + 1))
+        kinds = list(exports.KINDS)
+
+        def publish(n):
+            try:
+                self.pm.exports.publish(made[n], exports.ROLES[n % 2], kinds[n % 3], f"t{n}", True, 1.0, lambda: f"t{n}")
+            except Exception as e:
+                errors.append(e)
+        threads = [threading.Thread(target=publish, args=(n,)) for n in range(len(made))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(sum(len(entries) for entries in self.listed().values()), 6)
+        self.assertEqual(self.files(), self.named())
+        self.assertTrue(all(self.pm.exports.is_there(e) for entries in self.listed().values() for e in entries.values()))
+
+    def test_project_switch_serves_only_its_own_export(self):
+        self.exported()
+        first, preview = self.download(), self.exported("audacity", "preview")
+        self.save("first")
+        self.render(0)
+        self.exported()
+        second = self.download()
+        self.save("second")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.open("first")["left_files"], [])
+            self.assertEqual(self.download(), first)
+            self.assertEqual(self.listed()["preview"], {"audacity": preview})
+            self.assertEqual(self.files(), self.named())
+            self.open("second")
+            self.assertEqual((self.download(), self.files()), (second, self.named()))
+            self.assertNotEqual(first, second)
+            # The same book again keeps the exports, another one has none; the backup has them.
+            self.upload(b"One. Two.", "book.txt")
+            self.assertEqual(self.download(), second)
+            backup = self.upload(b"Another book.")["backup"]
+            self.assertEqual((self.listed(), self.files(), self.download()[0]), ({"final": {}, "preview": {}}, [], 404))
+            self.open(backup)
+        self.assertEqual(self.download(), second)
+
+    def test_a_backup_keeps_the_exports_of_a_damaged_list(self):
+        final = self.exported()
+        with open(self.pm.exports.list_path, "w") as f:
+            f.write("{broken")
+        with contextlib.redirect_stdout(io.StringIO()):
+            backup = self.upload()["backup"]
+            self.assertEqual(self.files(), [])
+            self.open(backup)
+        self.assertEqual((self.files(), self.listed()["final"]), ([final["path"]], {}))
 
 
 class RenderByUidTests(ProjectAppCase):
@@ -14794,14 +15190,11 @@ class RenderByUidTests(ProjectAppCase):
                          ["voicelines", "voiceline_u1_a_old.wav"])
         self.assertEqual(len(self.clips()), 3)
 
-    def test_the_cleanup_deletes_what_a_killed_render_or_export_left(self):
+    def test_the_cleanup_deletes_what_a_killed_render_left(self):
         self.render("batch")
         for name in ("temp_batch_u0.wav", "temp_chunk_0f.wav", "temp_chunk_0f_1.wav"):
             with open(os.path.join(self.root, name), "wb") as f:
                 f.write(b"x")
-        folder = tempfile.mkdtemp(dir=self.root, prefix="temp_merge_")
-        with open(os.path.join(folder, "book.wav"), "wb") as f:     # the whole book, of a merge that was killed
-            f.write(b"x")
         self.pm.remove_render_leftovers()
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith("temp_")], [])
         self.assertEqual(len(self.clips()), 3)
@@ -15649,7 +16042,7 @@ class RenderByUidTests(ProjectAppCase):
     def final_export(self, allow_partial=False):
         """The uids of the rows that a final export (with allow_partial: a preview) takes, or the message that refuses it."""
         try:
-            chunks = self.pm._prepare_export(text_integrity.lines_digest(self.pm.load_chunks()), allow_partial)[0]
+            chunks = self.pm._prepare_export(text_integrity.lines_digest(self.pm.load_chunks()), allow_partial).lines(allow_partial)
         except project.ExportBlocked as e:
             return str(e)
         return [c["uid"] for c in chunks]
@@ -15678,7 +16071,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertTrue(project.check_failed(row))
         self.assertEqual((job.state, job.outputs["failed"]), ("failed", 1))
         self.assertIn("#1 (ends early)", self.final_export())
-        self.assertEqual(self.final_export(allow_partial=True), [])     # the others have no clip
+        self.assertIn("2 of 3 lines have no up-to-date audio", self.final_export(allow_partial=True))   # nor has a preview any
 
     def test_new_take_does_not_inherit_acceptance(self):
         self.whisper(lambda text: (False, "This is", _failed("ends early")))
@@ -16027,10 +16420,7 @@ class RenderByUidTests(ProjectAppCase):
         self.new_lines([f"This is line number {n}." for n in range(3)])
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])     # the checks are off
 
-        def ffmpeg(args, cancel_check=None):
-            with open(args[-1], "wb") as f:
-                f.write(b"x")
-        with mock.patch.object(project, "_run_ffmpeg", ffmpeg), contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()):
             ok, message = self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()), allow_partial=True)
         self.assertTrue(ok)
         self.assertIn(f"PARTIAL PREVIEW: 3 of 3 clip(s) were not checked: #1 (not checked: {project.CHECKS_OFF})", message)
@@ -17782,6 +18172,7 @@ class PersonaStageTests(ProjectAppCase):
 
 class ProjectRevisionTests(unittest.TestCase):
     CLIP = "voicelines/voiceline_u1_ВАЛЬДОР.wav"
+    MP3 = "exports/mp3/a.mp3"
 
     def setUp(self):
         self.root = self._temp_dir()
@@ -17806,7 +18197,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self._write_json("persona_refs/a.json", {"facts": ["a"]})
         self._write_json("script_progress.json", {"done": 1})
         self._write_json("text_check.json", {"source_id": "x", "discrepancies": []})
-        self._write("cloned_audiobook.mp3", b"merged")
+        self._write_exports(self.MP3)
         self._write_wav(self.CLIP, 1000)
         self._write_wav("clone_voices/a.wav", 500)
 
@@ -17825,6 +18216,13 @@ class ProjectRevisionTests(unittest.TestCase):
         with open(path + ".new", "wb") as f:
             f.write(data)
         os.replace(path + ".new", path)
+
+    def _write_exports(self, *rels):
+        """These are the finals, one for each kind, each with its path as content."""
+        for rel in rels:
+            self._write(rel, rel.encode())
+        self._write_json("exports.json", {"preview": {}, "final": {
+            rel.split("/")[1]: _export_entry(rel.split("/")[1], rel.split("/")[2].split(".")[0], rel.encode()) for rel in rels}})
 
     def _write_wav(self, rel, level):
         buffer = io.BytesIO()
@@ -17874,8 +18272,8 @@ class ProjectRevisionTests(unittest.TestCase):
         self._write_json("review_progress.json", {"done": 2})
         self._write_json("text_check.json", {"source_id": "y", "discrepancies": []})
         self._write_json("persona_refs/b.json", {})
-        self._write("cloned_audiobook.mp3", b"merged again")
-        self._write("audiobook.m4b", b"new output")
+        os.remove(self._path(self.MP3))
+        self._write_exports("exports/mp3/b.mp3", "exports/m4b/b.m4b")
 
     def _project(self):
         """_snapshot without the other book, which Open leaves in uploads/."""
@@ -17951,13 +18349,13 @@ class ProjectRevisionTests(unittest.TestCase):
             self._open()
 
     def test_open_without_a_saved_file_removes_the_working_one(self):
-        for rel in ("state.json", "chunks.json", "cloned_audiobook.mp3"):
+        for rel in ("state.json", "chunks.json", "exports.json", self.MP3):
             os.remove(self._path(rel))
         before = self._snapshot()
         self._save()
         self._write_json("state.json", {"input_file_path": self.book})
         self._write_json("chunks.json", [])
-        self._write("cloned_audiobook.mp3", b"other")
+        self._write_exports("exports/mp3/b.mp3")
         self._open()
         # No line names the clip, so it was not saved.
         del before[self.CLIP]
@@ -17980,7 +18378,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self._write_wav("voicelines/ref.wav", 20)
         self._write_json("voice_config.json", {"A": {"ref_audio": "voicelines/ref.wav"}})
         files = self._save()["files"]
-        self.assertEqual({rel for rel, entry in files.items() if entry["link"]}, {self.CLIP, "cloned_audiobook.mp3"})
+        self.assertEqual({rel for rel, entry in files.items() if entry["link"]}, {self.CLIP, self.MP3})
         self.assertFalse(files["designed_voices/x.wav"]["link"] or files["voicelines/ref.wav"]["link"])
         before = self._snapshot()
         self._write_wav("voicelines/ref.wav", 30)
@@ -18245,7 +18643,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self._write_json("chunks.json", [{"uid": str(n), "text": "x", "audio_path": rel}
                                          for n, rel in enumerate(shared[1:3])])
         self._save("other book")
-        for rel in [*project_store.COPIED_FILES, "persona_refs/a.json", "cloned_audiobook.mp3", self.CLIP]:
+        for rel in [*project_store.COPIED_FILES, "persona_refs/a.json", self.MP3, self.CLIP]:
             if rel != "annotated_script.json" and os.path.exists(self._path(rel)):
                 os.remove(self._path(rel))
         os.remove(self._path("state.json"))
@@ -18266,8 +18664,8 @@ class ProjectRevisionTests(unittest.TestCase):
                             self._write_json(rel, {})
                     for rel, data in complete.items():
                         self._write(rel, data)
-                    for rel in project_store.LINKED_OUTPUTS:
-                        self._write(rel, rel.encode())
+                    self._write_exports(self.MP3, "exports/m4b/a.m4b")
+                    self._write("exports/audacity/x.zip", b"which the list does not name")
                     for rel in shared:
                         self._write(rel, b"mine")
                     self._write_json("persona_refs/a.json", {})
@@ -18333,18 +18731,19 @@ class ProjectRevisionTests(unittest.TestCase):
                     backup = project_store.save_auto_revision(self.root, self.config, "x", protect="a")
                     self.assertEqual(self._read(self._saved(backup, "clone_voices/a.wav")), b"another clip")
 
-    def test_changed_or_missing_output_does_not_refuse_the_revision(self):
-        self._write("audiobook.m4b", b"m4b")
+    def test_a_changed_or_missing_export_does_not_refuse_the_revision(self):
+        m4b = "exports/m4b/a.m4b"
+        self._write_exports(self.MP3, m4b)
         self._save()
         backup = project_store.save_auto_revision(self.root, self.config, "x")
-        with open(self._path("cloned_audiobook.mp3"), "ab") as f:
+        with open(self._path(self.MP3), "ab") as f:
             f.write(b"ID3")   # in place, so every revision that links the file changes too
-        os.remove(self._saved("a", "audiobook.m4b"))
+        os.remove(self._saved("a", m4b))
         before = self._snapshot()
-        for name, skipped in (("a", ["cloned_audiobook.mp3", "audiobook.m4b"]), (backup, ["cloned_audiobook.mp3"])):
+        for name, skipped in (("a", [self.MP3, m4b]), (backup, [self.MP3])):
             with self.subTest(name=name):
-                self._write("cloned_audiobook.mp3", b"another project's")
-                self._write("audiobook.m4b", b"another project's")
+                for rel in (self.MP3, m4b):
+                    self._write(rel, b"another project's")
                 project_store.validate_revision(self.root, name)
                 manifest = self._open(name)
                 self.assertEqual((manifest["skipped_outputs"], manifest["left_files"]), (skipped, []))
@@ -18353,6 +18752,14 @@ class ProjectRevisionTests(unittest.TestCase):
         os.remove(self._saved("a", self.CLIP))
         with self.assertRaises(project_store.RevisionError):
             self._open()
+
+    def test_only_the_exports_of_the_list_are_saved(self):
+        self._write("exports/mp3/old.mp3", b"a player held it when its list entry was replaced")
+        self._write("exports/.tmp-0f/book.wav", b"of a killed export")
+        listed = lambda manifest: [rel for rel in manifest["files"] if rel.startswith("exports/")]
+        self.assertEqual(listed(self._save()), [self.MP3])
+        backup = project_store.save_auto_revision(self.root, self.config, "x")
+        self.assertEqual(sorted(listed(project_store.validate_revision(self.root, backup))), [self.MP3, "exports/mp3/old.mp3"])
 
     def test_file_in_use_that_the_revision_lacks_is_left_and_listed(self):
         self._save()
@@ -18370,29 +18777,22 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertIsNone(project_store.interrupted_open(self.root))
         self.assertTrue(os.path.exists(self._path(extra)))
 
-    def test_output_in_use_does_not_stop_an_open(self):
-        self._write("audiobook.m4b", b"m4b")
+    def test_an_export_in_use_does_not_stop_an_open(self):
         before = self._project()
         self._save()
         self._change_everything()
-        self._write("cloned_audiobook.mp3", b"another book")
-        self._write("audacity_export.zip", b"another book")
-        held = [self._path(rel) for rel in ("cloned_audiobook.mp3", "audacity_export.zip")]
-        link, remove = project_store._link_into_place, os.remove
+        other = "exports/m4b/b.m4b"
+        remove = os.remove
 
-        def refuse_held(real):
-            def call(*args, **kwargs):
-                if args[-1] in held:
-                    raise PermissionError(13, "in use")
-                return real(*args, **kwargs)
-            return call
+        def refuse_held(path, *args, **kwargs):
+            if path == self._path(other):
+                raise PermissionError(13, "in use")
+            return remove(path, *args, **kwargs)
 
-        with mock.patch.object(project_store, "_link_into_place", refuse_held(link)), \
-                mock.patch.object(project_store.os, "remove", refuse_held(remove)):
-            self.assertEqual(sorted(self._open()["left_files"]), ["audacity_export.zip", "cloned_audiobook.mp3"])
+        with mock.patch.object(project_store.os, "remove", refuse_held):
+            self.assertEqual(self._open()["left_files"], [other])
         self.assertIsNone(project_store.interrupted_open(self.root))
-        self.assertEqual(self._project(), {**before, "cloned_audiobook.mp3": b"another book",
-                                            "audacity_export.zip": b"another book"})
+        self.assertEqual(self._project(), {**before, other: other.encode()})
         self.assertEqual(self._open()["left_files"], [])
         self.assertEqual(self._project(), before)
 
@@ -18506,7 +18906,7 @@ class ProjectRevisionTests(unittest.TestCase):
         for rel in copies:
             shutil.copytree(self._path("projects/a"), self._path(rel))
         os.remove(self._path(copies[1] + "/manifest.json"))
-        temps = [f"{rel}.tmp-{'4' * 32}" for rel in (self.CLIP, "cloned_audiobook.mp3")]
+        temps = [f"{rel}.tmp-{'4' * 32}" for rel in (self.CLIP, self.MP3)]
         others = ["voicelines/notes.tmp-1", f"notes.txt.tmp-{'4' * 32}"]
         for rel in temps + others:
             self._write(rel, b"x")
@@ -18587,7 +18987,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(project_store.list_revisions(root), [])
 
     def test_any_file_open_would_delete_is_work(self):
-        for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", *project_store.LINKED_OUTPUTS,
+        for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", "exports/mp3/a.mp3",
                     "state.json", "persona_refs/a.json"):
             with self.subTest(rel):
                 self.root = self._temp_dir()
