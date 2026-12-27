@@ -7894,6 +7894,21 @@ class NumberUnitTests(unittest.TestCase):
             ("Russian", "Старый Т-34 стоял у самой дороги.", "Старый Т-34 стоял у самой дороги.", "pass"),
         ])
 
+    def test_identifier_glued_or_looped_by_the_transcript(self):
+        # The transcript glues the word after a code to it; a loop on a code that Whisper cannot write is uncertain,
+        # a loop on a number is a repeat. From the replays of the 2026-12-10 book (fae63919e5c7, 877630329276).
+        self.check([
+            ("Russian", "Их призвали сражаться, да, но KRRJ-1211 (F) просто не собирался объяснять, где бой.",
+             "Их призвали сражаться, да, но КРР-Джей-двенадцать-одиннадцать-Ф просто не собирался объяснять, где бой.",
+             "pass"),
+            ("Russian", "– произнесла AL-141-0-CVI-55-(0023).",
+             "Произнесла АЛ-ОДИН-СТО-СОРОКОДИН-НОЛЬ-СИВИ-АЙ" + "-ПЯТЬ" * 100, "uncertain"),
+            ("English", "The codes were 4417 and 8812 that night.",
+             "The codes were " + "forty-four " * 60 + "and 8812 that night.", "failed"),
+            ("Russian", "Повсюду AL-141-0-CVI-55-(0023)запустила свои машины.",
+             "Повсюду AL-141-0-CVI-55-(0023)запустила свои машины.", "pass"),
+        ])
+
     def test_number_words_must_give_the_same_number(self):
         # Finding 3: parts of a number in words are no reading of it; only digits may be read in parts.
         self.check([

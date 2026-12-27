@@ -139,7 +139,7 @@ class _Unit:
 def _gap(text):
     """What stands between two items of a text (spoken_forms.numbers)."""
     if text in ("-", "\u2010", "\u2011"):
-        return "hyphen"
+        return ""
     text = text.strip()
     if not text:
         return ""
@@ -151,6 +151,10 @@ def _gap(text):
 def _number_token(num):
     """The compared word of a number: numbers with the same one say the same (spoken_forms.says_number)."""
     return _NUMBER + num.key + (f" {spoken_forms.written(num)}" if spoken_forms.written(num) else "")
+
+
+def _digits_of(num):
+    return re.sub(r"\D", "", num.digits) or str(num.value)
 
 
 def _units(text, language, line):
@@ -194,6 +198,12 @@ def _units(text, language, line):
         items.append((s, e, kind, payload, ref_check._normalize(work[s:e], language, spell=False).split()))
         pos = e
     words_between(pos, len(work))
+    if not line:
+        # A transcript has no pairs (spoken_forms.numbers): its two numbers joined by a dash are two units.
+        items = [part for item in items for part in (
+            [(item[0], item[1], "num", replace(item[3].parts[0], sign=item[3].sign), [_digits_of(item[3].parts[0])]),
+             (item[1], item[1], "num", replace(item[3].parts[1], mark=item[3].mark), [_digits_of(item[3].parts[1])])]
+            if item[2] == "num" and item[3].kind == "pair" else [item])]
     gaps = [_gap(work[items[k - 1][1]:item[0]]) if k else "" for k, item in enumerate(items)]
     found = {first: (last, num) for first, last, num in spoken_forms.numbers(
         [payload if kind in ("word", "num") else None for _, _, kind, payload, _ in items], gaps, lang, weak=not line)}
@@ -239,8 +249,8 @@ class _Placed:
 class _Compared:
     """A line and a transcript as the checks compare them (_compared): the words of each, the tokens that each word
     stands for, which heard words were heard with other letters (_resplit), the line's numbers and identifiers
-    (_Placed), the tokens of both texts, the language code, how many words the line may be heard as (_most_words)
-    and how many units the transcript has."""
+    (_Placed), the tokens of both texts, the language code, how many words the line may be heard as (its units by
+    _most_words) and how many the transcript has."""
     exp: list
     exp_owners: list
     got: list
@@ -291,9 +301,7 @@ def _compared(expected, heard, language, confirmed=()):
                     spans[p] = (*longer, True)
         else:
             a, b = max(j1, after), max(j2, after)
-            # A unit glued to a word of the line («(0023)запустила») may end or begin inside a heard token too.
-            span = _span_saying(unit, said, a, b, lang, confirmed_keys, bounds if line_bounds[p] else anywhere,
-                                bounds if line_bounds[p + 1] else anywhere)
+            span = _span_saying(unit, said, a, b, lang, confirmed_keys, *_edges(said, bounds, line, line_bounds, p))
             if span:
                 spans[p] = (*span, True)
             elif unit.kind in ("num", "id") and not unit.maybe:
@@ -377,8 +385,12 @@ def _compared(expected, heard, language, confirmed=()):
                 == _negations(got[j1:j2], got_owners[j1:j2], raw_heard, lang, exp[i1:i2]))
 
     got, got_owners, misheard = _resplit(exp, got, got_owners, exp_letters, got_letters, keeps_meaning)
+    # Each unit is one compared word; the heard words in its place count, except in the place of an identifier not
+    # heard: Whisper loops on a code that it cannot write.
+    heard_more = sum(b - a - 1 for p, (a, b, ok) in spans.items()
+                     if b > a and (ok or not (line[p].kind == "id" or line[p].num.code)))
     return _Compared(exp, exp_owners, got, got_owners, misheard, placed, raw_line, raw_heard, lang,
-                     sum(map(_most_words, line)), len(said))
+                     len(exp) + sum(_most_words(line[p]) - 1 for p in spans), len(got) + heard_more)
 
 
 def _most_words(unit):
@@ -389,6 +401,30 @@ def _most_words(unit):
     if unit.kind == "num":
         return max(1, len(re.sub(r"\D", "", unit.num.digits)))
     return max(map(len, unit.readings), default=1)
+
+
+def _edges(said, bounds, line, line_bounds, p):
+    """(starts, ends): where a stretch of the transcript that says the unit line[p] may begin and end (_span_saying):
+    between heard tokens; anywhere on a side where the unit is glued to a word of the line («(0023)запустила»); inside
+    a heard token whose part beyond it is the line's words beyond the unit, glued by the transcript
+    ("КРР-Джей-двенадцать-одиннадцать-Ф" for "KRRJ-1211 (F)")."""
+    starts = list(bounds) if line_bounds[p] else [True] * len(bounds)
+    ends = list(bounds) if line_bounds[p + 1] else [True] * len(bounds)
+    marks = [k for k, at in enumerate(bounds) if at]
+
+    def same(heard, words):
+        return len(heard) == len(words) and all(_ratio(h.token, w.token) >= LAST_WORD_MATCH for h, w in zip(heard, words))
+
+    for e, at in enumerate(bounds):
+        if at:
+            continue
+        n = bisect.bisect(marks, e)
+        before, beyond = marks[n - 1], marks[n]
+        if line_bounds[p + 1]:
+            ends[e] = same(said[e:beyond], line[p + 1:p + 1 + beyond - e])
+        if line_bounds[p]:
+            starts[e] = e - before <= p and same(said[before:e], line[p - (e - before):p])
+    return starts, ends
 
 
 def _span_saying(unit, units, a, b, lang, confirmed_keys, starts, ends):
@@ -423,6 +459,8 @@ def _says(unit, stretch, lang):
         if unit.maybe and len(stretch) == 1 and stretch[0].kind != "num" \
                 and _ratio(stretch[0].token, unit.surface[0]) >= LAST_WORD_MATCH:
             return True
+        if not unit.num.digits and "".join(w for u in stretch for w in u.surface) == "".join(unit.surface):
+            return True     # the same words with other boundaries («пятью-десятью»)
         heard = [u.num if u.kind == "num" else u.token if u.kind == "word" else None for u in stretch]
         return None not in heard and spoken_forms.says_number(unit.num, heard, lang)
     words = [w for u in stretch for w in u.surface]
@@ -760,7 +798,7 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
         return check_result("failed", "misses words",
                             compared.at(dropped[0][0] if dropped else _first_missing(exp, got, ops)))
     factor, extra = MAX_EXTRA_WORDS
-    if len(got) > factor * len(exp) + extra or compared.heard_units > factor * compared.most_words + extra:
+    if compared.heard_units > factor * compared.most_words + extra:
         return check_result("failed", "repeats words")
     runs = _inserted_runs(exp, got, ops)
     line_words = set(exp)

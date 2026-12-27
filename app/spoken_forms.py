@@ -480,18 +480,18 @@ def number_word(word, lang):
 def numbers(items, gaps, lang, weak=False):
     """The numbers of a text whose `items` are normalized words (str), numbers in digits (Num, digit_numbers) and
     None for anything else (an identifier, an abbreviation): [(first item, last item, Num)], in order. `gaps`: what
-    stands before each item, "" (a space), "hyphen" (one without spaces, inside a compound such as "fifty-one"),
-    "dash" (one with spaces, or a long one: no compound goes across it), "comma" or "stop" (other punctuation). A number
-    takes its sign word,
+    stands before each item, "" (a space, or a hyphen without spaces as in "fifty-one"), "dash" (one with spaces, or a
+    long one: no compound number goes across it), "comma" or "stop" (other punctuation). A number takes its sign word,
     "the" and "of" of an ordinal, a scale word ("5 тысяч"), a denominator ("two thirds"), the words of its mark ("five
-    percent"), and joins a second number by a dash or a range word into a pair. `weak`: a weak zero ("oh") beside a
-    number is 0 (the transcript)."""
+    percent"), and joins a second number by a range word into a pair (two number words joined by a dash are two
+    numbers, «девять – девять», as written in digits they are a pair: digit_numbers). `weak`: the text is a transcript: a weak
+    zero ("oh") beside a number is 0, and it has no pairs (a pair of the line is said by two numbers, says_number)."""
     prof = PROFILES.get(lang)
     if prof is None:
         return [(n, n, item) for n, item in enumerate(items) if isinstance(item, Num)]
     stops = {k for k, gap in enumerate(gaps) if gap == "stop" or gap == "comma" and not (
         _scale(items, k, lang) or _scale(items, k - 1, lang))}
-    reader = _Reader(items, gaps, stops, prof)
+    reader = _Reader(items, gaps, stops, prof, pairs=not weak)
     out, n = [], 0
     while n < len(items):
         found = reader.number_at(n)
@@ -516,8 +516,8 @@ def _scale(items, k, lang):
 class _Reader:
     """Reads the numbers of `items` (numbers)."""
 
-    def __init__(self, items, gaps, stops, prof):
-        self.items, self.gaps, self.stops, self.prof, self.lang = items, gaps, stops, prof, prof.code
+    def __init__(self, items, gaps, stops, prof, pairs=True):
+        self.items, self.gaps, self.stops, self.prof, self.lang, self.pairs = items, gaps, stops, prof, prof.code, pairs
 
     def word(self, i):
         return self.items[i] if 0 <= i < len(self.items) and isinstance(self.items[i], str) else None
@@ -545,9 +545,8 @@ class _Reader:
         last, num = core
         if not num.ordinal and num.kind == "num":
             last, num = self.denominator(last, num)
-        if num.kind != "pair" and self.joined(last + 1):
-            j = last + 1 if self.gaps[last + 1] in ("dash", "hyphen") else (
-                last + 2 if self.word(last + 1) in prof.range_words and self.joined(last + 2) else None)
+        if self.pairs and num.kind != "pair" and self.joined(last + 1):
+            j = last + 2 if self.word(last + 1) in prof.range_words and self.joined(last + 2) else None
             second = self.core(j) if j is not None else None
             if second:
                 last, num = second[0], Num(kind="pair", parts=(num, second[1]))
