@@ -8982,6 +8982,45 @@ class GeneratedCheckTests(unittest.TestCase):
         self.assertEqual(wrong, [], "ranges with a scale word heard as themselves that do not pass")
         self.assertEqual(missed, [], "ranges with another number or scale word that pass")
 
+    def test_a_plural_that_is_a_noun_does_not_multiply_the_pair_before_it(self):
+        # Batch C, M7: «тысячи», "millions" after a range of years are a noun; the forms that go with a number multiply.
+        passing = {
+            "Russian": [("В 1941-1945 тысячи людей погибли.",
+                         "В тысяча девятьсот сорок первом - тысяча девятьсот сорок пятом тысячи людей погибли."),
+                        ("В 1941-1942 тысячи людей погибли.",
+                         "В тысяча девятьсот сорок первом - тысяча девятьсот сорок втором тысячи людей погибли."),
+                        ("В 1941-1945 миллионы людей погибли.",
+                         "В тысяча девятьсот сорок первом - тысяча девятьсот сорок пятом миллионы людей погибли."),
+                        ("Прошло 2-3 тысячи лет.", "Прошло две-три тысячи лет."),
+                        ("Прошло 10-15 тысяч лет.", "Прошло десять-пятнадцать тысяч лет."),
+                        ("Прошло 2-3 сотни лет.", "Прошло две-три сотни лет."),
+                        ("Там было 20-22 тысячи человек.", "Там было двадцать - двадцать две тысячи человек.")],
+            "English": [("In 1941-1945 millions died there.",
+                         "In nineteen forty-one to nineteen forty-five millions died there."),
+                        ("In 1941-1945 thousands died there.",
+                         "In nineteen forty-one to nineteen forty-five thousands died there."),
+                        ("In 1941-1945 hundreds died there.",
+                         "In nineteen forty-one to nineteen forty-five hundreds died there."),
+                        ("It cost 5-10 million that year.", "It cost five to ten million that year."),
+                        ("They danced in the 1900s and the 2000s.",
+                         "They danced in the nineteen hundreds and the two thousands.")]}
+        for language, cases in passing.items():
+            for line, heard in cases:
+                with self.subTest(line=line):
+                    self.assertEqual((self.outcome(line, line, language), self.outcome(line, heard, language)),
+                                     ("pass", "pass"))
+        for language, line, heard in (
+                ("Russian", "В 1941-1945 тысячи людей погибли.",
+                 "В тысяча девятьсот сорок первом - тысяча девятьсот сорок пятом миллионы людей погибли."),
+                ("Russian", "Прошло 10-15 тысяч лет.", "Прошло десять-пятнадцать лет."),
+                ("Russian", "Прошло 2-3 тысячи лет.", "Прошло две-три сотни лет."),
+                ("English", "In 1941-1945 millions died there.",
+                 "In nineteen forty-one to nineteen forty-five thousands died there."),
+                ("English", "In 1941-1945 millions died there.",
+                 "In nineteen forty-one to nineteen forty-six millions died there.")):
+            with self.subTest(line=line, heard=heard):
+                self.assertNotEqual(self.outcome(line, heard, language), "pass")
+
     def test_signs_and_their_abbreviations_on_either_side(self):
         rng = random.Random(self.SEED)
         forms = {"English": {"%": ("{}%", "{} percent", "{} per cent"), "$": ("${}", "{} dollars"),

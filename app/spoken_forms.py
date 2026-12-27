@@ -550,6 +550,12 @@ _SCALE_PLURALS = {"en": {"dozens", "hundreds", "thousands", "millions", "billion
                             "тысячам тысячами тысячах миллионы миллионов миллионам миллионами миллионах миллиарды "
                             "миллиардов миллиардам миллиардами миллиардах триллионы триллионов триллионам триллионами "
                             "триллионах".split())}
+# Plurals that are a noun of their own after the second of two numbers ("in 1941-1945 millions died", also of a year said
+# in two, "nineteen forty-five"), which they do not multiply. The Russian ones in _AFTER_TWO_TO_FOUR do after a number
+# under a thousand that asks for this form («2-3 тысячи»).
+_NOUN_PLURALS = {"en": _SCALE_PLURALS["en"],
+                 "ru": {"десятки", "сотни", "тысячи", "миллионы", "миллиарды", "триллионы"}}
+_AFTER_TWO_TO_FOUR = {"сотни", "тысячи"}
 # Number words that are also other words («семью»: "family" or 7): a number only where the other text says one.
 AMBIGUOUS = {"ru": {"семью"}, "en": set()}
 # Words that may stand inside a number: "one hundred and five", "a hundred".
@@ -611,6 +617,12 @@ def _scale(items, k, lang):
     return entry is not None and entry.kind == "mult"
 
 
+def _is_noun_after(word, value, lang):
+    """Whether a plural scale word after the second number `value` of two is a noun (_NOUN_PLURALS)."""
+    counted = word in _AFTER_TWO_TO_FOUR and value < 1000 and value % 10 in (2, 3, 4) and value % 100 not in (12, 13, 14)
+    return word in _NOUN_PLURALS[lang] and not counted
+
+
 class _Reader:
     """Reads the numbers of `items` (numbers); `weak`: of a transcript."""
 
@@ -624,6 +636,10 @@ class _Reader:
     def joined(self, i):
         """Whether items[i] continues what stands before it."""
         return i < len(self.items) and i not in self.stops
+
+    def after_number(self, i):
+        """Whether a number word stands right before items[i], as in a year ("nineteen forty-five")."""
+        return self.joined(i) and number_word(self.word(i - 1), self.lang) is not None
 
     def number_at(self, n):
         """(n, last item, Num) of the number that begins at items[n], None for none."""
@@ -677,16 +693,17 @@ class _Reader:
         else:
             return None
         # A scale word after digits multiplies them, "hundred" too ("5 hundred"); after a pair in digits its second
-        # number, as a pair in words reads ("10-15 thousand": 10 and 15,000, as "ten to fifteen thousand").
+        # number, as a pair in words reads ("10-15 thousand": 10 and 15,000, as "ten to fifteen thousand"), unless it is
+        # a noun (_is_noun_after).
         while not num.ordinal and num.kind in ("num", "pair") and self.joined(last + 1) and (
                 _scale(self.items, last + 1, self.lang) or isinstance(item, Num) and self.word(last + 1)
                 and (number_word(self.word(last + 1), self.lang) or NumberWord(0, "")).kind == "hundred"):
-            factor = number_word(self.items[last + 1], self.lang).value
+            factor, hi = number_word(self.items[last + 1], self.lang).value, num.parts[1] if num.kind == "pair" else num
+            if hi.ordinal or hi.kind != "num" or (num.kind == "pair" or num.after_dash or self.after_number(i)) \
+                    and _is_noun_after(self.items[last + 1], hi.value, self.lang):
+                break
             if num.kind == "pair":
-                lo, hi = num.parts
-                if hi.ordinal or hi.kind != "num":
-                    break
-                num = replace(num, parts=(lo, replace(hi, value=hi.value * factor, digits="")))
+                num = replace(num, parts=(num.parts[0], replace(hi, value=hi.value * factor, digits="")))
             else:
                 num = replace(num, value=num.value * factor, digits="")
             last += 1
@@ -783,6 +800,8 @@ class _Reader:
             if current is None or (k > i and (k in stops or self.gaps[k] == "dash")):
                 break
             kind = current.kind
+            if k > i and self.after_number(i) and _is_noun_after(word(k), total + group, lang):
+                break
             if kind == "mult":
                 if mult_seen is not None and current.value >= mult_seen:
                     break
