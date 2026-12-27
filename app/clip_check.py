@@ -421,8 +421,8 @@ def _compared(expected, heard, language, confirmed=()):
 
 def _take_beside(spans, line, said, ops, raw_heard, lang):
     """Make a number or code of the line not said when the transcript has, right beside its stretch and joined to it
-    without punctuation, a weak zero ("room oh twelve") or a letter ("QX-4471 B", "QX-4471 bee": a capital letter or
-    a letter name) that no line word and no other unit takes; its stretch then takes that word too."""
+    without punctuation, a weak zero ("room oh twelve") or a letter ("QX-4471 B", "QX-4471 bee": a capital letter, or
+    beside a code a letter name) that no line word and no other unit takes; its stretch then takes that word too."""
     taken = {q for a, b, _ in spans.values() for q in range(a, b)}
     names = {name for name in _letter_names(lang) if len(name) > 1}
 
@@ -434,22 +434,24 @@ def _take_beside(spans, line, said, ops, raw_heard, lang):
         return tag == "equal" or any(word.kind == "word" and word.token == "".join(said[q].surface)
                                      for word in line[i1:i2])
 
-    def letter(q):
+    def letter(q, code):
         unit = said[q]
         if q in taken or matched(q):
             return False
         if unit.kind == "num":
             return unit.num.weak
         raw = re.sub(r"\W", "", raw_heard[min(unit.tokens)]) if len(unit.tokens) == 1 else ""
-        return unit.kind == "word" and (unit.token in names or (
+        # Letter names are often words ("are", "you", «же»): beside a plain number they stay words.
+        return unit.kind == "word" and (code and unit.token in names or (
             len(raw) == 1 and raw.isupper() and not (lang == "en" and raw == "I")))
 
     for p, (a, b, ok) in list(spans.items()):
         if not ok or b == a or not (line[p].kind == "num" or _is_code(line[p])):
             continue
-        if a > 0 and joined(a - 1) and letter(a - 1):
+        code = _is_code(line[p])
+        if a > 0 and joined(a - 1) and letter(a - 1, code):
             a -= 1
-        if b < len(said) and joined(b - 1) and letter(b):
+        if b < len(said) and joined(b - 1) and letter(b, code):
             b += 1
         if (a, b) != spans[p][:2]:
             spans[p] = (a, b, False)

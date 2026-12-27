@@ -8422,6 +8422,43 @@ class NumberUnitTests(unittest.TestCase):
             ("English", "Oh, 12 of them came back, oh yes.", "Oh, twelve of them came back, oh yes.", "pass"),
         ])
 
+    def test_letter_names_that_are_words_count_as_letters_only_beside_a_code(self):
+        # Re-review 2, M1: "are", "you", «же» beside a plain number are words; beside a code they are its letters.
+        self.check([
+            ("English", "You're one of the best men we have ever had here.",
+             "You are one of the best men we have ever had here.", "pass"),
+            ("English", "They're twelve miles from the old town by now.", "They are twelve miles from the old town by now.",
+             "pass"),
+            ("English", "We're two weeks behind with the work on the farm.",
+             "We are two weeks behind with the work on the farm.", "pass"),
+            ("English", "There're three boats down by the river this morning.",
+             "There are three boats down by the river this morning.", "pass"),
+            ("English", "There were two men standing at the gate of the old farm.",
+             "There are two men standing at the gate of the old farm.", "pass"),
+            ("English", "I see 5 boats on the river from my window.", "I see five boats on the river from my window.",
+             "pass"),
+            ("English", "Tell me why 3 men went out into the storm.", "Tell me why three men went out into the storm.",
+             "pass"),
+            ("Russian", "Всё ж пять человек остались у старых ворот.", "Все же пять человек остались у старых ворот.",
+             "pass"),
+            ("Russian", "Это те 5 человек, что пришли вчера к нам.", "Это те пять человек, что пришли вчера к нам.",
+             "pass"),
+            # Beside a code they are its letters.
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was QX-4471 are and nobody knew it but her.", "uncertain"),
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was QX-4471 why and nobody knew it but her.", "uncertain"),
+            ("Russian", "Блок КР-28 открыл ворота ночью.", "Блок КР двадцать восемь же открыл ворота ночью.",
+             "uncertain"),
+            ("Russian", "Блок КР-28 открыл ворота ночью.", "Блок КР двадцать восемь де открыл ворота ночью.",
+             "uncertain"),
+            # Beside a plain number a letter name is a word, which the whole-line check finds as an extra one.
+            ("English", "She went to room 12 and closed the door.", "She went to room twelve bee and closed the door.",
+             "not pass"),
+            ("English", "She went to room 12 and closed the door.", "She went to room twelve B and closed the door.",
+             "uncertain"),
+        ])
+
     def test_clip_cut_before_the_number_at_the_end(self):
         # Re-review N9: a last unit of which nothing is heard at the end of the transcript is an early end.
         for language, line, heard in (
@@ -8803,6 +8840,62 @@ class GeneratedCheckTests(unittest.TestCase):
                             missed.append((line, heard))
         self.assertEqual(wrong, [], "ranges heard as themselves that do not pass")
         self.assertEqual(missed, [], "changed ranges that pass")
+
+    @staticmethod
+    def scale_form(language, scale, n):
+        """The form of a scale word after the number `n` («2 тысячи», «5 тысяч»)."""
+        if language == "English":
+            return scale
+        stem = {"тысяч": ("тысяча", "тысячи", "тысяч"), "миллион": ("миллион", "миллиона", "миллионов"),
+                "сот": ("сотня", "сотни", "сотен")}[scale]
+        if n % 100 in range(11, 15) or n % 10 in (0, 5, 6, 7, 8, 9):
+            return stem[2]
+        return stem[0] if n % 10 == 1 else stem[1]
+
+    def test_ranges_with_a_scale_word(self):
+        # Re-review 2, P1: a scale word after a pair in digits multiplies its second number («10-15 тысяч»).
+        rng = random.Random(self.SEED)
+        frames = {"English": ("Some {} men came to the river that year.", "It cost {} in the end, they said."),
+                  "Russian": ("Там погибло {} человек за ту зиму.", "Это стоило {} рублей в конце концов.")}
+        scales = {"English": ("thousand", "million", "hundred", "dozen"), "Russian": ("тысяч", "миллион", "сот")}
+        short = {"тысяч": "тыс.", "миллион": "млн"}
+        words = {"English": ("to",), "Russian": ("до", "-")}
+        wrong, missed = [], []
+        for language, lang in (("English", "en"), ("Russian", "ru")):
+            for _ in range(self.COUNT):
+                a = rng.randint(2, 30)
+                b = a + rng.randint(1, 20)
+                c = b + rng.randint(1, 9)
+                scale = rng.choice(scales[language])
+                other = rng.choice([s for s in scales[language] if s != scale])
+                frame = rng.choice(frames[language])
+
+                def said(x, y, s=scale, join=None):
+                    join = join or rng.choice(words[language])
+                    sep = "-" if join == "-" else f" {join} "
+                    return f"{num2words(x, lang=lang)}{sep}{num2words(y, lang=lang)} {self.scale_form(language, s, y)}"
+
+                written = [f"{a}-{b} {self.scale_form(language, scale, b)}"]
+                if scale in short:
+                    written.append(f"{a}–{b} {short[scale]}")
+                if language == "English" and scale == "million":
+                    written.append(f"${a}-{b} million")
+                for line_form in written:
+                    line = frame.format(line_form)
+                    money = line_form.startswith("$")
+                    dollars = " dollars" if money else ""
+                    heards = [line_form, said(a, b) + dollars,
+                              f"{a} {words[language][0]} {b} {self.scale_form(language, scale, b)}" + dollars]
+                    for heard in heards:
+                        if self.outcome(line, frame.format(heard), language) != "pass":
+                            wrong.append((line, heard))
+                    for heard in (said(a, c) + dollars, said(c, b) + dollars, said(a, b, other) + dollars,
+                                  f"{num2words(a, lang=lang)} {words[language][0]} {num2words(b, lang=lang)}"
+                                  + dollars):
+                        if self.outcome(line, frame.format(heard), language) == "pass":
+                            missed.append((line, heard))
+        self.assertEqual(wrong, [], "ranges with a scale word heard as themselves that do not pass")
+        self.assertEqual(missed, [], "ranges with another number or scale word that pass")
 
     def test_signs_and_their_abbreviations_on_either_side(self):
         rng = random.Random(self.SEED)

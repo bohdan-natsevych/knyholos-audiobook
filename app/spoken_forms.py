@@ -673,9 +673,19 @@ class _Reader:
             last, num = found
         else:
             return None
-        while not num.ordinal and num.kind == "num" and self.joined(last + 1) and _scale(self.items, last + 1,
-                                                                                         self.lang):
-            num = replace(num, value=num.value * number_word(self.items[last + 1], self.lang).value, digits="")
+        # A scale word after digits multiplies them, "hundred" too ("5 hundred"); after a pair in digits its second
+        # number, as a pair in words reads ("10-15 thousand": 10 and 15,000, as "ten to fifteen thousand").
+        while not num.ordinal and num.kind in ("num", "pair") and self.joined(last + 1) and (
+                _scale(self.items, last + 1, self.lang) or isinstance(item, Num) and self.word(last + 1)
+                and (number_word(self.word(last + 1), self.lang) or NumberWord(0, "")).kind == "hundred"):
+            factor = number_word(self.items[last + 1], self.lang).value
+            if num.kind == "pair":
+                lo, hi = num.parts
+                if hi.ordinal or hi.kind != "num":
+                    break
+                num = replace(num, parts=(lo, replace(hi, value=hi.value * factor, digits="")))
+            else:
+                num = replace(num, value=num.value * factor, digits="")
             last += 1
         return last, num
 
