@@ -506,10 +506,11 @@ def _span_saying(unit, units, a, b, lang, confirmed_keys, starts, ends):
     can be. `starts`, `ends`: whether a stretch may begin or end at each place (_boundaries)."""
     if unit.kind in ("id", "acronym"):
         return _letters_span(unit.key, units, a, b, lang, confirmed_keys, starts, ends)
-    # A number in words is heard as at most as many units as it has words; one in digits by its digits and a few words.
+    # A number in words is heard as at most one unit more than it has words (a word of it heard in two: «пятью-десятью»);
+    # one in digits by its digits and a few words.
     if unit.kind == "num":
         digits = sum(c.isdigit() for w in unit.surface for c in w)
-        longest = digits + len(unit.surface) + 6 if digits else len(unit.surface)
+        longest = digits + len(unit.surface) + 6 if digits else len(unit.surface) + 1
     else:
         longest = max(map(len, unit.readings or [[]]), default=0) + 2
     # A number written in digits is said with as many digits (digit_window), or by one number of the same meaning.

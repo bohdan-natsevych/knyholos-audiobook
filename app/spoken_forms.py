@@ -539,10 +539,11 @@ _ADVERBS = {"en": {"once": (1, COUNT), "twice": (2, COUNT), "thrice": (3, COUNT)
                        start=2)}}}
 for _lang, _words in _ADVERBS.items():
     _NUMBER_WORDS[_lang].update({w: NumberWord(v, "adverb", mark=mark) for w, (v, mark) in _words.items()})
-# Plurals of scale words at the start of a number say many of them ("thousands", «тысячи людей», «десятки»): the
-# scale's value with the mark "s"; after a number they multiply it («две тысячи»).
+# Plurals of scale words at the start of a number say many of them ("thousands", «миллионы людей», «десятки»): the
+# scale's value with the mark "s"; after a number they multiply it («две тысячи»). «тысячи» and «сотни» are also the
+# singular («около тысячи»), which Whisper writes for «тысяча» too: they are no plural here.
 _SCALE_PLURALS = {"en": {"dozens", "hundreds", "thousands", "millions", "billions", "trillions"},
-                  "ru": set("десятки десятков десяткам десятками десятках сотни сотен сотням сотнями сотнях тысячи тысяч "
+                  "ru": set("десятки десятков десяткам десятками десятках сотен сотням сотнями сотнях тысяч "
                             "тысячам тысячами тысячах миллионы миллионов миллионам миллионами миллионах миллиарды "
                             "миллиардов миллиардам миллиардами миллиардах триллионы триллионов триллионам триллионами "
                             "триллионах".split())}
