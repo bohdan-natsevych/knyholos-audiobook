@@ -506,13 +506,16 @@ def _letter_names(lang):
 
 def _letter_options(unit, lang):
     """The letters and digits that a unit of a transcript may stand for in an identifier: a word itself or the letter
-    it names, a number by its digits as written or its value, a plural with its "s", or as written with its ending."""
+    it names, a number by its digits as written or its value, a plural with its "s"; one written with an ending only
+    with it («9М»: a letter of a code that is also an ending)."""
     if unit.kind == "num":
         num = unit.num
         parts = num.parts if num.kind in ("pair", "groups", "time") else (num,)
         if any(part.value is None or part.value.denominator != 1 for part in parts):
             return [""]
         digits = "".join(part.digits if part.digits.isdigit() else str(part.value) for part in parts)
+        if num.ending:
+            return [digits + num.ending]
         return list(dict.fromkeys([digits + ("s" if num.mark == "s" else ""), "".join(unit.surface)]))
     if unit.kind != "word":
         return ["".join(unit.surface)]
@@ -533,7 +536,7 @@ def find_identifiers(text):
     spans = []
     for m in _ID_TOKEN.finditer(str(text or "")):
         token, start, end = m.group(), m.start(), m.end()
-        if not any(c.isdigit() for c in token) or not _is_identifier(token):
+        if not any(c.isdigit() for c in token) or not _is_identifier(token, text[end:end + 1] == "."):
             continue
         if token.startswith("(") and token.count("(") > token.count(")"):
             start += 1
@@ -543,8 +546,9 @@ def find_identifiers(text):
     return spans
 
 
-def _is_identifier(token):
-    """Whether a token of letters and digits joined by dashes, slashes or dots is an identifier (find_identifiers)."""
+def _is_identifier(token, dot=False):
+    """Whether a token of letters and digits joined by dashes, slashes or dots is an identifier (find_identifiers);
+    `dot`: a dot follows it. A unit glued to a number («5км», «1941г.», spoken_forms.glued_unit) is none."""
     parts = [part.strip("()") for part in _ID_SEPARATOR.split(token)]
     if all(part.isdigit() for part in parts):
         return len(parts) >= 3 or (len(parts) == 2 and bool(_DIGIT_PAIR.fullmatch(token.strip("()")))
@@ -560,7 +564,8 @@ def _is_identifier(token):
                 return True
             continue
         glued = re.fullmatch(r"\d+([^\W\d_]+)", part)
-        if not (glued and (spoken_forms.is_ending(glued.group(1)) or len(glued.group(1)) >= 4)):
+        if not (glued and (spoken_forms.is_ending(glued.group(1)) or len(glued.group(1)) >= 4
+                           or spoken_forms.glued_unit(glued.group(1), dot and k + 1 == len(parts)))):
             return True
     return False
 

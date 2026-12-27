@@ -67,43 +67,56 @@ _RU_LETTERS = {"а": "а", "б": "бэ", "в": "вэ", "г": "гэ", "д": "дэ
                "ъ": "твердый знак", "ы": "ы", "ь": "мягкий знак", "э": "э", "ю": "ю", "я": "я"}
 
 
-def _abbreviations(entries):
-    """(compiled pattern, readings) of `entries` (written form, readings): the dots of the written form may have a
-    space after them, and its first letter may be a capital (the start of a sentence)."""
+def _abbreviations(entries, units=()):
+    """(compiled pattern, readings) of `entries` (written form, readings) and of `units`, written forms that are
+    abbreviations only after a number («100 м»): the dots of the written form may have a space after them, and its first
+    letter may be a capital (the start of a sentence). One in small letters may be glued to a number before it
+    («5км», «1941г.», "30mph")."""
     out = []
-    for written, readings in entries:
+    for (written, readings), unit in [(entry, False) for entry in entries] + [(entry, True) for entry in units]:
         body = r"\.\s?".join(re.escape(part) for part in written.rstrip(".").split("."))
         if written[0].isalpha():
             body = f"[{written[0]}{written[0].upper()}]" + body[1:]
         dot = r"\." if written.endswith(".") else r"(?!\w)"
-        out.append((re.compile(rf"(?<![\w.]){body}{dot}"), tuple(readings)))
+        before = r"(?:(?<=\d)|(?<=\d\s))" if unit else r"(?<![^\W\d_])(?<!\.)" if written[0].islower() \
+            else r"(?<![\w.])"
+        out.append((re.compile(rf"{before}{body}{dot}"), tuple(readings)))
     # The longest written forms first: «и т. д.» before «т.», "e.g." before "e".
     return tuple(sorted(out, key=lambda entry: -len(entry[0].pattern)))
+
+
+# Units written in small letters ("30mph"); _RU_UNITS_AFTER_NUMBER are other words elsewhere («м-да»).
+_EN_UNITS_WRITTEN = [("km", ("kilometres", "kilometers", "kilometre", "kilometer")),
+                     ("kg", ("kilograms", "kilogram", "kilos")), ("cm", ("centimetres", "centimeters")),
+                     ("mm", ("millimetres", "millimeters")), ("mph", ("miles per hour",)),
+                     ("kph", ("kilometres per hour", "kilometers per hour")), ("lbs", ("pounds",))]
+_RU_UNITS_AFTER_NUMBER = [("м", ("метров", "метр")), ("см", ("сантиметров", "сантиметр")),
+                          ("мм", ("миллиметров", "миллиметр"))]
 
 
 PROFILES = {
     "en": Profile(
         code="en",
-        abbreviations=_abbreviations([
+        abbreviations=_abbreviations(_EN_ABBREVIATIONS := [
             ("Dr.", ("doctor", "drive")), ("St.", ("saint", "street")), ("Mr.", ("mister",)),
             ("Mrs.", ("missus", "misses")), ("Ms.", ("miz",)), ("Prof.", ("professor",)), ("Jr.", ("junior",)),
             ("Sr.", ("senior",)), ("Mt.", ("mount",)), ("Ave.", ("avenue",)), ("Rd.", ("road",)),
             ("Capt.", ("captain",)), ("Lt.", ("lieutenant",)), ("Sgt.", ("sergeant",)), ("Col.", ("colonel",)),
             ("Gen.", ("general",)), ("Gov.", ("governor",)), ("Rev.", ("reverend",)), ("vs.", ("versus",)),
             ("etc.", ("et cetera",)), ("e.g.", ("for example",)), ("i.e.", ("that is",)),
-            ("approx.", ("approximately",)), ("&", ("and",)), ("OK", ("okay",))]),
+            ("approx.", ("approximately",)), ("&", ("and",)), ("OK", ("okay",)), *_EN_UNITS_WRITTEN]),
         letters={"latin": _EN_LETTERS}, weak_zero=("oh", "o"),
         marks=(("%", ("percent",)), ("%", ("per", "cent")), ("°C", ("degree", "celsius")),
                ("°F", ("degree", "fahrenheit")), ("°", ("degree",)), ("$", ("dollar",)), ("€", ("euro",)),
                ("£", ("pound",)), ("₽", ("ruble",)), ("₽", ("rouble",)), ("am", ("a", "m")), ("am", ("am",)),
                ("pm", ("p", "m")), ("pm", ("pm",))),
-        number_sign=("number",), sign_words=("minus",), range_words=("to", "through"), range_from=("from",),
+        number_sign=("number", "numbers"), sign_words=("minus",), range_words=("to", "through"), range_from=("from",),
         pair_words=("or",), time_words=("oclock", "hours"), point_words=("point", "dot"), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
         decimal_comma=False, roman_letter=False, stem_marks=False),
     "ru": Profile(
         code="ru",
-        abbreviations=_abbreviations([
+        abbreviations=_abbreviations(_RU_ABBREVIATIONS := [
             ("т. е.", ("то есть",)), ("т. д.", ("так далее",)), ("т. п.", ("тому подобное",)),
             ("т. к.", ("так как",)), ("н. э.", ("нашей эры",)), ("г.", ("год", "город")), ("гг.", ("годы",)),
             ("в.", ("век",)), ("вв.", ("века",)), ("др.", ("другие",)), ("см.", ("смотри",)),
@@ -114,7 +127,7 @@ PROFILES = {
             ("акад.", ("академик",)), ("ст.", ("станция", "статья", "старший")), ("обл.", ("область",)),
             ("оз.", ("озеро",)), ("р.", ("река", "рубль")), ("напр.", ("например",)), ("рис.", ("рисунок",)),
             ("г-н", ("господин",)), ("г-жа", ("госпожа",)), ("д-р", ("доктор",)),
-            ("км/ч", ("километров в час", "километра в час")), ("&", ("и",))]),
+            ("км/ч", ("километров в час", "километра в час")), ("&", ("и",))], _RU_UNITS_AFTER_NUMBER),
         letters={"latin": _RU_LATIN_LETTERS, "cyrillic": _RU_LETTERS}, weak_zero=(),
         marks=(("%", ("процент",)), ("°C", ("градус", "цельси")), ("°F", ("градус", "фаренгейт")), ("°", ("градус",)),
                ("$", ("доллар",)), ("€", ("евро",)), ("£", ("фунт",)), ("₽", ("рубл",))),
@@ -125,6 +138,17 @@ PROFILES = {
                       **dict.fromkeys(("четверть", "четверти", "четвертью", "четвертей"), 4)},
         decimal_comma=True, roman_letter=True, stem_marks=True),
 }
+
+
+_GLUED_FORMS = {written for written, _ in _EN_ABBREVIATIONS + _RU_ABBREVIATIONS + _RU_UNITS_AFTER_NUMBER
+                if re.fullmatch(r"[^\W\d_A-ZА-ЯЁ][^\W\d_]*\.?", written)}
+
+
+def glued_unit(letters, dot=False):
+    """Whether letters glued to a number before them (and a dot after them) are a unit or another abbreviation in small
+    letters of a profile («5км», «1941г.»), so that the number is no code."""
+    letters = letters.lower().replace("\u0451", "\u0435")
+    return letters in _GLUED_FORMS or (dot and letters + "." in _GLUED_FORMS)
 
 
 def profile(language):
@@ -162,11 +186,11 @@ class Form:
     value: int = 0
 
 
-# An acronym: 2-5 capital letters of one alphabet, a word of its own.
-_ACRONYM = re.compile(r"(?<![\w.])(?:[A-Z]{2,5}|[А-ЯЁ]{2,5})(?![\w])")
+# An acronym: 2-5 capital letters of one alphabet, a word of its own (not "DON'T"), with a possessive "'s" ("BBC's").
+_ACRONYM = re.compile(r"(?<![\w.'\u2019])(?:[A-Z]{2,5}(?:['\u2019]s)?|[А-ЯЁ]{2,5})(?![\w]|['\u2019]\w)")
 # A Roman numeral ("IX", "XII", "MCMXLI"): one of I, V, X in it, so that acronyms such as "CD" or "MD" stay words.
 _ROMAN = re.compile(r"(?=.*[IVX])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
-_ROMAN_TOKEN = re.compile(r"(?<![\w.])[IVXLCDM]+(?![\w])")
+_ROMAN_TOKEN = re.compile(r"(?<![\w.'\u2019])[IVXLCDM]+(?![\w]|['\u2019]\w)")
 _ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
 
@@ -253,7 +277,7 @@ class Num:
     `digits`: how the text writes it in digits ("0023", "5.30"), "" for words; `kind` "num", "pair" (two numbers joined
     by a dash or a range word, `parts`), "time" (`parts` hour and minutes) or "groups" (three digit groups or more);
     `mark` a sign said with it ("%", "$", "№", "°C", "am", "s" of a decade); `glued` a Russian word fused to it
-    («5-летний»); `time`: a decimal in digits that may be a time ("5.30"); `weak`: a weak zero ("oh"); `code`: a
+    («5-летний»); `ending` the letters of its ending as written ("st", «м» of «5-м»), which say nothing of its value; `time`: a decimal in digits that may be a time ("5.30"); `weak`: a weak zero ("oh"); `code`: a
     pair of digit groups that is no range ("12-12")."""
     value: Fraction = None
     digits: str = ""
@@ -262,6 +286,7 @@ class Num:
     sign: str = ""
     mark: str = ""
     glued: str = ""
+    ending: str = ""
     ordinal: bool = False
     time: bool = False
     weak: bool = False
@@ -349,14 +374,16 @@ def digit_numbers(text, language):
         suffix = m.group("suffix") or ""
         letters = suffix.lstrip("-").lower().replace("\u0451", "\u0435")
         consumed = bool(suffix)
-        if suffix and prof.code == "en" and letters in ("st", "nd", "rd", "th"):
-            num = replace(num, ordinal=True)
+        if suffix and not suffix.startswith("-") and glued_unit(letters, text[m.end("suffix"):][:1] == "."):
+            consumed = False    # a unit glued to the number («100м»)
+        elif suffix and prof.code == "en" and letters in ("st", "nd", "rd", "th"):
+            num = replace(num, ordinal=True, ending=letters)
         elif suffix and prof.code == "en" and letters == "s":
             num = replace(num, mark="s")
         elif suffix and prof.code == "en" and letters in ("am", "pm"):
             num = replace(num, mark=letters)
         elif suffix and prof.code == "ru" and letters in RU_ENDINGS:
-            pass
+            num = replace(num, ending=letters)
         elif suffix.startswith("-") and prof.code == "ru" and len(letters) >= 4 and re.fullmatch(r"[а-я]+", letters):
             num = replace(num, glued=letters)
         else:

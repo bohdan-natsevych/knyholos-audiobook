@@ -7894,6 +7894,69 @@ class NumberUnitTests(unittest.TestCase):
             ("Russian", "Старый Т-34 стоял у самой дороги.", "Старый Т-34 стоял у самой дороги.", "pass"),
         ])
 
+    def test_letter_after_a_code_that_is_also_a_number_ending(self):
+        # Re-review finding 4: «М», «Е», «Й»... are endings of a number too («5-м»), and were dropped.
+        cases = [("Russian", "Мотор ДВ-9 кашлянул и сразу заглох у самых ворот.",
+                  "Мотор ДВ-9-й кашлянул и сразу заглох у самых ворот.", "uncertain"),
+                 ("Russian", "Мотор ДВ-9М кашлянул и сразу заглох у самых ворот.",
+                  "Мотор ДВ-9М кашлянул и сразу заглох у самых ворот.", "pass"),
+                 ("Russian", "Мотор ДВ-9М кашлянул и сразу заглох у самых ворот.",
+                  "Мотор ДВ-9 кашлянул и сразу заглох у самых ворот.", "uncertain"),
+                 ("Russian", "Старый Т-72М стоял у самой дороги.", "Старый Т-72 М стоял у самой дороги.", "pass")]
+        cases += [("Russian", "Блок МТ-28 открыл ворота ночью.", f"Блок МТ-28{letter} открыл ворота ночью.", "uncertain")
+                  for letter in "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЭЮЯ"]
+        cases += [("English", "The MT-28 gate opened slowly.", f"The MT-28{letter} gate opened slowly.", "uncertain")
+                  for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+        self.check(cases)
+
+    def test_number_glued_to_a_unit(self):
+        # Re-review N10: a unit glued to a number is no code.
+        self.check([
+            ("Russian", "Они прошли 5км по снегу до ближайшей деревни.",
+             "Они прошли пять километров по снегу до ближайшей деревни.", "pass"),
+            ("Russian", "Пройдя 100м по снегу, они увидели деревню.", "Пройдя сто метров по снегу, они увидели деревню.",
+             "pass"),
+            ("Russian", "Мешок весил 50кг, и он едва его поднял.",
+             "Мешок весил пятьдесят килограммов, и он едва его поднял.", "pass"),
+            ("English", "They drove at 30mph along the empty coast road.",
+             "They drove at thirty miles per hour along the empty coast road.", "pass"),
+            ("English", "They drove at 30 mph along the empty coast road.",
+             "They drove at thirty miles per hour along the empty coast road.", "pass"),
+            ("Russian", "Это случилось в 1941г. под Москвой.", "Это случилось в тысяча девятьсот сорок первом году под "
+             "Москвой.", "pass"),
+            ("Russian", "Они прошли 5км по снегу до ближайшей деревни.",
+             "Они прошли шесть километров по снегу до ближайшей деревни.", "uncertain"),
+            ("English", "They drove at 30mph along the empty coast road.",
+             "They drove at forty miles per hour along the empty coast road.", "uncertain"),
+            # A class or a house number stays a code.
+            ("Russian", "Он учился в 5в классе той школы.", "Он учился в 5г классе той школы.", "uncertain"),
+        ])
+
+    def test_words_in_capitals_with_an_apostrophe(self):
+        # Re-review N3: a word in capitals with an apostrophe is a word; an acronym's possessive "'s" is part of it.
+        cases = [(line, heard, "pass") for line, heard in (
+            ("I DON'T believe a word of what you told her.", "I don't believe a word of what you told her."),
+            ("I DON\u2019T want to hear his name in here.", "I don't want to hear his name in here."),
+            ("But you CAN'T leave the old man there alone.", "But you can't leave the old man there alone."),
+            ("He WON'T come back to us before the winter.", "He won't come back to us before the winter."),
+            ("IT'S over, and nobody can change that now.", "It's over, and nobody can change that now."),
+            ("This is ANNA'S house, and I will stay in it.", "This is Anna's house, and I will stay in it."),
+            ("She said that YOU'RE the captain of this ship.", "She said that you're the captain of this ship."),
+            ("WE'RE going home, whether you like it or not.", "We're going home, whether you like it or not."),
+            ("He said that SHE'LL never come back to the farm.", "He said that she'll never come back to the farm."),
+            ("DON'T TOUCH THE OLD LAMP ON MY DESK.", "Don't touch the old lamp on my desk."),
+            ("This is the BBC's old house by the river.", "This is the bbc's old house by the river."),
+            ("This is the BBC's old house by the river.", "This is the BBC's old house by the river."),
+            ("Nos. 3 and 4 had been painted a bright green.", "Numbers three and four had been painted a bright green."),
+        )]
+        cases += [("He WON'T come back to us before the winter.", "He will come back to us before the winter.",
+                   "not pass"),
+                  ("This is the BBC's old house by the river.", "This is the BBS's old house by the river.",
+                   "uncertain"),
+                  ("Nos. 3 and 4 had been painted a bright green.",
+                   "Numbers three and five had been painted a bright green.", "uncertain")]
+        self.check([("English", *case) for case in cases])
+
     def test_identifier_glued_or_looped_by_the_transcript(self):
         # The transcript glues the word after a code to it; a loop on a code that Whisper cannot write is uncertain,
         # a loop on a number is a repeat. From the replays of the 2026-12-10 book (fae63919e5c7, 877630329276).
