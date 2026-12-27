@@ -68,7 +68,8 @@ def _is_structural_text(text):
 # the clip_version of the clip that it is about, and a check of another take counts as never made.
 # "pending" / "checking": a job of the ClipChecker hears it (or it waits for the voice settings, _waiting_checks), never
 # otherwise (_settle_checks); "passed" / "failed" / "uncertain": what was heard (for the last two "reason" is the kind of
-# the clip_check.CheckResult and "at" the index of the first line word involved); "unverified": nobody heard it (checks
+# the clip_check.CheckResult and "at" the index of the first line word involved; "language" and "policy" are those it was
+# heard in and by, which its review compares by); "unverified": nobody heard it (checks
 # off, the checker could not run, or its check did not end; "error" says why the checker could not run); "exempt": the
 # policy of its route does not check such a line. "accepted" {"take", "at", "note", "state"} is the user's word that this
 # take may go into a final, given while its check was in "state". The render's outcome is the row's "status".
@@ -958,9 +959,10 @@ class ProjectManager:
         elif ok is None:
             found = {"state": "unverified", "reason": NOT_CHECKED}
         elif ok:
-            found = {"state": "passed", "reason": None, "heard": heard}
+            found = {"state": "passed", "reason": None, "heard": heard, "language": job.language, "policy": job.policy}
         else:
-            found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard}
+            found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard,
+                     "language": job.language, "policy": job.policy}
             if report:
                 print(f"Clip check: {line} {found['reason']} ({found['state']}); heard '...{heard[-80:]}'")
         fields["check"] = {**new_check(None, check["take"]), "accepted": check.get("accepted"), **found}
@@ -1342,16 +1344,10 @@ class ProjectManager:
         check = take_check(chunk) or {}
         if check.get("heard") is None:
             return None, "This line has no clip check result"
-        lines = self._lines_now()
-        if lines is None:
-            return None, "The voices or settings cannot be read"
-        try:
-            route = lines.voice(chunk)[1]
-        except routing.RouteError as e:
-            return None, f"The line has no voice: {e.reason}"
-        # CLAUDE CODE: Compared as the check of the line's route compared it: the whole clip or its last seconds.
-        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], route.language,
-                                               whole=route.check == "whole_line")
+        # CLAUDE CODE: Compared as its check compared it, whatever the line's voice is now: the whole clip or its last
+        # seconds, in the language it was heard in.
+        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], check["language"],
+                                               whole=check["policy"] == "whole_line")
         return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),
                 "audio_path": chunk.get("audio_path"), "clip_version": chunk.get("clip_version"),
                 "state": check["state"], "reason": check.get("reason"), "accepted": bool(check.get("accepted")),

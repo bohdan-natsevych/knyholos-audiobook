@@ -218,8 +218,10 @@ def latin_to_cyrillic(text):
     return _LATIN_SOUND.sub(sound, text)
 
 
-def _normalize(text, language=None):
-    text = spell_numbers(text, language) if language else str(text or "")
+def _normalize(text, language=None, spell=True):
+    """Lowercase words of `text` without punctuation and stress marks, Latin letters in Cyrillic for Russian; `spell`:
+    numbers spelled out in `language` (spell_numbers)."""
+    text = spell_numbers(text, language) if language and spell else str(text or "")
     text = text.lower().replace("\u0451", "\u0435").replace("+", "").translate(WITHOUT_STRESS)
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
     # "Винде'канна") joins it; Whisper writes such a word as one.
