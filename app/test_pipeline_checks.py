@@ -14664,6 +14664,72 @@ class ExportTests(ProjectAppCase):
         os.remove(path)
         self.assertEqual(self.download()[0], 404)
 
+    def results(self):
+        """{role: {kind: why the export is outdated, None while it is current}} of GET /api/exports."""
+        reply = self.request("GET", "/api/exports")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        for entries in reply.json().values():
+            for entry in entries.values():
+                self.assertEqual(entry["current"], entry["outdated"] is None)
+        return {role: {kind: entry["outdated"] for kind, entry in entries.items()} for role, entries in reply.json().items()}
+
+    def test_the_results_say_what_is_current(self):
+        self.assertEqual(self.results(), {"final": {}, "preview": {}})
+        self.exported()
+        self.exported("m4b", "preview")
+        listed = self.request("GET", "/api/exports").json()
+        self.assertEqual({role: {kind: {k: v for k, v in entry.items() if k not in ("current", "outdated")}
+                                 for kind, entry in entries.items()} for role, entries in listed.items()}, self.listed())
+        current = {"final": {"mp3": None}, "preview": {"m4b": None}}
+        self.assertEqual(self.results(), current)
+        uid = uid_at(self.pm, 1)
+        for name, fields, final, preview in (
+                ("a pause", {"pause_after": 900}, self.CHANGED, self.CHANGED),
+                ("an edit", {"text": "Three."}, "text discrepancies are unresolved", self.CHANGED),
+                ("a render that waits", {"instruct": "Sad."}, "1 of 2 lines have no up-to-date audio", self.CHANGED)):
+            with self.subTest(name):
+                uid = uid_at(self.pm, 0 if "pause_after" in fields else 1)
+                before = {key: self.pm.line(uid)[1].get(key) for key in fields}
+                self.pm.update_chunk(uid, fields)
+                found = self.results()
+                self.assertIn(final, found["final"]["mp3"])
+                self.assertEqual(found["preview"]["m4b"], preview)
+                self.assertEqual(self.download(), (409, found["final"]["mp3"]))
+                self.assertEqual(self.download("m4b", preview=True)[0], 200)    # it can still be heard
+                self.pm.update_chunk(uid, before)
+                self.assertEqual(self.results(), current)
+        with open(os.path.join(self.root, self.listed()["final"]["mp3"]["path"]), "ab") as f:
+            f.write(b"x")
+        self.assertEqual(self.results(), {"final": {}, "preview": {"m4b": None}})
+
+    def test_the_results_while_a_project_file_cannot_be_used(self):
+        self.exported()
+        for name, content, why in ((project_store.OPEN_JOURNAL, '{"revision": "r", "backup": null}', "was interrupted"),
+                                   ("text_check.json", "{broken", "text_check.json is unreadable"),
+                                   ("voice_config.json", "{broken", "voice_config.json is unreadable")):
+            path = os.path.join(self.root, name)
+            before = open(path, "rb").read() if os.path.exists(path) else None
+            with self.subTest(name):
+                with open(path, "w") as f:
+                    f.write(content)
+                self.assertIn(why, self.results()["final"]["mp3"])
+                os.remove(path) if before is None else utils.atomic_json_write(json.loads(before), path)
+                self.assertEqual(self.results()["final"], {"mp3": None})
+        with open(self.pm.exports.list_path, "w") as f:
+            f.write("{broken")
+        self.assertEqual(self.request("GET", "/api/exports").status_code, 409)
+
+    def test_a_poll_of_the_results_asks_the_lines_only_after_a_change(self):
+        self.exported()
+        self.results()
+        self.results()      # the first one stored the text check
+        with mock.patch.object(self.pm, "export_plan", wraps=self.pm.export_plan) as plan:
+            self.results()
+            plan.assert_not_called()
+            self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 900})
+            self.assertEqual(self.results()["final"], {"mp3": self.CHANGED})
+            plan.assert_called()
+
     def during(self, kind, step, change):
         """An export of this kind; `change` runs when its book is encoded or, for "publish", when it gets its place."""
         owner = self.pm.exports if step == "publish" else self.pm

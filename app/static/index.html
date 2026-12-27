@@ -1071,19 +1071,13 @@
                     <h4><span class="step-indicator step-active">5</span>Final Result</h4>
                 </div>
                 <div class="card-body">
-                    <div id="audio-player-container" class="text-center" style="display:none;">
-                        <h5>Your Audiobook</h5>
-                        <audio id="main-audio" controls class="w-100 mt-2">
-                            <source src="" type="audio/mpeg">
-                            Your browser does not support the audio element.
-                        </audio>
-                        <a id="download-link" href="#" class="btn btn-outline-dark mt-3" download="audiobook.mp3">
-                            <i class="fas fa-download me-2"></i>Download MP3
-                        </a>
-                        <button class="btn btn-outline-primary mt-3 ms-2" onclick="exportAudacity()">
+                    <div id="exports-list" class="mb-3"></div>
+                    <audio id="main-audio" controls class="w-100 mb-3 d-none"></audio>
+                    <div class="text-center">
+                        <button class="btn btn-outline-primary" onclick="exportAudacity()">
                             <i class="fas fa-headphones me-2"></i>Export to Audacity
                         </button>
-                        <span id="audacity-status" class="ms-2 mt-3 d-inline-block"></span>
+                        <span id="audacity-status" class="ms-2 d-inline-block"></span>
                         <div class="w-100 mt-3">
                             <a class="text-decoration-none" data-bs-toggle="collapse" href="#m4b-options" role="button" aria-expanded="false">
                                 <i class="fas fa-book-reader me-1"></i>M4B Export Options <i class="fas fa-chevron-down fa-xs ms-1"></i>
@@ -1376,6 +1370,8 @@
                     loadLoraModels();
                 } else if (e.target.dataset.tab === 'dataset-builder') {
                     dsbLoadProjects(dsbCurrentProject);
+                } else if (e.target.dataset.tab === 'audio') {
+                    loadExports();
                 }
             });
         });
@@ -1768,6 +1764,7 @@
                 if (res.voice_revision) {   // another book: no speaker has a voice any more
                     clearDesignAlias();
                     loadVoices(false);
+                    loadExports();
                 }
                 if (upload !== uploadCount) return;
                 currentSourceId = res.source_id;
@@ -3828,8 +3825,6 @@
             showToast(`${end}: ${counts}${job.error || ''}`, job.state === 'failed' ? 'error' : failed || uncertain ? 'warning' : 'info', 8000);
         };
 
-        let mergedUrl = null;     // what the merge that runs makes
-
         document.getElementById('btn-merge').addEventListener('click', async () => {
              // The server marks lines whose clip no longer matches their text or voice as pending.
              // CLAUDE CODE: A final needs every check satisfied too; a preview takes every clip that can be heard.
@@ -3852,7 +3847,6 @@
 
              try {
                  await API.post('/api/merge', { allow_partial: why.length > 0 });
-                 mergedUrl = why.length ? '/api/exports/preview/mp3' : '/api/audiobook';
                  // Switch to Result tab and poll
                  document.querySelector('[data-tab="audio"]').click();
                  pollLogs('audio', 'audio-logs');
@@ -3863,45 +3857,112 @@
         });
 
 
-        // --- Audacity Export ---
-        window.exportAudacity = async () => {
-            const statusEl = document.getElementById('audacity-status');
-            statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Exporting...</span>';
+        // --- Exports ---
+        const EXPORTS = {
+            mp3: { name: 'MP3', url: '/api/audiobook', file: 'audiobook.mp3' },
+            m4b: { name: 'M4B', url: '/api/audiobook_m4b', file: 'audiobook.m4b' },
+            audacity: { name: 'Audacity tracks (zip)', url: '/api/export_audacity', file: 'audacity_export.zip' },
+        };
+        const fileParam = entry => `?v=${encodeURIComponent(entry.path)}`;     // another file is never taken from the cache
+        let exportsAsked = 0;       // counts the requests of loadExports
+        let exportsShown = null;    // the reply that the table shows
 
+        function durationText(seconds) {
+            const s = Math.round(seconds);
+            const two = n => String(n).padStart(2, '0');
+            return s < 3600 ? `${Math.floor(s / 60)}:${two(s % 60)}` : `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+        }
+
+        // CLAUDE CODE: The only source of the Results view: what the server lists. Only a final of the book as it is now
+        // has a download; a preview can be heard.
+        async function loadExports() {
+            const asked = ++exportsAsked;
+            const container = document.getElementById('exports-list');
+            let listed;
             try {
-                await API.post('/api/export_audacity', {});
+                listed = await API.get('/api/exports');
+            } catch (e) {
+                if (asked !== exportsAsked) return;
+                exportsShown = null;
+                container.innerHTML = `<p class="text-danger mb-0">The exports could not be read: ${escapeHtml(e.message)}</p>`;
+                closePlayerUnless([]);
+                return;
+            }
+            if (asked !== exportsAsked || JSON.stringify(listed) === exportsShown) return;
+            exportsShown = JSON.stringify(listed);
+            const entries = Object.keys(EXPORTS).flatMap(kind => ['final', 'preview']
+                .filter(role => listed[role][kind]).map(role => ({ kind, role, ...listed[role][kind] })));
+            const playable = entries.filter(e => e.kind !== 'audacity' && (e.role === 'preview' || e.current));
+            closePlayerUnless(playable.map(e => e.path));
+            container.innerHTML = !entries.length
+                ? '<p class="text-muted mb-0">Nothing was exported yet. <b>Merge All</b> in the Editor makes the MP3.</p>'
+                : `<table class="table table-sm align-middle mb-0">
+                    <thead><tr><th>Export</th><th>Made</th><th>Length</th><th>State</th><th></th></tr></thead>
+                    <tbody>${entries.map(e => `
+                        <tr data-kind="${e.kind}" data-role="${e.role}">
+                            <td title="${escapeHtml(e.path)}">${EXPORTS[e.kind].name}
+                                <span class="badge ${e.role === 'final' ? 'bg-dark' : 'bg-warning text-dark'}">${e.role === 'final' ? 'final' : e.complete ? 'preview' : 'partial preview'}</span></td>
+                            <td>${escapeHtml(new Date(e.created_at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }))}</td>
+                            <td class="export-duration">${durationText(e.duration_s)}</td>
+                            <td class="export-state">${e.current ? '<span class="badge bg-success">current</span>'
+                                : `<span class="badge bg-secondary">outdated</span> <small class="text-muted">${escapeHtml(e.outdated)}</small>`}</td>
+                            <td class="text-end text-nowrap">
+                                ${playable.includes(e) ? `<button class="btn btn-sm btn-outline-primary" onclick="playExport('${e.kind}', '${e.role}')"><i class="fas fa-play me-1"></i>Listen</button>` : ''}
+                                ${e.role === 'final' && e.current ? `<a class="btn btn-sm btn-outline-dark" href="${EXPORTS[e.kind].url}${escapeHtml(fileParam(e))}" download="${EXPORTS[e.kind].file}"><i class="fas fa-download me-1"></i>Download</a>` : ''}
+                            </td>
+                        </tr>`).join('')}</tbody></table>`;
+        }
 
-                const poll = setPoll(async () => {
-                    try {
-                        const status = await API.get('/api/status/audacity_export');
-                        if (!status.running) {
-                            clearInterval(poll);
-                            if (status.state === 'succeeded') {
-                                statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
-                                // Auto-download the zip
-                                const a = document.createElement('a');
-                                a.href = `/api/export_audacity?t=${Date.now()}`;
-                                a.download = 'audacity_export.zip';
-                                document.body.appendChild(a);
-                                a.click();
-                                document.body.removeChild(a);
-                                setTimeout(() => { statusEl.innerHTML = ''; }, 5000);
-                            } else {
-                                const reason = status.error || 'cancelled';
-                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(reason)}</span>`;
-                            }
-                        }
-                    } catch (e) {
-                        clearInterval(poll);
-                        statusEl.innerHTML = `<span class="text-danger">Poll error: ${escapeHtml(e.message)}</span>`;
-                    }
-                }, 1000);
+        setPoll(() => {
+            if (document.getElementById('audio-tab').style.display !== 'none') loadExports();
+        }, 5000);
+
+        window.playExport = (kind, role) => {
+            const entry = JSON.parse(exportsShown)[role][kind];
+            const audio = document.getElementById('main-audio');
+            audio.dataset.path = entry.path;
+            audio.src = (role === 'final' ? EXPORTS[kind].url : `/api/exports/preview/${kind}`) + fileParam(entry);
+            audio.classList.remove('d-none');
+            audio.play().catch(() => {});       // the browser wants a click on the player first
+        };
+
+        // CLAUDE CODE: The player keeps only a file that the view still offers; an open player keeps its file in use.
+        function closePlayerUnless(paths) {
+            const audio = document.getElementById('main-audio');
+            if (paths.includes(audio.dataset.path)) return;
+            audio.pause();
+            audio.classList.add('d-none');
+            delete audio.dataset.path;
+            if (audio.hasAttribute('src')) {
+                audio.removeAttribute('src');
+                audio.load();
+            }
+        }
+
+        // CLAUDE CODE: Makes a final export, says in `statusEl` how it ended and downloads the file.
+        async function runExport(kind, endpoint, body, statusEl) {
+            statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Exporting...</span>';
+            try {
+                const { job_id: id } = await API.post(endpoint, body);
+                const job = await followJob(id, 1000);
+                await loadExports();
+                if (job.state !== 'succeeded') throw new Error(job.error || 'cancelled');
+                statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
+                const a = document.createElement('a');
+                a.href = `${EXPORTS[kind].url}?v=${id}`;
+                a.download = EXPORTS[kind].file;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => { statusEl.innerHTML = ''; }, 5000);
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(e.message)}</span>`;
                 showToast('Export failed: ' + e.message, 'error');
                 showTextCheckRefusal(e);
             }
-        };
+        }
+
+        window.exportAudacity = () => runExport('audacity', '/api/export_audacity', {}, document.getElementById('audacity-status'));
 
         // Handle M4B cover image upload
         document.getElementById('m4b-cover-input').addEventListener('change', async (e) => {
@@ -3921,51 +3982,14 @@
             }
         });
 
-        window.exportM4B = async () => {
-            const statusEl = document.getElementById('m4b-status');
-            const perChunk = document.getElementById('m4b-per-chunk').checked;
-            statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Exporting M4B...</span>';
-
-            try {
-                await API.post('/api/merge_m4b', {
-                    per_chunk_chapters: perChunk,
-                    title: document.getElementById('m4b-title').value,
-                    author: document.getElementById('m4b-author').value,
-                    narrator: document.getElementById('m4b-narrator').value,
-                    year: document.getElementById('m4b-year').value,
-                    description: document.getElementById('m4b-description').value
-                });
-
-                const poll = setPoll(async () => {
-                    try {
-                        const status = await API.get('/api/status/m4b_export');
-                        if (!status.running) {
-                            clearInterval(poll);
-                            if (status.state === 'succeeded') {
-                                statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
-                                const a = document.createElement('a');
-                                a.href = `/api/audiobook_m4b?t=${Date.now()}`;
-                                a.download = 'audiobook.m4b';
-                                document.body.appendChild(a);
-                                a.click();
-                                document.body.removeChild(a);
-                                setTimeout(() => { statusEl.innerHTML = ''; }, 5000);
-                            } else {
-                                const reason = status.error || 'cancelled';
-                                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(reason)}</span>`;
-                            }
-                        }
-                    } catch (e) {
-                        clearInterval(poll);
-                        statusEl.innerHTML = `<span class="text-danger">Poll error: ${escapeHtml(e.message)}</span>`;
-                    }
-                }, 1000);
-            } catch (e) {
-                statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(e.message)}</span>`;
-                showToast('Export failed: ' + e.message, 'error');
-                showTextCheckRefusal(e);
-            }
-        };
+        window.exportM4B = () => runExport('m4b', '/api/merge_m4b', {
+            per_chunk_chapters: document.getElementById('m4b-per-chunk').checked,
+            title: document.getElementById('m4b-title').value,
+            author: document.getElementById('m4b-author').value,
+            narrator: document.getElementById('m4b-narrator').value,
+            year: document.getElementById('m4b-year').value,
+            description: document.getElementById('m4b-description').value
+        }, document.getElementById('m4b-status'));
 
         // --- Polling Logic ---
         async function pollLogs(taskName, elementId) {
@@ -3984,13 +4008,7 @@
 
                     if (!status.running) {
                         clearInterval(interval);
-                        if (taskName === 'audio' && status.state === 'succeeded') {
-                            // Load audio player
-                            const audio = document.getElementById('main-audio');
-                            audio.src = `${mergedUrl}?t=${new Date().getTime()}`;
-                            document.getElementById('audio-player-container').style.display = 'block';
-                            document.getElementById('download-link').href = audio.src;
-                        }
+                        if (taskName === 'audio') loadExports();
                         if (taskName === 'script' || taskName === 'review') {
                             // CLAUDE CODE: However it ended: a script retry that fails can have replaced lines.
                             reloadLines();
@@ -4282,7 +4300,8 @@
         // CLAUDE CODE: Replaces everything the page shows of the project that was open before.
         async function loadOpenedProject() {
             _lastDeleted = null;
-            document.getElementById('audio-player-container').style.display = 'none';
+            closePlayerUnless([]);
+            loadExports();
             document.getElementById('file-upload').value = '';
             selectionCount++;  // a file that still waits for its question is not selected any more
             resetDesignerForm();

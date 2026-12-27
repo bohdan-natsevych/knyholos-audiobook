@@ -776,18 +776,18 @@ def _require_lines_of_this_book():
         raise HTTPException(status_code=409, detail=text_integrity.OTHER_BOOK)
 
 
-def _require_final() -> tuple[str, str]:
+def _require_final(plan=None) -> tuple[str, str]:
     """409 unless the lines can make a final export: the one rule for making one, for its download and for what the
     Results view shows. After the text gate no line may lack its speaker (ProjectManager.fallback_rows: renders skip
     them, so only a preview can do without them), and every line needs a current clip whose check is satisfied
-    (ProjectManager.final_refusal; `unready`: {uid: why}). Returns (the lines_digest of _require_text_integrity, the
-    timeline of that final)."""
+    (ProjectManager.final_refusal; `unready`: {uid: why}). `plan`: ProjectManager.export_plan, when it was made just
+    now. Returns (the lines_digest of _require_text_integrity, the timeline of that final)."""
     lines_digest = _require_text_integrity()
     rows = project_manager.fallback_rows()
     if rows:
         raise LinesNotReady(f"{len(rows)} lines lost their speakers in a failed script chunk: relabel them or mark "
                             "Speaker is fine, or generate the script again.", fallback_rows=rows[:5])
-    plan = project_manager.export_plan()
+    plan = plan or project_manager.export_plan()
     refusal = project_manager.final_refusal(plan)
     if refusal:
         raise LinesNotReady(refusal, unready={c["uid"]: why for c, why in plan.problems + plan.unchecked})
@@ -1885,6 +1885,53 @@ _EXPORTS = {"mp3": ("audiobook", "audiobook.mp3", "audio/mpeg"),
             "m4b": ("M4B audiobook", "audiobook.m4b", "audio/mp4"),
             "audacity": ("Audacity export", "audacity_export.zip", "application/zip")}
 
+_OUTDATED = "The book changed since this export: export again."
+
+_exports_now = (None, None)     # what _current_timelines found last: (what it depends on, its result)
+
+def _current_timelines() -> dict:
+    """{"final": (timeline of the lines as they are now, why they make no final), "preview": (timeline, None)}.
+    CLAUDE CODE: The Results view asks every few seconds, so the lines are read again only after a change."""
+    global _exports_now
+    depends = [project_manager.chunks_tag()]
+    for name in (project_store.TEXT_CHECK, "state.json", project_store.OPEN_JOURNAL):
+        try:
+            stat = os.stat(os.path.join(DATA_DIR, name))
+            depends.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        except OSError:
+            depends.append(None)
+    if _exports_now[0] != depends:
+        try:
+            _require_project_ready()
+            plan = project_manager.export_plan()
+            preview = (plan.timeline(allow_partial=True), None)
+            try:
+                final = (_require_final(plan)[1], None)
+            except HTTPException as e:
+                final = (None, e.detail)
+        except HTTPException as e:
+            final = preview = (None, e.detail)
+        _exports_now = (depends, {"final": final, "preview": preview})
+    return _exports_now[1]
+
+@app.get("/api/exports")
+async def get_exports():
+    """The finals and previews (exports.Exports.read) whose files are still there. Each has `current`: whether it is of
+    the book as it is now, and for a final whether its download is allowed (the rule of _send_export); and `outdated`,
+    the reason why not."""
+    listed = project_manager.exports.read()
+    try:
+        now = _current_timelines()
+    except (ProjectFileError, OSError) as e:
+        now = dict.fromkeys(listed, (None, str(e)))
+
+    def shown(role, entry):
+        timeline, why = now[role]
+        outdated = None if timeline == entry["timeline"] else why or _OUTDATED
+        return {**entry, "current": outdated is None, "outdated": outdated}
+    return {role: {kind: shown(role, entry) for kind, entry in entries.items() if project_manager.exports.is_there(entry)}
+            for role, entries in listed.items()}
+
 def _send_export(role: str, kind: str):
     """The file of an export; 404 without one, and for a final 409 while _require_final refuses one or the book is not
     the one that it was made from. A preview is sent as it is: it is only for listening."""
@@ -1895,7 +1942,7 @@ def _send_export(role: str, kind: str):
         raise HTTPException(status_code=404, detail=f"There is no {what}{' preview' if role == 'preview' else ''} yet: "
                                                     "export it first.")
     if role == "final" and _require_final()[1] != entry["timeline"]:
-        raise HTTPException(status_code=409, detail="The book changed since this export: export again.")
+        raise HTTPException(status_code=409, detail=_OUTDATED)
     return FileResponse(project_manager.exports.path(entry), filename=f"{'preview_' if role == 'preview' else ''}{name}",
                         media_type=media_type)
 

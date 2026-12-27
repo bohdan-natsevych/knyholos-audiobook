@@ -236,8 +236,8 @@ Each character detected in the script gets a voice card. For each speaker:
 - When satisfied, click **Merge All** to combine everything into the final audiobook
 
 **Step 5 — Result**
-- Listen to the finished audiobook in the browser
-- Download as MP3, or click **Export to Audacity** for per-speaker WAV tracks
+- Listen to the finished audiobook in the browser and download it as MP3
+- Export an M4B with chapters, or click **Export to Audacity** for per-speaker WAV tracks
 
 ### Advanced Tool (Optional)
 
@@ -382,9 +382,9 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 - **Parallel Workers** setting controls batch size (higher values use more VRAM)
 
 ### Result Tab
-Download your completed audiobook as MP3, export as **M4B** with chapter markers for audiobook players, or click **Export to Audacity** for per-speaker WAV tracks.
+Lists every export with its date and length: finals and partial previews, and whether each is of the book as it is now ("current") or of an earlier state ("outdated", with the reason). A current final can be downloaded; a preview is only for listening.
 
-- **Download MP3** - Standard merged audiobook
+- **MP3** - Standard merged audiobook, made by **Merge All** in the Editor
 - **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
 - **Export to Audacity** - Zip with per-speaker WAV tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
@@ -790,6 +790,10 @@ The endpoints of features that are not available in this release (`/api/lora/*`,
 ```bash
 # Download audiobook (404 without a final merge; 409 when the book changed since, or cannot be a final any more)
 curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
+
+# All finals and previews: path, date, length, whether each is "current" (only a current final can be downloaded) and
+# why not ("outdated")
+curl http://127.0.0.1:4200/api/exports
 
 # The same for the M4B audiobook
 curl http://127.0.0.1:4200/api/audiobook_m4b --output audiobook.m4b

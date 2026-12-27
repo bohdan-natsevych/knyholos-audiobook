@@ -3067,6 +3067,49 @@ def test_zero_pause_round_trip():
         remove_data_root(root)
 
 
+def test_exports_lists_current_and_outdated():
+    """On a server of its own: what the Results view shows and offers after an export, an edit, a preview and an open."""
+    global BASE_URL
+    shared_url = BASE_URL
+    process, BASE_URL, root = start_test_server(None)
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    def require(when, final, preview, download):
+        listed = ok(get("/api/exports"))
+        found = {role: {kind: entry["current"] for kind, entry in entries.items()} for role, entries in listed.items()}
+        if found != {"final": final, "preview": preview}:
+            raise TestFailure(f"Unexpected exports {when}: {listed}")
+        assert_status(get("/api/export_audacity"), download, f"the download {when}")
+
+    try:
+        ok(post("/api/config", json={"language": "English"}))
+        ok(upload_text(f"{TEST_PREFIX}exports.txt", ("Lorem ipsum dolor sit amet. " * 40).encode()))
+        generate_with_one_narrator("Olga")
+        save_voices(RYAN)
+        ok(get("/api/chunks"))      # makes the Editor's lines
+        render_without_tts(root)
+        require("before the first", {}, {}, 404)
+        ended_job(post("/api/export_audacity", json={}))
+        require("after a final", {"audacity": True}, {}, 200)
+        ok(save_project("exports"))
+        ok(post(line_url(0), json={"pause_after": 10}))
+        require("after an edit", {"audacity": False}, {}, 409)
+        ended_job(post("/api/export_audacity", json={"allow_partial": True}))
+        require("after a preview", {"audacity": False}, {"audacity": True}, 409)
+        assert_status(get("/api/exports/preview/audacity"), 200)
+        ok(post("/api/projects/exports/open"))
+        require("after the project of the final was opened", {"audacity": True}, {}, 200)
+        ok(upload_text(f"{TEST_PREFIX}other.txt", b"Another book."))
+        require("after another book was uploaded", {}, {}, 404)
+    finally:
+        BASE_URL = shared_url
+        stop_server(process)
+        remove_data_root(root)
+
+
 def test_script_export():
     require_chunks()
     r = get("/api/script/export")
@@ -3697,6 +3740,7 @@ def run_all_tests():
     run_test("open_recovers_from_damaged_settings", test_open_recovers_from_damaged_settings)
     run_test("project_survives_another_project_and_a_restart", test_project_survives_another_project_and_a_restart)
     run_test("zero_pause_round_trip", test_zero_pause_round_trip)
+    run_test("exports_lists_current_and_outdated", test_exports_lists_current_and_outdated)
     run_test("script_export", test_script_export)
     run_test("generate_script_saves_a_backup", test_generate_script_saves_a_backup)
     run_test("generate_personas_saves_a_backup", test_generate_personas_saves_a_backup)
