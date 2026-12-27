@@ -7679,6 +7679,48 @@ class IdentifierCheckTests(unittest.TestCase):
         self.assert_result(line, "Above the gate burned the words Packs Imperial Lis Us, and everybody stopped.",
                            "English", "failed", "extra words")
 
+    def test_latin_word_at_the_end_of_a_line(self):
+        # Batch C, M1: words heard in place of the last, Latin word of a line are no early end; a clip cut before or
+        # inside that word is. Both kinds of routes judge the end.
+        cases = [("Мы долго говорили с ним по Skype.", "Мы долго говорили с ним по ", "скайпу.", ("", "скай.")),
+                 ("В этом доме никогда не было Wi-Fi.", "В этом доме никогда не было ", "вай-фай.", ("", "вай.")),
+                 ("Она тихо пела ему Happy Birthday.", "Она тихо пела ему ", "хэппи бёздэй.", ("", "хэппи.", "хэппи бёз.")),
+                 ("Он обернулся и сказал ей: I love you.", "Он обернулся и сказал ей ", "ай лав ю.", ("", "ай.", "ай лав.")),
+                 ("Она напечатала это письмо в Microsoft Word.", "Она напечатала это письмо в ", "майкрософт ворд.",
+                  ("", "майкрософт.")),
+                 ("Она написала ему письмо в Facebook.", "Она написала ему письмо в ", "фейсбуке.", ("", "фейс."))]
+        for line, start, said, cuts in cases:
+            for heard, expected in [(start + said, ("latin word", None)), (start + said + " Продолжение следует...",
+                                                                           ("latin word", None))] + \
+                    [(start + cut, ("ends early",)) for cut in cuts]:
+                for name, result in (("whole", clip_check.whole_line_problem(line, heard, 1.0, "Russian")),
+                                     ("ending", clip_check.ending_problem(line, heard, "Russian"))):
+                    with self.subTest(route=name, heard=heard):
+                        self.assertIn(_kind(result), expected)
+        result = clip_check.ending_problem(cases[0][0], cases[0][1] + cases[0][2], "Russian")
+        self.assertEqual(result, clip_check.check_result("uncertain", "latin word", 6))
+
+    def test_latin_word_hides_no_other_fault_of_the_line(self):
+        # Batch C, M2: without the Latin words and what was heard in their place the rest is judged as always.
+        for line, heard, outcome, kind in (
+                ("Он любил The Rolling Stones, крепкий чай, хорошие книги и прогулки у моря.",
+                 "Он любил зе ролик и прогулки у моря.", "failed", "misses words"),
+                ("Он любил The Rolling Stones, крепкий чай, хорошие книги и прогулки у моря.",
+                 "Он любил зы роулинг стоунс, крепкий чай, хорошие книги и прогулки у моря.", None, None),
+                ("Он включил Chrome и долго смотрел на пустую страницу.",
+                 "Он включил совсем другую старую программу и долго смотрел на пустую страницу.", "failed", "extra words"),
+                ("Он включил Chrome и долго смотрел на пустую страницу.", "Он включил кроум страницу.",
+                 "failed", ("ends early", "misses words")),
+                ("Мы долго говорили с ним по Skype.", "Мы говорили по скайпу.", "failed", ("ends early", "misses words")),
+                ("Над воротами горела надпись Pax Imperialis, и все 12 остановились.",
+                 "Над воротами горела надпись Пэкс Империя Лис Ус, и все 13 остановились.", "uncertain", "protected word"),
+                ("Над воротами горела надпись Pax Imperialis, и все остановились.",
+                 "Над воротами горела надпись Пэкс Империя Лис Ус, и не все остановились.", "uncertain", "protected word"),
+                ("Над воротами горела надпись Pax Imperialis, и все остановились.",
+                 "Над воротами горела надпись не Пэкс Империя Лис Ус, и все остановились.", "uncertain", "protected word")):
+            with self.subTest(heard=heard):
+                self.assert_result(line, heard, "Russian", outcome, kind)
+
     def test_a_line_that_is_only_an_identifier_passes_only_when_it_is_heard(self):
         for language, heard, outcome in (("Russian", "12-12", None), ("Russian", "двенадцать двенадцать", None),
                                          ("Russian", "двенадцать тринадцать", "uncertain"), ("Russian", "", "failed"),

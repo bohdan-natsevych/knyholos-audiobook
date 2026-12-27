@@ -38,7 +38,7 @@ class Profile:
     «треть»); `decimal_comma`: whether "1,5" is a decimal; `roman_letter`: whether a lone I, V or X is a Roman
     numeral (in a Cyrillic text it is no word of its own); `foreign_letters`: a pattern of the letters of words that
     the language's transcripts write in its own alphabet, in a way nobody can foretell (Latin words of a Russian
-    line), "" for none."""
+    line), "" for none; `foreign_sounds`: the consonants of that alphabet in groups that such a spelling mixes up."""
     code: str
     abbreviations: tuple
     letters: dict
@@ -60,6 +60,7 @@ class Profile:
     roman_letter: bool
     stem_marks: bool
     foreign_letters: str
+    foreign_sounds: tuple
 
 
 _EN_LETTERS = {"a": "ay", "b": "bee", "c": "see", "d": "dee", "e": "ee", "f": "eff", "g": "gee", "h": "aitch",
@@ -124,7 +125,7 @@ PROFILES = {
         minor_units={"$": "¢", "€": "¢", "£": "p"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
         time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
-        decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters=""),
+        decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters="", foreign_sounds=()),
     "ru": Profile(
         code="ru",
         abbreviations=_abbreviations(_RU_ABBREVIATIONS := [
@@ -151,7 +152,8 @@ PROFILES = {
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
                       **dict.fromkeys(("треть", "трети", "третью", "третей"), 3),
                       **dict.fromkeys(("четверть", "четверти", "четвертью", "четвертей"), 4)},
-        decimal_comma=True, roman_letter=True, stem_marks=True, foreign_letters="[A-Za-z]"),
+        decimal_comma=True, roman_letter=True, stem_marks=True, foreign_letters="[A-Za-z]",
+        foreign_sounds=("бп", "в", "ф", "гкх", "дт", "жзсцчшщ", "л", "м", "н", "р")),
 }
 
 
@@ -251,6 +253,8 @@ def forms(text, language):
             before = word_before(m.start())
             if not before[:1].isupper() or (token == "I" and not re.match(r"\s*([.,;:!?)\]]|$)", text[m.end():])):
                 continue
+        if len(token) == 1 and prof.roman_letter and re.match(r"\s+[a-z]", text[m.end():]):
+            continue    # a word of a Latin phrase («I love you»)
         add(Form(m.start(), m.end(), "roman", value=value))
     signs = {words[0] for _, words in prof.marks if len(words) == 1}
     for m in _ACRONYM.finditer(text):

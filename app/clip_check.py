@@ -63,6 +63,10 @@ DROPPED_RUN_LETTERS = 8
 # RESPLIT_LETTERS letters on either side may differ, fewer than a junk word
 # (JUNK_WORD_LETTERS) or a dropped phrase (DROPPED_RUN_LETTERS) has.
 RESPLIT_LETTERS = 2
+# Heard words stand for the foreign words of a stretch (_without_foreign) while they have over the first share of their
+# letters (fewer: words of them were dropped) and at most the second plus the third ("Skype": «скайпу», "x": «икс»;
+# more: other words were added).
+FOREIGN_LETTERS = (0.5, 1.5, 3)
 # Units of a line (_units): an identifier joins letters and digits ("KRRJ-1211", "Альфа-Ро-25", "MP3", three digit
 # groups or more: "8-800-555-35-35"); two digit groups are a pair of numbers, a code when they are no range ("12-12").
 # Whisper cannot write an invented code reliably: it groups the digits its own way or loops on them. So an identifier
@@ -833,13 +837,20 @@ def ending_problem(expected, heard, language=None, confirmed=None):
     """The CheckResult of the ending check of a clip whose last seconds are heard as `heard`, None when it passes:
     "ends early" (_ending_heard), else "identifier" and then "protected word" (uncertain, _problems) inside the heard
     part (_heard_from). Words before it are not judged."""
-    compared = _compared(expected, heard, language, confirmed)
-    if not compared.exp:
-        return None
-    early = _ends_early(compared)
-    if early:
-        return early
-    return _uncertain(_problems(compared, _heard_from(compared)))
+    return _judged(_compared(expected, heard, language, confirmed),
+                   lambda c: _ends_early(c) or _uncertain(_problems(c, _heard_from(c))))
+
+
+def _judged(compared, problem):
+    """The CheckResult of problem(compared), None when there is none or the line has no words. What makes the clip fail
+    can be the spelling of foreign words ("latin word", uncertain): it is when the line and the transcript without them
+    (_without_foreign) have no problem; a problem that they have is the result."""
+    found = problem(compared) if compared.exp else None
+    rest, left_out = _without_foreign(compared) if found and found["outcome"] == "failed" else (None, [])
+    if not left_out:
+        return found
+    at = next((t for t in left_out if found["at"] is not None and t >= found["at"]), left_out[0])
+    return (problem(rest) if rest.exp else None) or check_result("uncertain", "latin word", at)
 
 
 def _uncertain(problems):
@@ -921,7 +932,7 @@ def _coverage(exp, got, ops):
 def _inserted_runs(exp, got, ops):
     """Stretches of heard words that stand for no word of the line:
     [(unmatched heard words, how many of them are insertions, inside the line, the line word before which they
-    stand, the line word after the line words in their place)].
+    stand)].
 
     A heard word that fuzzily matches a line word of the same differing stretch
     is a mishearing; in a stretch where line words are missing too, as many
@@ -934,7 +945,7 @@ def _inserted_runs(exp, got, ops):
         unmatched = [w for w in got[j1:j2] if not any(_ratio(w, e) >= LAST_WORD_MATCH for e in exp[i1:i2])]
         missing = sum(not any(_ratio(e, w) >= LAST_WORD_MATCH for w in got[j1:j2]) for e in exp[i1:i2])
         if len(unmatched) > missing:
-            runs.append((unmatched, len(unmatched) - missing, i1 < len(exp), i1, i2))
+            runs.append((unmatched, len(unmatched) - missing, i1 < len(exp), i1))
     return runs
 
 
@@ -978,10 +989,12 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=None):
     "too long" (the words outside its units, and each unit as one word); else uncertain, "identifier" for an identifier
     not heard as written (`confirmed`: {identifier: [heard form, ...]} confirmed for the book), then "protected word"
     (_problems)."""
-    compared = _compared(expected, heard, language, confirmed)
+    too_long = seconds > len(ref_check._normalize(expected, language)) / MIN_CHARS_PER_SECOND + SLACK_SECONDS
+    return _judged(_compared(expected, heard, language, confirmed), lambda c: _whole_line_problem(c, too_long))
+
+
+def _whole_line_problem(compared, too_long):
     exp, got = compared.exp, compared.got
-    if not exp:
-        return None
     early = _ends_early(compared)
     if early:
         return early
@@ -989,40 +1002,91 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=None):
     dropped = _dropped_runs(exp, got, ops)
     if dropped or _coverage(exp, got, ops) < WHOLE_MIN_COVERAGE:
         missing = dropped[0][0] if dropped else _first_missing(exp, got, ops)
-        # Other words heard in place of a Latin word of a Russian line are no proof of a miss, nor of extra words.
-        if missing is not None and any(op[0] == "replace" and op[1] <= missing < op[2] for op in ops) \
-                and _foreign(compared, missing, missing + 1):
-            return check_result("uncertain", "latin word", compared.at(missing))
         return check_result("failed", "misses words", compared.at(missing))
     factor, extra = MAX_EXTRA_WORDS
     if compared.heard_units > factor * compared.most_words + extra:
         return check_result("failed", "repeats words")
     runs = _inserted_runs(exp, got, ops)
     line_words = set(exp)
-    for words, count, inside, before, _ in runs:
+    for words, count, inside, before in runs:
         if count >= REPEAT_RUN_WORDS and sum(w in line_words for w in words) * 2 >= len(words):
             return check_result("failed", "repeats words", compared.at(min(before, len(exp) - 1)))
-    negations = NEGATIONS.get(compared.lang, set()) | set(_NEGATION_FORMS.get(compared.lang, {}))
-    for words, count, inside, before, end in runs:
-        junk = [w for w in words if not w.startswith(_NUMBER) and w not in negations]
+    for words, count, inside, before in runs:
+        junk = [w for w in words if not _is_protected(w, compared.lang)]
         if inside and (count >= REPEAT_RUN_WORDS or max(map(len, junk), default=0) >= JUNK_WORD_LETTERS):
-            if _foreign(compared, before, end):
-                return check_result("uncertain", "latin word", compared.at(before))
             return check_result("failed", "extra words", compared.at(before))
-    if seconds > len(ref_check._normalize(expected, language)) / MIN_CHARS_PER_SECOND + SLACK_SECONDS:
+    if too_long:
         return check_result("failed", "too long")
     return _uncertain(_problems(compared))
 
 
-def _foreign(compared, start, end):
-    """Whether a line word of exp[start:end] is written in letters that the language's transcripts write in its own
-    alphabet (spoken_forms.Profile.foreign_letters: a Latin word of a Russian line), which Whisper spells in a way that
-    cannot be told from a wrong word: heard otherwise, it makes the clip uncertain ("latin word"), not failed."""
-    prof = spoken_forms.PROFILES.get(compared.lang)
+def _is_protected(word, lang):
+    """Whether a compared heard word is a number or a negation, which are never extra words."""
+    return word.startswith(_NUMBER) or word in NEGATIONS.get(lang, ()) or word in _NEGATION_FORMS.get(lang, ())
+
+
+def _without_foreign(compared):
+    """(`compared` without the line's foreign words that were heard otherwise and without what was heard in their place,
+    the line tokens of these words). Foreign words are written in letters that the language's transcripts write in its
+    own alphabet (spoken_forms.Profile.foreign_letters: the Latin words of a Russian line): Whisper's spelling of them
+    cannot be told from other words.
+    What was heard in their place: the words of the same differing stretch between the line words around them that were
+    heard, no number and no negation, as many as they can be by their letters (FOREIGN_LETTERS); at the end of the line
+    only when they end alike (_ends_alike): a clip cut inside its last word ends early."""
+    c, prof = compared, spoken_forms.PROFILES.get(compared.lang)
     if prof is None or not prof.foreign_letters:
-        return False
-    tokens = {t for k in range(max(start, 0), min(end, len(compared.exp))) for t in compared.exp_owners[k]}
-    return any(re.search(prof.foreign_letters, compared.raw_line[t]) for t in tokens)
+        return c, []
+    least, most, slack = FOREIGN_LETTERS
+    exp_out, got_out = set(), set()
+
+    def leave_out(words, a, b):
+        line, heard, places = "".join(c.exp[i] for i in words), "", []
+        for j in range(a, b):
+            if not c.got[j].startswith(_UNIT) and not _is_protected(c.got[j], c.lang):
+                if len(heard + c.got[j]) > most * len(line) + slack:
+                    break
+                heard, places = heard + c.got[j], [*places, j]
+        if len(heard) > least * len(line) and (words[-1] < len(c.exp) - 1 or _ends_alike(
+                line, c.exp[words[-1]], heard, prof)):
+            exp_out.update(words)
+            got_out.update(places)
+
+    for op, i1, i2, j1, j2 in _alignment(c.exp, c.got):
+        words, a = [], j1
+        for i in range(i1, i2) if op == "replace" else ():
+            if c.exp[i][:1] != _UNIT and any(re.search(prof.foreign_letters, c.raw_line[t]) for t in c.exp_owners[i]):
+                words.append(i)
+                continue
+            j = next((j for j in range(a, j2) if _ratio(c.exp[i], c.got[j]) >= LAST_WORD_MATCH), None)
+            if j is not None:
+                if words:
+                    leave_out(words, a, j)
+                words, a = [], j + 1
+        if words:
+            leave_out(words, a, j2)
+
+    def kept(values, out):
+        return [value for n, value in enumerate(values) if n not in out]
+
+    return replace(c, exp=kept(c.exp, exp_out), exp_owners=kept(c.exp_owners, exp_out), got=kept(c.got, got_out),
+                   got_owners=kept(c.got_owners, got_out), misheard=kept(c.misheard, got_out),
+                   placed=[replace(pl, index=pl.index - sum(i < pl.index for i in exp_out)) for pl in c.placed],
+                   most_words=c.most_words - len(exp_out), heard_units=c.heard_units - len(got_out)), \
+        [min(c.exp_owners[i]) for i in sorted(exp_out)]
+
+
+def _ends_alike(line, last_word, heard, prof):
+    """Whether `heard` spells the foreign words `line` to the end of their `last_word`: the last consonants of both are in
+    one group (Profile.foreign_sounds), a vowel after it in `line`, but for a silent "e", is heard as one, and `heard` has
+    more consonants than the words before the last one."""
+    group = {letter: n for n, letters in enumerate(prof.foreign_sounds) for letter in letters}
+    said, spelled = ([k for k, letter in enumerate(word) if letter in group] for word in (heard, line))
+    if not said or not spelled:
+        return not said and not spelled
+    in_last = sum(letter in group for letter in last_word)
+    return (group[heard[said[-1]]] == group[line[spelled[-1]]]
+            and (said[-1] < len(heard) - 1 or not line[spelled[-1] + 1:].strip("е"))
+            and (len(said) > len(spelled) - in_last or not in_last))
 
 
 def _negations(words, owners, raw, lang, others=()):
