@@ -3591,7 +3591,8 @@
             }
         };
 
-        // The batch render that this page started: its `job` once the server has replied, and whether Cancel was clicked.
+        // The batch render that this page started or found running: its `job` once the server has replied, and whether
+        // Cancel was clicked.
         let batchRender = null;
 
         // CLAUDE CODE: The lines of now, to choose those of a batch render, and the version of this list, which the
@@ -3630,7 +3631,32 @@
             cancel.disabled = !!batchRender?.cancelled;
         }
 
-        // The render still runs until its job has ended, which startRender waits for.
+        // CLAUDE CODE: Waits for the end of `render` (a batchRender with its job) and says how it ended. The lines are
+        // polled only once the Editor has loaded them.
+        async function followRender(render) {
+            const pollLines = async () => { if (cachedChunks.length) await loadChunks(false); };
+            const job = await followJob(render.job, 2000, pollLines);
+            document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
+            await pollLines();
+            showRenderEnd(job);
+        }
+
+        // CLAUDE CODE: For the start of the page: a batch render that runs already gets its Cancel button and its end
+        // message here too. The latest job of the task may also be a merge or Check Clips.
+        async function takeUpRender() {
+            const { running, job_id: id, cancel } = await API.get('/api/status/audio');
+            if (!running || (await API.get(`/api/jobs/${id}`)).kind !== 'render' || batchRender) return;
+            batchRender = { job: id, cancelled: cancel };
+            showBatchRender();
+            try {
+                await followRender(batchRender);
+            } finally {
+                batchRender = null;
+                showBatchRender();
+            }
+        }
+
+        // The render still runs until its job has ended, which followRender waits for.
         window.cancelRender = async () => {
             if (!batchRender) return;
             batchRender.cancelled = true;
@@ -3693,10 +3719,7 @@
                 if (render.cancelled) await cancelRender();
                 showSkippedLines(toProcess, response.skipped_fallback);
 
-                const job = await followJob(render.job, 2000, () => loadChunks(false));
-                document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
-                await loadChunks(false);
-                showRenderEnd(job);
+                await followRender(render);
             } catch (e) {
                 console.error("Batch render error:", e);
                 // CLAUDE CODE: The rows may already be marked as generating.
@@ -5714,6 +5737,7 @@
         loadVoices();
         loadProjects();
         showProjectStatus();
+        takeUpRender().catch(e => console.error('A running render was not found', e));
         loadDesignedVoices();
         updateSystemStats();
         setPoll(updateSystemStats, 10000); // Update every 10s

@@ -230,7 +230,7 @@ Each character detected in the script gets a voice card. For each speaker:
 - Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) for guidance on each type
 
 **Step 4 — Editor**
-- Click **Render Pending** to generate audio for all chunks in batch
+- Click **Render Pending** to generate audio for all chunks in batch. The render goes on when you close or reload the page, which then shows its **Cancel** and how it ended
 - Listen to individual chunks or click **Play Sequence** to preview in order
 - Edit any chunk's text, speaker, or instruct inline and regenerate it individually
 - When satisfied, click **Merge All** to combine everything into the final audiobook
