@@ -507,16 +507,19 @@ _EN_TENS = {20: "twenty", 30: "thirty", 40: "forty", 50: "fifty", 60: "sixty", 7
             90: "ninety"}
 _EN_ORDINAL_UNITS = "zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth " \
                     "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split()
-_EN_CARDINALS = {**dict(enumerate(_EN_UNITS)), **_EN_TENS, 12: "twelve dozen", 1000: "thousand thousands",
-                 10**6: "million millions", 10**9: "billion billions", 10**12: "trillion trillions"}
+_EN_CARDINALS = {**dict(enumerate(_EN_UNITS)), **_EN_TENS, 12: "twelve dozen", 1000: "thousand", 10**6: "million",
+                 10**9: "billion", 10**12: "trillion"}
 _EN_ORDINALS = {**dict(enumerate(_EN_ORDINAL_UNITS)), **{n: word[:-1] + "ieth" for n, word in _EN_TENS.items()},
                 100: "hundredth", 1000: "thousandth", 10**6: "millionth", 10**9: "billionth"}
-# Plurals say a decade or a set ("the sixties", "F sixteens"): the number with the mark "s". "ones" is a word.
+# Plurals say a decade or a set ("the sixties", "F sixteens", "the two thousands"): the number with the mark "s".
+# "ones" is a word.
 _EN_PLURALS = [(word + ("es" if word.endswith("x") else "s"), NumberWord(n, _kind(n), plural=True))
                for n, word in enumerate(_EN_UNITS) if n > 1] + \
               [(word[:-1] + "ies", NumberWord(n, "tens", plural=True)) for n, word in _EN_TENS.items()] + \
               [("hundreds", NumberWord(100, "hundred", plural=True)), ("dozen", NumberWord(12, "mult")),
-               ("dozens", NumberWord(12, "mult"))]
+               ("dozens", NumberWord(12, "mult", plural=True))] + \
+              [(word + "s", NumberWord(n, "mult", plural=True)) for n, word in ((1000, "thousand"), (10**6, "million"),
+                                                                              (10**9, "billion"), (10**12, "trillion"))]
 
 _NUMBER_WORDS = {
     "ru": _lexicon(_RU_CARDINALS, _RU_ORDINALS, [

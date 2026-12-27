@@ -8152,6 +8152,8 @@ class NumberUnitTests(unittest.TestCase):
              "Он заплатил шесть тысяч рублей за старую книгу на рынке.", "uncertain"),
             ("English", "The mill had burned in the 1880's, he said.", "The mill had burned in the eighteen eighties, he said.",
              "pass"),
+            ("English", "She moved to London in the late 2000s.", "She moved to London in the late two thousands.",
+             "pass"),
             ("English", "The mill had burned in the 1880's, he said.", "The mill had burned in the eighteen nineties, he said.",
              "uncertain"),
             ("English", "It cost him $5.75 to send the letter home.",
