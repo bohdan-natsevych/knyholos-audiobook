@@ -3539,9 +3539,10 @@
                 const job = await followJob(started.job_id, 1000, () => loadChunks(false));
                 await loadChunks(false);
                 // The job ends when the clip was checked too.
-                const { done, failed, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
+                const { done, failed, uncertain, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
                 const line = cachedChunks.find(c => c.uid === uid);
                 if (failed && line && line.status === 'done' && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
+                else if (uncertain && line && line.status === 'done' && checkState(line) === 'uncertain') showToast(`The check of the new clip cannot tell (${takeCheck(line).reason}): listen to it, and accept it if the line is complete.`, 'warning');
                 else if (job.state === 'failed') showToast(`The render of the line failed: ${reason}`, 'error');
                 else if (cancelled) showToast('The line was not rendered: cancelled', 'info');
                 else if (!done) showToast(`The line has no current clip of this render: ${reason}`, 'warning');
@@ -3567,15 +3568,16 @@
         // CLAUDE CODE: Says how a batch render ended: the server counts each requested line once (`outputs`).
         function showRenderEnd(job) {
             const end = { succeeded: 'Render complete', failed: 'Render failed', cancelled: 'Render cancelled' }[job.state];
-            const { requested, done, failed, cancelled, skipped, invalidated, unverified } = job.outputs;
+            const { requested, done, failed, uncertain, cancelled, skipped, invalidated, unverified, second_hearings } = job.outputs;
             if (requested === undefined) {
                 showToast(`${end}: ${job.error || 'no line was rendered'}`, job.state === 'failed' ? 'error' : 'warning', 8000);
                 return;
             }
             const counts = [`${done} of ${requested} line(s) done`, unverified && `${unverified} of them not checked`,
-                            failed && `${failed} failed`,
+                            failed && `${failed} failed`, uncertain && `${uncertain} uncertain (listen to them and accept)`,
                             cancelled && `${cancelled} not rendered`, skipped && `${skipped} skipped`,
-                            invalidated && `${invalidated} changed while the render ran and have no current clip of it`];
+                            invalidated && `${invalidated} changed while the render ran and have no current clip of it`,
+                            second_hearings && `${second_hearings} clip(s) heard twice`];
             showToast(`${end}: ${counts.filter(Boolean).join(', ')}.` + (job.error ? ` ${job.error}` : ''),
                       job.state === 'failed' ? 'error' : done === requested ? 'success' : 'warning', 8000);
         }

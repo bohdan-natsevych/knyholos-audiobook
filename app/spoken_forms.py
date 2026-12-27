@@ -36,7 +36,9 @@ class Profile:
     whole number and a fraction below one that add up («два и пять десятых»); `article`: the
     words around an ordinal said with them ("the fourth of July"); `denominators`: {word: n} of fractions ("half",
     «треть»); `decimal_comma`: whether "1,5" is a decimal; `roman_letter`: whether a lone I, V or X is a Roman
-    numeral (in a Cyrillic text it is no word of its own)."""
+    numeral (in a Cyrillic text it is no word of its own); `foreign_letters`: a pattern of the letters of words that
+    the language's transcripts write in its own alphabet, in a way nobody can foretell (Latin words of a Russian
+    line), "" for none."""
     code: str
     abbreviations: tuple
     letters: dict
@@ -57,6 +59,7 @@ class Profile:
     decimal_comma: bool
     roman_letter: bool
     stem_marks: bool
+    foreign_letters: str
 
 
 _EN_LETTERS = {"a": "ay", "b": "bee", "c": "see", "d": "dee", "e": "ee", "f": "eff", "g": "gee", "h": "aitch",
@@ -121,7 +124,7 @@ PROFILES = {
         minor_units={"$": "¢", "€": "¢", "£": "p"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
         time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
-        decimal_comma=False, roman_letter=False, stem_marks=False),
+        decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters=""),
     "ru": Profile(
         code="ru",
         abbreviations=_abbreviations(_RU_ABBREVIATIONS := [
@@ -148,7 +151,7 @@ PROFILES = {
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
                       **dict.fromkeys(("треть", "трети", "третью", "третей"), 3),
                       **dict.fromkeys(("четверть", "четверти", "четвертью", "четвертей"), 4)},
-        decimal_comma=True, roman_letter=True, stem_marks=True),
+        decimal_comma=True, roman_letter=True, stem_marks=True, foreign_letters="[A-Za-z]"),
 }
 
 

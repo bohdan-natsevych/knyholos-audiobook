@@ -358,10 +358,11 @@ class RowSnapshot:
 
 class _Batch:
     """The clip checks of one render job or Check Clips, with what they said, also of clips whose lines have another
-    clip or are gone by now: `submitted` {audio_path}, of these `passed` {audio_path}, `failed` {audio_path: (reason,
-    words heard)} and `errors` {audio_path: why the check could not run}."""
+    clip or are gone by now: `submitted` {audio_path}, of these `passed` {audio_path}, `failed` {audio_path: the
+    CheckResult with "heard", the words heard} (failed or uncertain), `errors` {audio_path: why the check could not
+    run} and `heard_twice` {audio_path}, those that got a second hearing (clip_check.ClipChecker)."""
     def __init__(self):
-        self.submitted, self.passed, self.failed, self.errors = set(), set(), {}, {}
+        self.submitted, self.passed, self.failed, self.errors, self.heard_twice = set(), set(), {}, {}, set()
 
     def unheard(self):
         """The clips that Whisper has not heard (yet): their check could not run, was dropped or still goes on."""
@@ -641,29 +642,33 @@ class ProjectManager:
         for job in jobs:
             self._apply_check_result(job, None, "", None)
 
-    def _apply_check_result(self, job, ok, heard, error, result=None):
+    def _apply_check_result(self, job, ok, heard, error, result=None, hearings=1):
         """Store a check result on the take that it heard, while the line still has that take (an edit does not end
-        it); `ok` None without an error is a check that was dropped, `result` the CheckResult of a clip that is not ok.
+        it); `ok` None without an error is a check that was dropped, `result` the CheckResult of a clip that is not ok,
+        `hearings` how many times Whisper heard it (clip_check.ClipChecker).
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
         if job.batch:
             if error is not None:
                 job.batch.errors[job.path] = error
             elif ok is False:
-                job.batch.failed[job.path] = result["kind"], heard
+                job.batch.failed[job.path] = {**result, "heard": heard}
             elif ok:
                 job.batch.passed.add(job.path)
+            if hearings > 1:
+                job.batch.heard_twice.add(job.path)
         with self._chunks_lock.in_process():
             unsaved = self._unsaved_clips.get(job.uid)
             if unsaved is not None and self._is_checked_clip(unsaved.fields, job):
-                self._set_check_result(unsaved.fields, job, ok, heard, error, result, f"line {job.uid}")
+                self._set_check_result(unsaved.fields, job, ok, heard, error, result, f"line {job.uid}",
+                                       hearings=hearings)
                 return
             if not os.path.exists(self.chunks_path):
                 return
             kept = self._unsaved_checks.get((job.uid, job.take))
             if ok is None and kept and kept[1] is not None:
                 return      # a check that did not end or could not run leaves what one before it heard
-            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, result, False]
+            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, result, False, hearings]
             self._unsaved_version += 1
             self._save_later()
 
@@ -900,12 +905,12 @@ class ProjectManager:
     def _apply_unsaved_checks(self, by_uid):
         """Apply _unsaved_checks to the lines {uid: chunk}; caller holds _chunks_lock."""
         for (uid, _), entry in self._unsaved_checks.items():
-            job, ok, heard, error, result, reported = entry
+            job, ok, heard, error, result, reported, hearings = entry
             chunk = by_uid.get(uid)
             if chunk is None or not self._is_checked_clip(chunk, job):
                 continue
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
-            self._set_check_result(chunk, job, ok, heard, error, result, line, report=not reported)
+            self._set_check_result(chunk, job, ok, heard, error, result, line, report=not reported, hearings=hearings)
             entry[5] = True
 
     def save_check_results(self):
@@ -944,10 +949,10 @@ class ProjectManager:
                 and fields.get("clip_version") == job.take)
 
     @staticmethod
-    def _set_check_result(fields, job, ok, heard, error, result, line, report=True):
-        """Give the take of `fields` (_is_checked_clip) what its check found. The row's status stays: it is that of
-        the render. An acceptance of the take stays too, and a check that was dropped or could not run does not undo one
-        that was heard."""
+    def _set_check_result(fields, job, ok, heard, error, result, line, report=True, hearings=1):
+        """Give the take of `fields` (_is_checked_clip) what its check found, heard `hearings` times. The row's status
+        stays: it is that of the render. An acceptance of the take stays too, and a check that was dropped or could not
+        run does not undo one that was heard."""
         check = take_check(fields) or new_check("pending", fields["clip_version"])
         if ok is None and check["state"] in ("passed", "failed", "uncertain", "exempt"):
             return
@@ -959,10 +964,11 @@ class ProjectManager:
         elif ok is None:
             found = {"state": "unverified", "reason": NOT_CHECKED}
         elif ok:
-            found = {"state": "passed", "reason": None, "heard": heard, "language": job.language, "policy": job.policy}
+            found = {"state": "passed", "reason": None, "heard": heard, "language": job.language, "policy": job.policy,
+                     "hearings": hearings}
         else:
             found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard,
-                     "language": job.language, "policy": job.policy}
+                     "language": job.language, "policy": job.policy, "hearings": hearings}
             if report:
                 print(f"Clip check: {line} {found['reason']} ({found['state']}); heard '...{heard[-80:]}'")
         fields["check"] = {**new_check(None, check["take"]), "accepted": check.get("accepted"), **found}
@@ -1402,7 +1408,7 @@ class ProjectManager:
         stopped = not self.wait_for_checks(batch, cancel_check)
         clips = {job.uid: job.path for job in jobs}
         unchecked, gone = self._why_unheard(clips, batch)
-        failed = {uid: batch.failed[clip][0] for uid, clip in clips.items() if clip in batch.failed}
+        failed = {uid: batch.failed[clip]["kind"] for uid, clip in clips.items() if clip in batch.failed}
         return {"checked": len(clips) - len(unchecked) - len(gone), "failed": failed, "unchecked": unchecked,
                 "invalidated": gone, "stopped": stopped, "waiting": queued}
 
@@ -2394,6 +2400,7 @@ class ProjectManager:
         "completed": [uid], the lines that got a clip,
         "failed": [(uid, why it has no clip of this render)],
         "check_failed": {uid: why its clip fails the clip check} (_judge_clips),
+        "uncertain": {uid: the kind of the uncertain check of its clip} (_judge_clips),
         "invalidated": {uid: why} (INVALIDATED_REASONS): it was changed since the render began, so it was left out or
         its clip was not kept,
         "cancelled": [uid], those that a cancel stopped before their turn.
@@ -2403,7 +2410,7 @@ class ProjectManager:
         "clips" {uid: (RowSnapshot, audio_path)}: the last clip that this render gave a line; "not_heard" {uid:
         (audio_path, why)}: clips of it that were made unverified, with the checks off; "attempts": how many times
         a line was rendered; "stopped": whether a cancel left something undone; "audio_seconds", "wall_seconds"."""
-        return {"completed": [], "failed": [], "check_failed": {}, "invalidated": {}, "cancelled": [],
+        return {"completed": [], "failed": [], "check_failed": {}, "uncertain": {}, "invalidated": {}, "cancelled": [],
                 "unchecked": {}, "to_review": [], "retry_errors": {}, "clips": {}, "not_heard": {},
                 "checks": checks or _Batch(),
                 "attempts": 0, "stopped": False, "audio_seconds": 0.0, "wall_seconds": 0.0}
@@ -2428,28 +2435,31 @@ class ProjectManager:
 
     def line_counts(self, requested, skipped, results, error=None):
         """The `outputs` of a job that rendered the lines `requested` but for `skipped` {uid: why}, once it has ended:
-        how many are "requested", "done", "failed", "cancelled", "skipped" and "invalidated" (the last five make up the
-        first), "unverified" (those of "done" whose clip nobody heard: its check did not end or could not run, or the
-        checks were off), "attempts", and "reasons" {uid: why it is failed, skipped, invalidated or done with a clip that
-        was not heard}. A line is counted by what this render (`results`) did with it, whatever another one did
-        meanwhile.
+        how many are "requested", "done", "failed", "uncertain" (its clip's check cannot tell: the user listens),
+        "cancelled", "skipped" and "invalidated" (the last six make up the first), "unverified" (those of "done" whose
+        clip nobody heard: its check did not end or could not run, or the checks were off), "second_hearings" (clips of
+        this render that Whisper heard twice), "attempts", and "reasons" {uid: why it is failed, uncertain, skipped,
+        invalidated or done with a clip that was not heard}. A line is counted by what this render (`results`) did with
+        it, whatever another one did meanwhile.
         `error`: what broke the render off; the lines that it did not come to have failed for that."""
         self._judge_clips(results)
         failed = {**dict(results["failed"]), **results["check_failed"]}
-        ended = {*results["completed"], *results["cancelled"], *results["invalidated"], *failed, *skipped}
+        uncertain = {uid: f"its check is uncertain: {kind}" for uid, kind in results["uncertain"].items()}
+        ended = {*results["completed"], *results["cancelled"], *results["invalidated"], *failed, *uncertain, *skipped}
         failed.update((uid, error or "The render ended without a result for this line.")
                       for uid in requested if uid not in ended)
         return {"requested": len(requested), "done": len(results["completed"]), "failed": len(failed),
-                "cancelled": len(results["cancelled"]), "skipped": len(skipped),
+                "uncertain": len(uncertain), "cancelled": len(results["cancelled"]), "skipped": len(skipped),
                 "invalidated": len(results["invalidated"]), "unverified": len(results["unchecked"]),
-                "attempts": results["attempts"],
-                "reasons": {**skipped, **results["invalidated"], **failed,
+                "second_hearings": len(results["checks"].heard_twice), "attempts": results["attempts"],
+                "reasons": {**skipped, **results["invalidated"], **uncertain, **failed,
                             **{uid: f"its clip was not checked: {why}" for uid, why in results["unchecked"].items()}}}
 
     def _judge_clips(self, results):
-        """Move the lines whose last clip of this render failed its check to "check_failed", those among them that were
-        changed since to "invalidated"; one whose clip the user accepted is "completed". Returns {uid: that clip} of
-        the lines that a retry may render (_shows_failed_clip), {} when the lines cannot be read.
+        """Move the lines whose last clip of this render failed its check to "check_failed", those whose check is
+        uncertain to "uncertain", those among them that were changed since to "invalidated"; one whose clip the user
+        accepted is "completed". Returns {uid: that clip} of the lines that a retry may render (_shows_failed_clip;
+        never an uncertain one), {} when the lines cannot be read.
         CLAUDE CODE: By the checks of this render's own clips: the line can have another clip by now."""
         batch = results["checks"]
         failed = {uid: (row, clip) for uid, (row, clip) in results["clips"].items()
@@ -2463,7 +2473,7 @@ class ProjectManager:
                     outdated = {uid: self._outdated(chunks.get(uid), row, lines) for uid, (row, _) in failed.items()}
             except (OSError, ProjectFileError) as e:
                 print(f"The lines whose clips failed their check cannot be read: {e}")
-        results["check_failed"], results["to_review"], retry = {}, [], {}
+        results["check_failed"], results["uncertain"], results["to_review"], retry = {}, {}, [], {}
         for uid, (_, clip) in failed.items():
             chunk, why = chunks.get(uid, {}), outdated.get(uid)
             if chunk.get("audio_path") == clip and check_satisfied(chunk):
@@ -2471,15 +2481,18 @@ class ProjectManager:
             if why and why != NEWER_CLIP:
                 results["invalidated"][uid] = why
                 continue
+            if batch.failed[clip]["outcome"] == "uncertain":
+                results["uncertain"][uid] = batch.failed[clip]["kind"]
+                continue
             not_again = results["retry_errors"].get(uid)
             results["check_failed"][uid] = "; ".join(filter(None, (
-                batch.failed[clip][0], not_again and f"rendering it again failed: {not_again}", why)))
+                batch.failed[clip]["kind"], not_again and f"rendering it again failed: {not_again}", why)))
             if chunk.get("audio_path") == clip and check_failed(chunk) and chunk.get("status") == "done":
                 results["to_review"].append(uid)
                 if self._shows_failed_clip(chunk, clip):
                     retry[uid] = clip
-        results["completed"] = [uid for uid in results["clips"]
-                                if uid not in results["check_failed"] and uid not in results["invalidated"]]
+        results["completed"] = [uid for uid in results["clips"] if uid not in results["check_failed"]
+                                and uid not in results["uncertain"] and uid not in results["invalidated"]]
         unchecked, gone = self._why_unheard({uid: results["clips"][uid][1] for uid in results["completed"]}, batch)
         off = {uid: results["not_heard"][uid][1] for uid in results["completed"]
                if results["not_heard"].get(uid, (None,))[0] == results["clips"][uid][1]}
@@ -2800,10 +2813,10 @@ class ProjectManager:
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
-        """Render the lines `uids` with first_pass(uids), then re-render those whose
-        clip check failed, after every other line, up to tts.check_retry_passes
-        times (default 3). Each retry uses a new random seed; the last one renders
-        each line in shorter parts joined into one clip (_LineRoutes.requests).
+        """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (both hearings
+        found the same kind: clip_check.ClipChecker), after every other line, as many times as clip_check.retries
+        gives for the kind. Each retry uses a new random seed; a line's last one renders it in shorter parts joined
+        into one clip (_LineRoutes.requests).
 
         Returns first_pass's results (new_results) with what the checks and the retries changed in them.
         """
@@ -2820,10 +2833,10 @@ class ProjectManager:
     def _retry_failed_clips(self, results, config, batch_size, progress_callback, cancel_check, log):
         """The checks and retries of render_with_checks."""
         passes = config["tts"]["check_retry_passes"]
-        # CLAUDE CODE: {uid: words heard} of each failed line's last take, and the lines no
-        # longer rendered: a take that fails with the same transcript as the one before
-        # fails that way with any seed (often Whisper mishearing a name), so the user decides.
-        last_heard, stopped = {}, set()
+        # CLAUDE CODE: {uid: (kind, at)} of each failed line's last take, and the lines no longer rendered: a take that
+        # fails with the same kind at the same word as the one before it fails that way with any seed, so the user
+        # decides.
+        last_defect, stopped = {}, set()
         for n in range(1, passes + 2):
             log("Waiting for clip checks...")
             if not self.wait_for_checks(results["checks"], cancel_check):
@@ -2841,28 +2854,34 @@ class ProjectManager:
             if cancel_check and cancel_check():
                 results["stopped"] = True
                 break
-            repeated = []
-            for uid in retry:
+            kinds, repeated = {}, []
+            for uid, clip in retry.items():
+                found = results["checks"].failed[clip]
+                kinds[uid] = found["kind"]
                 if uid in stopped:
                     continue
-                heard = clip_check.heard_words(results["checks"].failed[retry[uid]][1])
-                if last_heard.get(uid) == heard:
+                if n > clip_check.retries(found["kind"], passes):
+                    stopped.add(uid)
+                elif last_defect.get(uid) == (found["kind"], found["at"]):
                     stopped.add(uid)
                     repeated.append(uid)
-                last_heard[uid] = heard
+                last_defect[uid] = found["kind"], found["at"]
             if repeated:
-                log(f"Clip check: {len(repeated)} line(s) failed twice with the same transcript and are not "
-                    f"rendered again (review them in the Editor){self.row_numbers()(repeated)}")
+                log(f"Clip check: {len(repeated)} line(s) failed the same way twice and are not rendered again "
+                    f"(review them in the Editor){self.row_numbers()(repeated)}")
             failed = [uid for uid in retry if uid not in stopped]
             if not failed:
                 break
-            split = n == passes
+            # A line's last retry renders it in parts.
+            parts = [uid for uid in failed if n == clip_check.retries(kinds[uid], passes)]
             log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
-                + (", rendering each in halves" if split else ""))
+                + (f", rendering {len(parts)} of them in halves" if parts else ""))
             again = self.new_results(results["checks"])
             try:
-                self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check,
-                                           attempt=n, split_parts=split, results=again, retry_of=retry)
+                for group, split in (([uid for uid in failed if uid not in parts], False), (parts, True)):
+                    if group:
+                        self.generate_chunks_batch(group, batch_size, progress_callback, cancel_check=cancel_check,
+                                                   attempt=n, split_parts=split, results=again, retry_of=retry)
             finally:
                 # A line that got no new clip counts by the one that failed, also when another render gave it a newer one.
                 results["clips"].update(again["clips"])

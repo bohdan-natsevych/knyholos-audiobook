@@ -2109,7 +2109,8 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
     """The work of a job that renders the lines `requested` (uids) but for `skipped` {uid: why}: render(job, results)
     does it and fills `results` (ProjectManager.new_results). Whatever happens, the job waits for the checks of its own
     clips and ends with ProjectManager.line_counts as its outputs. It fails when render raises, and when a line has no
-    clip or one that fails its check; lines that were skipped or changed meanwhile are no failure."""
+    clip or one that fails its check; lines that were skipped or changed meanwhile, and those whose check is uncertain
+    (the user listens to them), are no failure."""
     results, error = project_manager.new_results(), None
     try:
         render(job, results)
@@ -2120,7 +2121,9 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
     results["stopped"] |= not project_manager.wait_for_checks(results["checks"], job.cancel.is_set)
     outputs = project_manager.line_counts(requested, skipped, results, error)
     reasons, unchecked = outputs["reasons"], results["unchecked"]
-    failed = [uid for uid in reasons if not any(uid in others for others in (skipped, results["invalidated"], unchecked))]
+    uncertain = results["uncertain"]
+    failed = [uid for uid in reasons
+              if not any(uid in others for others in (skipped, results["invalidated"], unchecked, uncertain))]
     row_numbers = project_manager.row_numbers()
     for text in invalidated_texts(results, row_numbers):
         job.log(text)
@@ -2133,11 +2136,16 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         job.log(f"  {len(uids)} line(s) failed{row_numbers(uids)}: {reason}")
     if results["to_review"]:
         job.log(_failed_clips_text(results["to_review"], row_numbers))
+    for kind in dict.fromkeys(uncertain.values()):
+        uids = [uid for uid, k in uncertain.items() if k == kind]
+        job.log(f"  {len(uids)} line(s) are uncertain ({kind}){row_numbers(uids)}: the check cannot tell; listen to "
+                "them in the Editor and press Accept if the line is complete, or render them again.")
     for why, uids in by_why.items():
         job.log(f"  {len(uids)} line(s) are done, but unchecked{row_numbers(uids)}: {why}")
     job.log("{requested} line(s) requested: {done} done ({unverified} of them not checked), {failed} failed, "
-            "{cancelled} cancelled, {skipped} skipped, "
-            "{invalidated} changed meanwhile; {attempts} render(s)".format(**outputs))
+            "{uncertain} uncertain, {cancelled} cancelled, {skipped} skipped, "
+            "{invalidated} changed meanwhile; {attempts} render(s), {second_hearings} clip(s) heard twice"
+            .format(**outputs))
     if error:
         raise jobs.JobFailed(error, outputs)
     if results["stopped"]:

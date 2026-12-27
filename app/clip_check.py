@@ -98,6 +98,12 @@ _NEGATION_FUZZY_LETTERS = 5
 # that the transcript has and the line does not keeps _NUMBER and its key; the line's units are _UNIT and their place.
 _NUMBER, _UNIT = "\x01", "\x02"
 _WORD = re.compile(r"[^\W_]+(?:['\u2019\u02bc][^\W_]+)*")
+# CLAUDE CODE: How many times a render renders a line again whose take failed confirmed (ClipChecker: both hearings
+# found the same kind), by kind; tts.check_retry_passes caps it, and the last one renders the line in parts. Kinds
+# not listed ("identifier", "protected word", "latin word", and every "uncertain") are never rendered again.
+RETRIES = {"ends early": 3, "misses words": 3, "repeats words": 3, "extra words": 3, "too long": 3}
+# Kinds that do not come from the words heard: a second hearing cannot change them.
+_NOT_HEARD = ("too long",)
 
 
 def _words(text, language=None):
@@ -108,7 +114,8 @@ def _words(text, language=None):
 def check_result(outcome, kind, at=None):
     """A CheckResult: `outcome` "failed" (the clip is wrong) or "uncertain" (the check cannot tell, e.g. a misheard
     identifier), `kind` ("ends early", "misses words", "repeats words", "extra words", "too long", "identifier",
-    "protected word") and `at`, the index of the first line word involved (the line split at white space), or None."""
+    "protected word", "latin word") and `at`, the index of the first line word involved (the line split at white
+    space), or None."""
     return {"outcome": outcome, "kind": kind, "at": at}
 
 
@@ -849,7 +856,7 @@ def _coverage(exp, got, ops):
 def _inserted_runs(exp, got, ops):
     """Stretches of heard words that stand for no word of the line:
     [(unmatched heard words, how many of them are insertions, inside the line, the line word before which they
-    stand)].
+    stand, the line word after the line words in their place)].
 
     A heard word that fuzzily matches a line word of the same differing stretch
     is a mishearing; in a stretch where line words are missing too, as many
@@ -862,7 +869,7 @@ def _inserted_runs(exp, got, ops):
         unmatched = [w for w in got[j1:j2] if not any(_ratio(w, e) >= LAST_WORD_MATCH for e in exp[i1:i2])]
         missing = sum(not any(_ratio(e, w) >= LAST_WORD_MATCH for w in got[j1:j2]) for e in exp[i1:i2])
         if len(unmatched) > missing:
-            runs.append((unmatched, len(unmatched) - missing, i1 < len(exp), i1))
+            runs.append((unmatched, len(unmatched) - missing, i1 < len(exp), i1, i2))
     return runs
 
 
@@ -916,24 +923,41 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
     ops = _alignment(exp, got)
     dropped = _dropped_runs(exp, got, ops)
     if dropped or _coverage(exp, got, ops) < WHOLE_MIN_COVERAGE:
-        return check_result("failed", "misses words",
-                            compared.at(dropped[0][0] if dropped else _first_missing(exp, got, ops)))
+        missing = dropped[0][0] if dropped else _first_missing(exp, got, ops)
+        # Other words heard in place of a Latin word of a Russian line are no proof of a miss, nor of extra words.
+        if missing is not None and any(op[0] == "replace" and op[1] <= missing < op[2] for op in ops) \
+                and _foreign(compared, missing, missing + 1):
+            return check_result("uncertain", "latin word", compared.at(missing))
+        return check_result("failed", "misses words", compared.at(missing))
     factor, extra = MAX_EXTRA_WORDS
     if compared.heard_units > factor * compared.most_words + extra:
         return check_result("failed", "repeats words")
     runs = _inserted_runs(exp, got, ops)
     line_words = set(exp)
-    for words, count, inside, before in runs:
+    for words, count, inside, before, _ in runs:
         if count >= REPEAT_RUN_WORDS and sum(w in line_words for w in words) * 2 >= len(words):
             return check_result("failed", "repeats words", compared.at(min(before, len(exp) - 1)))
     negations = NEGATIONS.get(compared.lang, set()) | set(_NEGATION_FORMS.get(compared.lang, {}))
-    for words, count, inside, before in runs:
+    for words, count, inside, before, end in runs:
         junk = [w for w in words if not w.startswith(_NUMBER) and w not in negations]
         if inside and (count >= REPEAT_RUN_WORDS or max(map(len, junk), default=0) >= JUNK_WORD_LETTERS):
+            if _foreign(compared, before, end):
+                return check_result("uncertain", "latin word", compared.at(before))
             return check_result("failed", "extra words", compared.at(before))
     if seconds > len(ref_check._normalize(expected, language)) / MIN_CHARS_PER_SECOND + SLACK_SECONDS:
         return check_result("failed", "too long")
     return _uncertain(_problems(compared))
+
+
+def _foreign(compared, start, end):
+    """Whether a line word of exp[start:end] is written in letters that the language's transcripts write in its own
+    alphabet (spoken_forms.Profile.foreign_letters: a Latin word of a Russian line), which Whisper spells in a way that
+    cannot be told from a wrong word: heard otherwise, it makes the clip uncertain ("latin word"), not failed."""
+    prof = spoken_forms.PROFILES.get(compared.lang)
+    if prof is None or not prof.foreign_letters:
+        return False
+    tokens = {t for k in range(max(start, 0), min(end, len(compared.exp))) for t in compared.exp_owners[k]}
+    return any(re.search(prof.foreign_letters, compared.raw_line[t]) for t in tokens)
 
 
 def _negations(words, owners, raw, lang, others=()):
@@ -1055,26 +1079,48 @@ def compare_words(expected, heard, language=None, whole=True):
             per_token(got_display, got_owner, got_state, unsure_heard))
 
 
-def check_clip(path, text, language, whole=False):
+def retries(kind, passes):
+    """How many times a line whose take failed confirmed with `kind` is rendered again, of tts.check_retry_passes."""
+    return min(RETRIES.get(kind, 0), passes)
+
+
+def hears_again(result):
+    """Whether a take whose first hearing found `result` (a CheckResult) is heard a second time: every failed or
+    uncertain one whose kind comes from the words heard."""
+    return result is not None and result["kind"] not in _NOT_HEARD
+
+
+def second_verdict(first, ok, heard, result):
+    """(ok, heard, CheckResult) of a take that the first hearing found `first` (a CheckResult) and the second hearing
+    (ok, heard, result): a pass of the second passes the take; the same kind twice is that result; another kind is
+    uncertain, since the hearings cannot tell what is wrong, and nothing renders it again."""
+    if ok:
+        return True, heard, None
+    if result["kind"] == first["kind"]:
+        return False, heard, result
+    return False, heard, check_result("uncertain", result["kind"], result["at"])
+
+
+def check_clip(path, text, language, whole=False, decoding="default"):
     """(ok, transcript heard, CheckResult or None when ok) for a clip of `text`, spoken in
     `language` (a name in config_store.LANGUAGE_CODES).
 
     whole=False hears the clip's last seconds and checks only its ending (ending_problem); a clip that ends early in
     the first window is heard again in the second (TAIL_WINDOWS_SECONDS), and any other result is final.
-    whole=True hears the whole clip (whole_line_problem)."""
+    whole=True hears the whole clip (whole_line_problem). `decoding`: ref_check.DECODINGS."""
     import soundfile as sf
 
     seconds = sf.info(path).duration
     digits, code = has_code(text), config_store.LANGUAGE_CODES[language]
     if whole:
-        heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits)
+        heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits, decoding=decoding)
         result = whole_line_problem(text, heard, seconds, language)
         return result is None, heard, result
     heard, result = "", None
     for n, window in enumerate(TAIL_WINDOWS_SECONDS):
         if n and seconds <= window:
             break  # this window would hear the same audio again
-        heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits)
+        heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits, decoding=decoding)
         result = ending_problem(text, heard, language)
         if result is None or result["kind"] != "ends early":
             break
@@ -1111,10 +1157,14 @@ LINE_RANK, BATCH_RANK, QUEUE_RANK = 0, 1, 2
 class ClipChecker:
     """Checks submitted clips (CheckJob) one at a time on a background thread.
 
-    on_result(job, ok, heard, error, result)
+    on_result(job, ok, heard, error, result, hearings)
     receives each result (result: the CheckResult of a clip that is not ok), with error set (and ok None) when the
     check itself could not run. on_busy(True) is called when the first clip is submitted, on_busy(False)
     when none is left without a result.
+    CLAUDE CODE: A take that its first hearing finds wrong (hears_again) is heard a second time with the second
+    decoding settings right away, as part of the same check (second_verdict; `hearings` 2): Whisper mishears, and
+    only a defect heard twice is rendered again. A drop of its job before the second hearing leaves it unheard (ok
+    None), since one hearing is no verdict.
     """
 
     def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None):
@@ -1124,6 +1174,7 @@ class ClipChecker:
         self._cond = threading.Condition()
         self._queue = []        # the jobs not begun, guarded by _cond
         self._hearing = None    # the job being checked
+        self._dropped = False   # whether the job being checked was dropped (drop_pending)
         self._pending = 0
         self._thread = None
 
@@ -1149,15 +1200,16 @@ class ClipChecker:
             with self._cond:
                 self._cond.wait_for(lambda: self._queue)
                 job = self._hearing = self._queue.pop(0)
+                self._dropped = False
             try:
                 try:
                     if job.threads:
                         ref_check.set_cpu_threads(job.threads)
-                    ok, heard, result = self._check_fn(job.file, job.text, job.language, job.policy == "whole_line")
+                    ok, heard, result, hearings = self._hear(job)
                     error = None
                 except Exception as e:
-                    ok, heard, result, error = None, "", None, str(e)
-                self._on_result(job, ok, heard, error, result)
+                    ok, heard, result, error, hearings = None, "", None, str(e), 1
+                self._on_result(job, ok, heard, error, result, hearings)
             except Exception as e:
                 print(f"Clip check result could not be saved: {e}")
             finally:
@@ -1165,6 +1217,18 @@ class ClipChecker:
                     self._hearing = None
                     self._change_pending(-1)
                     self._cond.notify_all()
+
+    def _hear(self, job):
+        """(ok, heard, CheckResult, hearings) of the take of `job`: one hearing, or two (second_verdict)."""
+        whole = job.policy == "whole_line"
+        ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default")
+        if ok or not hears_again(result):
+            return ok, heard, result, 1
+        with self._cond:
+            if self._dropped:
+                return None, "", None, 1
+        again = self._check_fn(job.file, job.text, job.language, whole, decoding="second")
+        return (*second_verdict(result, *again), 2)
 
     def wait(self, cancel_check=None, mine=lambda job: True):
         """Wait until every submitted clip for whose job mine(job) is true is checked; False when cancel_check() fires
@@ -1183,8 +1247,10 @@ class ClipChecker:
 
     def drop_pending(self, mine=lambda job: True):
         """Take the clips whose check has not begun and for whose job mine(job) is true off the queue;
-        returns their jobs."""
+        returns their jobs. The clip being heard, when mine(job), gets no second hearing (_hear)."""
         with self._cond:
+            if self._hearing and mine(self._hearing):
+                self._dropped = True
             dropped = [job for job in self._queue if mine(job)]
             self._queue = [job for job in self._queue if not mine(job)]
             if dropped:

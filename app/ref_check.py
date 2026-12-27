@@ -97,11 +97,18 @@ def speech_windows(audio, sr, max_seconds=28.0, min_seconds=18.0):
     return windows
 
 
-def transcribe(wav_path, language=None, last_seconds=None, digits=False):
+# CLAUDE CODE: The decoding settings of a hearing (model.generate): "default" for the first hearing of a clip, "second"
+# for the hearing of a clip that the first one heard wrong (clip_check.ClipChecker). The second ones were chosen by
+# measurement on the clips accepted by hand on 2026-12-10 (production/evidence/clip_checks/README.md).
+DECODINGS = {"default": {}, "second": {"num_beams": 5}}
+
+
+def transcribe(wav_path, language=None, last_seconds=None, digits=False, decoding="default"):
     """What Whisper hears in the clip: the whole clip (heard in windows, see
     speech_windows), or only its last `last_seconds`. `language` is the language's
     code (config_store.LANGUAGE_CODES); without it Whisper detects the language.
     Numbers come out spelled as words, unless `digits` lets Whisper write them as digits.
+    `decoding`: a key of DECODINGS.
 
     CLAUDE CODE: Made to spell out a code such as "KRRJ-1211" or "AL-141-0-CVI-55",
     Whisper loops on it ("ПЯТЬ-ПЯТЬ-ПЯТЬ..."); with digits allowed it writes the code."""
@@ -125,7 +132,7 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False):
         features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
         with torch.inference_mode():
             ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe",
-                                 suppress_tokens=suppress)
+                                 suppress_tokens=suppress, **DECODINGS[decoding])
         texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
     return " ".join(t for t in texts if t)
 

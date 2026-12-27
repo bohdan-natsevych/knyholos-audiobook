@@ -1933,8 +1933,9 @@ def test_batches_name_the_lines_without_text():
             r = post(endpoint, json=body)
             job, reply = ended_job(r), r.json()
             uid = body["uids"][0]
-            outputs = {"requested": 1, "done": 0, "failed": 0, "cancelled": 0, "skipped": 1, "invalidated": 0,
-                       "unverified": 0, "attempts": 0, "reasons": {uid: "it has no text"}}
+            outputs = {"requested": 1, "done": 0, "failed": 0, "uncertain": 0, "cancelled": 0, "skipped": 1,
+                       "invalidated": 0, "unverified": 0, "second_hearings": 0, "attempts": 0,
+                       "reasons": {uid: "it has no text"}}
             if (reply["total_chunks"], reply["skipped_empty"], job["outputs"]) != (0, [uid], outputs):
                 raise TestFailure(f"{endpoint} with a line without text: {reply}, {job}")
     finally:
@@ -3415,8 +3416,10 @@ def require_rendered(job_id, before, indices):
     """The render job ends with a new clip for each of these lines (require_new_clips)."""
     job = wait_for_job(job_id, FULL_JOB_SECONDS)
     outputs = job["outputs"]
-    # `failed` also counts the lines whose clip fails its check, which have a new clip.
-    if (outputs.get("requested"), outputs.get("done", 0) + outputs.get("failed", 0)) != (len(indices), len(indices)):
+    # `failed` and `uncertain` also count the lines whose clip fails its check or whose check cannot tell, which have a
+    # new clip.
+    if (outputs.get("requested"), sum(outputs.get(key, 0) for key in ("done", "failed", "uncertain"))) \
+            != (len(indices), len(indices)):
         raise TestFailure(f"The render ended as {job['state']} ({job['error']}): {outputs}")
     require_new_clips(before, indices)
 
@@ -3454,7 +3457,7 @@ def test_cancel_batch():
     assert_status(post(f"/api/jobs/{job_id}/cancel", json={}), 200)
     job = wait_for_job(job_id, FULL_JOB_SECONDS)
     outputs = job["outputs"]
-    counted = sum(outputs.get(key, 0) for key in ("done", "failed", "cancelled", "skipped", "invalidated"))
+    counted = sum(outputs.get(key, 0) for key in ("done", "failed", "uncertain", "cancelled", "skipped", "invalidated"))
     if job["state"] != "cancelled" or outputs.get("requested") != len(lines) or counted != len(lines):
         raise TestFailure(f"Expected a cancelled render, got {job['state']}: {outputs}, {job['logs'][-5:]}")
     left = [line["status"] for line in get("/api/chunks").json() if line["status"] == "generating"]
