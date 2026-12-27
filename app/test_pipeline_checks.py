@@ -43,6 +43,7 @@ import httpx
 import numpy as np
 import openai
 import soundfile as sf
+from num2words import num2words
 
 import book_structure
 import character_guide
@@ -66,6 +67,7 @@ import review_prompts
 import review_script
 import routing
 import speaker_checks
+import spoken_forms
 import text_integrity
 import tts
 import utils
@@ -8678,6 +8680,211 @@ class GeneratedCheckTests(unittest.TestCase):
                 if clip_check.whole_line_problem(line, heard, 1.0, language) is None:
                     missed.append((line, heard))
         self.assertEqual(missed, [])
+
+    def outcome(self, line, heard, language):
+        result = clip_check.whole_line_problem(line, heard, 1.0, language)
+        return "pass" if result is None else result["outcome"]
+
+    def test_roman_numerals_heard_changed_or_dropped(self):
+        rng = random.Random(self.SEED)
+        frames = {"English": ("Chapter {} begins in the old house.", "King Henry {} built the great hall."),
+                  "Russian": ("Глава {} начинается в старом доме.", "В {} веке здесь стоял город.")}
+        wrong, missed = [], []
+        for language, lang in (("English", "en"), ("Russian", "ru")):
+            for _ in range(self.COUNT * 2):
+                # A Roman numeral has one of I, V, X: "MDCCC" stays an acronym like "CD" (spoken_forms._ROMAN).
+                value = rng.choice([v for v in range(2, 4000) if set(self.roman(v)) & set("IVX")])
+                roman, line = self.roman(value), rng.choice(frames[language])
+                other = self.roman(rng.choice([v for v in (value - 1, value + 1, value * 2, value + 10)
+                                               if v < 4000 and set(self.roman(v)) & set("IVX")]))
+                text = line.format(roman)
+                for heard in (text, line.format(self.spoken(str(value), language)),
+                              line.format(num2words(value, lang=lang, to="ordinal"))):
+                    if self.outcome(text, heard, language) != "pass":
+                        wrong.append((text, heard))
+                for heard in (line.format(other), re.sub(r"\s+", " ", line.format(""))):
+                    if self.outcome(text, heard, language) == "pass":
+                        missed.append((text, heard))
+        self.assertEqual(wrong, [], "Roman numerals heard as themselves that do not pass")
+        self.assertEqual(missed, [], "changed or dropped Roman numerals that pass")
+
+    @staticmethod
+    def roman(value):
+        out = ""
+        for number, letters in ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+                                (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+            while value >= number:
+                out, value = out + letters, value - number
+        return out
+
+    def test_every_letter_after_a_code_is_part_of_it(self):
+        rng = random.Random(self.SEED)
+        alphabets = {"English": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "Russian": "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЭЮЯ"}
+        frames = {"English": "We saw {} near the old gate this morning.", "Russian": "Мы видели {} возле старых ворот."}
+        missed = []
+        for language, letters in alphabets.items():
+            frame = frames[language]
+            for letter in letters:
+                code = f"{rng.choice(self.LETTERS[language])}{rng.choice(self.LETTERS[language])}-{rng.randint(2, 999)}"
+                line = frame.format(code)
+                # English "I" apart from the code is the word "I", as Whisper writes it.
+                for heard in (f"{code}{letter}", f"{code}-{letter}") + (() if letter == "I" else (f"{code} {letter}",)):
+                    if self.outcome(line, frame.format(heard), language) == "pass":
+                        missed.append((line, heard))
+        self.assertEqual(missed, [])
+
+    def test_number_words_against_each_other(self):
+        """Every number word of the lexicon, in every case form, against a word of every other meaning: never passes;
+        against another form of the same meaning: passes."""
+        rng = random.Random(self.SEED)
+        frames = {"English": "They saw {} at the old gate this morning.", "Russian": "Они видели {} у старых ворот утром."}
+        wrong, missed = [], []
+        for language, lang in (("English", "en"), ("Russian", "ru")):
+            groups = collections.defaultdict(list)
+            for word in sorted(spoken_forms._NUMBER_WORDS[lang]):
+                found = spoken_forms.numbers([word], [""], lang)
+                if len(found) == 1:
+                    groups[found[0][2].key].append(word)
+            keys = sorted(groups)
+            frame = frames[language]
+            turn = collections.Counter()
+
+            def form(key):
+                turn[key] += 1
+                return groups[key][turn[key] % len(groups[key])]
+
+            for key in keys:
+                for other in keys:
+                    if other != key:
+                        line, heard = frame.format(form(key)), frame.format(form(other))
+                        if self.outcome(line, heard, language) == "pass":
+                            missed.append((line, heard))
+                for a, b in zip(groups[key], groups[key][1:] + groups[key][:1]):
+                    if a != b and self.outcome(frame.format(a), frame.format(b), language) != "pass":
+                        wrong.append((a, b))
+            self.assertTrue(all(turn[key] >= len(groups[key]) for key in keys), "a form was not tried")
+        self.assertEqual(missed, [], "number words of another meaning that pass")
+        self.assertEqual(wrong, [], "forms of the same number that do not pass")
+
+    def test_ranges_with_and_without_from(self):
+        rng = random.Random(self.SEED)
+        frames = {"English": ("The shop was open {} on most days.", "They walked {} miles every week."),
+                  "Russian": ("Магазин работал {} почти каждый день.", "Они проходили {} километров в неделю.")}
+        words = {"English": ("from", "to"), "Russian": ("от", "до")}
+        wrong, missed = [], []
+        for language, lang in (("English", "en"), ("Russian", "ru")):
+            first, to = words[language]
+            for _ in range(self.COUNT):
+                a = rng.randint(1, 500)
+                b = a + rng.randint(1, 60)
+                c = b + rng.randint(1, 9)
+                frame = rng.choice(frames[language])
+
+                def said(x, y):
+                    return f"{num2words(x, lang=lang)} {to} {num2words(y, lang=lang)}"
+                for line_form, heards, changed in (
+                        (f"{a}-{b}", (f"{a}-{b}", said(a, b), f"{a} {to} {b}"), (f"{a}-{c}", said(a, c))),
+                        (f"{a} {to} {b}", (said(a, b), f"{a}-{b}"), (said(c, b),)),
+                        (f"{first} {a} {to} {b}", (f"{first} {said(a, b)}", f"{first} {a}-{b}"), (f"{first} {said(a, c)}",)),
+                        (f"{first} {a}-{b}", (f"{first} {said(a, b)}", f"{first} {a} {to} {b}"), (f"{first} {a}-{c}",))):
+                    line = frame.format(line_form)
+                    for heard in heards:
+                        if self.outcome(line, frame.format(heard), language) != "pass":
+                            wrong.append((line, heard))
+                    for heard in changed:
+                        if self.outcome(line, frame.format(heard), language) == "pass":
+                            missed.append((line, heard))
+        self.assertEqual(wrong, [], "ranges heard as themselves that do not pass")
+        self.assertEqual(missed, [], "changed ranges that pass")
+
+    def test_signs_and_their_abbreviations_on_either_side(self):
+        rng = random.Random(self.SEED)
+        forms = {"English": {"%": ("{}%", "{} percent", "{} per cent"), "$": ("${}", "{} dollars"),
+                             "€": ("€{}", "{} euros")},
+                 "Russian": {"%": ("{}%", "{} процентов", "{} проц."), "₽": ("{} ₽", "{} рублей", "{} руб.", "{} р."),
+                             "$": ("{} $", "{} долларов")}}
+        frame = {"English": "It came to {} in the end.", "Russian": "В итоге вышло {} за всё."}
+        wrong, missed = [], []
+        for language, signs in forms.items():
+            for _ in range(self.COUNT // 2):
+                n = rng.randint(5, 99)
+                for sign, written in signs.items():
+                    others = [f for s_, fs in signs.items() if s_ != sign for f in fs]
+                    for line_form in written:
+                        line = frame[language].format(line_form.format(n))
+                        for heard in written:
+                            if self.outcome(line, frame[language].format(heard.format(n)), language) != "pass":
+                                wrong.append((line, heard))
+                        for heard in (rng.choice(others).format(n), str(n), rng.choice(written).format(n + 1)):
+                            if self.outcome(line, frame[language].format(heard), language) == "pass":
+                                missed.append((line, heard))
+        self.assertEqual(wrong, [], "signs heard in another written form that do not pass")
+        self.assertEqual(missed, [], "lost or changed signs that pass")
+
+    def test_words_in_capitals_with_an_apostrophe(self):
+        words = ["DON'T", "CAN'T", "WON'T", "ISN'T", "WASN'T", "COULDN'T", "IT'S", "YOU'RE", "WE'RE", "THEY'RE",
+                 "SHE'LL", "I'M", "I'VE", "WE'D", "LET'S", "ANNA'S", "DON\u2019T"]
+        frame = "Then {} come back to the old house tonight."
+        wrong, missed = [], []
+        for word in words:
+            line = frame.format(word)
+            for heard in (word.lower(), word.capitalize()):
+                if self.outcome(line, frame.format(heard), "English") != "pass":
+                    wrong.append((line, heard))
+            if "N'T" in word:
+                heard = word.lower().replace("n't", "").replace("wo", "will").replace("ca", "can")
+                if self.outcome(line, frame.format(heard), "English") == "pass":
+                    missed.append((line, heard))
+        for line, heard in (("This is the BBC's old house.", "This is the bbc's old house."),
+                            ("THE KING'S MEN CAME BACK.", "The king's men came back.")):
+            if self.outcome(line, heard, "English") != "pass":
+                wrong.append((line, heard))
+        self.assertEqual(wrong, [], "words in capitals that do not pass")
+        self.assertEqual(missed, [], "lost negations that pass")
+
+    def test_clip_cut_before_each_kind_of_last_unit(self):
+        last_units = {"English": ["12", "twelve", "KR-12", "the FBI", "XIV", "$5.75", "7:30", "1941-1945", "2.5",
+                                  "Dr. Smith", "number 7", "the 1960s", "twice"],
+                      "Russian": ["12", "двенадцать", "КР-12", "ФСБ", "XIV", "40 руб.", "7:30", "1941-1945", "2,5",
+                                  "5 км", "номер 7", "двое", "дважды"]}
+        frames = {"English": "We walked back home and then we finally saw {}.",
+                  "Russian": "Мы шли домой и потом наконец увидели {}."}
+        early = []
+        for language, units in last_units.items():
+            for unit in units:
+                line = frames[language].format(unit)
+                heard = frames[language].format("").rstrip(" .") + "."
+                for name, result in (("whole", clip_check.whole_line_problem(line, heard, 1.0, language)),
+                                     ("ending", clip_check.ending_problem(line, heard, language))):
+                    if _kind(result) != "ends early":
+                        early.append((name, line, _kind(result)))
+        self.assertEqual(early, [])
+
+    def test_loops_of_number_words_are_compared_in_time(self):
+        """A comparison of a line of up to 1,000 characters with a transcript of about 400 words that loops on number
+        words, codes or other words takes about a second at most (here at most 2 s, for a busy machine)."""
+        rng = random.Random(self.SEED)
+        lines = {"English": "The old man walked along the river and spoke of the winter when he was {} years old and "
+                            "the ship had {} men on board. ",
+                 "Russian": "Старик шёл вдоль реки и вспоминал зиму, когда ему было {} лет, а на корабле служило {} "
+                            "человек. "}
+        numbers_ = {"English": ["twenty-one", "three hundred and twelve", "sixty-four", "two thousand", "17", "1941"],
+                    "Russian": ["двадцать один", "триста двенадцать", "шестьдесят четыре", "две тысячи", "17", "1941"]}
+        loops = {"English": ["nineteen forty-one ", "one hundred ", "twenty one hundred ", "KR twelve ", "the old man "],
+                 "Russian": ["сто ", "двадцать одна тысяча ", "сорок два ", "КР двенадцать ", "старик шел "]}
+        slow = []
+        for language, frame in lines.items():
+            line = "".join(frame.format(*rng.sample(numbers_[language], 2)) for _ in range(6))[:1000]
+            for loop in loops[language]:
+                heard = line[:80] + loop * (400 // len(loop.split()))
+                for check in (lambda: clip_check.whole_line_problem(line, heard, 1.0, language),
+                              lambda: clip_check.ending_problem(line, heard, language)):
+                    started = time.perf_counter()
+                    check()
+                    took = time.perf_counter() - started
+                    if took > 2.0:
+                        slow.append((language, loop, round(took, 2)))
+        self.assertEqual(slow, [])
 
 
 def _kind(result):

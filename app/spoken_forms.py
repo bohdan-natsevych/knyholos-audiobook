@@ -76,13 +76,13 @@ _RU_LETTERS = {"а": "а", "б": "бэ", "в": "вэ", "г": "гэ", "д": "дэ
 
 def _abbreviations(entries, units=()):
     """(compiled pattern, readings) of `entries` (written form, readings) and of `units`, written forms that are
-    abbreviations only after a number («100 м»): the dots of the written form may have a space after them, and its first
-    letter may be a capital (the start of a sentence). One in small letters may be glued to a number before it
+    abbreviations only after a number («100 м», never in capitals: «28 М» is a letter): the dots of the written form may
+    have a space after them, and the first letter of the others may be a capital (the start of a sentence). One in small letters may be glued to a number before it
     («5км», «1941г.», "30mph")."""
     out = []
     for (written, readings), unit in [(entry, False) for entry in entries] + [(entry, True) for entry in units]:
         body = r"\.\s?".join(re.escape(part) for part in written.rstrip(".").split("."))
-        if written[0].isalpha():
+        if written[0].isalpha() and not unit:
             body = f"[{written[0]}{written[0].upper()}]" + body[1:]
         dot = r"\." if written.endswith(".") else r"(?!\w)"
         before = r"(?:(?<=\d)|(?<=\d\s))" if unit else r"(?<![^\W\d_])(?<!\.)" if written[0].islower() \
@@ -370,7 +370,7 @@ def _digits_pattern(prof):
         r"(?P<pre>[$€£₽]|№\s?|#(?=\d)|Nos?\.\s?)?"
         rf"(?<![^\W_])(?P<body>{number}(?:{_DASH}{number})*)"
         r"(?P<suffix>-?[^\W\d_]+|['\u2019]s(?![^\W\d_]))?"
-        r"(?P<post>\s?(?:%|°\s?[CF](?![^\W\d_])|°|€|₽" + (r"|(?i:[ap]\.?m\.?)(?![^\W_])" if prof.code == "en" else "")
+        r"(?P<post>\s?(?:%|°\s?[CF](?![^\W\d_])|°|€|₽|\$|£" + (r"|(?i:[ap]\.?m\.?)(?![^\W_])" if prof.code == "en" else "")
         + r"))?")
 
 
