@@ -489,13 +489,14 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 exports/audacity/<name>.zip
 ├── project.lof       # Open this in Audacity to import all tracks
 ├── labels.txt        # Import via File > Import > Labels for chunk annotations
-├── narrator.wav      # Full-length track with only NARRATOR audio
-├── elena.wav         # Full-length track with only ELENA audio
-├── marcus.wav        # Full-length track with only MARCUS audio
+├── tracks.json       # Which speaker each track is
+├── NARRATOR.wav      # Full-length track with only NARRATOR audio
+├── ELENA.wav         # Full-length track with only ELENA audio
+├── MARCUS.wav        # Full-length track with only MARCUS audio
 └── ...
 ```
 
-Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
+Characters that a file name cannot have become `_`, and speakers whose names would be the same then get `_2`, `_3` and so on (`Sue?` and `Sue!`: `Sue.wav` and `Sue_2.wav`). Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
 
 **M4B Audiobook (chaptered):**
 - `exports/m4b/<name>.m4b` - AAC audiobook with embedded chapter markers

@@ -2372,16 +2372,18 @@ class ProjectManager:
         return self._export("mp3", lines_digest, allow_partial, cancel_check, encode)
 
     def export_audacity(self, lines_digest, allow_partial=False, cancel_check=None):
-        """Export the book as a zip for Audacity with one WAV track per speaker, a LOF file that opens them all and
-        a label for each line (_export)."""
+        """Export the book as a zip for Audacity with one WAV track per speaker, a LOF file that opens them all, a
+        label for each line and in tracks.json the speaker of each track (_export)."""
         def encode(tmp, wav_path, timeline, tracks):
             labels = "".join(f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{chunk['speaker']}] {chunk.get('text', '')[:80]}\n"
                              for chunk, start, end in timeline)
-            files = {speaker: f"{sanitize_filename(speaker)}.wav" for speaker in tracks}
+            files = {speaker: f"{name}.wav" for speaker, name in exports.track_names(tracks).items()}
             zip_path = os.path.join(tmp, "book.zip")
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("project.lof", "".join(f'file "{name}"\n' for name in files.values()))
                 zf.writestr("labels.txt", labels)
+                zf.writestr("tracks.json", json.dumps({name: speaker for speaker, name in files.items()},
+                                                      ensure_ascii=False, indent=2))
                 for speaker, path in tracks.items():
                     if cancel_check and cancel_check():
                         raise JobCancelled

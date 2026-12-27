@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import threading
+import unicodedata
 import uuid
 from datetime import datetime
 
@@ -31,6 +32,27 @@ def timeline_digest(chunks: list[dict], pauses: list[int]) -> str:
     of its track), and of the pauses in ms between the rows, one less than there are rows."""
     rows = [[c["uid"], c.get("clip_version"), c.get("render_sig"), c["speaker"]] for c in chunks]
     return hashlib.sha256(json.dumps([rows, list(pauses)]).encode("ascii")).hexdigest()[:32]
+
+
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in "123456789¹²³")}
+
+
+def track_names(speakers) -> dict[str, str]:
+    """{speaker: name of its track, without the extension}: names that every file system keeps and tells apart, also
+    one that ignores case. Of speakers that would get the same name the second gets _2 and so on."""
+    def key(name):
+        return name.upper().casefold()
+    names, first = {}, {}
+    for speaker in speakers:
+        # CLAUDE CODE: 60 characters: at most 240 bytes in UTF-8 (Linux keeps 255), with room for the folder (Windows).
+        name = re.sub(r"[^\w-]+", "_", unicodedata.normalize("NFC", speaker)).strip("_")[:60].strip("_") or "speaker"
+        name = f"_{name}" if name.upper() in _RESERVED_NAMES else name
+        base = first.setdefault(key(name), name)
+        taken, n = {key(other) for other in names.values()}, 2
+        while key(name) in taken:
+            name, n = f"{base}_{n}", n + 1
+        names[speaker] = name
+    return names
 
 
 def listed_files(listed) -> list[str]:

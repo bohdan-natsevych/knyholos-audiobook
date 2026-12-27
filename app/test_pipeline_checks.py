@@ -14559,6 +14559,40 @@ class ExportTests(ProjectAppCase):
                 change_lines(self.pm, {uid_at(self.pm, 1): {"status": "done"}})
                 self.assertEqual(self.download(kind), data)
 
+    def test_track_names_are_unique_after_sanitizing(self):
+        speakers = ["Sue?", "Sue!", "sue", "ВАЛЬДОР"]
+        utils.atomic_json_write(_custom_voices(*speakers), self.app.VOICE_CONFIG_PATH)
+        rows = self.pm.load_chunks()
+        write_lines(self.pm, [{**rows[n % 2], "uid": f"u{n}", "speaker": speaker, "status": "pending"}
+                              for n, speaker in enumerate(speakers)])
+        with open(os.path.join(self.root, "uploads", "x", "book.txt"), "w") as f:
+            f.write("One. Two. One. Two.")
+        self.render()
+        self.exported("audacity")
+        data = self.content("audacity")
+        with zipfile.ZipFile(io.BytesIO(data)) as z, tempfile.TemporaryDirectory() as folder:
+            names = [name for name in z.namelist() if name.endswith(".wav")]
+            self.assertEqual(names, ["Sue.wav", "Sue_2.wav", "Sue_3.wav", "ВАЛЬДОР.wav"])
+            self.assertEqual(json.loads(z.read("tracks.json")), dict(zip(names, speakers)))
+            self.assertEqual(z.read("project.lof").decode(), "".join(f'file "{name}"\n' for name in names))
+            z.extractall(folder)
+            self.assertEqual(sorted(os.listdir(folder)), sorted(z.namelist()))
+            tracks = [sf.read(os.path.join(folder, name), dtype="int16")[0] for name in names]
+        self.assertEqual({len(track) for track in tracks}, {round(5.5 * 24000)})
+        sounds = [np.flatnonzero(track) for track in tracks]    # each speaker is heard where only their line is
+        self.assertEqual([(round(s[0] / 24000, 2), round(s[-1] / 24000, 2)) for s in sounds],
+                         [(0, 1.25), (1.75, 2.5), (3, 4.25), (4.75, 5.5)])
+
+    def test_track_names_that_a_file_system_would_not_keep(self):
+        for speakers, names in (
+                (["Sue_2", "Sue", "SUE", "sue."], ["Sue_2", "Sue", "Sue_3", "Sue_4"]),
+                (["CON", "nul", "Com1", "LPT\u00b9", "Console"], ["_CON", "_nul", "_Com1", "_LPT\u00b9", "Console"]),
+                (["Dr. Who...", "...", "?", "a/b\\c:d", " x "], ["Dr_Who", "speaker", "speaker_2", "a_b_c_d", "x"]),
+                (["й", "и\u0306", "STRASSE", "straße"], ["й", "й_2", "STRASSE", "STRASSE_2"]),
+                (["Я" * 300, "Я" * 301, "x" * 59 + " y"], ["Я" * 60, "Я" * 60 + "_2", "x" * 59])):
+            with self.subTest(speakers[0][:9]):
+                self.assertEqual(exports.track_names(speakers), dict(zip(speakers, names)))
+
     def test_a_preview_of_every_line_is_still_no_final(self):
         preview = self.exported("mp3", "preview")
         self.assertEqual((preview["complete"], self.listed()["final"], self.download()[0]), (True, {}, 404))
