@@ -91,7 +91,7 @@ PROFILES = {
             ("Capt.", ("captain",)), ("Lt.", ("lieutenant",)), ("Sgt.", ("sergeant",)), ("Col.", ("colonel",)),
             ("Gen.", ("general",)), ("Gov.", ("governor",)), ("Rev.", ("reverend",)), ("vs.", ("versus",)),
             ("etc.", ("et cetera",)), ("e.g.", ("for example",)), ("i.e.", ("that is",)),
-            ("approx.", ("approximately",)), ("&", ("and",))]),
+            ("approx.", ("approximately",)), ("&", ("and",)), ("OK", ("okay",))]),
         letters={"latin": _EN_LETTERS}, weak_zero=("oh", "o"),
         marks=(("%", ("percent",)), ("%", ("per", "cent")), ("°C", ("degree", "celsius")),
                ("°F", ("degree", "fahrenheit")), ("°", ("degree",)), ("$", ("dollar",)), ("€", ("euro",)),

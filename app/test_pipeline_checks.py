@@ -8142,6 +8142,12 @@ class NumberUnitTests(unittest.TestCase):
              "The bee dee see reported the news about the storm this morning.", "not pass"),
             ("English", "The BBC reported the news about the storm this morning.",
              "The bee bee see reported the news about the storm this morning.", "pass"),
+            ("English", "The BBC reported the news about the storm this morning.",
+             "The BBS reported the news about the storm this morning.", "uncertain"),     # an acronym is a code
+            ("English", "OK, we will leave the old house before the night.",
+             "Okay, we will leave the old house before the night.", "pass"),
+            ("English", "The FBI sent the first man to the old house that night.",
+             "The F.B.I. sent the first man to the old house that night.", "pass"),
         ])
 
     def test_lost_negation_inside_a_word_or_a_negative_word(self):

@@ -276,8 +276,8 @@ def _boundaries(units):
 def _compared(expected, heard, language, confirmed=()):
     """The line and the transcript as the checks compare them (_Compared). Each unit of the line (a number, an
     identifier, an abbreviation, an acronym) takes the stretch of the transcript at its place in the alignment that
-    says it (_span_saying); a number or identifier that is not said takes the heard words in its place that no
-    neighbour has, which may be none. An abbreviation or acronym of the transcript that says line words counts as
+    says it (_span_saying); a number, identifier or acronym that is not said takes the heard words in its place that
+    no neighbour has, which may be none. An abbreviation or acronym of the transcript that says line words counts as
     them. Then heard words that say a stretch of the line with other word boundaries are replaced by the line's
     words (_resplit)."""
     lang = config_store.LANGUAGE_CODES.get(language)
@@ -294,6 +294,10 @@ def _compared(expected, heard, language, confirmed=()):
         if tag == "equal":
             q = j1 + p - i1
             spans[p] = (q, q + 1, True)
+            # The line's number took an article ("the first") that the transcript has as a word of its own.
+            if unit.kind == "num" and p == i1 and q - 1 >= after and k and ops[k - 1][0] in ("insert", "replace") \
+                    and said[q - 1].kind == "word" and said[q - 1].token == unit.surface[0] != said[q].surface[0]:
+                spans[p] = (q - 1, q + 1, True)
             # A number heard as itself may go on into the heard words after it ("26.0": "26 0").
             if unit.kind == "num" and p == i2 - 1 and k + 1 < len(ops) and ops[k + 1][0] in ("insert", "replace"):
                 longer = _span_saying(unit, said, q, ops[k + 1][4], lang, (), anywhere, bounds)
@@ -304,7 +308,7 @@ def _compared(expected, heard, language, confirmed=()):
             span = _span_saying(unit, said, a, b, lang, confirmed_keys, *_edges(said, bounds, line, line_bounds, p))
             if span:
                 spans[p] = (*span, True)
-            elif unit.kind in ("num", "id") and not unit.maybe:
+            elif unit.kind in ("num", "id", "acronym") and not unit.maybe:
                 # The heard words in its place are those that its neighbours in the region do not have; while some
                 # neighbour has none of them, its place is only where the trimmed words end.
                 left = right = 0
@@ -388,9 +392,14 @@ def _compared(expected, heard, language, confirmed=()):
     # Each unit is one compared word; the heard words in its place count, except in the place of an identifier not
     # heard: Whisper loops on a code that it cannot write.
     heard_more = sum(b - a - 1 for p, (a, b, ok) in spans.items()
-                     if b > a and (ok or not (line[p].kind == "id" or line[p].num.code)))
+                     if b > a and (ok or not _is_code(line[p])))
     return _Compared(exp, exp_owners, got, got_owners, misheard, placed, raw_line, raw_heard, lang,
                      len(exp) + sum(_most_words(line[p]) - 1 for p in spans), len(got) + heard_more)
+
+
+def _is_code(unit):
+    """Whether a unit is said only by its letters and digits: an identifier, an acronym or a code of two digit groups."""
+    return unit.kind in ("id", "acronym") or unit.kind == "num" and unit.num.code
 
 
 def _most_words(unit):
@@ -848,9 +857,9 @@ def _problems(compared, start=0):
     c, found = compared, []
     for pl in c.placed:
         unit = pl.unit
-        if pl.said or pl.index < start or unit.kind not in ("num", "id"):
+        if pl.said or pl.index < start:
             continue
-        kind = "identifier" if unit.kind == "id" or unit.num.code else "protected word"
+        kind = "identifier" if _is_code(unit) else "protected word"
         found.append((min(unit.tokens), kind, unit.tokens, pl.heard))
     for op, i1, i2, j1, j2 in _alignment(c.exp, c.got):
         if op == "equal" or (i2 if i2 > i1 else i1 + 1) <= start:
