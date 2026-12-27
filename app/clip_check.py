@@ -506,18 +506,27 @@ def _span_saying(unit, units, a, b, lang, confirmed_keys, starts, ends):
     can be. `starts`, `ends`: whether a stretch may begin or end at each place (_boundaries)."""
     if unit.kind in ("id", "acronym"):
         return _letters_span(unit.key, units, a, b, lang, confirmed_keys, starts, ends)
-    longest = (len(unit.num.digits) + 6 if unit.kind == "num" else 0) + max(map(len, unit.readings or [[]]), default=0) + 2
-    # A number written in digits is said by several heard numbers only with as many digits (digit_window).
-    window = spoken_forms.digit_window(unit.num) if unit.kind == "num" else None
+    # A number in words is heard as at most as many units as it has words; one in digits by its digits and a few words.
+    if unit.kind == "num":
+        digits = sum(c.isdigit() for w in unit.surface for c in w)
+        longest = digits + len(unit.surface) + 6 if digits else len(unit.surface)
+    else:
+        longest = max(map(len, unit.readings or [[]]), default=0) + 2
+    # A number written in digits is said with as many digits (digit_window), or by one number of the same meaning.
+    window = spoken_forms.digit_window(unit.num) if unit.kind == "num" and not unit.num.glued else None
     for start in range(a, b):
         if not starts[start]:
             continue
         found, digits, nums = None, 0, 0
         for end in range(start + 1, min(b, start + longest) + 1):
-            if units[end - 1].kind == "num":
+            last = units[end - 1]
+            if last.kind == "num":
                 nums += 1
-                digits += spoken_forms.heard_digits(units[end - 1].num)
-            if ends[end] and (window is None or nums <= 1 or window[0] <= digits <= window[1]) \
+                digits += spoken_forms.heard_digits(last.num)
+            elif window and not (last.kind == "word" and spoken_forms.joins_digits(last.token, lang)):
+                break   # no reading of digits has this word
+            if ends[end] and (window is None or window[0] <= digits <= window[1]
+                              or end - start == 1 and nums == 1 and last.num.key == unit.num.key) \
                     and _says(unit, units[start:end], lang):
                 found = (start, end)
             if window and nums > 1 and digits > window[1]:
@@ -537,7 +546,7 @@ def _says(unit, stretch, lang):
         if not unit.num.digits and "".join(w for u in stretch for w in u.surface) == "".join(unit.surface):
             return True     # the same words with other boundaries («пятью-десятью»)
         heard = [u.num if u.kind == "num" else u.token if u.kind == "word" else None for u in stretch]
-        if None not in heard and spoken_forms.says_number(unit.num, heard, lang):
+        if None not in heard and spoken_forms.says_number(unit.num, tuple(heard), lang):
             return True
         return len(stretch) > 1 and not unit.num.digits and _read_again(unit.num, stretch, lang)
     words = [w for u in stretch for w in u.surface]
@@ -549,11 +558,15 @@ def _says(unit, stretch, lang):
 def _read_again(num, stretch, lang):
     """Whether the words of a heard stretch, read again as one text of the line, are the number `num` in words:
     Whisper's comma inside a number («сто, двадцать») or a number that the transcript reads otherwise ("point five")."""
-    words = [w for u in stretch for w in u.surface]
+    return _words_say(num.key, tuple(w for u in stretch for w in u.surface), lang)
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def _words_say(key, words, lang):
     if not all(re.fullmatch(r"[^\W\d_]+", w) for w in words):
         return False
-    found = spoken_forms.numbers(words, [""] * len(words), lang)
-    return len(found) == 1 and found[0][:2] == (0, len(words) - 1) and found[0][2].key == num.key
+    found = spoken_forms.numbers(list(words), [""] * len(words), lang)
+    return len(found) == 1 and found[0][:2] == (0, len(words) - 1) and found[0][2].key == key
 
 
 def _letters_span(key, units, a, b, lang, confirmed_keys, starts, ends):

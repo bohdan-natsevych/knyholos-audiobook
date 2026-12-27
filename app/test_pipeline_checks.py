@@ -8210,6 +8210,39 @@ class NumberUnitTests(unittest.TestCase):
             ("Russian", "Счёт был девять – девять, и никто не уступал.", "Счет был 9-9, и никто не уступал.", "pass"),
         ])
 
+    def test_collective_numerals_counting_adverbs_and_scale_plurals(self):
+        # Re-review O1: these number words have values, and an adverb or a plural is never another kind of number.
+        changed = [
+            ("Russian", "Их было двое, и они молча шли по снегу к лесу.", "двое", ("трое", "четверо")),
+            ("Russian", "Пятеро солдат вышли из леса и молча сели у костра.", "Пятеро", ("Шестеро", "Семеро")),
+            ("Russian", "Он дважды стучал в дверь, но никто ему не открыл.", "дважды", ("трижды", "два")),
+            ("Russian", "Десятки людей вышли на площадь в тот холодный вечер.", "Десятки", ("Сотни", "Тысячи")),
+            ("Russian", "Они вдвоём вышли на площадь в тот холодный вечер.", "вдвоём", ("втроём", "двое")),
+            ("Russian", "Тысячи людей вышли на площадь в тот холодный вечер.", "Тысячи", ("Миллионы", "Тысяча")),
+            ("English", "Thousands of people came to the square that cold evening.", "Thousands", ("Millions", "Hundreds")),
+            ("English", "He knocked twice at the door but there was no answer.", "twice", ("once", "thrice", "two")),
+            ("English", "It cost him two trillion marks in that terrible year.", "two trillion", ("two", "two billion")),
+            ("English", "Dozens of men had already gone home again.", "Dozens", ("Thousands", "Twelve")),
+        ]
+        cases = []
+        for language, line, word, others in changed:
+            cases.append((language, line, line, "pass"))
+            cases += [(language, line, line.replace(word, other, 1), "uncertain") for other in others]
+        cases += [
+            ("Russian", "Их было двое, и они молча шли по снегу к лесу.", "Их было 2, и они молча шли по снегу к лесу.",
+             "pass"),
+            ("Russian", "Он стучал два раза, но никто ему не открыл.", "Он стучал дважды, но никто ему не открыл.", "pass"),
+            ("English", "He knocked two times at the door.", "He knocked twice at the door.", "pass"),
+            ("English", "He knocked twice at the door.", "He knocked three times at the door.", "uncertain"),
+            ("English", "It cost him 2 trillion marks in that year.", "It cost him two trillion marks in that year.",
+             "pass"),
+            ("Russian", "Две сотни солдат вышли из леса.", "Двести солдат вышли из леса.", "pass"),
+            ("Russian", "Раз уж ты здесь, садись к огню.", "Раз уж ты здесь, садись к огню.", "pass"),
+            ("Russian", "Они шли к двум разным домам.", "Они шли к двум разным домам.", "pass"),
+            ("English", "Once upon a time there lived an old king.", "Once upon a time there lived an old king.", "pass"),
+        ]
+        self.check(cases)
+
     def test_leading_zeros_and_times(self):
         # Finding 9.
         self.check([

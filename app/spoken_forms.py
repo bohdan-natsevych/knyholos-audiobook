@@ -28,6 +28,7 @@ class Profile:
     (`stem_marks`, Russian case forms) or as the word with or without a plural "s"; `number_sign`, `sign_words`: words
     for "№" and minus before a number; `mark_abbreviations`: {abbreviation, normalized with its dot: sign} of signs
     written after a number («40 руб.»); `minor_units`: {sign of money: sign of its hundredth part} ("$": "¢");
+    `count_words`: words after a number that say how many times (COUNT: "two times", «два раза»);
     `range_words`: a word between two numbers that makes them a pair ("ten to twelve"; "from" before it is a word of
     its own); `pair_words`: other words that may stand between the two numbers of a pair written in digits ("2-3":
     "two or three"); `time_words`: words that may follow the hour of a time; `point_words`: words between the whole
@@ -45,6 +46,7 @@ class Profile:
     sign_words: tuple
     mark_abbreviations: dict
     minor_units: dict
+    count_words: tuple
     range_words: tuple
     pair_words: tuple
     time_words: tuple
@@ -116,7 +118,7 @@ PROFILES = {
                ("£", ("pound",)), ("₽", ("ruble",)), ("₽", ("rouble",)), ("am", ("a", "m")), ("am", ("am",)),
                ("pm", ("p", "m")), ("pm", ("pm",)), ("¢", ("cent",)), ("p", ("penny",)), ("p", ("pence",))),
         number_sign=("number", "numbers"), sign_words=("minus",), mark_abbreviations={},
-        minor_units={"$": "¢", "€": "¢", "£": "p"}, range_words=("to", "through"), pair_words=("or",),
+        minor_units={"$": "¢", "€": "¢", "£": "p"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
         time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
         decimal_comma=False, roman_letter=False, stem_marks=False),
@@ -140,7 +142,7 @@ PROFILES = {
                ("¢", ("цент",))),
         number_sign=("номер",), sign_words=("минус",),
         mark_abbreviations={"руб.": "₽", "р.": "₽", "проц.": "%", "коп.": "коп"},
-        minor_units={"₽": "коп", "$": "¢", "€": "¢"}, range_words=("до",), pair_words=("или",),
+        minor_units={"₽": "коп", "$": "¢", "€": "¢"}, count_words=("раз", "раза"), range_words=("до",), pair_words=("или",),
         time_words=("час", "часа", "часов"), point_words=("запятая", "точка", "целых", "целая"),
         fraction_joiners=("и",), article=(),
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
@@ -433,11 +435,13 @@ def digit_numbers(text, language):
 class NumberWord:
     """A number word: `value`, `kind` ("zero", "unit" 1-9, "teen" 10-19, "tens" 20-90, "hundreds" 100-900 written as
     one word, "hundred": a word that multiplies what stands before it by 100, "mult" 1000 and up, "half": a number
-    and a half such as «полтора»), whether it is an ordinal, which ends a number, and a plural ("sixties")."""
+    and a half such as «полтора», "adverb": a number of its own with its `mark`, "twice" or «вдвоём»), whether it is an
+    ordinal, which ends a number, and a plural ("sixties")."""
     value: object
     kind: str
     ordinal: bool = False
     plural: bool = False
+    mark: str = ""
 
 
 def _kind(value):
@@ -484,7 +488,16 @@ _RU_CARDINALS = {
     1000: "тысяча тысячи тысяче тысячу тысячей тысячею тысяч тысячам тысячами тысячах тыс",
     10**6: "миллион миллиона миллиону миллионом миллионе миллионы миллионов миллионам миллионами миллионах млн",
     10**9: "миллиард миллиарда миллиарду миллиардом миллиарде миллиарды миллиардов миллиардам миллиардами "
-           "миллиардах млрд"}
+           "миллиардах млрд",
+    10**12: "триллион триллиона триллиону триллионом триллионе триллионы триллионов триллионам триллионами "
+            "триллионах трлн"}
+# Collective numerals count people («двое», «пятерых»): the cardinal's value. «сотня», «десятки»: scale words.
+_RU_COLLECTIVE = {2: "двое двоих двоим двоими", 3: "трое троих троим троими",
+                  **{value: f"{stem}о {stem}ых {stem}ым {stem}ыми" for value, stem in (
+                      (4, "четвер"), (5, "пятер"), (6, "шестер"), (7, "семер"), (8, "восьмер"), (9, "девятер"),
+                      (10, "десятер"))}}
+_RU_SCALE_WORDS = {10: "десяток десятка десятку десятком десятки десятков десяткам десятками десятках",
+                   100: "сотня сотни сотне сотню сотней сотен сотням сотнями сотнях"}
 _RU_ORDINALS = {value: " ".join(stem + ending for ending in _RU_ADJECTIVE) for value, stem in _RU_ORDINAL_STEMS.items()}
 _RU_ORDINALS[3] = "третий третья третье третьего третьему третьим третьем третью третьей третьи третьих третьими"
 
@@ -494,21 +507,42 @@ _EN_TENS = {20: "twenty", 30: "thirty", 40: "forty", 50: "fifty", 60: "sixty", 7
             90: "ninety"}
 _EN_ORDINAL_UNITS = "zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth " \
                     "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split()
-_EN_CARDINALS = {**dict(enumerate(_EN_UNITS)), **_EN_TENS, 1000: "thousand", 10**6: "million", 10**9: "billion"}
+_EN_CARDINALS = {**dict(enumerate(_EN_UNITS)), **_EN_TENS, 12: "twelve dozen", 1000: "thousand thousands",
+                 10**6: "million millions", 10**9: "billion billions", 10**12: "trillion trillions"}
 _EN_ORDINALS = {**dict(enumerate(_EN_ORDINAL_UNITS)), **{n: word[:-1] + "ieth" for n, word in _EN_TENS.items()},
                 100: "hundredth", 1000: "thousandth", 10**6: "millionth", 10**9: "billionth"}
 # Plurals say a decade or a set ("the sixties", "F sixteens"): the number with the mark "s". "ones" is a word.
 _EN_PLURALS = [(word + ("es" if word.endswith("x") else "s"), NumberWord(n, _kind(n), plural=True))
                for n, word in enumerate(_EN_UNITS) if n > 1] + \
               [(word[:-1] + "ies", NumberWord(n, "tens", plural=True)) for n, word in _EN_TENS.items()] + \
-              [("hundreds", NumberWord(100, "hundred", plural=True))]
+              [("hundreds", NumberWord(100, "hundred", plural=True)), ("dozen", NumberWord(12, "mult")),
+               ("dozens", NumberWord(12, "mult"))]
 
 _NUMBER_WORDS = {
     "ru": _lexicon(_RU_CARDINALS, _RU_ORDINALS, [
         (w, NumberWord(Fraction(3, 2), "half")) for w in ("полтора", "полторы", "полутора")]
-        + [(w, NumberWord(150, "hundreds")) for w in ("полтораста", "полутораста")]),
+        + [(w, NumberWord(150, "hundreds")) for w in ("полтораста", "полутораста")]
+        + [(w, NumberWord(v, _kind(v))) for v, forms_ in _RU_COLLECTIVE.items() for w in forms_.split()]
+        + [(w, NumberWord(v, "mult")) for v, forms_ in _RU_SCALE_WORDS.items() for w in forms_.split()]),
     "en": _lexicon(_EN_CARDINALS, _EN_ORDINALS, [("hundred", NumberWord(100, "hundred"))] + _EN_PLURALS),
 }
+# Counting adverbs: how many times ("twice", «дважды», mark COUNT, as "two times", «два раза») and how many together
+# («вдвоём», mark TOGETHER); a number of their own, no other kind of number.
+COUNT, TOGETHER = "×", "together"
+_ADVERBS = {"en": {"once": (1, COUNT), "twice": (2, COUNT), "thrice": (3, COUNT)},
+            "ru": {"дважды": (2, COUNT), "трижды": (3, COUNT), "четырежды": (4, COUNT),
+                   **{word: (n, TOGETHER) for n, word in enumerate(
+                       "вдвоем втроем вчетвером впятером вшестером всемером ввосьмером вдевятером вдесятером".split(),
+                       start=2)}}}
+for _lang, _words in _ADVERBS.items():
+    _NUMBER_WORDS[_lang].update({w: NumberWord(v, "adverb", mark=mark) for w, (v, mark) in _words.items()})
+# Plurals of scale words at the start of a number say many of them ("thousands", «тысячи людей», «десятки»): the
+# scale's value with the mark "s"; after a number they multiply it («две тысячи»).
+_SCALE_PLURALS = {"en": {"dozens", "hundreds", "thousands", "millions", "billions", "trillions"},
+                  "ru": set("десятки десятков десяткам десятками десятках сотни сотен сотням сотнями сотнях тысячи тысяч "
+                            "тысячам тысячами тысячах миллионы миллионов миллионам миллионами миллионах миллиарды "
+                            "миллиардов миллиардам миллиардами миллиардах триллионы триллионов триллионам триллионами "
+                            "триллионах".split())}
 # Number words that are also other words («семью»: "family" or 7): a number only where the other text says one.
 AMBIGUOUS = {"ru": {"семью"}, "en": set()}
 # Words that may stand inside a number: "one hundred and five", "a hundred".
@@ -676,6 +710,8 @@ class _Reader:
         written = self.prof.mark_abbreviations.get(self.word(last + 1)) if self.joined(last + 1) else None
         if written:
             return last + 1, replace(num, mark=num.mark or written)
+        if self.joined(last + 1) and self.word(last + 1) in self.prof.count_words and not num.mark:
+            return last + 1, replace(num, mark=COUNT)
         for mark, words in self.prof.marks:
             k = last + 1
             # A sign spelled by letters ("p.m.") has a dot between them.
@@ -713,6 +749,10 @@ class _Reader:
         if entry.kind == "zero":
             value, k = self.fraction_after(i + 1, Fraction(0))
             return k - 1, Num(value)
+        if entry.kind == "adverb":
+            return i, Num(Fraction(entry.value), mark=entry.mark)
+        if word(i) in _SCALE_PLURALS.get(lang, ()):
+            return i, Num(Fraction(entry.value), mark="s")
         total, group, last_kind, mult_seen, k = Fraction(0), Fraction(0), None, None, i
         ordinal = plural = False
         joiners = _NUMBER_JOINERS.get(lang, set())
@@ -842,7 +882,7 @@ def _says_pieces(num, pieces):
 
 def digit_window(num):
     """(fewest, most) digits that a reading of `num` by its digits has (_says_pieces): a time may leave out ":00", a
-    pair may say its second year in full. None for a number not written in whole digits."""
+    pair may say its second year in full. None for a number not written in digits."""
     if num.kind == "pair":
         lo, hi = map(digit_window, num.parts)
         return None if lo is None or hi is None else (lo[0] + hi[0], lo[1] + max(hi[1], lo[1]))
@@ -855,6 +895,8 @@ def digit_window(num):
     slash = re.fullmatch(r"(\d+)/(\d+)", num.digits)
     if slash:
         return len(slash[1]) + len(slash[2]), len(slash[1]) + max(len(slash[1]), len(slash[2]))
+    if re.fullmatch(r"\d+[.,]\d+", num.digits):
+        return 1, sum(c.isdigit() for c in num.digits)    # its whole part may be said by value, its decimals too
     if num.time or not num.digits.isdigit():
         return None
     return len(num.digits), len(num.digits)
@@ -912,8 +954,9 @@ def _heard_pieces(num):
     return out
 
 
+@functools.lru_cache(maxsize=1 << 16)
 def says_number(num, heard, lang):
-    """Whether the heard stretch `heard` (normalized words and Nums, in order) says the number `num` of the line: the
+    """Whether the heard stretch `heard` (normalized words and Nums, in order; a tuple) says the number `num` of the line: the
     same number (key), or, for a number written in digits, its digits in one of their readings (_says_pieces), the
     sign and the marks the same; money with two decimals also by its whole part, its sign and its hundredths with
     their sign ("five dollars and seventy-five cents"), or by its digits without the sign ("five seventy-five"). A
@@ -963,6 +1006,14 @@ def _says_money(num, heard, prof):
     return len(heard) == 2 and all(isinstance(x, Num) and x.kind == "num" and not x.ordinal for x in heard) \
         and heard[0].value == int(whole) and heard[0].mark == num.mark \
         and heard[1].value == int(cents) and heard[1].mark == prof.minor_units[num.mark]
+
+
+def joins_digits(word, lang):
+    """Whether a heard word may stand inside a reading of a number by its digits (says_number): a range, pair, time,
+    point or joining word."""
+    prof = PROFILES.get(lang)
+    return prof is not None and (word in prof.range_words or word in prof.pair_words or word in prof.time_words
+                                 or word in prof.point_words or word in prof.fraction_joiners)
 
 
 def written(num):
