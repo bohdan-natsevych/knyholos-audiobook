@@ -125,7 +125,8 @@ class _Unit:
     """A word of a text, or one of its units: a number ("num", `num`), an identifier ("id", `key` its letters and
     digits), an "abbreviation" (`readings` as word lists) or an "acronym" (`key`). `token`: its word in the first
     alignment; `surface`: its normalized words as written; `tokens`: the whitespace-separated words of the text that
-    it stands for; `maybe`: a number that may also be a word (a Roman numeral, «семью»), said as itself too."""
+    it stands for; `maybe`: a number that may also be a word, "roman" (a Roman numeral, said as itself by the same
+    letters: "MIX" by "mix") or "word" («семью», said as itself by a word like it: «семья»)."""
     kind: str
     token: str
     surface: list
@@ -133,7 +134,7 @@ class _Unit:
     num: object = None
     key: str = ""
     readings: tuple = ()
-    maybe: bool = False
+    maybe: str = ""
 
 
 def _gap(text):
@@ -198,7 +199,18 @@ def _units(text, language, line):
         items.append((s, e, kind, payload, ref_check._normalize(work[s:e], language, spell=False).split()))
         pos = e
     words_between(pos, len(work))
-    if not line:
+    if line:
+        # A capital letter after a code, apart from it, is a letter of it ("MT-28 B"); English "I" is a word.
+        joined = []
+        for item in items:
+            letter = work[item[0]:item[1]]
+            if joined and joined[-1][2] == "id" and item[2] == "word" and len(letter) == 1 and letter.isupper() \
+                    and not (lang == "en" and letter == "I") and not work[joined[-1][1]:item[0]].strip():
+                joined[-1] = (joined[-1][0], item[1], "id", None, joined[-1][4] + item[4])
+            else:
+                joined.append(item)
+        items = joined
+    else:
         # A transcript has no pairs (spoken_forms.numbers): its two numbers joined by a dash are two units.
         items = [part for item in items for part in (
             [(item[0], item[1], "num", replace(item[3].parts[0], sign=item[3].sign), [_digits_of(item[3].parts[0])]),
@@ -212,7 +224,8 @@ def _units(text, language, line):
         if k in found:
             last, num = found[k]
             chunk = items[k:last + 1]
-            maybe = last == k and chunk[0][2] == "word" and chunk[0][3] in spoken_forms.AMBIGUOUS.get(lang, ())
+            maybe = "word" if last == k and chunk[0][2] == "word" and chunk[0][3] in spoken_forms.AMBIGUOUS.get(
+                lang, ()) else ""
             units.append(_Unit("num", _number_token(num), [w for item in chunk for w in item[4]],
                                owners(chunk[0][0], chunk[-1][1]), num=num, maybe=maybe))
             k = last + 1
@@ -224,7 +237,7 @@ def _units(text, language, line):
                          _Unit("num", _number_token(payload), surface, tokens_of, num=payload))
         elif kind == "roman":
             num = spoken_forms.Num(Fraction(payload.value))
-            units.append(_Unit("num", _number_token(num), surface, tokens_of, num=num, maybe=True))
+            units.append(_Unit("num", _number_token(num), surface, tokens_of, num=num, maybe="roman"))
         elif kind == "abbreviation":
             readings = tuple(ref_check._normalize(r, language, spell=False).split() for r in payload.readings)
             units.append(_Unit(kind, " ".join(surface), surface, tokens_of, readings=readings))
@@ -308,7 +321,7 @@ def _compared(expected, heard, language, confirmed=()):
             span = _span_saying(unit, said, a, b, lang, confirmed_keys, *_edges(said, bounds, line, line_bounds, p))
             if span:
                 spans[p] = (*span, True)
-            elif unit.kind in ("num", "id", "acronym") and not unit.maybe:
+            elif unit.kind in ("num", "id", "acronym"):
                 # The heard words in its place are those that its neighbours in the region do not have; while some
                 # neighbour has none of them, its place is only where the trimmed words end.
                 left = right = 0
@@ -328,6 +341,7 @@ def _compared(expected, heard, language, confirmed=()):
                     spans[p] = (b, b, False) if right == i2 - p - 1 and left < p - i1 else (a, a, False)
         if p in spans:
             after = spans[p][1]
+    _take_beside(spans, line, said, ops, raw_heard, lang)
     taken = {q for a, b, _ in spans.values() for q in range(a, b)}
     heard_as = {}
     for q, unit in enumerate(said):
@@ -356,6 +370,7 @@ def _compared(expected, heard, language, confirmed=()):
         if span[0] == span[1]:
             inserts[span[0]].append(p)
     got, got_owners, got_letters, q = [], [], [], 0
+    line_words = {w for unit in line for w in unit.surface}
 
     def add(word, tokens_of, letters=None):
         got.append(word)
@@ -376,7 +391,8 @@ def _compared(expected, heard, language, confirmed=()):
         if q in heard_as:
             for r in range(*heard_as[q]):
                 add(line[r].token, unit.tokens)
-        elif unit.kind == "num" and not unit.maybe and not unit.num.weak:
+        elif unit.kind == "num" and not unit.num.weak and (
+                not unit.maybe or unit.maybe == "roman" and unit.surface[0] not in line_words):
             add(_number_token(unit.num), unit.tokens, "".join(unit.surface))
         else:
             for word in ([unit.token] if unit.kind == "word" else unit.surface):
@@ -395,6 +411,42 @@ def _compared(expected, heard, language, confirmed=()):
                      if b > a and (ok or not _is_code(line[p])))
     return _Compared(exp, exp_owners, got, got_owners, misheard, placed, raw_line, raw_heard, lang,
                      len(exp) + sum(_most_words(line[p]) - 1 for p in spans), len(got) + heard_more)
+
+
+def _take_beside(spans, line, said, ops, raw_heard, lang):
+    """Make a number or code of the line not said when the transcript has, right beside its stretch and joined to it
+    without punctuation, a weak zero ("room oh twelve") or a letter ("QX-4471 B", "QX-4471 bee": a capital letter or
+    a letter name) that no line word and no other unit takes; its stretch then takes that word too."""
+    taken = {q for a, b, _ in spans.values() for q in range(a, b)}
+    names = {name for name in _letter_names(lang) if len(name) > 1}
+
+    def joined(q):
+        return re.search(r"[^\W_]$", raw_heard[max(said[q].tokens)]) is not None
+
+    def matched(q):
+        tag, i1, i2, _, _ = next(op for op in ops if op[3] <= q < op[4])
+        return tag == "equal" or any(word.kind == "word" and word.token == "".join(said[q].surface)
+                                     for word in line[i1:i2])
+
+    def letter(q):
+        unit = said[q]
+        if q in taken or matched(q):
+            return False
+        if unit.kind == "num":
+            return unit.num.weak
+        raw = re.sub(r"\W", "", raw_heard[min(unit.tokens)]) if len(unit.tokens) == 1 else ""
+        return unit.kind == "word" and (unit.token in names or (
+            len(raw) == 1 and raw.isupper() and not (lang == "en" and raw == "I")))
+
+    for p, (a, b, ok) in list(spans.items()):
+        if not ok or b == a or not (line[p].kind == "num" or _is_code(line[p])):
+            continue
+        if a > 0 and joined(a - 1) and letter(a - 1):
+            a -= 1
+        if b < len(said) and joined(b - 1) and letter(b):
+            b += 1
+        if (a, b) != spans[p][:2]:
+            spans[p] = (a, b, False)
 
 
 def _is_code(unit):
@@ -465,8 +517,9 @@ def _span_saying(unit, units, a, b, lang, confirmed_keys, starts, ends):
 def _says(unit, stretch, lang):
     """Whether the units `stretch` of the other text say the number or abbreviation `unit`."""
     if unit.kind == "num":
-        if unit.maybe and len(stretch) == 1 and stretch[0].kind != "num" \
-                and _ratio(stretch[0].token, unit.surface[0]) >= LAST_WORD_MATCH:
+        if unit.maybe and len(stretch) == 1 and stretch[0].kind != "num" and (
+                stretch[0].token == unit.surface[0]
+                or unit.maybe == "word" and _ratio(stretch[0].token, unit.surface[0]) >= LAST_WORD_MATCH):
             return True
         if not unit.num.digits and "".join(w for u in stretch for w in u.surface) == "".join(unit.surface):
             return True     # the same words with other boundaries («пятью-десятью»)
@@ -635,6 +688,17 @@ def number_values(text, language):
     return out
 
 
+def _ends_early(compared):
+    """The CheckResult "ends early" when the transcript does not end with the line's last words (_ending_heard), None
+    else. A unit of the line of which nothing was heard is no heard word: a clip cut before the number at the end of
+    its line ends early."""
+    inserted = {compared.exp[pl.index] for pl in compared.placed if not pl.heard}
+    got = [word for word in compared.got if word not in inserted]
+    if _ending_heard(compared.exp, got):
+        return None
+    return check_result("failed", "ends early", compared.at(_first_unheard_at_end(compared.exp, got)))
+
+
 def _heard_from(compared):
     """The first line word that the ending check judges: the transcript of the clip's last seconds is taken to begin
     as many line words before its longest stretch of line words as it has real heard words before that stretch."""
@@ -656,11 +720,11 @@ def ending_problem(expected, heard, language=None, confirmed=()):
     "ends early" (_ending_heard), else "identifier" and then "protected word" (uncertain, _problems) inside the heard
     part (_heard_from). Words before it are not judged."""
     compared = _compared(expected, heard, language, confirmed)
-    exp, got = compared.exp, compared.got
-    if not exp:
+    if not compared.exp:
         return None
-    if not _ending_heard(exp, got):
-        return check_result("failed", "ends early", compared.at(_first_unheard_at_end(exp, got)))
+    early = _ends_early(compared)
+    if early:
+        return early
     return _uncertain(_problems(compared, _heard_from(compared)))
 
 
@@ -804,8 +868,9 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
     exp, got = compared.exp, compared.got
     if not exp:
         return None
-    if not _ending_heard(exp, got):
-        return check_result("failed", "ends early", compared.at(_first_unheard_at_end(exp, got)))
+    early = _ends_early(compared)
+    if early:
+        return early
     ops = _alignment(exp, got)
     dropped = _dropped_runs(exp, got, ops)
     if dropped or _coverage(exp, got, ops) < WHOLE_MIN_COVERAGE:

@@ -7594,11 +7594,13 @@ class IdentifierCheckTests(unittest.TestCase):
 
     def test_a_line_that_is_only_an_identifier_passes_only_when_it_is_heard(self):
         for language, heard, outcome in (("Russian", "12-12", None), ("Russian", "двенадцать двенадцать", None),
-                                         ("Russian", "двенадцать тринадцать", "uncertain"), ("Russian", "", "uncertain"),
+                                         ("Russian", "двенадцать тринадцать", "uncertain"), ("Russian", "", "failed"),
                                          ("English", "twelve twelve", None), ("English", "twelve", "uncertain"),
-                                         ("English", "", "uncertain")):
+                                         ("English", "", "failed")):
             with self.subTest(language=language, heard=heard):
-                self.assert_result("12-12", heard, language, outcome, outcome and "identifier")
+                # Nothing heard at all: the clip ends before its last unit.
+                self.assert_result("12-12", heard, language, outcome,
+                                   outcome and ("ends early" if outcome == "failed" else "identifier"))
         self.assertTrue(clip_check.needs_check("12-12", "whole_line"))
 
     def test_review_marks_what_the_check_found(self):
@@ -7623,7 +7625,7 @@ class IdentifierCheckTests(unittest.TestCase):
         self.assertTrue(hear.call_args.kwargs["digits"])
         with mock.patch.object(ref_check, "transcribe", return_value="Она назвала"):
             self.assertEqual(clip_check.check_clip(path, self.RU, "Russian"),
-                             (False, "Она назвала", {"outcome": "failed", "kind": "ends early", "at": 3}))
+                             (False, "Она назвала", {"outcome": "failed", "kind": "ends early", "at": 2}))
         # The ending check: an identifier among the last words of the line that is misheard makes the clip uncertain.
         line = "Дверь открыл только KRRJ-1211."
         with mock.patch.object(ref_check, "transcribe", return_value="Дверь открыл только КРРДЖ-1210."):
@@ -8167,6 +8169,95 @@ class NumberUnitTests(unittest.TestCase):
             ("English", "CHAPTER ONE HUNDRED AND FIVE", "Chapter one hundred and five.", "pass"),
             ("English", "CHAPTER ONE HUNDRED AND FIVE", "Chapter one hundred and six.", "uncertain"),
         ])
+
+    def test_roman_numeral_changed_or_dropped_is_uncertain(self):
+        # Re-review N1: a Roman numeral is said by its value or by the same letters, never by similar ones.
+        cases = []
+        for language, line, roman, others in (
+                ("English", "King Louis XIV built the palace for his whole court.", "XIV", ("XVI", "XV", "")),
+                ("English", "Henry VIII had six wives, and two of them lost their heads.", "VIII", ("VII", "")),
+                ("English", "Before World War II they had lived in a small town.", "II", ("I", "III", "")),
+                ("English", "Chapter IV", "IV", ("VI",)),
+                ("English", "Part II", "II", ("III",)),
+                ("Russian", "В XIX веке здесь стоял большой каменный город.", "XIX", ("XX", "XIV", "")),
+                ("Russian", "Пётр I велел построить здесь новый город у моря.", "I", ("II", "III", "")),
+                ("Russian", "Глава XII. Он вышел из дома и пошёл к реке.", "XII", ("XI", "XIII")),
+                ("Russian", "Глава XIV", "XIV", ("XVI",))):
+            cases.append((language, line, line, "pass"))
+            for other in others:
+                heard = line.replace(f" {roman}", f" {other}" if other else "", 1)
+                cases.append((language, line, heard, "uncertain"))
+        cases += [("Russian", "Он пришёл с семью друзьями к старому дому.", "Он пришел с друзьями к старому дому.",
+                   "uncertain"),
+                  ("English", "In the first chapter they went home.", "In the first chapter IV they went home.",
+                   "uncertain"),
+                  ("English", "MIX the flour with cold water and wait.", "MIX the flour with cold water and wait.",
+                   "pass")]
+        self.check(cases)
+        for line, heard in (("Before World War II they had lived in a small town.",
+                             "Before World War I they had lived in a small town."),
+                            ("Chapter XIV, in which they go home.", "Chapter XVI, in which they go home."),
+                            ("We walked home. King Louis XIV built the palace for his whole court.",
+                             "King Louis XVI built the palace for his whole court.")):
+            with self.subTest(line=line, heard=heard):
+                self.assertEqual(_kind(clip_check.ending_problem(line, heard, "English")), "protected word")
+
+    def test_digit_or_letter_added_beside_a_number_or_code(self):
+        # Re-review N4: a weak zero, a capital letter or a letter name beside a number or code is part of what is said.
+        self.check([
+            ("English", "She went to room 12 and closed the door.", "She went to room oh twelve and closed the door.",
+             "uncertain"),
+            ("English", "She went to room 1 and closed the door.", "She went to room oh one and closed the door.",
+             "uncertain"),
+            ("English", "She went to room 20 and closed the door.", "She went to room twenty oh and closed the door.",
+             "uncertain"),
+            ("English", "She was born in 1940 in a village by the sea.",
+             "She was born in nineteen forty oh in a village by the sea.", "uncertain"),
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was QX four four seven one oh and nobody knew it but her.", "uncertain"),
+            ("English", "Dial 555-0142 and ask for the old captain.",
+             "Dial five five five zero one four two oh and ask for the old captain.", "uncertain"),
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was QX-4471 B and nobody knew it but her.", "uncertain"),
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was A QX-4471 and nobody knew it but her.", "uncertain"),
+            ("English", "The code was QX-4471 and nobody knew it but her.",
+             "The code was QX-4471 bee and nobody knew it but her.", "uncertain"),
+            ("English", "The FBI sent two men to the old house.", "The FBI A sent two men to the old house.",
+             "uncertain"),
+            ("Russian", "Блок КР-28 открыл ворота ночью.", "Блок КР-28 Б открыл ворота ночью.", "uncertain"),
+            ("Russian", "Блок КР-28 открыл ворота ночью.", "Блок А КР-28 открыл ворота ночью.", "uncertain"),
+            ("Russian", "Блок КР-28 открыл ворота ночью.", "Блок КР двадцать восемь бэ открыл ворота ночью.",
+             "uncertain"),
+            ("Russian", "Блок МТ-28 Б открыл ворота ночью.", "Блок МТ-28 открыл ворота ночью.", "uncertain"),
+            ("Russian", "Блок МТ-28 Б открыл ворота ночью.", "Блок МТ-28 Б открыл ворота ночью.", "pass"),
+            ("Russian", "Блок МТ-28 Б открыл ворота ночью.", "Блок МТ двадцать восемь бэ открыл ворота ночью.",
+             "pass"),
+            ("English", "Unit MT-28 B opened the gate.", "Unit MT-28 opened the gate.", "uncertain"),
+            # Function words beside a number or code stay words.
+            ("Russian", "Отряд КР-28 а потом и другие ушли.", "Отряд КР-28 а потом и другие ушли.", "pass"),
+            ("Russian", "Они ждали 5 минут и в 6 ушли.", "Они ждали пять минут и в шесть ушли.", "pass"),
+            ("English", "He gave her 12 a day and went home.", "He gave her twelve a day and went home.", "pass"),
+            ("English", "Oh, 12 of them came back, oh yes.", "Oh, twelve of them came back, oh yes.", "pass"),
+        ])
+
+    def test_clip_cut_before_the_number_at_the_end(self):
+        # Re-review N9: a last unit of which nothing is heard at the end of the transcript is an early end.
+        for language, line, heard in (
+                ("English", "At last they came to house number 12.", "At last they came to house"),
+                ("English", "We left them in the winter of 1941.", "We left them in the winter of"),
+                ("English", "And then we came to Chapter 7", "And then we came to Chapter"),
+                ("English", "They gave the old box to unit KR-12.", "They gave the old box to unit"),
+                ("English", "He did not tell me anything about the FBI.", "He did not tell me anything about the"),
+                ("English", "They met again before World War II.", "They met again before World War"),
+                ("Russian", "Ему было тогда, как он сказал, двадцать пять.", "Ему было тогда, как он сказал,"),
+                ("Russian", "Мы долго читали, и это была Глава 7", "Мы долго читали, и это была Глава")):
+            with self.subTest(line=line, heard=heard):
+                self.assertEqual(_problem_kind(line, heard, 1.0, language), "ends early")
+                self.assertEqual(_kind(clip_check.ending_problem(line, heard, language)), "ends early")
+        # A last number heard as another number stays uncertain.
+        self.assertEqual(_problem_kind("At last they came to house number 12.",
+                                       "At last they came to house number 13.", 1.0, "English"), "protected word")
 
     def test_weak_zero_comma_stammer_and_ambiguous_words(self):
         # Findings 15, 16, 17 and 20.
