@@ -7543,7 +7543,6 @@ class IdentifierCheckTests(unittest.TestCase):
                 self.assertEqual(clip_check.has_code(text), bool(expected))
 
     def test_identifier_matches_in_any_spoken_form(self):
-        match = clip_check.identifier_matches
         for language, identifier, heards, wrong in (
                 ("Russian", "AL-141-0-CVI-55-(0023)",
                  ("AL-1410-CVI-55-0023", "АЛ 141 0 CVI 55 0023",
@@ -7556,25 +7555,24 @@ class IdentifierCheckTests(unittest.TestCase):
                   "AL one hundred forty-one zero CVI five five oh oh two three"),
                  ("AL-1410-CVI-55-0024", "AL-1410-CVI-55-55-55-0023")),
                 ("English", "R2-D2", ("R2-D2", "R two D two", "are two dee two"), ("R2-D3", "R two"))):
+            frame = "The code {} opened the gate." if language == "English" else "Блок {} остановился у ворот."
             for heard in heards:
                 with self.subTest(heard=heard):
-                    self.assertTrue(match(identifier, heard, language))
+                    self.assert_result(frame.format(identifier), frame.format(heard), language)
             for heard in wrong:
                 with self.subTest(heard=heard):
-                    self.assertFalse(match(identifier, heard, language))
-        # A hearing confirmed for the book (M09) counts as the identifier.
-        self.assertTrue(match("KRRJ-1211", "КРРДЖ 1210", "Russian", confirmed=["КРРДЖ-1210"]))
-        self.assertFalse(match("KRRJ-1211", "КРРДЖ 1209", "Russian", confirmed=["КРРДЖ-1210"]))
+                    self.assert_result(frame.format(identifier), frame.format(heard), language, "uncertain", "identifier")
 
     def test_a_confirmed_hearing_counts_for_its_identifier_only(self):
         """M09: the heard form of an identifier that a check was uncertain about, once confirmed for the book, says that
         identifier in any line, under both policies, and no other identifier; the review compares as the check does."""
         line, other = "Then AL-141-0-CVI-55-(0023) stopped.", "Then AL-141-0-CVI-55-(0024) stopped."
         heard = "Then Al stosh turok one oh CVI fifty five oh oh twenty three stopped."
-        result = clip_check.whole_line_problem(line, heard, 1.0, "English")
-        self.assertEqual((result["outcome"], result["kind"], result["at"]), ("uncertain", "identifier", 1))
-        identifier, form = clip_check.hearing_to_confirm(line, heard, "English", result["at"], True)
-        self.assertEqual(identifier, "AL-141-0-CVI-55-(0023)")
+        check = _heard_check(line, heard, "English")
+        self.assertEqual((check["state"], check["reason"], check["at"]), ("uncertain", "identifier", 1))
+        identifier, form = clip_check.hearing_to_confirm(line, check, {})
+        self.assertEqual((identifier, form), ("AL-141-0-CVI-55-(0023)",
+                                              "Al stosh turok one oh CVI fifty five oh oh twenty three"))
         confirmed = {identifier: [form]}
         for whole in (True, False):
             with self.subTest(whole=whole):
@@ -7582,16 +7580,35 @@ class IdentifierCheckTests(unittest.TestCase):
                 self.assertEqual(clip_check.judge(other, heard, "English", whole, confirmed)["kind"], "identifier")
                 self.assertEqual(clip_check.judge("Then KRRJ-1211 stopped.", "Then K R R J twelve ten stopped.",
                                                   "English", whole, confirmed)["kind"], "identifier")
-        self.assertEqual(clip_check.relied_hearings(line, heard, "English", True, confirmed), [[identifier, form]])
-        self.assertEqual(clip_check.relied_hearings(line, line, "English", True, confirmed), [])   # said as written
+        passed = clip_check.settled_check(line, check, confirmed)
+        self.assertEqual((passed["state"], passed["reason"], passed["confirmed"]), ("passed", None, [[identifier, form]]))
+        as_written = _heard_check(line, line, "English")
+        self.assertIs(clip_check.settled_check(line, as_written, confirmed), as_written)
         self.assertNotIn("uncertain", {state for _, state in clip_check.compare_words(line, heard, "English",
                                                                                      confirmed=confirmed)[0]})
         # Nothing heard in its place is no hearing to confirm, nor one by which the clip would still not pass.
-        self.assertIsNone(clip_check.hearing_to_confirm("The code KRRJ-1211 opened it.", "The code opened it.",
-                                                        "English", 2, True))
-        looped = "Then Al stosh " + "five " * 40 + "stopped."
-        self.assertEqual(clip_check.whole_line_problem(line, looped, 1.0, "English")["kind"], "identifier")
-        self.assertIsNone(clip_check.hearing_to_confirm(line, looped, "English", 1, True))
+        line_of_code = "The code KRRJ-1211 opened it."
+        self.assertIsNone(clip_check.hearing_to_confirm(line_of_code, _heard_check(
+            line_of_code, "The code opened it.", "English"), {}))
+        looped = _heard_check(line, "Then Al stosh " + "five " * 40 + "stopped.", "English")
+        self.assertEqual(looped["reason"], "identifier")
+        self.assertIsNone(clip_check.hearing_to_confirm(line, looped, {}))
+
+    def test_a_check_is_settled_by_the_hearings_confirmed_now(self):
+        """A check changes only when it rests on a hearing that is not confirmed any more, or is uncertain about an
+        identifier whose hearing is: every other one is the same object."""
+        line = "Both AL-141 and KRRJ-1211 left."
+        check = _heard_check(line, "Both Al stosh and Karj twelve left.", "English")
+        first, both = {"AL-141": ["Al stosh"]}, {"AL-141": ["Al stosh"], "KRRJ-1211": ["Karj twelve"]}
+        self.assertIs(clip_check.settled_check(line, check, {"KR-7": ["Al stosh"]}), check)
+        passed = clip_check.settled_check(line, check, both)
+        self.assertEqual((passed["state"], passed["confirmed"]), ("passed", [["AL-141", "Al stosh"], ["KRRJ-1211", "Karj twelve"]]))
+        self.assertIs(clip_check.settled_check(line, passed, {**both, "KR-7": ["x"]}), passed)
+        half = clip_check.settled_check(line, passed, first)
+        self.assertEqual((half["state"], half["at"], half["confirmed"]), ("uncertain", 3, [["AL-141", "Al stosh"]]))
+        # Without the first hearing too the check is again what it was, and about the first identifier.
+        self.assertEqual(clip_check.settled_check(line, half, {}), check)
+        self.assertEqual(clip_check.settled_check(line, {**passed, "accepted": {"take": "t"}}, {})["accepted"], {"take": "t"})
 
     def test_code_line_compares_its_other_numbers(self):
         self.assert_result("CVE-143 returned with 12 drones today.", "CVE-143 returned with 99 drones today.",
@@ -9063,6 +9080,58 @@ class GeneratedCheckTests(unittest.TestCase):
             with self.subTest(line=line, heard=heard):
                 self.assertNotEqual(self.outcome(line, heard, language), "pass")
 
+    def test_a_confirmed_hearing_with_another_digit_never_passes(self):
+        """Batch C, I1: every digit and mark of a confirmed hearing counts, however its groups are joined."""
+        rng = random.Random(self.SEED)
+        identifiers = {"English": ["KR-1211", "AL-141-0-CVI-55-(0023)", "B-17", "MP3", "8-800-555-35-35"],
+                       "Russian": ["КР-1211", "AL-141-0-CVI-55-(0023)", "Альфа-Ро-25", "28-Б", "8-800-555-35-35"]}
+        frames = {"English": "The unit {} stopped at the gate.", "Russian": "Блок {} остановился у ворот."}
+        confirmed_count, passing, wrong = 0, [], []
+        for language, codes in identifiers.items():
+            for code in codes:
+                line = frames[language].format(code)
+                for joint in ("-", " ", ". ", ".", ", ", ",", "/"):
+                    for _ in range(4):
+                        # The code as misheard: a word before it, or a digit less.
+                        parts = re.findall(r"[^\W\d_]+|\d+", code)
+                        k = rng.choice([n for n, part in enumerate(parts) if part.isdigit()])
+                        parts = [rng.choice(("care", "кар"))] + parts if rng.random() < 0.5 else \
+                            parts[:k] + [parts[k][1:] or "7"] + parts[k + 1:]
+                        form = joint.join(parts)
+                        for whole in (True, False):
+                            check = _heard_check(line, frames[language].format(form), language, whole)
+                            found = clip_check.hearing_to_confirm(line, check, {}) if check["state"] == "uncertain" else None
+                            if not found:
+                                continue
+                            confirmed_count += 1
+                            confirmed = {found[0]: [found[1]]}
+                            if clip_check.judge(line, check["heard"], language, whole, confirmed):
+                                wrong.append((line, form))
+                            digits = [n for n, ch in enumerate(form) if ch.isdigit()]
+                            changed = {form[:n] + rng.choice([d for d in "0123456789" if d != form[n]]) + form[n + 1:]
+                                       for n in digits} | {form[:n] + form[n + 1:] for n in digits} | {
+                                form[:n] + rng.choice("0123456789") + form[n:] for n in digits} | {
+                                f"{form}{more}" for more in (" 1.5", " 1/2", " 0,5", ".5", " 7")}
+                            for other in changed - {form}:
+                                heard = frames[language].format(other)
+                                if clip_check.judge(line, heard, language, whole) and not clip_check.judge(
+                                        line, heard, language, whole, confirmed) and re.findall(r"\d", other) != \
+                                        re.findall(r"\d", form):
+                                    passing.append((line, form, other))
+        self.assertGreater(confirmed_count, 100)
+        self.assertEqual(wrong, [], "confirmed hearings that do not pass their own line")
+        self.assertEqual(passing, [], "other digits that pass by a confirmed hearing")
+
+    def test_what_is_added_to_a_confirmed_hearing_does_not_pass(self):
+        line, confirmed = "The unit KR-1211 stopped at the gate.", {"KR-1211": ["care 1211", "CR 12.11", "care", "...", ""]}
+        for said, passes in (("care 1211", True), ("CR 12.11", True), ("care", True), ("KR-1211", True), ("KR 1211", True),
+                             ("care 1211 1.5", False), ("care 1.5", False), ("care 1211 B", False), ("CR 12.12", False),
+                             ("CR 7.5", False), ("CR 112.11", False), ("1.5", False), ("", False), ("1211", False)):
+            for whole in (True, False):
+                with self.subTest(said=said, whole=whole):
+                    result = clip_check.judge(line, f"The unit {said} stopped at the gate.", "English", whole, confirmed)
+                    self.assertEqual(result is None, passes, result)
+
     def test_signs_and_their_abbreviations_on_either_side(self):
         rng = random.Random(self.SEED)
         forms = {"English": {"%": ("{}%", "{} percent", "{} per cent"), "$": ("${}", "{} dollars"),
@@ -9182,6 +9251,13 @@ def _heard_alike(check):
 def _failed(kind, at=None):
     """The CheckResult of a clip heard wrong for sure, at the line word `at`."""
     return clip_check.check_result("failed", kind, at)
+
+
+def _heard_check(text, heard, language, whole=True):
+    """The check of a line's take heard as `heard`, without any confirmed hearing."""
+    result = clip_check.judge(text, heard, language, whole) or {"outcome": "passed", "kind": None, "at": None}
+    return {"state": result["outcome"], "take": "t", "reason": result["kind"], "at": result["at"], "heard": heard,
+            "accepted": None, "language": language, "policy": "whole_line" if whole else "ending", "hearings": 1}
 
 
 def _request(text, direction="", traits="", seed=3):
@@ -13669,14 +13745,15 @@ class ProjectApiTests(ProjectAppCase):
         """{name: call} of every endpoint that changes lines or clips."""
         app, tasks, uid = self.app, self.tasks, uid_at(self.pm, 0)
         batch = self.batch([0])
+        seen = app.SeenHearing(take="t2", identifier="KR-7", heard="care seven")
         return {name: lambda call=call: asyncio.run(call()) for name, call in {
             "edit": lambda: app.update_chunk(uid, app.ChunkUpdate(text="Edited.")),
             "insert": lambda: app.insert_chunk(uid),
             "delete": lambda: app.delete_chunk(uid),
             "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, after_uid=uid)),
             "accept": lambda: app.accept_clips(app.AcceptRequest(takes={uid: {"take": "t2", "state": "failed"}}, note="fine")),
-            "confirm hearing": lambda: app.confirm_hearing(uid),
-            "take back hearing": lambda: app.take_back_hearing(uid),
+            "confirm hearing": lambda: app.confirm_hearing(uid, seen),
+            "take back hearing": lambda: app.take_back_hearing(uid, seen),
             "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
             "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
             "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
@@ -15999,15 +16076,27 @@ class ConfirmedHearingTests(ProjectAppCase):
         self.heard = {text: heard for _, text, heard in self.LINES}
         self.hearings, self.while_heard = [], {}
 
-        def check(path, text, language, whole, confirmed=None, **kwargs):
-            self.hearings.append(confirmed)
-            result = clip_check.judge(text, self.heard[text], language, whole, confirmed or {})
+        def check(path, text, language, whole, decoding="default"):
+            self.hearings.append((text, decoding))
+            result = clip_check.judge(text, self.heard[text], language, whole)
             if text in self.while_heard:
                 self.while_heard.pop(text)()
             return result is None, self.heard[text], result
-        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check,
-                                                      confirmed_fn=self.pm._confirmed_for)
+        self.pm.clip_checker._check_fn = check
         self.render([f"u{n}" for n in range(len(self.LINES))])
+
+    def confirm(self, uid, **other):
+        """Confirm the hearing that the review of the line offers; `other`: what the request says instead."""
+        return self.change("confirm", uid, self.pm.clip_review(uid)[0]["confirmable"], other)
+
+    def take_back(self, uid, pair=0, **other):
+        identifier, heard = self.pm.clip_review(uid)[0]["confirmed"][pair]
+        return self.change("take_back", uid, {"identifier": identifier, "heard": heard}, other)
+
+    def change(self, what, uid, pair, other):
+        seen = {"take": self.pm.line(uid)[1]["clip_version"], **pair, **other}
+        with contextlib.redirect_stdout(io.StringIO()):
+            return getattr(self.pm, f"{what}_hearing")(uid, seen["take"], seen["identifier"], seen["heard"])
 
     def render(self, uids):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -16024,8 +16113,7 @@ class ConfirmedHearingTests(ProjectAppCase):
         self.assertEqual(self.states(), {**dict.fromkeys(("u0", "u1", "u2", "u3", "u4"), uncertain),
                                          "u5": ("passed", None)})
         rendered, before = list(self.engine.texts), self.pm.load_chunks()
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(sorted(self.pm.confirm_hearing("u0")), ["u0", "u1", "u4"])
+        self.assertEqual(self.confirm("u0"), ["u0", "u1", "u4"])
         form = utils.read_json(os.path.join(self.root, "recognition_variants.json"))[self.CODE]
         self.assertEqual(len(form), 1)
         self.assertEqual(self.states(), {"u0": ("passed", None), "u1": ("passed", None), "u2": uncertain,
@@ -16036,10 +16124,11 @@ class ConfirmedHearingTests(ProjectAppCase):
                          [(r["clip_version"], r["check"]["take"], r["check"]["heard"]) for r in before])
         self.assertEqual(rows[1]["check"]["confirmed"], [[self.CODE, form[0]]])
         self.assertNotIn("confirmed", rows[5]["check"])
-        # A new take heard the same way passes by it at once, and its review compares as the check did.
+        # A new take heard the same way passes by it at once, without a second hearing, and its review compares so.
+        self.hearings.clear()
         self.render(["u1"])
         self.assertEqual(self.states()["u1"], ("passed", None))
-        self.assertEqual(self.hearings[-1], {self.CODE: form})
+        self.assertEqual(self.hearings, [(self.LINES[1][1], "default")])
         review = self.pm.clip_review("u1")[0]
         self.assertEqual((review["confirmable"], review["confirmed"]), (None, [[self.CODE, form[0]]]))
         self.assertNotIn("uncertain", {state for _, state in review["line"]})
@@ -16048,33 +16137,119 @@ class ConfirmedHearingTests(ProjectAppCase):
         """The hearing of a new take began before the confirmation, or before it was taken back: its result is judged
         with the confirmed hearings of the moment it is stored."""
         text = self.LINES[1][1]
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.while_heard[text] = lambda: self.pm.confirm_hearing("u0")
-            self.render(["u1"])
-            self.assertEqual(self.hearings[-1], {})
-            self.assertEqual(self.states()["u1"], ("passed", None))
-            self.while_heard[text] = lambda: self.pm.take_back_hearing("u0")
-            self.render(["u1"])
+        self.while_heard[text] = lambda: self.confirm("u0")
+        self.render(["u1"])
+        self.assertEqual(self.states()["u1"], ("passed", None))
+        self.while_heard[text] = lambda: self.take_back("u0")
+        self.render(["u1"])
         self.assertEqual(self.states()["u1"], ("uncertain", "identifier"))
         self.assertNotIn("confirmed", self.pm.line("u1")[1]["check"])
 
+    def test_a_row_that_comes_back_has_the_verdict_of_now(self):
+        """Batch C, I2: a line that was no finished row while a hearing was confirmed or taken back is judged with the
+        hearings of the moment it is one again, for every reader and the exports."""
+        text = self.LINES[1][1]
+
+        def edited():
+            self.pm.update_chunk("u1", {"text": f"{text} Yes."})
+            return lambda: self.pm.update_chunk("u1", {"text": text})
+
+        def deleted():
+            chunk, after, _ = self.pm.delete_chunk("u1")
+            return lambda: self.pm.restore_chunk(after, chunk)
+
+        def rendering():
+            with self.pm._chunks_lock:
+                chunks, index = self.pm._find_line("u1")
+                chunks[index]["status"] = "generating"
+                self.pm._write_lines(chunks)
+                row = self.pm._lines_now().snapshot(chunks[index], next(self.pm._orders))
+                self.pm._rendering.add(row)
+            return lambda: self.pm._end_renders([project._RenderEnd(row)])
+
+        for leave in (edited, deleted, rendering):
+            with self.subTest(leave.__name__):
+                come_back = leave()
+                self.confirm("u0")
+                come_back()
+                self.assertEqual(self.states()["u1"], ("passed", None))
+                self.assertNotIn("u1", self.pm.unverified_rows())
+                self.assertEqual(utils.read_json(self.pm.chunks_path)[1]["check"]["state"], "passed")
+                come_back = leave()
+                self.take_back("u0")
+                come_back()
+                self.assertEqual(self.states()["u1"], ("uncertain", "identifier"))
+                self.assertIn("u1", self.pm.unverified_rows())
+                self.assertIn("u1", [chunk["uid"] for chunk, _ in self.pm.export_plan()[3]])
+
+    def test_confirming_changes_only_the_file_of_the_hearings(self):
+        """The rows follow from it at every read, so nothing is half done when chunks.json cannot be written, and a
+        second read judges nothing again."""
+        lines = utils.read_json(self.pm.chunks_path)
+        tag = self.pm.chunks_tag()
+        with mock.patch.object(self.pm, "_write_lines", side_effect=OSError("in use")):
+            self.assertEqual(self.confirm("u0"), ["u0", "u1", "u4"])
+        self.assertEqual(utils.read_json(self.pm.chunks_path), lines)
+        self.assertNotEqual(self.pm.chunks_tag(), tag)      # a poll sends the rows again
+        self.assertEqual(self.states()["u4"], ("passed", None))
+        with mock.patch.object(clip_check, "_compared", side_effect=AssertionError("judged again")):
+            self.assertEqual(self.states()["u4"], ("passed", None))
+        os.remove(self.pm.confirmed_path)
+        self.assertEqual(self.states()["u4"], ("uncertain", "identifier"))
+
+    def test_only_what_the_user_reviewed_is_changed(self):
+        """Batch C, I3 and M3: another take, identifier or heard form than those of the review is refused."""
+        def refused(change, uid, why, **other):
+            before = self.pm.confirmed_hearings()
+            with self.subTest(change.__name__, **other), self.assertRaises(project.HearingRefused) as caught:
+                change(uid, **other)
+            self.assertEqual(caught.exception.why, why)
+            self.assertEqual(self.pm.confirmed_hearings(), before)
+
+        reviewed = self.pm.clip_review("u0")[0]
+        self.render(["u0"])
+        other_pair = "its check heard something else"
+        refused(self.confirm, "u0", "it has another clip now", take=reviewed["clip_version"])
+        refused(self.confirm, "u0", other_pair, heard="care 1211")
+        refused(self.confirm, "u0", other_pair, identifier=self.OTHER)
+        self.confirm("u0")
+        not_by = "its check does not count this hearing"
+        refused(self.take_back, "u0", "it has another clip now", take=reviewed["clip_version"])
+        refused(self.take_back, "u0", not_by, heard="care 1211")
+        refused(self.take_back, "u0", not_by, identifier=self.OTHER)
+
+    def test_one_of_two_hearings_is_taken_back(self):
+        text, heard = f"Both {self.CODE} and KRRJ-1211 left.", f"Both {self.HEARD} and Karj twelve left."
+        self.heard.update({text: heard, self.LINES[3][1]: "The code Karj twelve opened the gate."})
+        change_lines(self.pm, {"u5": {"text": text}})
+        self.render(["u3", "u5"])
+        self.confirm("u0")
+        self.assertEqual((self.states()["u5"], self.pm.clip_review("u5")[0]["confirmed"]),
+                         (("uncertain", "identifier"), [[self.CODE, self.HEARD]]))
+        self.assertEqual(self.confirm("u3"), ["u3", "u5"])
+        self.assertEqual(self.pm.clip_review("u5")[0]["confirmed"],
+                         [[self.CODE, self.HEARD], ["KRRJ-1211", "Karj twelve"]])
+        self.assertEqual(self.take_back("u5", 1), ["u3", "u5"])
+        self.assertEqual(self.pm.confirmed_hearings(), {self.CODE: [self.HEARD]})
+        self.assertEqual(self.states()["u0"], ("passed", None))
+        # What was said by the first one can be taken back while the check is uncertain about the other too.
+        self.assertEqual(self.take_back("u5"), ["u0", "u1", "u4"])
+
     def test_other_digits_stay_uncertain(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.confirm_hearing("u1")
+        self.confirm("u1")
         self.assertEqual(self.states()["u2"], ("uncertain", "identifier"))
         review = self.pm.clip_review("u2")[0]
         self.assertEqual(review["confirmable"], {"identifier": self.OTHER, "heard": review["confirmable"]["heard"]})
 
     def test_confirmation_is_never_per_speaker(self):
         """A row of another speaker with the identifier passes; one of the same speaker with another stays uncertain."""
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.confirm_hearing("u0")
+        self.confirm("u0")
         self.assertEqual((self.states()["u3"], self.states()["u4"]), (("uncertain", "identifier"), ("passed", None)))
 
     def test_new_project_has_no_confirmed_hearings(self):
         self.assertEqual(self.pm.confirmed_hearings(), {})
         with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.confirm_hearing("u0")
+            self.confirm("u0")
             confirmed = self.pm.confirmed_hearings()
             self.save("hearings")
             self.upload()       # another book
@@ -16084,9 +16259,8 @@ class ConfirmedHearingTests(ProjectAppCase):
         self.assertEqual(self.pm.confirmed_hearings(), confirmed)
 
     def test_a_confirmation_is_taken_back(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.pm.confirm_hearing("u0")
-            self.assertEqual(sorted(self.pm.take_back_hearing("u4")), ["u0", "u1", "u4"])
+        self.confirm("u0")
+        self.assertEqual(self.take_back("u4"), ["u0", "u1", "u4"])
         self.assertEqual(self.pm.confirmed_hearings(), {})
         self.assertEqual({uid: state for uid, state in self.states().items() if uid != "u5"},
                          dict.fromkeys(("u0", "u1", "u2", "u3", "u4"), ("uncertain", "identifier")))
@@ -16097,39 +16271,40 @@ class ConfirmedHearingTests(ProjectAppCase):
         confirmed hearing is taken back. A refusal changes nothing."""
         self.pm.accept_clips(seen_takes(self.pm, ["u4"]), "listened")
         change_lines(self.pm, {"u1": {"text": f"Then {self.CODE} stopped again."}})
-        for uid, why in (("u5", "its check is not uncertain about an identifier"),
-                         ("u1", "its clip is out of date")):
+        pair = {"identifier": self.CODE, "heard": self.HEARD}
+        for what, uid, why in (("confirm", "u5", "its check heard something else"),
+                               ("confirm", "u1", "its clip is out of date"),
+                               ("take_back", "u0", "its check does not count this hearing")):
             with self.subTest(uid), self.assertRaises(project.HearingRefused) as caught:
-                self.pm.confirm_hearing(uid)
+                self.change(what, uid, pair, {})
             self.assertEqual(caught.exception.why, why)
-        with self.assertRaises(project.HearingRefused) as caught:
-            self.pm.take_back_hearing("u0")
-        self.assertEqual(caught.exception.why, "it did not pass by a confirmed hearing")
         self.assertFalse(os.path.exists(os.path.join(self.root, "recognition_variants.json")))
-        # The edited line keeps its check: the re-evaluation leaves a row whose take is not current.
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(sorted(self.pm.confirm_hearing("u0")), ["u0", "u4"])
+        # The edited line keeps its check while its take is not current.
+        self.assertEqual(self.confirm("u0"), ["u0", "u4"])
         self.assertEqual(project.check_state(self.pm.line("u1")[1]), "uncertain")
         # An accepted row keeps its acceptance when it passes.
         self.assertEqual((project.check_state(self.pm.line("u4")[1]), self.pm.line("u4")[1]["check"]["accepted"]["note"]),
                          ("passed", "listened"))
         self.pm.delete_chunk("u5")
         for method in ("POST", "DELETE"):
-            reply = self.request(method, "/api/chunks/u5/confirm_hearing")
+            reply = self.request(method, "/api/chunks/u5/confirm_hearing", {"take": "t", **pair})
             self.assertEqual((reply.status_code, reply.json().get("line_gone")), (409, True), reply.text)
 
     def test_an_unreadable_file_stops_only_what_needs_it(self):
+        """The rows keep the verdicts that they have, and a clip is heard as if nothing were confirmed."""
+        self.confirm("u4")
+        self.pm.set_speaker_ok("u4", True)      # its pass is in chunks.json
         with open(os.path.join(self.root, "recognition_variants.json"), "w", encoding="utf-8") as f:
             f.write("{not json")
         with self.assertRaises(utils.ProjectFileError):
-            self.pm.confirm_hearing("u0")
+            self.change("confirm", "u3", {"identifier": "KRRJ-1211", "heard": "K R R J twelve ten"}, {})
+        self.assertEqual(self.states()["u4"], ("passed", None))
         self.assertIn("recognition_variants.json", self.request("GET", "/api/project/status").json()["error"])
         with contextlib.redirect_stdout(io.StringIO()):
             self.render(["u1", "u5"])
         rows = {c["uid"]: c for c in self.pm.load_chunks()}
         self.assertEqual(project.check_state(rows["u5"]), "passed")         # no identifier: heard as always
-        self.assertEqual(project.check_state(rows["u1"]), "unverified")
-        self.assertIn("recognition_variants.json", rows["u1"]["check"]["error"])
+        self.assertEqual(project.check_state(rows["u1"]), "uncertain")
         self.assertEqual(self.save("saved")["name"], "saved")    # a revision leaves it out
 
 

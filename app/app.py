@@ -1930,28 +1930,33 @@ async def accept_clips(request: AcceptRequest):
         return JSONResponse({"detail": str(e), "refused": e.refused}, status_code=409)
     return {"accepted": accepted, "already": already}
 
+class SeenHearing(BaseModel):
+    """A hearing of an identifier, as the review of a line's take (clip_version) showed it."""
+    model_config = ConfigDict(extra="forbid")
+    take: Annotated[str, StringConstraints(min_length=1)]
+    identifier: Annotated[str, StringConstraints(min_length=1)]
+    heard: Annotated[str, StringConstraints(min_length=1)]
+
 @app.post("/api/chunks/{uid}/confirm_hearing")
-async def confirm_hearing(uid: str):
-    """CLAUDE CODE: What the check of the line's current take heard in the place of the identifier it is uncertain
-    about counts as that identifier in every line of the book (recognition_variants.json); the other lines uncertain
-    about it are judged again from their stored transcripts, without a render. `passed`: the uids that pass now.
-    409 (nothing changed) unless the line's current clip is uncertain about an identifier and would pass with what
-    was heard in its place confirmed."""
+async def confirm_hearing(uid: str, seen: SeenHearing):
+    """CLAUDE CODE: What the check of the line's take heard in the place of the identifier it is uncertain about
+    (`confirmable` of the review) counts as that identifier in every line of the book (recognition_variants.json),
+    without a render. `passed`: the uids that pass now by it. 409 (nothing changed) when the line has another take, or
+    its review offers another hearing or none."""
     _require_lines_kept()
     try:
-        passed = project_manager.confirm_hearing(uid)
+        passed = project_manager.confirm_hearing(uid, seen.take, seen.identifier, seen.heard)
     except HearingRefused as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"passed": passed}
 
 @app.delete("/api/chunks/{uid}/confirm_hearing")
-async def take_back_hearing(uid: str):
-    """CLAUDE CODE: Take back the confirmed hearings by which the line's current take passed its check; the lines
-    that passed by one of them are judged again from their stored transcripts. `uncertain`: the uids that do not pass
-    now. 409 (nothing changed) unless the line's current clip passed by a confirmed hearing."""
+async def take_back_hearing(uid: str, seen: SeenHearing):
+    """CLAUDE CODE: Take back one of the confirmed hearings on which the check of the line's take rests (`confirmed` of
+    the review). `uncertain`: the uids that passed and do not any more. 409 as for confirm_hearing."""
     _require_lines_kept()
     try:
-        uncertain = project_manager.take_back_hearing(uid)
+        uncertain = project_manager.take_back_hearing(uid, seen.take, seen.identifier, seen.heard)
     except HearingRefused as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"uncertain": uncertain}

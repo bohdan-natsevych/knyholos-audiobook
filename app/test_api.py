@@ -1933,19 +1933,28 @@ def test_confirm_hearing_endpoint():
         review = get(f"/api/chunks/{uids[0]}/check_review").json()
         if (review.get("confirmable") or {}).get("identifier") != code:
             raise TestFailure(f"The review offers no hearing to confirm: {review}")
-        r = post(f"/api/chunks/{uids[0]}/confirm_hearing")
+        take = {uid: next(c["clip_version"] for c in chunks if c["uid"] == uid) for uid in uids}
+        seen = {"take": take[uids[0]], **review["confirmable"]}
+        for other in ({"take": "another"}, {"identifier": "KR-7"}, {"heard": "care seven"}):
+            assert_status(post(f"/api/chunks/{uids[0]}/confirm_hearing", json={**seen, **other}), 409, f"confirming {other}")
+        assert_status(post(f"/api/chunks/{uids[0]}/confirm_hearing", json={"take": seen["take"]}), 422)
+        if os.path.exists(variants):
+            raise TestFailure("A refused hearing was confirmed")
+        r = post(f"/api/chunks/{uids[0]}/confirm_hearing", json=seen)
         assert_status(r, 200)
         if sorted(r.json()["passed"]) != uids:
             raise TestFailure(f"Unexpected reply: {r.json()}")
         if [c["check"]["state"] for c in get("/api/chunks").json()[:2]] != ["passed", "passed"]:
             raise TestFailure("The lines heard the same way do not pass")
-        assert_status(post(f"/api/chunks/{uids[0]}/confirm_hearing"), 409, "confirming the hearing of a passed line")
-        assert_status(post(line_url(2, "/confirm_hearing")), 409, "confirming the hearing of a line without a clip")
-        r = delete(f"/api/chunks/{uids[1]}/confirm_hearing")
+        assert_status(post(f"/api/chunks/{uids[0]}/confirm_hearing", json=seen), 409, "confirming the hearing of a passed line")
+        assert_status(post(line_url(2, "/confirm_hearing"), json=seen), 409, "confirming the hearing of a line without a clip")
+        assert_status(delete(f"/api/chunks/{uids[1]}/confirm_hearing", json=seen), 409, "taking back by another take")
+        seen["take"] = take[uids[1]]
+        r = delete(f"/api/chunks/{uids[1]}/confirm_hearing", json=seen)
         assert_status(r, 200)
         if sorted(r.json()["uncertain"]) != uids or json.loads(read(variants)) != {}:
             raise TestFailure(f"The confirmation was not taken back: {r.json()}")
-        assert_status(delete(f"/api/chunks/{uids[1]}/confirm_hearing"), 409, "taking back a hearing a second time")
+        assert_status(delete(f"/api/chunks/{uids[1]}/confirm_hearing", json=seen), 409, "taking back a hearing a second time")
     finally:
         with open(chunks_path, "wb") as f:
             f.write(original)
@@ -2824,7 +2833,7 @@ def test_interrupted_open_blocks_work():
             (line_url(0, "/insert"), {}),
             ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
             ("/api/chunks/accept", {"json": {"takes": seen_takes(get("/api/chunks").json()[:1]), "note": "x"}}),
-            (line_url(0, "/confirm_hearing"), {}),
+            (line_url(0, "/confirm_hearing"), {"json": {"take": "t", "identifier": "KR-7", "heard": "care seven"}}),
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
