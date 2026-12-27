@@ -1342,7 +1342,16 @@ class ProjectManager:
         check = take_check(chunk) or {}
         if check.get("heard") is None:
             return None, "This line has no clip check result"
-        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], self._load_config()["language"])
+        lines = self._lines_now()
+        if lines is None:
+            return None, "The voices or settings cannot be read"
+        try:
+            route = lines.voice(chunk)[1]
+        except routing.RouteError as e:
+            return None, f"The line has no voice: {e.reason}"
+        # CLAUDE CODE: Compared as the check of the line's route compared it: the whole clip or its last seconds.
+        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], route.language,
+                                               whole=route.check == "whole_line")
         return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),
                 "audio_path": chunk.get("audio_path"), "clip_version": chunk.get("clip_version"),
                 "state": check["state"], "reason": check.get("reason"), "accepted": bool(check.get("accepted")),

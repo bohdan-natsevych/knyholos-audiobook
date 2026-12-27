@@ -10,6 +10,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import decimal
 import errno
 import functools
 import hashlib
@@ -7631,6 +7632,221 @@ class IdentifierCheckTests(unittest.TestCase):
                               {"outcome": "uncertain", "kind": "identifier", "at": 3}))
         with mock.patch.object(ref_check, "transcribe", return_value="Дверь открыл только КРРДЖ-1211."):
             self.assertEqual(clip_check.check_clip(path, line, "Russian")[::2], (True, None))
+
+
+class ProtectedWordTests(unittest.TestCase):
+    """A lost or added negation and a number with another meaning make a clip uncertain (M10), in every line checked
+    as a whole and inside the heard part of a line checked by its ending; Whisper's own ways of writing the same words
+    (digits or words, «не» glued to its word, "do not" for "don't") do not."""
+    def result(self, line, heard, language):
+        return clip_check.whole_line_problem(line, heard, 1.0, language)
+
+    def assert_protected(self, line, heard, language, at):
+        self.assertEqual(self.result(line, heard, language),
+                         {"outcome": "uncertain", "kind": "protected word", "at": at}, heard)
+        self.assertEqual(clip_check.protected_problem(line, heard, language), at, heard)
+
+    def assert_passes(self, line, heard, language):
+        self.assertIsNone(self.result(line, heard, language), heard)
+        self.assertIsNone(clip_check.protected_problem(line, heard, language), heard)
+
+    def test_lost_negation_is_uncertain(self):
+        ru = "Он не знал, что ответить ей тогда, в тот холодный вечер."
+        self.assert_protected(ru, "Он знал, что ответить ей тогда, в тот холодный вечер.", "Russian", 1)
+        en = "He did not know what to say to her that cold evening."
+        self.assert_protected(en, "He did know what to say to her that cold evening.", "English", 2)
+        contracted = "He didn't know what to say to her that cold evening."
+        self.assert_protected(contracted, "He did know what to say to her that cold evening.", "English", 1)
+        self.assert_protected("Никто ни разу не видел его в городе после той долгой и холодной зимы.",
+                              "Никто разу не видел его в городе после той долгой и холодной зимы.", "Russian", 1)
+        self.assert_protected("She never told anyone about the letter she found in the old desk.",
+                              "She ever told anyone about the letter she found in the old desk.", "English", 1)
+        # Whisper's own ways of writing the same negation pass.
+        self.assert_passes(contracted, "He did not know what to say to her that cold evening.", "English")
+        self.assert_passes(en, "He didn't know what to say to her that cold evening.", "English")
+        self.assert_passes("I can't tell you where he went after the storm last night.",
+                           "I cannot tell you where he went after the storm last night.", "English")
+        self.assert_passes("Это была не правда, и он знал это лучше всех других людей.",
+                           "Это была неправда, и он знал это лучше всех других людей.", "Russian")
+        self.assert_passes("Он незнал, что ответить ей тогда, в тот холодный вечер.", ru, "Russian")
+
+    def test_added_negation_is_uncertain(self):
+        self.assert_protected("Он знал, что ответить ей тогда, в тот холодный вечер.",
+                              "Он не знал, что ответить ей тогда, в тот холодный вечер.", "Russian", 1)
+        # An added word of JUNK_WORD_LETTERS letters or more fails the clip already.
+        self.assertEqual(_problem_kind("She was sure that he would come back before the long winter.",
+                                       "She was never sure that he would come back before the long winter.",
+                                       1.0, "English"), "extra words")
+        self.assert_protected("He had time to say goodbye to all of his old friends that day.",
+                              "He had no time to say goodbye to all of his old friends that day.", "English", 2)
+        self.assert_protected("Ты сможешь пройти туда до заката, если выйдешь из дома прямо сейчас.",
+                              "Ты не сможешь пройти туда до заката, если выйдешь из дома прямо сейчас.", "Russian", 1)
+
+    def test_negation_heard_passes(self):
+        for language, line in (
+                ("Russian", "Он не знал, что ответить ей тогда, в тот холодный вечер."),
+                ("Russian", "Нет, ни один из них так и не вернулся домой той осенью."),
+                ("English", "No, he did not know what to say to her that cold evening."),
+                ("English", "She never told anyone, and he didn't ask her about it again.")):
+            with self.subTest(line=line):
+                self.assert_passes(line, line, language)
+
+    def test_numbers_keep_their_meaning(self):
+        ru_range = "Им понадобилось 10-12 дней, чтобы дойти до самой дальней заставы на севере."
+        ru_half = "Мы прошли 1,5 километра по старой дороге вдоль высокого берега реки."
+        ru_words = "В отряде было сорок два человека, и каждый знал своё место в строю."
+        en_range = "The trip took 10-12 days through the hills and along the cold river."
+        en_half = "We walked 1.5 miles along the old road beside the high river bank."
+        for language, line, heard, at in (
+                ("Russian", ru_range, ru_range.replace("10-12", "1012"), 2),
+                ("Russian", ru_half, ru_half.replace("1,5", "15"), 2),
+                ("Russian", ru_words, ru_words.replace("сорок два", "сорок три"), 3),
+                ("Russian", ru_words, ru_words.replace("сорок два", "два"), 3),
+                ("English", en_range, en_range.replace("10-12", "1012"), 3),
+                ("English", en_range, en_range.replace("10-12", "ten"), 3),
+                ("English", en_half, en_half.replace("1.5", "15"), 2),
+                ("English", "There were forty-two men in the camp when the snow began to fall.",
+                 "There were forty-three men in the camp when the snow began to fall.", 2)):
+            with self.subTest(heard=heard):
+                self.assert_protected(line, heard, language, at)
+        # A year read with another number has other words: the word comparison fails it.
+        self.assertEqual(_problem_kind("In 1941 the old bridge over the river was finally built again.",
+                                       "In nineteen forty-two the old bridge over the river was finally built again.",
+                                       1.0, "English"), "misses words")
+        for language, line, heard in (
+                ("Russian", ru_range, ru_range.replace("10-12", "десять-двенадцать")),
+                ("Russian", ru_range, ru_range.replace("10-12", "от десяти до двенадцати")),
+                ("Russian", ru_half, ru_half.replace("1,5", "полтора")),
+                ("Russian", ru_half, ru_half.replace("1,5", "одна целая пять десятых")),
+                ("Russian", "Из 42 человек вернулись все, кто ушёл в горы прошлой зимой.",
+                 "Из сорока двух человек вернулись все, кто ушёл в горы прошлой зимой."),
+                ("Russian", "Армия в 200 000 человек стояла у стен города всю долгую зиму.",
+                 "Армия в двести тысяч человек стояла у стен города всю долгую зиму."),
+                ("English", en_range, en_range.replace("10-12", "ten to twelve")),
+                ("English", en_half, en_half.replace("1.5", "one point five")),
+                ("English", en_half, en_half.replace("1.5", "one and a half")),
+                ("English", "In 1941 the old bridge over the river was finally built again.",
+                 "In nineteen forty-one the old bridge over the river was finally built again."),
+                ("English", "Her room was 214, at the very end of the long and narrow corridor.",
+                 "Her room was two one four, at the very end of the long and narrow corridor."),
+                ("English", "There were 40,000 soldiers in the valley when the snow began to fall.",
+                 "There were forty thousand soldiers in the valley when the snow began to fall."),
+                ("English", "There were forty-two men in the camp when the snow began to fall.",
+                 "There were 42 men in the camp when the snow began to fall.")):
+            with self.subTest(heard=heard):
+                self.assert_passes(line, heard, language)
+
+    def test_negations_glued_to_their_word_and_sounding_alike(self):
+        # «не» glued to its word on one side and written apart on the other is the same negation; a negation that
+        # is gone from the glued word is lost.
+        self.assert_passes("Он видел старые фрески с изображением человека в ниспадающих красных одеждах.",
+                           "Он видел старые фрески с изображением человека в не спадающих красных одеждах.", "Russian")
+        self.assert_passes("Он прошептал проклятье на языке своего детства, ничего незначащем для неё.",
+                           "Он прошептал проклятье на языке своего детства, ничего не значащим для нее.", "Russian")
+        self.assert_protected("Его солдаты атаковали вслепую, неспособные понять, что их ждёт впереди.",
+                              "Его солдаты атаковали вслепую, способные понять, что их ждёт впереди.", "Russian", 4)
+        # Unstressed «ни» sounds as «не»: one for the other passes, a lost one does not.
+        self.assert_passes("Какую бы форму он ни принимал, они всегда узнавали его среди других.",
+                           "Какую бы форму он не принимал, они всегда узнавали его среди других.", "Russian")
+        self.assert_protected("Какую бы форму он ни принимал, они всегда узнавали его среди других.",
+                              "Какую бы форму он принимал, они всегда узнавали его среди других.", "Russian", 4)
+        # English: a contraction lost inside a misheard word is lost, "do not" for "don't" is not.
+        self.assert_passes("I don't think he will ever come back to this cold and empty town.",
+                           "I do not think he will ever come back to this cold and empty town.", "English")
+        self.assert_protected("I can't think of anyone who would come back to this cold town.",
+                              "I can think of anyone who would come back to this cold town.", "English", 1)
+
+    def test_number_words_a_few_letters_apart_keep_their_meaning(self):
+        self.assert_protected("В отряде было десять человек, и каждый знал своё место в строю.",
+                              "В отряде было девять человек, и каждый знал своё место в строю.", "Russian", 3)
+        self.assert_protected("There were eight men in the camp when the snow began to fall.",
+                              "There were eighty men in the camp when the snow began to fall.", "English", 2)
+        self.assert_passes("В отряде было десять человек, и каждый знал своё место в строю.",
+                           "В отряде было десяти человек, и каждый знал свое место в строю.", "Russian")
+
+    def test_roman_numerals_and_scale_words_are_numbers(self):
+        for language, line, heard in (
+                ("Russian", "Никто из IX легиона не ступал на эту далёкую планету раньше них.",
+                 "Никто из девятого легиона не ступал на эту далекую планету раньше них."),
+                ("Russian", "Ангельские крылья офицеров I и высокие дуги чемпионов XII были знакомы всем.",
+                 "Ангельские крылья офицеров первого и высокие дуги чемпионов двенадцатого были знакомы всем."),
+                ("English", "World War II ended long before he was born in the small northern town.",
+                 "World War Two ended long before he was born in the small northern town."),
+                ("Russian", "В городе жили 5 тысяч человек, и все они вышли встречать армию.",
+                 "В городе жили пять тысяч человек, и все они вышли встречать армию."),
+                ("Russian", "В городе жили 5 тыс. человек, и все они вышли встречать армию.",
+                 "В городе жили пять тысяч человек, и все они вышли встречать армию."),
+                ("English", "About 5 thousand people lived in the town when the war began.",
+                 "About five thousand people lived in the town when the war began."),
+                ("Russian", "развёртывания Десяти Тысяч и Безмолвного Сестринства для защиты работников.",
+                 "развертывания десяти, тысяч и безмолвного сестринства для защиты работников.")):
+            with self.subTest(heard=heard):
+                self.assert_passes(line, heard, language)
+        self.assert_protected("Никто из IX легиона не ступал на эту далёкую планету раньше них.",
+                              "Никто из восьмого легиона не ступал на эту далекую планету раньше них.", "Russian", 2)
+        self.assert_protected("World War II ended long before he was born in the small northern town.",
+                              "World War One ended long before he was born in the small northern town.", "English", 2)
+        self.assert_protected("В городе жили 5 тысяч человек, и все они вышли встречать армию.",
+                              "В городе жили пятьдесят тысяч человек, и все они вышли встречать армию.", "Russian", 3)
+        # "I" is an English word, and acronyms without I, V or X ("CD") are no numerals.
+        self.assertEqual(clip_check.number_values("I put the CD on the shelf.", "English"), [])
+
+    def test_number_values_read_digits_and_words_by_their_meaning(self):
+        D = decimal.Decimal
+        for language, text, values in (
+                ("Russian", "1,5 и 1.5", [("num", D("1.5"))] * 2),
+                ("English", "1.5 and one point five", [("num", D("1.5"))] * 2),
+                ("English", "1,5", [("num", D(1)), ("num", D(5))]),
+                ("Russian", "40,000 и 200 000", [("num", D(40000)), ("num", D(200000))]),
+                ("Russian", "10-12 и 10–12", [("range", D(10), D(12))] * 2),
+                ("Russian", "12-10 и 10 – 12", [("range", D(10), D(12))]),     # "12-10" is an identifier
+                ("Russian", "сорок два, сорока двух, полтора и полутора",
+                 [("num", D(42)), ("num", D(42)), ("num", D("1.5")), ("num", D("1.5"))]),
+                ("English", "ten to twelve, forty-second", [("range", D(10), D(12)), ("num", D(42))]),
+                ("English", "KRRJ-1211 and 5 or 12-12", [("num", D(5))]),
+                ("Russian", "в 426-й раз, не больше 5-ти", [("num", D(426)), ("num", D(5))]),
+                ("English", "a hundred and five", [("num", D(105))])):
+            with self.subTest(text=text):
+                self.assertEqual(clip_check.number_values(text, language), values)
+
+    def test_identifier_digits_follow_m07(self):
+        line = "Она назвала AL-141-0-CVI-55-(0023) и молча ушла к воротам старой крепости."
+        result = self.result(line, line.replace("AL-141-0-CVI-55-(0023)", "AL-141-0-CVI-56-0023"), "Russian")
+        self.assertEqual((result["outcome"], result["kind"]), ("uncertain", "identifier"))
+        self.assert_passes("Альфа-Ро-25 ждал у ворот уже целый час и молчал, глядя на дорогу.",
+                           "Альфа-Ро-двадцать пять ждал у ворот уже целый час и молчал, глядя на дорогу.", "Russian")
+        en = "Unit KRRJ-1211 waited at the gate for a whole hour in silence and cold."
+        self.assert_passes(en, en.replace("KRRJ-1211", "KRRJ twelve eleven"), "English")
+        result = self.result(en, en.replace("KRRJ-1211", "KRRJ-1210"), "English")
+        self.assertEqual((result["outcome"], result["kind"]), ("uncertain", "identifier"))
+
+    def test_ending_check_judges_only_the_heard_part(self):
+        line = "Он долго шёл по дороге и думал о том, что никогда не вернётся домой."
+        self.assertEqual(clip_check.ending_problem(line, "и думал о том, что никогда вернётся домой.", "Russian"),
+                         {"outcome": "uncertain", "kind": "protected word", "at": 11})
+        self.assertIsNone(clip_check.ending_problem(line, "и думал о том, что никогда не вернётся домой.", "Russian"))
+        # A negation or a number before the heard part is not judged.
+        self.assertIsNone(clip_check.ending_problem(
+            "Он не знал дороги через 3 перевала, но долго шёл вперёд и думал о доме.",
+            "но долго шел вперед и думал о доме.", "Russian"))
+        en = "After 12 days on the road they reached the river and did not cross it."
+        self.assertEqual(clip_check.ending_problem(en, "they reached the river and did cross it.", "English"),
+                         {"outcome": "uncertain", "kind": "protected word", "at": 12})
+        self.assertIsNone(clip_check.ending_problem(en, "they reached the river and didn't cross it.", "English"))
+
+    def test_review_marks_protected_words(self):
+        line, heard = clip_check.compare_words("Он не знал, что ответить ей тогда, в тот холодный вечер.",
+                                               "Он знал, что ответить ей тогда, в тот холодный вечер.", "Russian")
+        self.assertEqual(line[1], ["не", "uncertain"])
+        self.assertEqual({state for _, state in heard}, {"same"})
+        line, heard = clip_check.compare_words("We walked 1.5 miles along the old road beside the high river bank.",
+                                               "We walked 15 miles along the old road beside the high river bank.",
+                                               "English")
+        self.assertEqual((line[2], heard[2]), (["1.5", "uncertain"], ["15", "uncertain"]))
+        # The ending check does not judge words before the heard part, and its review does not mark them.
+        line, heard = clip_check.compare_words("Он не знал дороги, но долго шёл вперёд и думал о доме.",
+                                               "долго шел вперед и думал о доме.", "Russian", whole=False)
+        self.assertNotIn("uncertain", {state for _, state in line + heard})
 
 
 def _kind(result):
@@ -17167,6 +17383,21 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(sorted((job.uid, job.take, job.path, job.render_sig) for job in heard),
                          sorted((c["uid"], c["clip_version"], c["audio_path"], c["render_sig"]) for c in chunks))
         self.assertEqual(sorted(self.wholes), [False, False, True])
+
+    def test_review_judges_protected_words_as_the_check_of_the_route_heard_them(self):
+        """The ending check heard only the end of the clip, so its review leaves a number before that part unjudged;
+        the review of a whole-line check marks it."""
+        self._config(check_clips=True, clone_engine="drama3")
+        with open(os.path.join(self.root, "ref.wav"), "wb") as f:
+            f.write(b"x")
+        utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
+                                self.pm.voice_config_path)
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=lambda path, text, language,
+                                                      whole: (True, " ".join(text.split()[2:]), None))
+        self._render()
+        ending, whole = (self.pm.clip_review(uid_at(self.pm, n))[0] for n in (0, 1))
+        self.assertEqual(ending["line"][1], ["first", "before"])
+        self.assertEqual(whole["line"][0], ["Second", "uncertain"])
 
     def test_old_result_cannot_finish_a_new_take(self):
         """A check of an old take that ends or is cancelled after the line was rendered again to the same path, with

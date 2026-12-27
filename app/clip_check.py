@@ -11,6 +11,7 @@ whole clip, which also catches skipped words, repeated phrases and drawn-out
 sounds or silences that keep the line's ending (whole_line_problem).
 """
 import bisect
+import collections
 import difflib
 import functools
 import re
@@ -74,6 +75,27 @@ _CODE = re.compile(r"[^\W\d_]-?\d|\d-\d")
 _ID_PART = r"\(?[^\W_]+\)?"
 _IDENTIFIER = re.compile(rf"{_ID_PART}(?:[-\u2010\u2011\u2013/.]{_ID_PART})*")
 _TWO_GROUPS = re.compile(r"(\d+)\s?[-\u2013\u2014]\s?(\d+)")
+# Protected words (M10): a negation that the transcript lost or added, or a number that it says with another meaning,
+# reverses or changes the sense of a line whose other words are all heard. Whisper cannot always tell such a word
+# from its neighbours, so the clip is uncertain, not failed. English "n't" and "cannot" stand for "not"; numbers are
+# compared by what they mean (number_values), so digits and words, any case form and a year in pairs say the same.
+NEGATIONS = {"ru": {"не", "ни", "нет"}, "en": {"not", "no", "never"}}
+_NOT_CONTRACTION = {"en": re.compile(r"n['\u2019]t\b|\bcannot\b", re.IGNORECASE)}
+# The negation that a word stands for: unstressed «ни» sounds as «не» (books mix them up: «кто бы не»), «нету» is «нет».
+_NEGATION_FORMS = {"ru": {"ни": "не", "нету": "нет"}}
+# A negation glued to the word after it, as Russian writes «не» before many words and Whisper often does: it counts
+# where the other text has that word without it (_NEGATION_REST_MATCH alike) and at least _NEGATION_REST_LETTERS
+# letters remain.
+_NEGATION_PREFIXES = {"ru": ("не", "ни")}
+_NEGATION_REST_LETTERS = 3
+_NEGATION_REST_MATCH = 0.8
+# A word between two numbers that makes them a range ("ten to twelve", «от десяти до двенадцати»).
+_RANGE_WORDS = {"en": {"to"}, "ru": {"до"}}
+_DASH_TOKEN = re.compile(r"^[-\u2010-\u2015]+$")
+# Punctuation after or before a token that ends a number. Whisper puts a comma inside a number too («десяти, тысяч»):
+# a scale word after a comma still takes the number before it (_resolved).
+_BREAK_AFTER = re.compile(r"[,.;:!?\u2026)\]\u00bb\"\u201d]$")
+_BREAK_BEFORE = re.compile(r"^[(\[\u00ab\"\u201c]")
 
 
 def _words(text, language=None):
@@ -96,11 +118,14 @@ def _ratio(a, b):
 class _Unit:
     """A word of a text, or a written form with its readings (spoken_forms.forms), as normalized words: `options`
     [[word, ...], ...] with the written form first, `choice` the one taken, `tokens` the indexes of the text's
-    whitespace-separated words that it stands for."""
+    whitespace-separated words that it stands for; `identifier` the text of an identifier, `value` and `glued` what a
+    number means and the word glued to it (spoken_forms.Form)."""
     options: list
     tokens: frozenset
     choice: int = 0
     identifier: str | None = None
+    value: tuple | None = None
+    glued: str = ""
 
     @property
     def words(self):
@@ -138,7 +163,7 @@ def _units(text, language, identifiers=False):
                 if words and words not in options:
                     options.append(words)
             if options:
-                units.append(_Unit(options, tokens(start, end)))
+                units.append(_Unit(options, tokens(start, end), value=form.value, glued=form.glued))
         pos = end
     plain(pos, len(text))
     return units
@@ -226,13 +251,15 @@ class _HeardIdentifier:
 @dataclass
 class _Compared:
     """A line and a transcript as the checks compare them (_prepared): the words of each, the tokens that each word
-    stands for, which heard words were heard with other letters (_resplit), and the line's identifiers."""
+    stands for, which heard words were heard with other letters (_resplit), the line's identifiers, and the stretches
+    that _resplit replaced which have the line's letters with other word boundaries, as (line tokens, heard tokens)."""
     exp: list
     exp_owners: list
     got: list
     got_owners: list
     misheard: list
     identifiers: list
+    rejoined: list
 
     def at(self, index):
         """The line token of the line word `index`, None for none."""
@@ -248,8 +275,19 @@ def _prepared(expected, heard, language, confirmed=()):
     exp, exp_owners = _flat(line)
     got, got_owners = _flat(said)
     identifiers = _place_identifiers(line, exp, got, got_owners, language, confirmed)
-    got, got_owners, misheard = _resplit(exp, got, got_owners)
-    return _Compared(exp, exp_owners, got, got_owners, misheard, identifiers)
+    lang = config_store.LANGUAGE_CODES.get(language)
+    raw_line, raw_heard = str(expected or "").split(), str(heard or "").split()
+
+    def keeps_meaning(i1, i2, j1, j2):
+        return (_negations(exp[i1:i2], exp_owners[i1:i2], raw_line, lang, got[j1:j2])
+                == _negations(got[j1:j2], got_owners[j1:j2], raw_heard, lang, exp[i1:i2])
+                and [n.value for n in spoken_forms.parse_numbers(exp[i1:i2], lang)]
+                == [n.value for n in spoken_forms.parse_numbers(got[j1:j2], lang)])
+
+    got_after, got_owners_after, misheard, stretches = _resplit(exp, got, got_owners, keeps_meaning)
+    rejoined = [(frozenset().union(*exp_owners[i1:i2]), frozenset().union(*got_owners[j1:j2]))
+                for i1, i2, j1, j2 in stretches if "".join(exp[i1:i2]) == "".join(got[j1:j2])]
+    return _Compared(exp, exp_owners, got_after, got_owners_after, misheard, identifiers, rejoined)
 
 
 def _place_identifiers(line, exp, got, owners, language, confirmed):
@@ -421,7 +459,8 @@ def ending_heard(expected, heard, language=None):
 def ending_problem(expected, heard, language=None, confirmed=()):
     """The CheckResult of the ending check of a clip whose last seconds are heard as `heard`, None when it passes:
     "ends early" (ending_heard), else "identifier" (uncertain) for an identifier among the line's last TAIL_WORDS
-    words that was not heard as written. Words before the ending are not judged."""
+    words that was not heard as written, then "protected word" (uncertain, protected_problem) inside the heard part:
+    from the first line word that the transcript has as it is. Words before the ending are not judged otherwise."""
     compared = _prepared(expected, heard, language, confirmed)
     exp, got = compared.exp, compared.got
     if not exp:
@@ -429,7 +468,10 @@ def ending_problem(expected, heard, language=None, confirmed=()):
     if not _ending_heard(exp, got):
         return check_result("failed", "ends early", compared.at(_first_unheard_at_end(exp, got)))
     misheard = next((i for i in compared.identifiers if not i.heard and i.index >= len(exp) - TAIL_WORDS), None)
-    return misheard and check_result("uncertain", "identifier", misheard.at)
+    if misheard:
+        return check_result("uncertain", "identifier", misheard.at)
+    protected = _protected(compared, expected, heard, language, ending=True)
+    return check_result("uncertain", "protected word", protected[0][0]) if protected else None
 
 
 def _first_unheard_at_end(exp, got):
@@ -456,25 +498,29 @@ def _ending_heard(exp, got):
     return best >= TAIL_MATCH
 
 
-def _resplit(exp, got, owners):
+def _resplit(exp, got, owners, keeps_meaning):
     """(`got`, `owners`: the tokens of each word, `misheard`: whether each word stands for heard letters that differ
-    from it) with every stretch that differs from its stretch of `exp` only in word boundaries (RESPLIT_LETTERS)
-    replaced by the line's words, which stand for all tokens of the stretch."""
-    out, out_owners, misheard = [], [], []
+    from it, the stretches replaced as (i1, i2, j1, j2)) with every stretch that differs from its stretch of `exp`
+    only in word boundaries (RESPLIT_LETTERS) replaced by the line's words, which stand for all tokens of the stretch.
+    A stretch with other letters is taken only when keeps_meaning(i1, i2, j1, j2) says it has the line's negations and
+    numbers: "did" is no "didn't", "eight" no "eighty"."""
+    out, out_owners, misheard, stretches = [], [], [], []
     for op, i1, i2, j1, j2 in _alignment(exp, got):
         if op == "replace":
             line, heard = "".join(exp[i1:i2]), "".join(got[j1:j2])
             same = sum(block.size for block in
                        difflib.SequenceMatcher(None, line, heard, autojunk=False).get_matching_blocks())
-            if len(line) - same <= RESPLIT_LETTERS and len(heard) - same <= RESPLIT_LETTERS:
+            if (len(line) - same <= RESPLIT_LETTERS and len(heard) - same <= RESPLIT_LETTERS
+                    and (line == heard or keeps_meaning(i1, i2, j1, j2))):
                 out += exp[i1:i2]
                 out_owners += [frozenset().union(*owners[j1:j2])] * (i2 - i1)
                 misheard += [line != heard] * (i2 - i1)
+                stretches.append((i1, i2, j1, j2))
                 continue
         out += got[j1:j2]
         out_owners += owners[j1:j2]
         misheard += [False] * (j2 - j1)
-    return out, out_owners, misheard
+    return out, out_owners, misheard, stretches
 
 
 def _alignment(exp, got):
@@ -552,7 +598,8 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
     """What is wrong with a clip of `seconds` whose whole transcript is `heard` for the line `expected`: a CheckResult,
     None when it speaks the line. Failed, the first of "ends early", "misses words", "repeats words", "extra words",
     "too long" (the words outside identifiers, their numbers included); else uncertain, "identifier" for an
-    identifier not heard as written (`confirmed`: hearings of identifiers confirmed for the book)."""
+    identifier not heard as written (`confirmed`: hearings of identifiers confirmed for the book), then "protected
+    word" (protected_problem)."""
     compared = _prepared(expected, heard, language, confirmed)
     exp, got = compared.exp, compared.got
     if not exp:
@@ -580,20 +627,277 @@ def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
     misheard = next((i for i in compared.identifiers if not i.heard), None)
     if misheard:
         return check_result("uncertain", "identifier", misheard.at)
+    protected = _protected(compared, expected, heard, language)
+    return check_result("uncertain", "protected word", protected[0][0]) if protected else None
+
+
+@dataclass
+class _NumberItem:
+    """A number of a text (_number_items): `value` ("num", Decimal) or ("range", Decimal, Decimal), the whitespace
+    `tokens` it stands for, its `first` and `last` word in the words read, whether it is a `weak` zero ("oh"), and how
+    it is joined to the number before it: `link` "space" (nothing between), "dash", "to" (_RANGE_WORDS), "comma" (only
+    a comma between) or "apart";
+    `scale`: it is one word such as "thousand", which multiplies a number in digits before it ("5 тысяч")."""
+    value: tuple
+    tokens: frozenset
+    first: int
+    last: int
+    weak: bool = False
+    link: str = "apart"
+    scale: bool = False
+
+
+# The word that stands for a written form, an identifier or a number in digits among the words read for numbers.
+_NO_NUMBER_WORD = "\x01"
+
+
+def _number_items(text, language, skip_tokens=frozenset()):
+    """The numbers of `text` in order (_NumberItem): numbers in digits by what the book writes (Form.value), numbers in
+    words by spoken_forms.parse_numbers, the number words of other forms (an abbreviation such as «тыс.», a word in
+    capitals such as «ТЫСЯЧ») and of a word glued to a number included; identifiers, the whitespace tokens
+    `skip_tokens` and a weak zero that stands apart from other numbers are left out."""
+    text, lang = str(text or ""), config_store.LANGUAGE_CODES.get(language)
+    raw = text.split()
+    words, owners, items = [], [], []
+    for unit in _units(text, language, identifiers=True):
+        said = [option for option in unit.options if all(spoken_forms.number_word(w, lang) for w in option)]
+        if unit.value is not None:
+            items.append(_NumberItem(unit.value, unit.tokens, len(words), len(words)))
+        if unit.value is None and unit.identifier is None and said:
+            words += said[0]
+            owners += [unit.tokens] * len(said[0])
+        elif unit.value is not None or unit.identifier is not None or len(unit.options) > 1:
+            words.append(_NO_NUMBER_WORD)
+            owners.append(unit.tokens)
+            glued = ref_check._normalize(unit.glued, language).split()
+            words += glued
+            owners += [unit.tokens] * len(glued)
+        else:
+            words += unit.words
+            owners += [unit.tokens] * len(unit.words)
+    breaks = set()
+    for k, tokens in enumerate(owners):
+        t = min(tokens) if tokens else 0
+        if (k == 0 or owners[k - 1] != tokens) and (
+                (t > 0 and _BREAK_AFTER.search(raw[t - 1])) or (t < len(raw) and _BREAK_BEFORE.match(raw[t]))):
+            breaks.add(k)
+    for number in spoken_forms.parse_numbers(words, lang, breaks):
+        entry = spoken_forms.number_word(words[number.first], lang)
+        scale = number.first == number.last and entry is not None and entry.kind == "mult"
+        items.append(_NumberItem(("num", number.value), frozenset().union(*owners[number.first:number.last + 1]),
+                                 number.first, number.last, weak=number.weak, scale=scale))
+    items = sorted((item for item in items if not item.tokens & skip_tokens), key=lambda item: item.first)
+    _link(items, words, raw, breaks, lang)
+    items = [item for n, item in enumerate(items) if not item.weak or item.link == "space"
+             or (n + 1 < len(items) and items[n + 1].link == "space")]
+    _link(items, words, raw, breaks, lang)
+    return items
+
+
+def _link(items, words, raw, breaks, lang):
+    """Set how each item is joined to the one before it (_NumberItem.link)."""
+    for before, item in zip(items, items[1:]):
+        between = words[before.last + 1:item.first]
+        if item.first in breaks:
+            gap = raw[max(before.tokens):min(item.tokens)] if before.tokens and item.tokens else []
+            item.link = "comma" if not between and len(gap) == 1 and gap[0].endswith(",") else "apart"
+        elif not between:
+            gap = raw[max(before.tokens) + 1:min(item.tokens)] if before.tokens and item.tokens else []
+            same = before.tokens & item.tokens
+            dash = any(_DASH_TOKEN.match(token) for token in gap) or any(
+                re.search(r"\w[-\u2010-\u2015]\w", raw[t]) for t in same)
+            item.link = "dash" if dash else "space"
+        elif len(between) == 1 and between[0] in _RANGE_WORDS.get(lang, ()) and before.last + 1 not in breaks:
+            item.link = "to"
+        else:
+            item.link = "apart"
+
+
+def _whole(value):
+    """The digits of a whole number value, None for a fraction or a range."""
+    return str(int(value[1])) if value[0] == "num" and value[1] == int(value[1]) else None
+
+
+def _resolved(items):
+    """`items` with a number and a scale word after it made one number, and two whole numbers joined by a dash or a
+    range word, the first the smaller, made one range."""
+    out = []
+    for item in items:
+        before = out[-1] if out else None
+        if before and item.scale and item.link in ("space", "comma") and before.value[0] == "num" and not before.scale:
+            out[-1] = replace(before, value=("num", before.value[1] * item.value[1]),
+                              tokens=before.tokens | item.tokens, last=item.last)
+        elif (before and item.link in ("dash", "to") and before.value[0] == "num" and item.value[0] == "num"
+                and _whole(before.value) and _whole(item.value) and before.value[1] < item.value[1]):
+            out[-1] = replace(before, value=("range", before.value[1], item.value[1]),
+                              tokens=before.tokens | item.tokens, last=item.last)
+        else:
+            out.append(item)
+    return out
+
+
+def number_values(text, language):
+    """The numbers of `text` in order, outside identifiers: ("num", Decimal) or ("range", Decimal, Decimal). Digits mean
+    what the book writes («1,5» is 1.5 in Russian, «40,000» one number, «10-12» a range), number words are read in any
+    case form («сорока двух», «полутора», "one point five", "ten to twelve")."""
+    return [item.value for item in _resolved(_number_items(text, language))]
+
+
+def _says_numbers(a, i, b, j):
+    """How many items of `a` from i and of `b` from j say the same number, (n, m), None when they do not: the same
+    value, a range and its two numbers, or a whole number (each number of a range) said in parts whose digits make it
+    ("nineteen forty-one" for 1941, "two one four" for 214)."""
+    x = a[i].value
+    if x == b[j].value:
+        return 1, 1
+    if x[0] == "range" and j + 1 < len(b) and (b[j].value, b[j + 1].value) == (("num", x[1]), ("num", x[2])):
+        return 1, 2
+    parts = [_whole(x)] if x[0] == "num" else [_whole(("num", x[1])), _whole(("num", x[2]))]
+    if None in parts:
+        return None
+
+    def take(p, k):
+        if p == len(parts):
+            return k - j
+        digits, n = "", k
+        while n < len(b):
+            d = _whole(b[n].value)
+            if d is None or (n > k and b[n].link in ("apart", "comma")):
+                return None
+            digits, n = digits + d, n + 1
+            if not parts[p].startswith(digits):
+                return None
+            if digits == parts[p]:
+                return take(p + 1, n)
+        return None
+
+    m = take(0, j)
+    return (1, m) if m and m > len(parts) - (x[0] == "range") else None
+
+
+def _first_unsaid(line, heard):
+    """(index in `line` or None, index in `heard` or None) of the first number that the other list does not say,
+    None when both say the same numbers."""
+    i = j = 0
+    while i < len(line) and j < len(heard):
+        step = _says_numbers(line, i, heard, j)
+        if step is None:
+            back = _says_numbers(heard, j, line, i)
+            step = back and back[::-1]
+        if step is None:
+            return i, j
+        i, j = i + step[0], j + step[1]
+    if i < len(line) or j < len(heard):
+        return (i if i < len(line) else None), (j if j < len(heard) else None)
     return None
+
+
+def _negations(words, owners, raw, lang, others=()):
+    """The negations said by the compared `words` (with the whitespace tokens `owners` of each, `raw` the tokens), by
+    the one that each stands for (_NEGATION_FORMS): the words of NEGATIONS; "not" for a token with "n't" or "cannot"
+    none of whose words is "not"; a word that begins with a negation (_NEGATION_PREFIXES) glued to a word that the
+    words `others` of the other text have without it ("неспособных" for "способных", "неправда" for "не правда")."""
+    forms = _NEGATION_FORMS.get(lang, {})
+    found = collections.Counter(forms.get(w, w) for w in words if w in NEGATIONS.get(lang, ()) or w in forms)
+    for w in words:
+        prefix = next((p for p in _NEGATION_PREFIXES.get(lang, ()) if w.startswith(p)), None)
+        rest = w[len(prefix):] if prefix else ""
+        if len(rest) >= _NEGATION_REST_LETTERS and any(_ratio(rest, o) >= _NEGATION_REST_MATCH for o in others):
+            found[forms.get(prefix, prefix)] += 1
+    contraction = _NOT_CONTRACTION.get(lang)
+    if contraction:
+        for t in frozenset().union(*owners) if owners else ():
+            if contraction.search(raw[t]) and not any(w == "not" and t in o for w, o in zip(words, owners)):
+                found["not"] += 1
+    return found
+
+
+def _protected(compared, expected, heard, language, ending=False):
+    """The protected words of the line that the transcript does not say alike (protected_problem), in line order:
+    [(line token, line tokens involved, heard tokens involved)]. `ending`: only the part of the line from its first
+    word that the transcript has as it is (the ending check hears only the line's last seconds)."""
+    lang = config_store.LANGUAGE_CODES.get(language)
+    exp, got = compared.exp, compared.got
+    if not exp:
+        return []
+    raw_line, raw_heard = str(expected or "").split(), str(heard or "").split()
+    ops = _alignment(exp, got)
+    start = 0
+    if ending:
+        start = next((n for n, op in enumerate(ops) if op[0] == "equal"), len(ops))
+        if start == len(ops):
+            return []
+    found = []
+    for op, i1, i2, j1, j2 in ops[start:]:
+        if op == "equal":
+            continue
+        mine = _negations(exp[i1:i2], compared.exp_owners[i1:i2], raw_line, lang, got[j1:j2])
+        theirs = _negations(got[j1:j2], compared.got_owners[j1:j2], raw_heard, lang, exp[i1:i2])
+        if mine != theirs:
+            line_tokens = frozenset().union(*(o for w, o in zip(exp[i1:i2], compared.exp_owners[i1:i2])
+                                              if _negations([w], [o], raw_line, lang, got[j1:j2])))
+            heard_tokens = frozenset().union(*(o for w, o in zip(got[j1:j2], compared.got_owners[j1:j2])
+                                               if _negations([w], [o], raw_heard, lang, exp[i1:i2])))
+            at = min(line_tokens) if line_tokens else compared.at(min(i1, len(exp) - 1))
+            found.append((at, line_tokens, heard_tokens))
+    # Heard words that have the letters of line words with other word boundaries say their numbers: "один из" for a
+    # book's «одиниз». Words heard with other letters keep their own (_resplit took them only with the same numbers).
+    heard_skip = frozenset().union(*(i.tokens for i in compared.identifiers), *(h for _, h in compared.rejoined))
+    line_numbers = _resolved(_number_items(expected, language))
+    heard_numbers = _resolved(_number_items(heard, language, heard_skip))
+    taken = set()
+    for line_tokens, heard_tokens in compared.rejoined:
+        for k, n in enumerate(line_numbers):
+            if k not in taken and n.tokens <= line_tokens:
+                taken.add(k)
+                heard_numbers.append(replace(n, tokens=heard_tokens))
+    heard_numbers.sort(key=lambda n: min(n.tokens))
+    if ending:
+        first_line = compared.at(ops[start][1])
+        first_heard = min(compared.got_owners[ops[start][3]], default=0)
+        line_numbers = [n for n in line_numbers if min(n.tokens) >= first_line]
+        heard_numbers = [n for n in heard_numbers if min(n.tokens) >= first_heard]
+    unsaid = _first_unsaid(line_numbers, heard_numbers)
+    if unsaid:
+        i, j = unsaid
+        line_tokens = line_numbers[i].tokens if i is not None else frozenset()
+        heard_tokens = heard_numbers[j].tokens if j is not None else frozenset()
+        at = min(line_tokens) if line_tokens else _line_token_of(compared, ops, min(heard_tokens))
+        found.append((at, line_tokens, heard_tokens))
+    return sorted(found, key=lambda problem: problem[0])
+
+
+def _line_token_of(compared, ops, heard_token):
+    """The line token where the heard token `heard_token` stands in the alignment `ops`."""
+    g = next((n for n, owners in enumerate(compared.got_owners) if heard_token in owners), len(compared.got))
+    for op, i1, i2, j1, j2 in ops:
+        if j1 <= g < j2:
+            return compared.at(min(i1 + (g - j1) if op == "equal" else i1, len(compared.exp) - 1))
+    return compared.at(len(compared.exp) - 1)
+
+
+def protected_problem(expected, heard, language):
+    """The line token (CheckResult "at") of the first protected word of `expected` whose meaning the transcript `heard`
+    loses, None when it keeps them all: a line negation not heard alike in its place, a heard negation that the line
+    does not have, or numbers (number_values, outside identifiers) that do not say the same."""
+    problems = _protected(_prepared(expected, heard, language), expected, heard, language)
+    return problems[0][0] if problems else None
 
 
 _STATE_ORDER = ("uncertain", "missing", "extra", "similar", "same", "before")
 
 
-def compare_words(expected, heard, language=None):
+def compare_words(expected, heard, language=None, whole=True):
     """Word-by-word comparison of a line with the transcript of its clip, for review, as the check compares them
-    (_prepared), so what made the check fail or be uncertain is what is marked.
+    (_prepared), so what made the check fail or be uncertain is what is marked. `whole`: the transcript is of the
+    whole clip (the whole-line check), else of its last seconds (the ending check), whose protected words are judged
+    only from the first line word heard as it is (_protected).
 
     Returns (line, heard): lists of [word as written, state]. States: "same";
     "similar" (a fuzzy match, e.g. a misheard name); "missing" (a line word not
     heard); "extra" (heard, not in the line); "uncertain" (an identifier not heard
-    as written, and the heard words that stand for it); "before" (words before the
+    as written, and the heard words that stand for it; a protected word not heard alike,
+    and the heard words in its place); "before" (words before the
     first match: the transcript covers only the clip's last seconds); "" for a token
     with no letters or digits.
     """
@@ -617,16 +921,22 @@ def compare_words(expected, heard, language=None):
             word = exp[identifier.index]
             exp_state[identifier.index] = "uncertain"
             got_state[:] = ["uncertain" if got[j] == word else state for j, state in enumerate(got_state)]
+    protected = _protected(compared, expected, heard, language, ending=not whole)
+    unsure_line = frozenset().union(*(line_tokens for _, line_tokens, _ in protected))
+    unsure_heard = frozenset().union(*(heard_tokens for _, _, heard_tokens in protected))
 
-    def per_token(display, owner, states):
+    def per_token(display, owner, states, unsure):
         merged = [set() for _ in display]
         for n, state in enumerate(states):
             for token in owner[n]:
                 merged[token].add(state)
+        for token in unsure:
+            merged[token].add("uncertain")
         return [[word, next((s for s in _STATE_ORDER if s in found), "")]
                 for word, found in zip(display, merged)]
 
-    return per_token(exp_display, exp_owner, exp_state), per_token(got_display, got_owner, got_state)
+    return (per_token(exp_display, exp_owner, exp_state, unsure_line),
+            per_token(got_display, got_owner, got_state, unsure_heard))
 
 
 def check_clip(path, text, language, whole=False):

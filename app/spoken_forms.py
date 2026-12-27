@@ -26,7 +26,8 @@ class Profile:
     spoken name of each letter, by alphabet; `zero`: the words for the digit 0; `percent`: the words for "%";
     `ranges`: readings of a range, with {lo} and {hi}; `half`: readings of a number and a half, with {n};
     `decimal_comma`: whether "1,5" is a decimal; `pairs`: whether a number may be read in two-digit pairs
-    ("two fourteen", "nineteen forty-one"); `plural_decades`: whether "1960s" is read "nineteen sixties"."""
+    ("two fourteen", "nineteen forty-one"); `plural_decades`: whether "1960s" is read "nineteen sixties";
+    `roman_letter`: whether a lone I, V or X is a Roman numeral (in a Cyrillic text it is no word of its own)."""
     code: str
     abbreviations: tuple
     letters: dict
@@ -38,6 +39,7 @@ class Profile:
     decimal_comma: bool
     pairs: bool
     plural_decades: bool
+    roman_letter: bool
 
 
 _EN_LETTERS = {"a": "ay", "b": "bee", "c": "see", "d": "dee", "e": "ee", "f": "eff", "g": "gee", "h": "aitch",
@@ -81,7 +83,7 @@ PROFILES = {
         letters={"latin": _EN_LETTERS},
         zero=("zero", "oh"), percent=("percent", "per cent"), number_sign=("number",),
         ranges=("{lo} to {hi}", "from {lo} to {hi}", "{lo} through {hi}"), half=("{n} and a half",),
-        decimal_comma=False, pairs=True, plural_decades=True),
+        decimal_comma=False, pairs=True, plural_decades=True, roman_letter=False),
     "ru": Profile(
         code="ru",
         abbreviations=_abbreviations([
@@ -98,7 +100,7 @@ PROFILES = {
         letters={"latin": _RU_LATIN_LETTERS, "cyrillic": _RU_LETTERS},
         zero=("ноль", "нуль"), percent=("процентов", "процента", "процент"), number_sign=("номер",),
         ranges=("от {lo} до {hi}", "с {lo} по {hi}"), half=("{n} с половиной",),
-        decimal_comma=True, pairs=True, plural_decades=False),
+        decimal_comma=True, pairs=True, plural_decades=False, roman_letter=True),
 }
 
 
@@ -109,14 +111,22 @@ def profile(language):
 
 @dataclass(frozen=True)
 class Form:
-    """A written form at text[start:end] and its readings; readings[0] is the written text itself."""
+    """A written form at text[start:end] and its readings; readings[0] is the written text itself. `value`: what a
+    number means, ("num", Decimal) or ("range", Decimal, Decimal), None for a form that is no number; `glued`: a word
+    glued to the number ("Глава 4ТУМАН"), which its readings say after it."""
     start: int
     end: int
     readings: tuple
+    value: tuple | None = None
+    glued: str = ""
 
 
 # An acronym: 2-5 capital letters of one alphabet, a word of its own.
 _ACRONYM = re.compile(r"(?<![\w.])(?:[A-Z]{2,5}|[А-ЯЁ]{2,5})(?![\w])")
+# A Roman numeral ("IX", "XII", "MCMXLI"): one of I, V, X in it, so that acronyms such as "CD" or "MD" stay words.
+_ROMAN = re.compile(r"(?=.*[IVX])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+_ROMAN_LETTER = re.compile(r"(?<![\w.])[IVX](?![\w])")
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 # A range of two whole numbers ("10-12", "1941–1945"); the first must be the smaller (see _is_range).
 _RANGE = re.compile(r"(?<![\w.,\-–—])(\d+)\s?[-–—]\s?(\d+)(?![\w\-–—]|[.,]\d)")
 _DECIMAL = {True: re.compile(r"(?<![\w.,])(\d+)[.,](\d+)(?![\w]|[.,]\d)"),
@@ -143,27 +153,49 @@ def forms(text, language, skip=()):
     def free(start, end):
         return all(end <= s or start >= e for s, e in taken)
 
-    def add(start, end, readings):
+    def add(start, end, readings, value=None, glued=""):
         if free(start, end):
             taken.append((start, end))
             unique = list(dict.fromkeys(r for r in readings if r))
-            found.append(Form(start, end, tuple(unique)))
+            found.append(Form(start, end, tuple(unique), value, glued))
 
     for pattern, readings in prof.abbreviations:
         for m in pattern.finditer(text):
             add(m.start(), m.end(), (m.group(), *readings))
     for m in _ACRONYM.finditer(text):
-        add(m.start(), m.end(), (m.group(), *_spelled(m.group(), prof)))
+        number = roman_value(m.group())
+        readings = _number_readings(str(number), "", language, prof) if number else ()
+        add(m.start(), m.end(), (m.group(), *_spelled(m.group(), prof), *readings),
+            ("num", Decimal(number)) if number else None)
+    for m in _ROMAN_LETTER.finditer(text) if prof.roman_letter else ():
+        number = roman_value(m.group())
+        add(m.start(), m.end(), (m.group(), *_number_readings(str(number), "", language, prof)),
+            ("num", Decimal(number)))
     for m in ref_check.DIGIT_GROUPS.finditer(text):
-        add(*_with_signs(text, m.start(), m.end(), re.sub(r"\D", "", m.group()), language, prof))
+        digits = re.sub(r"\D", "", m.group())
+        add(*_with_signs(text, m.start(), m.end(), digits, language, prof), ("num", Decimal(digits)))
     for m in _DECIMAL[prof.decimal_comma].finditer(text):
-        add(*_with_signs(text, m.start(), m.end(), None, language, prof, decimal=(m.group(1), m.group(2))))
+        add(*_with_signs(text, m.start(), m.end(), None, language, prof, decimal=(m.group(1), m.group(2))),
+            ("num", Decimal(f"{m.group(1)}.{m.group(2)}")))
     for m in _RANGE.finditer(text):
         if is_range(m.group(1), m.group(2)):
-            add(m.start(), m.end(), (m.group(), *_range_readings(m.group(1), m.group(2), language, prof)))
+            add(m.start(), m.end(), (m.group(), *_range_readings(m.group(1), m.group(2), language, prof)),
+                ("range", Decimal(m.group(1)), Decimal(m.group(2))))
     for m in ref_check.NUMBER.finditer(text):
-        add(*_with_signs(text, m.start(), m.end(), m.group(1), language, prof, suffix=m.group(2) or ""))
+        suffix = m.group(2) or ""
+        glued = suffix if suffix and not _is_ending(suffix, prof.code) and not (
+            prof.plural_decades and suffix.lower() == "s") else ""
+        add(*_with_signs(text, m.start(), m.end(), m.group(1), language, prof, suffix=suffix),
+            ("num", Decimal(m.group(1))), glued)
     return sorted(found, key=lambda form: form.start)
+
+
+def roman_value(token):
+    """The value of a Roman numeral (_ROMAN), None for another token."""
+    if not token or not _ROMAN.fullmatch(token):
+        return None
+    values = [_ROMAN_VALUES[letter] for letter in token]
+    return sum(-v if n + 1 < len(values) and values[n + 1] > v else v for n, v in enumerate(values))
 
 
 def _with_signs(text, start, end, digits, language, prof, suffix="", decimal=None):
@@ -338,7 +370,7 @@ _RU_CARDINALS = {
     10**6: "миллион миллиона миллиону миллионом миллионе миллионы миллионов миллионам миллионами миллионах",
     10**9: "миллиард миллиарда миллиарду миллиардом миллиарде миллиарды миллиардов миллиардам миллиардами миллиардах"}
 _RU_ORDINALS = {value: " ".join(stem + ending for ending in _RU_ADJECTIVE) for value, stem in _RU_ORDINAL_STEMS.items()}
-_RU_ORDINALS[3] = "третий третья третье третьего третьему третьим третьем третью третьи третьих третьими"
+_RU_ORDINALS[3] = "третий третья третье третьего третьему третьим третьем третью третьей третьи третьих третьими"
 
 _EN_UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
             "seventeen eighteen nineteen".split()
