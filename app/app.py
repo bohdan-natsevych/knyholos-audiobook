@@ -47,7 +47,7 @@ from ref_check import reference_problems
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import AcceptRefused, LineGone, ProjectManager, invalidated_texts, throughput_text
+from project import AcceptRefused, HearingRefused, LineGone, ProjectManager, invalidated_texts, throughput_text
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
@@ -1486,6 +1486,7 @@ async def upload_file(file: UploadFile = File(...)):
     if another_book:
         state.pop("narration", None)
         _clear_voices()
+        project_manager.forget_confirmed_hearings()
     # The book becomes current only once its text is in place.
     state["input_file_path"] = file_path
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
@@ -1928,6 +1929,32 @@ async def accept_clips(request: AcceptRequest):
     except AcceptRefused as e:
         return JSONResponse({"detail": str(e), "refused": e.refused}, status_code=409)
     return {"accepted": accepted, "already": already}
+
+@app.post("/api/chunks/{uid}/confirm_hearing")
+async def confirm_hearing(uid: str):
+    """CLAUDE CODE: What the check of the line's current take heard in the place of the identifier it is uncertain
+    about counts as that identifier in every line of the book (recognition_variants.json); the other lines uncertain
+    about it are judged again from their stored transcripts, without a render. `passed`: the uids that pass now.
+    409 (nothing changed) unless the line's current clip is uncertain about an identifier and would pass with what
+    was heard in its place confirmed."""
+    _require_lines_kept()
+    try:
+        passed = project_manager.confirm_hearing(uid)
+    except HearingRefused as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"passed": passed}
+
+@app.delete("/api/chunks/{uid}/confirm_hearing")
+async def take_back_hearing(uid: str):
+    """CLAUDE CODE: Take back the confirmed hearings by which the line's current take passed its check; the lines
+    that passed by one of them are judged again from their stored transcripts. `uncertain`: the uids that do not pass
+    now. 409 (nothing changed) unless the line's current clip passed by a confirmed hearing."""
+    _require_lines_kept()
+    try:
+        uncertain = project_manager.take_back_hearing(uid)
+    except HearingRefused as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"uncertain": uncertain}
 
 @app.post("/api/chunks/{uid}")
 async def update_chunk(uid: str, update: ChunkUpdate):
@@ -2445,7 +2472,7 @@ async def get_project_status():
         source = _current_source()
         load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
     for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_json_object(VOICE_CONFIG_PATH), read_guide,
-                 lambda: read_json_object(project_manager.text_check_path)):
+                 lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings):
         try:
             read()
         except (ProjectFileError, OSError) as e:

@@ -433,6 +433,14 @@ class LineGone(Exception):
         super().__init__("This line is no longer in the script, so nothing was changed. Load the lines again.")
 
 
+class HearingRefused(Exception):
+    """A hearing that cannot be confirmed or taken back (ProjectManager.confirm_hearing, take_back_hearing): `why`."""
+
+    def __init__(self, why):
+        super().__init__(f"Nothing was changed: {why}.")
+        self.why = why
+
+
 class AcceptRefused(Exception):
     """Lines whose take cannot be accepted (ProjectManager.accept_clips): `refused` {uid: why}."""
 
@@ -490,6 +498,7 @@ class ProjectManager:
         self.voicelines_dir = os.path.join(root_dir, "voicelines")
         self.voice_config_path = os.path.join(root_dir, "voice_config.json")
         self.text_check_path = os.path.join(root_dir, text_integrity.CHECK_FILE)
+        self.confirmed_path = os.path.join(root_dir, clip_check.CONFIRMED_FILE)
         self.config_path = paths.config_path()
 
         # Ensure voicelines dir exists
@@ -537,7 +546,8 @@ class ProjectManager:
         self._sent_chunk_lists_lock = threading.Lock()
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self._check_job_running = None   # the job of the clips that wait for their check
-        self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy)
+        self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy,
+                                                   confirmed_fn=self._confirmed_for)
 
     def engine_and_settings(self):
         """(the shared TTS engine, the settings it was made from), made anew when config.json has
@@ -648,29 +658,48 @@ class ProjectManager:
         `hearings` how many times Whisper heard it (clip_check.ClipChecker).
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
-        if job.batch:
-            if error is not None:
-                job.batch.errors[job.path] = error
-            elif ok is False:
-                job.batch.failed[job.path] = {**result, "heard": heard}
-            elif ok:
-                job.batch.passed.add(job.path)
-            if hearings > 1:
-                job.batch.heard_twice.add(job.path)
         with self._chunks_lock.in_process():
+            ok, result, relied = self._judged_now(job, ok, heard, error, result)
+            if job.batch:
+                if error is not None:
+                    job.batch.errors[job.path] = error
+                elif ok is False:
+                    job.batch.failed[job.path] = {**result, "heard": heard}
+                elif ok:
+                    job.batch.passed.add(job.path)
+                if hearings > 1:
+                    job.batch.heard_twice.add(job.path)
             unsaved = self._unsaved_clips.get(job.uid)
             if unsaved is not None and self._is_checked_clip(unsaved.fields, job):
                 self._set_check_result(unsaved.fields, job, ok, heard, error, result, f"line {job.uid}",
-                                       hearings=hearings)
+                                       hearings=hearings, relied=relied)
                 return
             if not os.path.exists(self.chunks_path):
                 return
             kept = self._unsaved_checks.get((job.uid, job.take))
             if ok is None and kept and kept[1] is not None:
                 return      # a check that did not end or could not run leaves what one before it heard
-            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, result, False, hearings]
+            self._unsaved_checks[job.uid, job.take] = [job, ok, heard, error, result, False, hearings, relied]
             self._unsaved_version += 1
             self._save_later()
+
+    def _judged_now(self, job, ok, heard, error, result):
+        """(ok, CheckResult, relied) of a hearing of `job` judged with the hearings confirmed for the book now, which
+        may have changed while it was heard (confirm_hearing, take_back_hearing); `relied`: the hearings that a pass
+        needs (clip_check.relied_hearings). Caller holds _chunks_lock or its in_process(), which those two hold while
+        they change the file."""
+        uncertain_id = result is not None and result["outcome"] == "uncertain" and result["kind"] == "identifier"
+        if error is not None or not (ok or uncertain_id) or not clip_check.find_identifiers(job.text):
+            return ok, result, []
+        try:
+            confirmed = self.confirmed_hearings()
+        except (ProjectFileError, OSError):
+            return ok, result, []
+        whole = job.policy == "whole_line"
+        now = clip_check.judge(job.text, heard, job.language, whole, confirmed)
+        if now is None:
+            return True, None, clip_check.relied_hearings(job.text, heard, job.language, whole, confirmed)
+        return False, now, []
 
     def _save_later(self):
         """Have _unsaved_checks and _unsaved_ends written to chunks.json soon; caller holds _chunks_lock
@@ -905,12 +934,13 @@ class ProjectManager:
     def _apply_unsaved_checks(self, by_uid):
         """Apply _unsaved_checks to the lines {uid: chunk}; caller holds _chunks_lock."""
         for (uid, _), entry in self._unsaved_checks.items():
-            job, ok, heard, error, result, reported, hearings = entry
+            job, ok, heard, error, result, reported, hearings, relied = entry
             chunk = by_uid.get(uid)
             if chunk is None or not self._is_checked_clip(chunk, job):
                 continue
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
-            self._set_check_result(chunk, job, ok, heard, error, result, line, report=not reported, hearings=hearings)
+            self._set_check_result(chunk, job, ok, heard, error, result, line, report=not reported, hearings=hearings,
+                                   relied=relied)
             entry[5] = True
 
     def save_check_results(self):
@@ -949,10 +979,11 @@ class ProjectManager:
                 and fields.get("clip_version") == job.take)
 
     @staticmethod
-    def _set_check_result(fields, job, ok, heard, error, result, line, report=True, hearings=1):
-        """Give the take of `fields` (_is_checked_clip) what its check found, heard `hearings` times. The row's status
-        stays: it is that of the render. An acceptance of the take stays too, and a check that was dropped or could not
-        run does not undo one that was heard."""
+    def _set_check_result(fields, job, ok, heard, error, result, line, report=True, hearings=1, relied=()):
+        """Give the take of `fields` (_is_checked_clip) what its check found, heard `hearings` times; a pass records
+        the confirmed hearings that it needs (`relied`, as "confirmed"). The row's status stays: it is that of the
+        render. An acceptance of the take stays too, and a check that was dropped or could not run does not undo one
+        that was heard."""
         check = take_check(fields) or new_check("pending", fields["clip_version"])
         if ok is None and check["state"] in ("passed", "failed", "uncertain", "exempt"):
             return
@@ -965,7 +996,7 @@ class ProjectManager:
             found = {"state": "unverified", "reason": NOT_CHECKED}
         elif ok:
             found = {"state": "passed", "reason": None, "heard": heard, "language": job.language, "policy": job.policy,
-                     "hearings": hearings}
+                     "hearings": hearings, **({"confirmed": relied} if relied else {})}
         else:
             found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard,
                      "language": job.language, "policy": job.policy, "hearings": hearings}
@@ -1351,14 +1382,143 @@ class ProjectManager:
         if check.get("heard") is None:
             return None, "This line has no clip check result"
         # CLAUDE CODE: Compared as its check compared it, whatever the line's voice is now: the whole clip or its last
-        # seconds, in the language it was heard in.
-        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], check["language"],
-                                               whole=check["policy"] == "whole_line")
+        # seconds, in the language it was heard in, with the hearings confirmed for the book.
+        text = chunk.get("text", "")
+        confirmed = self._confirmed_for(text)
+        line, heard = clip_check.compare_words(text, check["heard"], check["language"],
+                                               whole=check["policy"] == "whole_line", confirmed=confirmed)
+        confirmable = None
+        if self._why_not_confirmable(chunk) is None:
+            found = clip_check.hearing_to_confirm(text, check["heard"], check["language"], check["at"],
+                                                  check["policy"] == "whole_line", confirmed)
+            confirmable = found and {"identifier": found[0], "heard": found[1]}
         return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),
                 "audio_path": chunk.get("audio_path"), "clip_version": chunk.get("clip_version"),
                 "state": check["state"], "reason": check.get("reason"), "accepted": bool(check.get("accepted")),
                 "can_accept": not check_satisfied(chunk) and self._why_not_acceptable(chunk) is None,
+                "confirmable": confirmable, "confirmed": check.get("confirmed", []) if check["state"] == "passed" else [],
                 "line": line, "heard": heard}, None
+
+    # --- Hearings of identifiers confirmed for the book (M09) ----------------------------------------------------
+
+    def confirmed_hearings(self):
+        """{identifier as a line writes it: [heard form, ...]} of the hearings confirmed for the book
+        (recognition_variants.json); {} without the file. Raises ProjectFileError for one that cannot be used."""
+        confirmed = read_json_object(self.confirmed_path)
+        if not all(isinstance(forms, list) and all(isinstance(form, str) for form in forms)
+                   for forms in confirmed.values()):
+            raise ProjectFileError(self.confirmed_path, "not {identifier: [heard form, ...]}")
+        return confirmed
+
+    def _confirmed_for(self, text):
+        """The confirmed hearings that judging a line with `text` needs: none for a line without an identifier, which
+        a damaged file therefore does not stop."""
+        return self.confirmed_hearings() if clip_check.find_identifiers(text) else {}
+
+    def forget_confirmed_hearings(self):
+        """Another book: none of its identifiers has a confirmed hearing. Call it only after the backup."""
+        with self._chunks_lock.in_process(), contextlib.suppress(FileNotFoundError):
+            os.remove(self.confirmed_path)
+
+    def _why_not_confirmable(self, chunk):
+        """Why the hearing of the current take of the line cannot be confirmed, None when it can: its clip is
+        current and its check uncertain about an identifier (clip_check.hearing_to_confirm says which)."""
+        check = take_check(chunk) or {}
+        return self._why_not_acceptable(chunk) or (
+            None if check.get("state") == "uncertain" and check.get("reason") == "identifier"
+            else "its check is not uncertain about an identifier")
+
+    def confirm_hearing(self, uid):
+        """Confirm for the book what the check of the line's current take heard in the place of the identifier it is
+        uncertain about, and judge again, from their stored transcripts, the current takes that are uncertain about
+        that identifier (no render; a take that changed since keeps its check). Returns the uids that pass now.
+        Raises LineGone, HearingRefused, or ProjectFileError for a recognition_variants.json that cannot be used."""
+        self.refresh_stale()
+        with self._chunks_lock:
+            chunks, chunk = self._line_of(uid)
+            why = self._why_not_confirmable(chunk)
+            if why:
+                raise HearingRefused(why)
+            check, confirmed = take_check(chunk), self.confirmed_hearings()
+            found = clip_check.hearing_to_confirm(chunk["text"], check["heard"], check["language"], check["at"],
+                                                  check["policy"] == "whole_line", confirmed)
+            if found is None:
+                raise HearingRefused("its check is not uncertain only about what was heard in the place of the identifier")
+            identifier, form = found
+            forms = confirmed.setdefault(identifier, [])
+            if form not in forms:
+                forms.append(form)
+            atomic_json_write(confirmed, self.confirmed_path)
+            judged = self._judge_again(chunks, confirmed, lambda text, check, language: (
+                check["state"] == "uncertain" and check.get("reason") == "identifier"
+                and clip_check.names_identifier(text, identifier, language)))
+            return [uid for uid, state in judged.items() if state == "passed"]
+
+    def take_back_hearing(self, uid):
+        """Take back the confirmed hearings by which the line's current take passed its check, and judge again, from
+        their stored transcripts, the current takes that passed by one of them. Returns the uids that do not pass
+        now. Raises LineGone, HearingRefused, or ProjectFileError for a recognition_variants.json that cannot be
+        used."""
+        self.refresh_stale()
+        with self._chunks_lock:
+            chunks, chunk = self._line_of(uid)
+            check = take_check(chunk) or {}
+            why = self._why_not_acceptable(chunk) or (None if check.get("state") == "passed" and check.get("confirmed")
+                                                      else "it did not pass by a confirmed hearing")
+            if why:
+                raise HearingRefused(why)
+            confirmed = self.confirmed_hearings()
+            for identifier, form in check["confirmed"]:
+                forms = [f for f in confirmed.get(identifier, []) if f != form]
+                confirmed.pop(identifier, None)
+                if forms:
+                    confirmed[identifier] = forms
+            atomic_json_write(confirmed, self.confirmed_path)
+            taken = {identifier for identifier, _ in check["confirmed"]}
+            judged = self._judge_again(chunks, confirmed, lambda text, check, language: (
+                check["state"] == "passed" and any(pair[0] in taken for pair in check.get("confirmed", []))))
+            return [uid for uid, state in judged.items() if state != "passed"]
+
+    def _line_of(self, uid):
+        """(the lines, the line `uid`) as _read_chunks gives them; caller holds _chunks_lock. Raises LineGone."""
+        if not os.path.exists(self.chunks_path):
+            raise LineGone
+        chunks = self._read_chunks()
+        chunk = next((c for c in chunks if c["uid"] == uid), None)
+        if chunk is None:
+            raise LineGone
+        return chunks, chunk
+
+    def _judge_again(self, chunks, confirmed, wanted):
+        """Judge again with the hearings `confirmed` the current takes of the done lines and of the clips that wait
+        for the end of their batch (_unsaved_clips) for whose check wanted(text, check, language) is true, from their
+        stored transcripts (clip_check.judge); writes the lines. Returns {uid: state now}, that of the newer take of a
+        line that has both. Caller holds _chunks_lock."""
+        judged = {}
+
+        def again(fields, text, uid):
+            check = take_check(fields)
+            if not check or check.get("heard") is None or not wanted(text, check, check["language"]):
+                return False
+            whole = check["policy"] == "whole_line"
+            result = clip_check.judge(text, check["heard"], check["language"], whole, confirmed)
+            check = {key: value for key, value in check.items() if key != "confirmed"}
+            if result is None:
+                relied = clip_check.relied_hearings(text, check["heard"], check["language"], whole, confirmed)
+                check.update(state="passed", reason=None, at=None, **({"confirmed": relied} if relied else {}))
+            else:
+                check.update(state=result["outcome"], reason=result["kind"], at=result["at"])
+            fields["check"] = check
+            judged[uid] = check["state"]
+            return True
+
+        written = [again(chunk, chunk.get("text", ""), chunk["uid"]) for chunk in chunks if chunk.get("status") == "done"]
+        for end in self._unsaved_clips.values():
+            if end.fields and end.fields.get("audio_path"):
+                again(end.fields, end.row.text, end.row.uid)
+        if any(written):
+            self._write_lines(chunks)
+        return judged
 
     def check_existing_clips(self, uids=None, cancel_check=None):
         """Check up-to-date clips that nobody has heard (all, or those of the lines `uids`): "pending", "checking" and

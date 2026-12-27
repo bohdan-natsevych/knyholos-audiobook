@@ -1905,6 +1905,54 @@ def test_accept_clips():
             f.write(original)
 
 
+def test_confirm_hearing_endpoint():
+    """CLAUDE CODE: A hearing of an identifier that a check was uncertain about is confirmed for the book: every line
+    of the identifier heard that way passes, from its stored transcript. Only such a line can confirm one, and only a
+    line that passed by it takes it back."""
+    require_chunks()
+    require_local()
+    chunks_path = os.path.join(shared["data_dir"], "chunks.json")
+    variants = os.path.join(shared["data_dir"], "recognition_variants.json")
+    original = read(chunks_path)
+    code, heard = "AL-141-0-CVI-55-(0023)", "Al stosh turok one oh CVI fifty five oh oh twenty three"
+    try:
+        save_voices(RYAN)
+        chunks = json.loads(original)
+        for n, text in enumerate((f"Then {code} stopped.", f"And {code} left.")):
+            chunks[n]["text"] = text
+        with open(chunks_path, "w", encoding="utf-8") as f:
+            json.dump(chunks, f, ensure_ascii=False)
+        chunks = render_without_tts(shared["data_dir"], [0, 1])
+        for chunk in chunks[:2]:
+            words = chunk["text"].split()
+            chunk["check"].update(state="uncertain", reason="identifier", at=1, language="English",
+                                  policy="whole_line", heard=" ".join([words[0], heard, words[2]]), hearings=2)
+        with open(chunks_path, "w", encoding="utf-8") as f:
+            json.dump(chunks, f, ensure_ascii=False)
+        uids = sorted(c["uid"] for c in chunks[:2])
+        review = get(f"/api/chunks/{uids[0]}/check_review").json()
+        if (review.get("confirmable") or {}).get("identifier") != code:
+            raise TestFailure(f"The review offers no hearing to confirm: {review}")
+        r = post(f"/api/chunks/{uids[0]}/confirm_hearing")
+        assert_status(r, 200)
+        if sorted(r.json()["passed"]) != uids:
+            raise TestFailure(f"Unexpected reply: {r.json()}")
+        if [c["check"]["state"] for c in get("/api/chunks").json()[:2]] != ["passed", "passed"]:
+            raise TestFailure("The lines heard the same way do not pass")
+        assert_status(post(f"/api/chunks/{uids[0]}/confirm_hearing"), 409, "confirming the hearing of a passed line")
+        assert_status(post(line_url(2, "/confirm_hearing")), 409, "confirming the hearing of a line without a clip")
+        r = delete(f"/api/chunks/{uids[1]}/confirm_hearing")
+        assert_status(r, 200)
+        if sorted(r.json()["uncertain"]) != uids or json.loads(read(variants)) != {}:
+            raise TestFailure(f"The confirmation was not taken back: {r.json()}")
+        assert_status(delete(f"/api/chunks/{uids[1]}/confirm_hearing"), 409, "taking back a hearing a second time")
+    finally:
+        with open(chunks_path, "wb") as f:
+            f.write(original)
+        if os.path.exists(variants):
+            os.remove(variants)
+
+
 def test_batches_name_their_lines_by_uid():
     require_chunks()
     body = with_lines([0])
@@ -2776,6 +2824,7 @@ def test_interrupted_open_blocks_work():
             (line_url(0, "/insert"), {}),
             ("/api/chunks/restore", {"json": {"chunk": {"text": f"{TEST_PREFIX}restored"}, "after_uid": None}}),
             ("/api/chunks/accept", {"json": {"takes": seen_takes(get("/api/chunks").json()[:1]), "note": "x"}}),
+            (line_url(0, "/confirm_hearing"), {}),
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
             ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
@@ -3572,6 +3621,7 @@ def run_all_tests():
     run_test("requests_about_a_line_that_is_gone", test_requests_about_a_line_that_is_gone)
     run_test("line_without_a_checked_clip", test_line_without_a_checked_clip)
     run_test("accept_clips", test_accept_clips)
+    run_test("confirm_hearing_endpoint", test_confirm_hearing_endpoint)
     run_test("speaker_checks", test_speaker_checks)
     run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
     run_test("voices_list_similar_speakers", test_voices_list_similar_speakers)

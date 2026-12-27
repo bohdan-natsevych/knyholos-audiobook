@@ -7081,7 +7081,7 @@ class ClipCheckTests(unittest.TestCase):
         # M08: a clip heard wrong is heard again before its result; a drop of its job before that leaves it unheard.
         results, hearing, release = [], threading.Event(), threading.Event()
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             hearing.set()
             release.wait(5)
             return False, "heard", clip_check.check_result("failed", "misses words", 1)
@@ -7565,6 +7565,33 @@ class IdentifierCheckTests(unittest.TestCase):
         # A hearing confirmed for the book (M09) counts as the identifier.
         self.assertTrue(match("KRRJ-1211", "КРРДЖ 1210", "Russian", confirmed=["КРРДЖ-1210"]))
         self.assertFalse(match("KRRJ-1211", "КРРДЖ 1209", "Russian", confirmed=["КРРДЖ-1210"]))
+
+    def test_a_confirmed_hearing_counts_for_its_identifier_only(self):
+        """M09: the heard form of an identifier that a check was uncertain about, once confirmed for the book, says that
+        identifier in any line, under both policies, and no other identifier; the review compares as the check does."""
+        line, other = "Then AL-141-0-CVI-55-(0023) stopped.", "Then AL-141-0-CVI-55-(0024) stopped."
+        heard = "Then Al stosh turok one oh CVI fifty five oh oh twenty three stopped."
+        result = clip_check.whole_line_problem(line, heard, 1.0, "English")
+        self.assertEqual((result["outcome"], result["kind"], result["at"]), ("uncertain", "identifier", 1))
+        identifier, form = clip_check.hearing_to_confirm(line, heard, "English", result["at"], True)
+        self.assertEqual(identifier, "AL-141-0-CVI-55-(0023)")
+        confirmed = {identifier: [form]}
+        for whole in (True, False):
+            with self.subTest(whole=whole):
+                self.assertIsNone(clip_check.judge(line, heard, "English", whole, confirmed))
+                self.assertEqual(clip_check.judge(other, heard, "English", whole, confirmed)["kind"], "identifier")
+                self.assertEqual(clip_check.judge("Then KRRJ-1211 stopped.", "Then K R R J twelve ten stopped.",
+                                                  "English", whole, confirmed)["kind"], "identifier")
+        self.assertEqual(clip_check.relied_hearings(line, heard, "English", True, confirmed), [[identifier, form]])
+        self.assertEqual(clip_check.relied_hearings(line, line, "English", True, confirmed), [])   # said as written
+        self.assertNotIn("uncertain", {state for _, state in clip_check.compare_words(line, heard, "English",
+                                                                                     confirmed=confirmed)[0]})
+        # Nothing heard in its place is no hearing to confirm, nor one by which the clip would still not pass.
+        self.assertIsNone(clip_check.hearing_to_confirm("The code KRRJ-1211 opened it.", "The code opened it.",
+                                                        "English", 2, True))
+        looped = "Then Al stosh " + "five " * 40 + "stopped."
+        self.assertEqual(clip_check.whole_line_problem(line, looped, 1.0, "English")["kind"], "identifier")
+        self.assertIsNone(clip_check.hearing_to_confirm(line, looped, "English", 1, True))
 
     def test_code_line_compares_its_other_numbers(self):
         self.assert_result("CVE-143 returned with 12 drones today.", "CVE-143 returned with 99 drones today.",
@@ -9064,7 +9091,7 @@ def _heard_alike(check):
     """A check_fn of check(path, text, language, whole) whose second hearing of a clip says what its first said."""
     first = {}
 
-    def hear(path, text, language, whole, decoding="default"):
+    def hear(path, text, language, whole, decoding="default", **kwargs):
         if decoding != "second":
             first[path] = check(path, text, language, whole)
         return first[path]
@@ -9317,7 +9344,7 @@ class RoutingTests(unittest.TestCase):
                 pm = self.project(clone_engine=clone_engine)
                 heard = {}
 
-                def check(path, text, language, whole, decoding="default"):
+                def check(path, text, language, whole, decoding="default", **kwargs):
                     heard[["CUSTOM", "CLONE"][int(text.rstrip(".")[-1])]] = whole
                     return True, text, None
                 pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=check)
@@ -9353,7 +9380,7 @@ class RoutingTests(unittest.TestCase):
         utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
         heard = []
         pm.clip_checker = clip_check.ClipChecker(
-            pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default": (heard.append(text), (True, text, None))[1])
+            pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (heard.append(text), (True, text, None))[1])
         with mock.patch("project.atomic_json_write", side_effect=PermissionError("locked")):
             with self.assertRaises(PermissionError):
                 pm.resume_interrupted_checks()
@@ -11930,7 +11957,7 @@ class ProjectApiTests(ProjectAppCase):
             f.write(" ".join(texts))
         hear = threading.Event()
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             hear.wait(10)
             return True, text, None
         self.pm.clip_checker = checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check,
@@ -13567,6 +13594,8 @@ class ProjectApiTests(ProjectAppCase):
             "delete": lambda: app.delete_chunk(uid),
             "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, after_uid=uid)),
             "accept": lambda: app.accept_clips(app.AcceptRequest(takes={uid: {"take": "t2", "state": "failed"}}, note="fine")),
+            "confirm hearing": lambda: app.confirm_hearing(uid),
+            "take back hearing": lambda: app.take_back_hearing(uid),
             "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
             "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
             "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
@@ -15565,7 +15594,7 @@ class RenderByUidTests(ProjectAppCase):
         started.clip_checker = self.pm.clip_checker
         self.assertEqual(started.resume_interrupted_checks(), 0)
         self.pm.clip_checker = clip_check.ClipChecker(
-            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default": (True, text, None))
+            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (True, text, None))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips()["checked"], 3)
         self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
@@ -15604,7 +15633,7 @@ class RenderByUidTests(ProjectAppCase):
             return True, text, None
         self.whisper(check)
         self.pm.clip_checker = clip_check.ClipChecker(     # the queue is the job "clip_check", as in the app
-            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default": check(text),
+            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: check(text),
             on_busy=self.pm._checks_busy)
         utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
@@ -15713,7 +15742,7 @@ class RenderByUidTests(ProjectAppCase):
         self.pm.save_check_results()
         pm = project.ProjectManager(self.root)
         pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result,
-                                                 check_fn=lambda path, text, language, whole, decoding="default": check(text))
+                                                 check_fn=lambda path, text, language, whole, decoding="default", **kwargs: check(text))
         return pm
 
     def test_accept_names_the_take_and_the_state_that_the_user_saw(self):
@@ -15865,6 +15894,162 @@ class RenderByUidTests(ProjectAppCase):
             self.assertEqual(pm.resume_interrupted_checks(), 3)
             self.assertEqual({key: pm.check_existing_clips()[key] for key in ("checked", "waiting")},
                              {"checked": 0, "waiting": 3})
+
+
+class ConfirmedHearingTests(ProjectAppCase):
+    """M09: a hearing of an identifier that the user confirms for the book (recognition_variants.json)."""
+    CODE, OTHER = "AL-141-0-CVI-55-(0023)", "AL-141-0-CVI-55-(0024)"
+    HEARD = "Al stosh turok one oh CVI fifty five oh oh twenty three"
+    LINES = (("A", f"The servitor {CODE} spoke.", f"The servitor {HEARD} spoke."),
+             ("A", f"Then {CODE} stopped.", f"Then {HEARD} stopped."),
+             ("A", f"Later {OTHER} waited.", f"Later {HEARD} waited."),
+             ("A", "The code KRRJ-1211 opened the gate.", "The code K R R J twelve ten opened the gate."),
+             ("B", f"And {CODE} left.", f"And {HEARD} left."),
+             ("B", "Nothing else happened here.", "Nothing else happened here."))
+
+    def setUp(self):
+        super().setUp()
+        self.engine = self.pm.engine = _TakeEngine()
+        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"A": {"type": "custom", "voice": "Ryan"}, "B": {"type": "custom", "voice": "Serena"}},
+                                self.app.VOICE_CONFIG_PATH)
+        write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": speaker, "text": text, "instruct": "",
+                               "status": "pending", "audio_path": None} for n, (speaker, text, _) in enumerate(self.LINES)])
+        self.heard = {text: heard for _, text, heard in self.LINES}
+        self.hearings, self.while_heard = [], {}
+
+        def check(path, text, language, whole, confirmed=None, **kwargs):
+            self.hearings.append(confirmed)
+            result = clip_check.judge(text, self.heard[text], language, whole, confirmed or {})
+            if text in self.while_heard:
+                self.while_heard.pop(text)()
+            return result is None, self.heard[text], result
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check,
+                                                      confirmed_fn=self.pm._confirmed_for)
+        self.render([f"u{n}" for n in range(len(self.LINES))])
+
+    def render(self, uids):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch(uids, 1)
+            self.pm.clip_checker.wait()
+            self.pm.save_check_results()
+
+    def states(self):
+        return {c["uid"]: (project.check_state(c), (project.take_check(c) or {}).get("reason"))
+                for c in self.pm.load_chunks()}
+
+    def test_confirmed_hearing_passes_other_rows(self):
+        uncertain = ("uncertain", "identifier")
+        self.assertEqual(self.states(), {**dict.fromkeys(("u0", "u1", "u2", "u3", "u4"), uncertain),
+                                         "u5": ("passed", None)})
+        rendered, before = list(self.engine.texts), self.pm.load_chunks()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sorted(self.pm.confirm_hearing("u0")), ["u0", "u1", "u4"])
+        form = utils.read_json(os.path.join(self.root, "recognition_variants.json"))[self.CODE]
+        self.assertEqual(len(form), 1)
+        self.assertEqual(self.states(), {"u0": ("passed", None), "u1": ("passed", None), "u2": uncertain,
+                                         "u3": uncertain, "u4": ("passed", None), "u5": ("passed", None)})
+        rows = self.pm.load_chunks()
+        self.assertEqual(self.engine.texts, rendered)       # nothing is rendered again, the takes stay
+        self.assertEqual([(r["clip_version"], r["check"]["take"], r["check"]["heard"]) for r in rows],
+                         [(r["clip_version"], r["check"]["take"], r["check"]["heard"]) for r in before])
+        self.assertEqual(rows[1]["check"]["confirmed"], [[self.CODE, form[0]]])
+        self.assertNotIn("confirmed", rows[5]["check"])
+        # A new take heard the same way passes by it at once, and its review compares as the check did.
+        self.render(["u1"])
+        self.assertEqual(self.states()["u1"], ("passed", None))
+        self.assertEqual(self.hearings[-1], {self.CODE: form})
+        review = self.pm.clip_review("u1")[0]
+        self.assertEqual((review["confirmable"], review["confirmed"]), (None, [[self.CODE, form[0]]]))
+        self.assertNotIn("uncertain", {state for _, state in review["line"]})
+
+    def test_a_confirmation_while_a_clip_is_heard_counts_for_it(self):
+        """The hearing of a new take began before the confirmation, or before it was taken back: its result is judged
+        with the confirmed hearings of the moment it is stored."""
+        text = self.LINES[1][1]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.while_heard[text] = lambda: self.pm.confirm_hearing("u0")
+            self.render(["u1"])
+            self.assertEqual(self.hearings[-1], {})
+            self.assertEqual(self.states()["u1"], ("passed", None))
+            self.while_heard[text] = lambda: self.pm.take_back_hearing("u0")
+            self.render(["u1"])
+        self.assertEqual(self.states()["u1"], ("uncertain", "identifier"))
+        self.assertNotIn("confirmed", self.pm.line("u1")[1]["check"])
+
+    def test_other_digits_stay_uncertain(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.confirm_hearing("u1")
+        self.assertEqual(self.states()["u2"], ("uncertain", "identifier"))
+        review = self.pm.clip_review("u2")[0]
+        self.assertEqual(review["confirmable"], {"identifier": self.OTHER, "heard": review["confirmable"]["heard"]})
+
+    def test_confirmation_is_never_per_speaker(self):
+        """A row of another speaker with the identifier passes; one of the same speaker with another stays uncertain."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.confirm_hearing("u0")
+        self.assertEqual((self.states()["u3"], self.states()["u4"]), (("uncertain", "identifier"), ("passed", None)))
+
+    def test_new_project_has_no_confirmed_hearings(self):
+        self.assertEqual(self.pm.confirmed_hearings(), {})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.confirm_hearing("u0")
+            confirmed = self.pm.confirmed_hearings()
+            self.save("hearings")
+            self.upload()       # another book
+            self.assertEqual(self.pm.confirmed_hearings(), {})
+            self.assertFalse(os.path.exists(os.path.join(self.root, "recognition_variants.json")))
+            self.open("hearings")
+        self.assertEqual(self.pm.confirmed_hearings(), confirmed)
+
+    def test_a_confirmation_is_taken_back(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.confirm_hearing("u0")
+            self.assertEqual(sorted(self.pm.take_back_hearing("u4")), ["u0", "u1", "u4"])
+        self.assertEqual(self.pm.confirmed_hearings(), {})
+        self.assertEqual({uid: state for uid, state in self.states().items() if uid != "u5"},
+                         dict.fromkeys(("u0", "u1", "u2", "u3", "u4"), ("uncertain", "identifier")))
+        self.assertNotIn("confirmed", self.pm.line("u0")[1]["check"])
+
+    def test_what_cannot_be_confirmed_or_taken_back(self):
+        """Only an uncertain identifier of the current take, heard as something, is confirmed; only a pass by a
+        confirmed hearing is taken back. A refusal changes nothing."""
+        self.pm.accept_clips(seen_takes(self.pm, ["u4"]), "listened")
+        change_lines(self.pm, {"u1": {"text": f"Then {self.CODE} stopped again."}})
+        for uid, why in (("u5", "its check is not uncertain about an identifier"),
+                         ("u1", "its clip is out of date")):
+            with self.subTest(uid), self.assertRaises(project.HearingRefused) as caught:
+                self.pm.confirm_hearing(uid)
+            self.assertEqual(caught.exception.why, why)
+        with self.assertRaises(project.HearingRefused) as caught:
+            self.pm.take_back_hearing("u0")
+        self.assertEqual(caught.exception.why, "it did not pass by a confirmed hearing")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "recognition_variants.json")))
+        # The edited line keeps its check: the re-evaluation leaves a row whose take is not current.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sorted(self.pm.confirm_hearing("u0")), ["u0", "u4"])
+        self.assertEqual(project.check_state(self.pm.line("u1")[1]), "uncertain")
+        # An accepted row keeps its acceptance when it passes.
+        self.assertEqual((project.check_state(self.pm.line("u4")[1]), self.pm.line("u4")[1]["check"]["accepted"]["note"]),
+                         ("passed", "listened"))
+        self.pm.delete_chunk("u5")
+        for method in ("POST", "DELETE"):
+            reply = self.request(method, "/api/chunks/u5/confirm_hearing")
+            self.assertEqual((reply.status_code, reply.json().get("line_gone")), (409, True), reply.text)
+
+    def test_an_unreadable_file_stops_only_what_needs_it(self):
+        with open(os.path.join(self.root, "recognition_variants.json"), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with self.assertRaises(utils.ProjectFileError):
+            self.pm.confirm_hearing("u0")
+        self.assertIn("recognition_variants.json", self.request("GET", "/api/project/status").json()["error"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.render(["u1", "u5"])
+        rows = {c["uid"]: c for c in self.pm.load_chunks()}
+        self.assertEqual(project.check_state(rows["u5"]), "passed")         # no identifier: heard as always
+        self.assertEqual(project.check_state(rows["u1"]), "unverified")
+        self.assertIn("recognition_variants.json", rows["u1"]["check"]["error"])
+        self.assertEqual(self.save("saved")["name"], "saved")    # a revision leaves it out
 
 
 class VoiceAssetTests(ProjectAppCase):
@@ -18361,7 +18546,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         with open(self.cfg, "w", encoding="utf-8") as f:
             json.dump({"language": language, "tts": tts}, f)
 
-    def _check(self, path, text, language, whole, decoding="default"):
+    def _check(self, path, text, language, whole, decoding="default", **kwargs):
         # The second hearing of a take hears what its first did.
         if decoding == "second":
             return self.first_hearing[path]
@@ -18449,7 +18634,7 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_check_results_reach_readers_at_once_and_the_file_in_one_write(self):
         release = threading.Event()
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             release.wait(5)
             return True, text, None
 
@@ -18500,7 +18685,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         passes. Returns the decodings that line 2 was heard with, in order."""
         left, decodings = list(answers), []
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             if text != self.LINES[1]:
                 return True, text, None
             decodings.append(decoding)
@@ -18588,7 +18773,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self._config(check_clips=True, check_retry_passes=1)
         heard = iter(range(100))
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             if text != self.LINES[1]:
                 return True, text, None
             return False, f"Second line {next(heard)}.", clip_check.check_result("failed", "ends early", next(heard))
@@ -18609,7 +18794,7 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_totals_count_second_hearings_and_uncertain(self):
         unsure = clip_check.check_result("uncertain", "identifier", 1)
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             if text == self.LINES[0]:
                 return False, "The first line.", unsure
             if text == self.LINES[1] and decoding == "default":
@@ -18752,7 +18937,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
                                 self.pm.voice_config_path)
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=lambda path, text, language,
-                                                      whole, decoding="default": (True, " ".join(text.split()[2:]), None))
+                                                      whole, decoding="default", **kwargs: (True, " ".join(text.split()[2:]), None))
         self._render()
         ending, whole = (self.pm.clip_review(uid_at(self.pm, n))[0] for n in (0, 1))
         self.assertEqual(ending["line"][1], ["first", "before"])
@@ -18768,7 +18953,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         the same render_sig, leaves the check of the new take as it is."""
         release = threading.Event()
 
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             release.wait(5)
             return False, "Something else.", _failed("ends early")
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
@@ -18811,7 +18996,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(self.wholes, [])
 
     def test_reason_of_a_failed_check_is_kept(self):
-        def check(path, text, language, whole, decoding="default"):
+        def check(path, text, language, whole, decoding="default", **kwargs):
             return (False, text, _failed("repeats words")) if text == self.LINES[1] else (True, text, None)
 
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)

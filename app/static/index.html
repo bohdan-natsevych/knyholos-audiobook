@@ -1215,6 +1215,8 @@
                 <div class="modal-footer py-2">
                     <span class="me-auto small text-muted" id="clipReviewNote"></span>
                     <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+                    <button type="button" class="btn btn-outline-warning btn-sm d-none" id="clipReviewTakeBack" title="This hearing does not say the identifier: the lines that passed by it are uncertain again"></button>
+                    <button type="button" class="btn btn-outline-success btn-sm d-none" id="clipReviewConfirm" title="What was heard says the identifier: every line of the book heard so passes, without a new render"></button>
                     <button type="button" class="btn btn-success btn-sm" id="clipReviewAccept" title="The line is complete; keep this clip">Accept clip</button>
                 </div>
             </div>
@@ -2587,6 +2589,8 @@
             if (accepted) {
                 html += `<div class="small text-muted mt-1" title="${escapeHtml(check.accepted.note || '')}">${escapeHtml(clipText(check.accepted.note || '', 60))}</div>`
                     + (check.heard != null ? reviewBtn : '');
+            } else if (state === 'passed' && check.confirmed?.length) {
+                html += `<div class="small text-muted mt-1">by a confirmed hearing of ${escapeHtml(check.confirmed[0][0])}</div>` + reviewBtn;
             } else if (state === 'failed' || state === 'uncertain') {
                 html += `<div class="small text-${state === 'failed' ? 'danger' : 'warning'} mt-1">${escapeHtml(check.reason || state)}</div>` + reviewBtn;
             } else if (state === 'unverified') {
@@ -2868,12 +2872,42 @@
                 modal.hide();
                 await acceptClips([{ uid, take: review.clip_version, state: review.state }]);
             };
+            // CLAUDE CODE: A hearing of an identifier that the check was uncertain about counts for the whole book once
+            // confirmed (M09); one by which this clip passed can be taken back.
+            const confirmBtn = document.getElementById('clipReviewConfirm');
+            const confirmable = review.confirmable;
+            confirmBtn.classList.toggle('d-none', !confirmable);
+            if (confirmable) confirmBtn.textContent = `Accept this hearing of «${confirmable.identifier}» for the whole book`;
+            confirmBtn.onclick = () => changeHearing(modal, uid, 'POST',
+                reply => `«${confirmable.heard}» counts as «${confirmable.identifier}» in the whole book now: `
+                    + `${reply.passed.length} line(s) pass.`);
+            const takeBackBtn = document.getElementById('clipReviewTakeBack');
+            const relied = review.confirmed || [];
+            takeBackBtn.classList.toggle('d-none', !relied.length);
+            if (relied.length) takeBackBtn.textContent = `Take back the hearing of «${relied[0][0]}»`;
+            takeBackBtn.onclick = () => changeHearing(modal, uid, 'DELETE',
+                reply => `The hearing «${relied[0][1]}» no longer counts as «${relied[0][0]}»: `
+                    + `${reply.uncertain.length} line(s) are uncertain again.`);
             modalEl.addEventListener('hidden.bs.modal', () => {
                 const audio = modalEl.querySelector('audio');
                 if (audio) audio.pause();
             }, { once: true });
             modal.show();
         };
+
+        // CLAUDE CODE: Confirm (POST) or take back (DELETE) a hearing of an identifier through the line `uid`; `said`
+        // gives the toast of the reply. The lines are loaded again either way: a refusal means they changed.
+        async function changeHearing(modal, uid, method, said) {
+            modal.hide();
+            try {
+                const url = `/api/chunks/${encodeURIComponent(uid)}/confirm_hearing`;
+                const reply = await API._send(method, url, {});
+                showToast(said(reply), 'success', 8000);
+            } catch (e) {
+                showLineError('The hearing was not changed', e);
+            }
+            await loadChunks(false);
+        }
 
         function chunkPollNeeded(chunks) {
             return chunks.some(c => c.status === 'generating' || isChecking(c));

@@ -104,6 +104,9 @@ _WORD = re.compile(r"[^\W_]+(?:['\u2019\u02bc][^\W_]+)*")
 RETRIES = {"ends early": 3, "misses words": 3, "repeats words": 3, "extra words": 3, "too long": 3}
 # Kinds that do not come from the words heard: a second hearing cannot change them.
 _NOT_HEARD = ("too long",)
+# CLAUDE CODE: The project file of the hearings of identifiers confirmed for the book (M09): {identifier as the line
+# writes it: [heard form, ...]}.
+CONFIRMED_FILE = "recognition_variants.json"
 
 
 def _words(text, language=None):
@@ -135,7 +138,8 @@ class _Unit:
     digits), an "abbreviation" (`readings` as word lists) or an "acronym" (`key`). `token`: its word in the first
     alignment; `surface`: its normalized words as written; `tokens`: the whitespace-separated words of the text that
     it stands for; `maybe`: a number that may also be a word, "roman" (a Roman numeral, said as itself by the same
-    letters: "MIX" by "mix") or "word" («семью», said as itself by a word like it: «семья»)."""
+    letters: "MIX" by "mix") or "word" («семью», said as itself by a word like it: «семья»); `written`: an identifier
+    as the line writes it."""
     kind: str
     token: str
     surface: list
@@ -144,6 +148,7 @@ class _Unit:
     key: str = ""
     readings: tuple = ()
     maybe: str = ""
+    written: str = ""
 
 
 def _gap(text):
@@ -256,7 +261,8 @@ def _units(text, language, line):
             units.append(_Unit(kind, " ".join(surface), surface, tokens_of, readings=readings))
         else:
             key = _identifier_key(work[s:e], language)
-            units.append(_Unit(kind, _UNIT + key if kind == "id" else " ".join(surface), surface, tokens_of, key=key))
+            units.append(_Unit(kind, _UNIT + key if kind == "id" else " ".join(surface), surface, tokens_of, key=key,
+                               written=work[s:e] if kind == "id" else ""))
         k += 1
     return units, tokens
 
@@ -299,16 +305,16 @@ def _boundaries(units):
     return [k == 0 or k == len(units) or not (units[k - 1].tokens & units[k].tokens) for k in range(len(units) + 1)]
 
 
-def _compared(expected, heard, language, confirmed=()):
+def _compared(expected, heard, language, confirmed=None):
     """The line and the transcript as the checks compare them (_Compared). Each unit of the line (a number, an
     identifier, an abbreviation, an acronym) takes the stretch of the transcript at its place in the alignment that
     says it (_span_saying); a number, identifier or acronym that is not said takes the heard words in its place that
     no neighbour has, which may be none. An abbreviation or acronym of the transcript that says line words counts as
     them. Then heard words that say a stretch of the line with other word boundaries are replaced by the line's
-    words (_resplit)."""
+    words (_resplit). `confirmed`: {identifier: [heard form, ...]} of the hearings confirmed for the book (M09)."""
     lang = config_store.LANGUAGE_CODES.get(language)
     (line, raw_line), (said, raw_heard) = _units(expected, language, True), _units(heard, language, False)
-    confirmed_keys = {_plain_key(_units(form, language, False)[0], lang) for form in confirmed}
+    confirmed_keys = _confirmed_keys(confirmed, language)
     ops = _alignment([u.token for u in line], [u.token for u in said])
     bounds, line_bounds = _boundaries(said), _boundaries(line)
     anywhere = [True] * len(bounds)
@@ -326,7 +332,7 @@ def _compared(expected, heard, language, confirmed=()):
                 spans[p] = (q - 1, q + 1, True)
             # A number heard as itself may go on into the heard words after it ("26.0": "26 0").
             if unit.kind == "num" and p == i2 - 1 and k + 1 < len(ops) and ops[k + 1][0] in ("insert", "replace"):
-                longer = _span_saying(unit, said, q, ops[k + 1][4], lang, (), anywhere, bounds)
+                longer = _span_saying(unit, said, q, ops[k + 1][4], lang, {}, anywhere, bounds)
                 if longer and longer[0] == q:
                     spans[p] = (*longer, True)
         else:
@@ -360,7 +366,7 @@ def _compared(expected, heard, language, confirmed=()):
     for q, unit in enumerate(said):
         if unit.kind in ("abbreviation", "acronym") and q not in taken:
             tag, i1, i2, j1, j2 = next(op for op in ops if op[3] <= q < op[4])
-            span = None if tag == "equal" else _span_saying(unit, line, i1, i2, lang, (), line_bounds, line_bounds)
+            span = None if tag == "equal" else _span_saying(unit, line, i1, i2, lang, {}, line_bounds, line_bounds)
             if span and all(line[r].kind == "word" for r in range(*span)):
                 heard_as[q] = span
     exp, exp_owners, exp_letters, placed = [], [], [], []
@@ -512,9 +518,10 @@ def _edges(said, bounds, line, line_bounds, p):
 
 def _span_saying(unit, units, a, b, lang, confirmed_keys, starts, ends):
     """The stretch (start, end) of units[a:b] that says `unit`, None for none: the earliest that does, as long as it
-    can be. `starts`, `ends`: whether a stretch may begin or end at each place (_boundaries)."""
+    can be. `starts`, `ends`: whether a stretch may begin or end at each place (_boundaries); `confirmed_keys`:
+    _confirmed_keys."""
     if unit.kind in ("id", "acronym"):
-        return _letters_span(unit.key, units, a, b, lang, confirmed_keys, starts, ends)
+        return _letters_span(unit.key, units, a, b, lang, confirmed_keys.get(unit.key, ()), starts, ends)
     # A number in words is heard as at most one unit more than it has words (a word of it heard in two: «пятью-десятью»);
     # one in digits by its digits and a few words.
     if unit.kind == "num":
@@ -581,8 +588,8 @@ def _words_say(key, words, lang):
 
 def _letters_span(key, units, a, b, lang, confirmed_keys, starts, ends):
     """The stretch (start, end) of units[a:b] that says the identifier or acronym `key`: its letters and digits in order
-    (_letter_options), or a hearing of it confirmed for the book (M09); the earliest, as long as it can be (`starts`,
-    `ends`: _span_saying). None for none."""
+    (_letter_options), or a hearing of it confirmed for the book (M09: `confirmed_keys`, their _plain_key); the
+    earliest, as long as it can be (`starts`, `ends`: _span_saying). None for none."""
     for start in range(a, b):
         if not starts[start]:
             continue
@@ -694,6 +701,64 @@ def _identifier_key(identifier, language):
     return re.sub(r"[\W_]", "", key)
 
 
+def _confirmed_keys(confirmed, language):
+    """{identifier key (_identifier_key): the _plain_key of each of its hearings} of the hearings `confirmed`
+    {identifier: [heard form, ...]} for the book."""
+    lang = config_store.LANGUAGE_CODES.get(language)
+    keys = collections.defaultdict(set)
+    for identifier, forms in (confirmed or {}).items():
+        keys[_identifier_key(identifier, language)].update(_plain_key(_units(form, language, False)[0], lang)
+                                                           for form in forms)
+    return keys
+
+
+def hearing_to_confirm(expected, heard, language, at, whole, confirmed=None):
+    """(the identifier as `expected` writes it, the heard form) of the identifier at the line token `at` (a
+    CheckResult's "at") that the transcript `heard` does not say, with the hearings `confirmed` for the book: the heard
+    tokens in its place, as written (a Roman numeral is one only in capitals). None when no identifier is there,
+    nothing was heard in its place, or the transcript would not pass (judge, `whole`) with that hearing confirmed too:
+    only a clip that is uncertain about nothing else can confirm a hearing (a looped hearing would count its loop as
+    repeated words then).
+    CLAUDE CODE: Only an identifier (find_identifiers) gets a confirmed hearing (M09): never an acronym or a number,
+    whose words or digits the checks compare by their own rules."""
+    compared = _compared(expected, heard, language, confirmed)
+    for pl in compared.placed:
+        if pl.unit.kind == "id" and not pl.said and min(pl.unit.tokens) == at and pl.heard:
+            identifier, form = pl.unit.written, " ".join(compared.raw_heard[t] for t in sorted(pl.heard))
+            more = {**(confirmed or {}), identifier: [*(confirmed or {}).get(identifier, []), form]}
+            return (identifier, form) if judge(expected, heard, language, whole, more) is None else None
+    return None
+
+
+def names_identifier(expected, identifier, language):
+    """Whether the line `expected` has the identifier `identifier`, by its letters and digits (_identifier_key)."""
+    key = _identifier_key(identifier, language)
+    return any(unit.kind == "id" and unit.key == key for unit in _units(expected, language, True)[0])
+
+
+def judge(expected, heard, language, whole, confirmed=None):
+    """The CheckResult of the stored transcript `heard` of a clip of `expected`, None when it passes, as its check
+    judges it (`whole`: whole_line_problem, else ending_problem) with the hearings `confirmed` for the book. The clip's
+    length is not stored, so "too long" is not judged: a take that its check passed or found uncertain is not too long."""
+    if whole:
+        return whole_line_problem(expected, heard, 0, language, confirmed)
+    return ending_problem(expected, heard, language, confirmed)
+
+
+def relied_hearings(expected, heard, language, whole, confirmed):
+    """[[identifier, heard form]] of the hearings `confirmed` for the book without each of which the transcript
+    `heard` of a clip of `expected` would not pass (judge)."""
+    keys = {unit.key for unit in _units(expected, language, True)[0] if unit.kind == "id"}
+    needed = []
+    for identifier, forms in confirmed.items():
+        if _identifier_key(identifier, language) not in keys:
+            continue
+        for form in forms:
+            if judge(expected, heard, language, whole, {**confirmed, identifier: [f for f in forms if f != form]}):
+                needed.append([identifier, form])
+    return needed
+
+
 def _letter(letter, lang):
     """A letter as a transcript in the language has it (a Latin letter in Cyrillic for Russian)."""
     return ref_check.latin_to_cyrillic(letter) if lang == "ru" else letter
@@ -764,7 +829,7 @@ def _heard_from(compared):
     return max(0, i1 - sum(real[:j1]))
 
 
-def ending_problem(expected, heard, language=None, confirmed=()):
+def ending_problem(expected, heard, language=None, confirmed=None):
     """The CheckResult of the ending check of a clip whose last seconds are heard as `heard`, None when it passes:
     "ends early" (_ending_heard), else "identifier" and then "protected word" (uncertain, _problems) inside the heard
     part (_heard_from). Words before it are not judged."""
@@ -907,11 +972,11 @@ def _first_missing(exp, got, ops):
     return None
 
 
-def whole_line_problem(expected, heard, seconds, language=None, confirmed=()):
+def whole_line_problem(expected, heard, seconds, language=None, confirmed=None):
     """What is wrong with a clip of `seconds` whose whole transcript is `heard` for the line `expected`: a CheckResult,
     None when it speaks the line. Failed, the first of "ends early", "misses words", "repeats words", "extra words",
     "too long" (the words outside its units, and each unit as one word); else uncertain, "identifier" for an identifier
-    not heard as written (`confirmed`: hearings of identifiers confirmed for the book), then "protected word"
+    not heard as written (`confirmed`: {identifier: [heard form, ...]} confirmed for the book), then "protected word"
     (_problems)."""
     compared = _compared(expected, heard, language, confirmed)
     exp, got = compared.exp, compared.got
@@ -1027,11 +1092,11 @@ def protected_problem(expected, heard, language):
 _STATE_ORDER = ("uncertain", "missing", "extra", "similar", "same", "before")
 
 
-def compare_words(expected, heard, language=None, whole=True):
+def compare_words(expected, heard, language=None, whole=True, confirmed=None):
     """Word-by-word comparison of a line with the transcript of its clip, for review, as the check compares them
     (_compared), so what made the check fail or be uncertain is what is marked. `whole`: the transcript is of the
     whole clip (the whole-line check), else of its last seconds (the ending check), which judges only its heard part
-    (_heard_from): the words before it are "before".
+    (_heard_from): the words before it are "before". `confirmed`: the hearings confirmed for the book.
 
     Returns (line, heard): lists of [word as written, state]. States: "same" (a number or identifier said in any
     of its forms too); "similar" (a fuzzy match, e.g. a misheard name); "missing" (a line word not heard); "extra"
@@ -1040,7 +1105,7 @@ def compare_words(expected, heard, language=None, whole=True):
     with no letters or digits.
     """
     exp_display, got_display = str(expected or "").split(), str(heard or "").split()
-    compared = _compared(expected, heard, language)
+    compared = _compared(expected, heard, language, confirmed)
     exp, exp_owner, got, got_owner = compared.exp, compared.exp_owners, compared.got, compared.got_owners
     exp_state, got_state = ["missing"] * len(exp), ["extra"] * len(got)
     ops = _alignment(exp, got)
@@ -1101,27 +1166,28 @@ def second_verdict(first, ok, heard, result):
     return False, heard, check_result("uncertain", result["kind"], result["at"])
 
 
-def check_clip(path, text, language, whole=False, decoding="default"):
+def check_clip(path, text, language, whole=False, decoding="default", confirmed=None):
     """(ok, transcript heard, CheckResult or None when ok) for a clip of `text`, spoken in
     `language` (a name in config_store.LANGUAGE_CODES).
 
     whole=False hears the clip's last seconds and checks only its ending (ending_problem); a clip that ends early in
     the first window is heard again in the second (TAIL_WINDOWS_SECONDS), and any other result is final.
-    whole=True hears the whole clip (whole_line_problem). `decoding`: ref_check.DECODINGS."""
+    whole=True hears the whole clip (whole_line_problem). `decoding`: ref_check.DECODINGS; `confirmed`: the hearings
+    of identifiers confirmed for the book."""
     import soundfile as sf
 
     seconds = sf.info(path).duration
     digits, code = has_code(text), config_store.LANGUAGE_CODES[language]
     if whole:
         heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits, decoding=decoding)
-        result = whole_line_problem(text, heard, seconds, language)
+        result = whole_line_problem(text, heard, seconds, language, confirmed)
         return result is None, heard, result
     heard, result = "", None
     for n, window in enumerate(TAIL_WINDOWS_SECONDS):
         if n and seconds <= window:
             break  # this window would hear the same audio again
         heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits, decoding=decoding)
-        result = ending_problem(text, heard, language)
+        result = ending_problem(text, heard, language, confirmed)
         if result is None or result["kind"] != "ends early":
             break
     return result is None, heard, result
@@ -1165,12 +1231,15 @@ class ClipChecker:
     decoding settings right away, as part of the same check (second_verdict; `hearings` 2): Whisper mishears, and
     only a defect heard twice is rendered again. A drop of its job before the second hearing leaves it unheard (ok
     None), since one hearing is no verdict.
+    confirmed_fn(text) gives the hearings of identifiers confirmed for the book that the check of a line with `text`
+    needs (check_clip's `confirmed`), read when its clip is heard; what it raises is an error of the check.
     """
 
-    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None):
+    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None, confirmed_fn=lambda text: {}):
         self._on_result = on_result
         self._on_busy = on_busy
         self._check_fn = check_fn
+        self._confirmed_fn = confirmed_fn
         self._cond = threading.Condition()
         self._queue = []        # the jobs not begun, guarded by _cond
         self._hearing = None    # the job being checked
@@ -1220,14 +1289,15 @@ class ClipChecker:
 
     def _hear(self, job):
         """(ok, heard, CheckResult, hearings) of the take of `job`: one hearing, or two (second_verdict)."""
-        whole = job.policy == "whole_line"
-        ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default")
+        whole, confirmed = job.policy == "whole_line", self._confirmed_fn(job.text)
+        ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default",
+                                           confirmed=confirmed)
         if ok or not hears_again(result):
             return ok, heard, result, 1
         with self._cond:
             if self._dropped:
                 return None, "", None, 1
-        again = self._check_fn(job.file, job.text, job.language, whole, decoding="second")
+        again = self._check_fn(job.file, job.text, job.language, whole, decoding="second", confirmed=confirmed)
         return (*second_verdict(result, *again), 2)
 
     def wait(self, cancel_check=None, mine=lambda job: True):
