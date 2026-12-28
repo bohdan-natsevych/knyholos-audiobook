@@ -12,9 +12,11 @@ import numpy as np
 import soundfile as sf
 
 import audiocpp_design
+import config_store
 import devices
 import drama3_tts
 import routing
+from jobs import stop_if_dropped
 from paths import data_dir, data_path
 from ref_check import reference_problems
 from render_request import RenderRequest, engine_input
@@ -102,6 +104,7 @@ def _one_at_a_time(method):
     @functools.wraps(method)
     def alone(*args, **kwargs):
         with _model_calls:
+            stop_if_dropped()
             return method(*args, **kwargs)
     return alone
 
@@ -261,7 +264,8 @@ class TTSEngine:
         overhead = 10  # role tokens + prefix + special tokens
         lengths = [overhead + clone_prompt_tokens + ref_text_chars // 3 + chars // 3 + self._max_new_tokens
                    for chars in text_chars]
-        cap = effective_batch_cap(self.placement.device, lengths, self._sub_batch_max_items, bytes_per_token)
+        configured = self._sub_batch_max_items or config_store.AUTO_BATCH_LINES
+        cap = effective_batch_cap(self.placement.device, lengths, configured, bytes_per_token)
         print(f"At most {cap} line(s) in one call on {self.placement.device.torch_name} "
               f"({max(lengths)} tokens in the longest, Max Items/Batch {self._sub_batch_max_items or 'auto'})")
         return cap
@@ -642,6 +646,7 @@ class TTSEngine:
             print(f"LoRA adapter loaded from {adapter_path}")
             return model
 
+    @_one_at_a_time
     def unload_models(self):
         """Free all cached local TTS models and clear GPU cache.
 
@@ -844,16 +849,22 @@ class TTSEngine:
         """_design_to with the model in this process."""
         import torch
 
-        model = self._init_local_design()
-        if seed >= 0:
-            torch.manual_seed(seed)
-        wavs, sr = model.generate_voice_design(
-            text=sample_text,
-            instruct=description,
-            language=lang,
-            non_streaming_mode=True,
-            max_new_tokens=2048,
-        )
+        try:
+            model = self._init_local_design()
+            if seed >= 0:
+                torch.manual_seed(seed)
+            wavs, sr = model.generate_voice_design(
+                text=sample_text,
+                instruct=description,
+                language=lang,
+                non_streaming_mode=True,
+                max_new_tokens=2048,
+            )
+        except Exception as e:
+            if not _out_of_memory(e):
+                raise
+            raise RuntimeError("the GPU ran out of memory while it designed the voice: stop other programs that use the "
+                               "GPU, such as the LLM server, or use a shorter sample text, and try again") from e
         if wavs is None or len(wavs) == 0:
             raise RuntimeError("VoiceDesign model returned no audio")
         audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]

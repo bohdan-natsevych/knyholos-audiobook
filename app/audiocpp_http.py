@@ -4,6 +4,8 @@ import json
 import urllib.error
 import urllib.request
 
+from jobs import stop_if_dropped
+
 
 def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, output_path, no_answer_cls=None):
     """POST body to {url}/v1/audio/speech while holding lock and write the returned WAV
@@ -16,6 +18,7 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
                                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                      headers={"Content-Type": "application/json; charset=utf-8"})
     with lock:
+        stop_if_dropped()
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 audio = response.read()

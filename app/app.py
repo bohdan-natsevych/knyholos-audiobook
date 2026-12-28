@@ -48,7 +48,7 @@ import tts
 import voice_assets
 from character_guide import load_for
 from ref_check import reference_problems
-from runtime_stages import runtime_stage, server_stages
+from runtime_stages import persona_stage, runtime_stage, server_stages
 from speaker_names import similar_speakers
 
 # Import ProjectManager
@@ -410,6 +410,10 @@ async def get_runtime():
         local["design"] = True
     else:
         servers["design"] = config["tts"]["voice_design_url"]
+    # CLAUDE CODE: Persona generation designs with a model in its own process, which reports nothing.
+    designs_elsewhere = "design" in local and project_manager.jobs.active("persona") is not None
+    if designs_elsewhere:
+        del local["design"]
     loaded = {placement.model_id == routing.QWEN_DESIGN_MODEL: placement for placement in tts.placements()}
     device, detail = None, None
 
@@ -430,6 +434,8 @@ async def get_runtime():
         placement = loaded.get(design)
         stages[stage] = (runtime_stage(here, placement.device, placement.precision) if placement else
                          runtime_stage(here, device, detail=detail))
+    if designs_elsewhere:
+        stages["design"] = await asyncio.to_thread(lambda: persona_stage(jobs.stage_pid(DATA_DIR, "persona")))
     stages["whisper"] = runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
                                        ref_check.is_loaded() else "Not loaded yet: the first clip check loads it.")
     return {"stages": {stage: stages[stage] for stage in ("tts", "whisper", "llm", "drama3", "design")}}
@@ -2158,7 +2164,8 @@ async def unload_models_endpoint():
     engine = project_manager.engine
     if engine is None:
         return {"status": "noop", "unloaded": []}
-    unloaded = engine.unload_models()
+    # CLAUDE CODE: In a thread: it waits for the call of a model that runs, as the Designer's preview does.
+    unloaded = await run_in_threadpool(engine.unload_models)
     return {"status": "ok", "unloaded": unloaded}
 
 @app.post("/api/export_audacity")

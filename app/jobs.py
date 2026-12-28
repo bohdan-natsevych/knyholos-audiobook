@@ -75,6 +75,28 @@ class JobFailed(Exception):
         self.outputs = outputs
 
 
+# CLAUDE CODE: An engine renders one call at a time, so a render can wait long for its turn and be cancelled meanwhile.
+_dropped = threading.local()
+
+
+@contextlib.contextmanager
+def dropped_when(cancelled):
+    """Work of this thread that gets its turn at an engine (stop_if_dropped) while `cancelled` (None: never) is true
+    is not done: it raises JobCancelled."""
+    _dropped.cancelled = cancelled
+    try:
+        yield
+    finally:
+        _dropped.cancelled = None
+
+
+def stop_if_dropped():
+    """What an engine asks when it holds its lock, before the work that the lock is for."""
+    cancelled = getattr(_dropped, "cancelled", None)
+    if cancelled and cancelled():
+        raise JobCancelled()
+
+
 @dataclasses.dataclass(eq=False)
 class Job:
     kind: str
@@ -268,6 +290,15 @@ def running_stage(data_dir: str) -> str | None:
     except TimeoutError:
         kind = _read_stage_run(path).get("kind")
         return kind if kind in STAGES else "script"     # the one that changes most
+
+
+def stage_pid(data_dir: str, kind: str) -> int | None:
+    """The pid of the process of the stage `kind` that works on the data root, else None, also while it has not
+    said it yet."""
+    if running_stage(data_dir) != kind:
+        return None
+    run = _read_stage_run(os.path.join(data_dir, STAGE_RUN_FILE))
+    return run.get("pid") if run.get("kind") == kind and run.get("exit_code") is None else None
 
 
 def wait_for_stage(data_dir: str, cancel: threading.Event) -> int | None:

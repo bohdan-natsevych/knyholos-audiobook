@@ -6946,7 +6946,7 @@ class DeviceTests(unittest.TestCase):
 
     def estimate(self, setting, precision="bfloat16"):
         """How many lines the engine puts into one call of a model that is loaded on this device."""
-        engine = tts.TTSEngine(_settings(device=setting, sub_batch_max_items=0))
+        engine = tts.TTSEngine(_settings(device=setting, sub_batch_max_items=10 ** 6))      # the memory decides
         engine.placement = tts.Placement("model", devices.resolve(setting), precision)
         with contextlib.redirect_stdout(io.StringIO()):
             return engine._batch_cap(self.MODEL, [300])
@@ -10087,6 +10087,32 @@ class BatchCapTests(unittest.TestCase):
                 self.assertEqual(self.sizes(voice, texts, sub_batch_enabled=True), [4, 2])
                 self.assertEqual(self.sizes(voice, texts, sub_batch_enabled=False), [6])
 
+    def test_max_items_0_is_16_lines_at_most(self):
+        lines = [f"Line {n}." for n in range(20)]
+        for voice in self.voices:
+            with self.subTest(voice):
+                self.assertEqual(self.sizes(voice, lines, sub_batch_max_items=0), [16, 4])
+
+    def test_unloading_waits_for_the_call_of_a_model(self):
+        with self.engine() as (engine, _):
+            engine._local_custom_model = object()
+            unload = threading.Thread(target=engine.unload_models)
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(engine, "_clear_gpu_cache"):
+                with tts._model_calls:
+                    unload.start()
+                    unload.join(0.2)
+                    self.assertEqual((unload.is_alive(), engine.placement is None), (True, False))
+                unload.join(5)
+            self.assertEqual((unload.is_alive(), engine.placement), (False, None))
+
+    def test_a_voice_design_that_runs_out_of_memory_says_what_to_do(self):
+        engine = tts.TTSEngine(_settings(voice_design_engine="pytorch"))
+        model = mock.Mock()
+        model.generate_voice_design.side_effect = RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB.")
+        with (mock.patch.object(engine, "_init_local_design", return_value=model),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "stop other programs")):
+            engine.generate_voice_design("Low.", "Hello.")
+
     def test_calls_of_the_models_in_this_process_run_one_at_a_time(self):
         """Each fits the GPU alone; together they do not, and the seed is torch's, one for all."""
         active, most, guard = 0, 0, threading.Lock()
@@ -10195,6 +10221,38 @@ class RenderRequestTests(unittest.TestCase):
                                      sorted(expected(text) for text in (self.HALVES if how == "halves" else [self.LINE])))
                     if how in ("line", "parallel", "batch"):
                         self.assertEqual({s[2] for s in sent}, {3})
+
+    def test_a_line_that_waits_for_the_engine_is_not_rendered_after_a_cancel(self):
+        """The engines render one line at a time, so the other workers only wait for their turn."""
+        server = _FakeDrama3Server()
+        self.addCleanup(server.close)
+        uids = [f"u{n}" for n in range(6)]
+        for name, cfg in (("drama3", {"drama3_url": server.url}), ("qwen", {"clone_engine": "qwen"})):
+            with self.subTest(name):
+                utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, **cfg}}, self.config)
+                utils.atomic_json_write({"A": self.clone}, os.path.join(self.root, "voice_config.json"))
+                pm = project.ProjectManager(self.root)
+                write_lines(pm, [{"id": n, "uid": uid, "speaker": "A", "text": self.LINE, "instruct": "",
+                                  "status": "pending", "audio_path": None} for n, uid in enumerate(uids)])
+                cancelled, rendered = threading.Event(), []
+
+                def cancel_in_the_first_line(*args):
+                    rendered.append(1)
+                    time.sleep(0.2)     # the other workers come to wait
+                    cancelled.set()
+                    return False
+                with contextlib.redirect_stdout(io.StringIO()):
+                    engine, _ = pm.engine_and_settings()
+                    if name == "qwen":
+                        with _CapturedRequests(engine) as captured:
+                            captured.before_call = cancel_in_the_first_line
+                            results = pm.generate_chunks_parallel(uids, 6, cancel_check=cancelled.is_set)
+                    else:
+                        server.refuse = lambda body: body["input"] != "OK." and cancel_in_the_first_line()
+                        results = pm.generate_chunks_parallel(uids, 6, cancel_check=cancelled.is_set)
+                self.assertEqual((len(rendered), len(results["completed"]), len(results["cancelled"]), results["failed"],
+                                  results["attempts"]), (1, 1, 5, [], 1))
+                self.assertEqual(sorted(c["status"] for c in pm.load_chunks()), ["done"] + ["pending"] * 5)
 
     def test_the_seed_of_a_line_and_its_record(self):
         """The voice's, else the batch's, else a drawn one; a retry draws a new one. The line says which."""
@@ -12661,6 +12719,40 @@ class ProjectApiTests(ProjectAppCase):
             local = self.runtime()["tts"]
         self.assertIsNone(local["device"])
         self.assertIn("PyTorch", local["detail"])
+
+    def test_runtime_names_the_process_that_designs_voices_during_persona_generation(self):
+        """It loads the model itself: the app knows its pid, and its card as that of a server."""
+        import psutil
+        path = os.path.join(self.root, jobs.STAGE_RUN_FILE)
+
+        def design(apps=(), **tts_cfg):
+            return self.runtime(apps=apps, **{"voice_design_engine": "pytorch", **tts_cfg})["design"]
+        with self.running("persona"):
+            # What an earlier run left says nothing while no stage process holds the data root.
+            utils.atomic_json_write({"kind": "persona", "pid": 20, "exit_code": None}, path)
+            unknown = design()
+            self.assertEqual((unknown["process"], unknown["device"], unknown["precision"]), (None, None, None))
+            self.assertIn("Persona generation", unknown["detail"])
+            with utils.file_lock(path):
+                utils.atomic_json_write({"kind": "persona", "pid": 21, "exit_code": None}, path)
+                loaded = design(apps=["21, GPU-00000000-aaaa"])
+                self.assertEqual((loaded["process"], loaded["device"]["uuid"], loaded["precision"]),
+                                 ({"pid": 21, "name": "server21.exe"}, "GPU-00000000-aaaa", None))
+                self.assertIn("persona generation process", loaded["detail"])
+                idle = design()
+                self.assertEqual((idle["process"]["pid"], idle["device"], idle["precision"]), (21, None, None))
+                self.assertIn("nvidia-smi", idle["detail"])
+                self.assertIn("not running", design(voice_design_engine="audiocpp")["detail"])
+        after = design()
+        self.assertEqual((after["process"]["pid"], after["device"]["index"]), (os.getpid(), 0))
+
+    def test_unloading_does_not_hold_the_event_loop(self):
+        def on_a_thread():
+            with self.assertRaises(RuntimeError, msg="it blocks the event loop"):
+                asyncio.get_running_loop()
+            return ["qwen"]
+        self.pm.engine.unload_models = on_a_thread
+        self.assertEqual(self.request("POST", "/api/unload").json(), {"status": "ok", "unloaded": ["qwen"]})
 
     def test_a_job_cancelled_before_its_first_line_changes_nothing(self):
         before = self.read("chunks.json")

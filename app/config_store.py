@@ -86,6 +86,9 @@ class LLMConfig(_Settings):
     model_name: str = "qwen4-35b-a3b"
 
 
+AUTO_BATCH_LINES = 16       # the most lines of a call with tts.sub_batch_max_items 0
+
+
 class TTSConfig(_Settings):
     mode: Annotated[str, offered("tts_modes")] = "local"
     url: str = "http://127.0.0.1:7860"  # "external" mode only
@@ -141,7 +144,7 @@ class TTSConfig(_Settings):
     @property
     def batch_lines(self) -> int:
         """How many lines a batch render gives the engine at a time, and so the most that one call can get."""
-        return self.sub_batch_max_items or 16
+        return self.sub_batch_max_items or AUTO_BATCH_LINES
 
 
 class GenerationConfig(_Settings):

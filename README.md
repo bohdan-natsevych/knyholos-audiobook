@@ -370,7 +370,7 @@ A clip that the check cannot judge is **uncertain**, not failed: a code, a numbe
 Alexandria offers two methods for batch rendering audio. Both, and **Gen** on a single line, send the engine the same text, direction and seed for a line: the seed of its voice, else the **Batch Seed**, else a random one. The seed that made a clip and where it came from are kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`); a retry after a failed clip check always takes a random one.
 
 #### Render Pending (Standard)
-The default rendering mode. Sends individual TTS calls in parallel using the configured worker count.
+The Editor's button, which renders as Batch (Fast) below does. The API also has `/api/generate_batch`, which sends one TTS call per line, `tts.parallel_workers` of them at a time.
 
 - **Voice cloning support** - Works with both custom voices and cloned voices
 

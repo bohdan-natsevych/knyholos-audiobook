@@ -47,11 +47,17 @@ def _listening_process(url: str) -> tuple[dict | None, str | None]:
     pid = min(found, key=lambda c: c.laddr.ip in ("0.0.0.0", "::")).pid
     if not pid:
         return None, "The system does not say which process serves its address."
+    return _process(pid), None
+
+
+def _process(pid: int) -> dict:
+    """{"pid", "name"}; the name is None when the system does not say it."""
     try:
+        import psutil
         name = psutil.Process(pid).name()
-    except psutil.Error:
+    except Exception:       # psutil is not installed, or the system does not say
         name = None
-    return {"pid": pid, "name": name}, None
+    return {"pid": pid, "name": name}
 
 
 def server_stages(urls: Dict[str, str]) -> Dict[str, dict]:
@@ -60,17 +66,30 @@ def server_stages(urls: Dict[str, str]) -> Dict[str, dict]:
     serving = any(process for process, _ in processes.values())
     of_process, cards = (devices.cards_of_processes(), devices.cards()) if serving else (None, None)
 
-    def described(process, problem):
-        if not process:
-            return runtime_stage(detail=problem)
-        uuids = sorted((of_process or {}).get(process["pid"], ()))
-        if of_process is None or cards is None:
-            return runtime_stage(process, detail="nvidia-smi does not answer, and the server does not say its device and precision.")
-        if len(uuids) != 1 or uuids[0] not in cards:
-            return runtime_stage(process, detail=(
-                f"It uses {len(uuids)} GPUs: {', '.join(uuids)}." if len(uuids) > 1 else
-                "nvidia-smi names no GPU for this process, and the server does not say its device and precision."))
-        card = cards[uuids[0]]
-        return runtime_stage(process, devices.Device(None, "cuda", card["name"], uuids[0], card["total_bytes"]), detail=(
-            "The server does not say its precision, nor which part of its model is in RAM."))
-    return {stage: described(*found) for stage, found in processes.items()}
+    return {stage: _described(process, of_process, cards, "the server",
+                              "The server does not say its precision, nor which part of its model is in RAM.")
+            if process else runtime_stage(detail=problem) for stage, (process, problem) in processes.items()}
+
+
+def persona_stage(pid: int | None) -> dict:
+    """The stage of voice design while persona generation runs, in the process `pid` (None: not known), which loads
+    the model itself."""
+    if not pid:
+        return runtime_stage(detail="Persona generation is running, which designs voices in a process of its own, and "
+                                    "which process that is is not known yet.")
+    return _described(_process(pid), devices.cards_of_processes(), devices.cards(), "the persona generation process",
+                      "It is the persona generation process, which does not say its precision.")
+
+
+def _described(process, of_process, cards, who, known) -> dict:
+    """The stage of the process of another program, by what nvidia-smi says (devices.cards_of_processes, cards).
+    `who` it is, and what is not `known` of it even with its card."""
+    if of_process is None or cards is None:
+        return runtime_stage(process, detail=f"nvidia-smi does not answer, and {who} does not say its device and precision.")
+    uuids = sorted(of_process.get(process["pid"], ()))
+    if len(uuids) != 1 or uuids[0] not in cards:
+        return runtime_stage(process, detail=(
+            f"It uses {len(uuids)} GPUs: {', '.join(uuids)}." if len(uuids) > 1 else
+            f"nvidia-smi names no GPU for this process, and {who} does not say its device and precision."))
+    card = cards[uuids[0]]
+    return runtime_stage(process, devices.Device(None, "cuda", card["name"], uuids[0], card["total_bytes"]), detail=known)

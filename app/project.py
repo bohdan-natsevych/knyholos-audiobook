@@ -31,7 +31,7 @@ from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_s
                    lines_lock, project_book, read_book, read_json_list, read_json_object, read_lines, read_narration,
                    replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
-from jobs import JobCancelled, JobRegistry
+from jobs import JobCancelled, JobRegistry, dropped_when
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
                             segments_for, split_in_two, split_long_text, text_budget)
 from tts import TTSEngine, sanitize_filename
@@ -2104,16 +2104,20 @@ class ProjectManager:
         fields["clip_bytes"] = size
         return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
 
-    def generate_chunk_audio(self, uid, expected=None, results=None):
+    def generate_chunk_audio(self, uid, expected=None, results=None, cancel_check=None):
         """Render the line `uid` as it is now. A batch render names the RowSnapshot that it took of the line when it
         began: the line is rendered only while that holds. `results` (new_results) gets the end.
-        Returns (RENDERED, its clip), (FAILED, why not) or (INVALIDATED, why the line got nothing)."""
+        Returns (RENDERED, its clip), (FAILED, why not) or (INVALIDATED, why the line got nothing), or None when
+        `cancel_check` was true once the engine had time for the line, which is then left as it was."""
         results = self.new_results() if results is None else results
-        outcome, detail, row = self._generate_line(uid, expected, results)
+        ended = self._generate_line(uid, expected, results, cancel_check)
+        if ended is None:
+            return None
+        outcome, detail, row = ended
         self._count(results, uid, outcome, detail, row)
         return outcome, detail
 
-    def _generate_line(self, uid, expected, results):
+    def _generate_line(self, uid, expected, results, cancel_check):
         """generate_chunk_audio without the count of its end; returns also the RowSnapshot, None when the render did
         not begin."""
         try:
@@ -2139,9 +2143,12 @@ class ProjectManager:
             self._write_lines(chunks)
             self._rendering.add(row)
             results["attempts"] += bool(engine and not row.error)
-        end, check, failed = _RenderEnd(row), None, None
+        end, check, failed, dropped = _RenderEnd(row), None, None, False
         try:
-            end.fields, check = self._render_line(row, engine, voice_config, config)
+            end.fields, check = self._render_line(row, engine, voice_config, config, cancel_check)
+        except JobCancelled:
+            dropped = True      # an end without fields releases the line
+            results["attempts"] -= 1
         except Exception as e:
             print(f"Line {uid} was not rendered: {e}")
             failed = str(e)
@@ -2150,6 +2157,8 @@ class ProjectManager:
             rank = clip_check.LINE_RANK if expected is None else clip_check.BATCH_RANK
             why = self._end_renders([end], lambda outdated: check and uid not in outdated and self._submit_checks(
                 [check], config, results["checks"], rank)).get(uid)
+        if dropped:
+            return None
         if why:
             print(f"Line {uid} gets nothing of its render: {why}")
             return INVALIDATED, why, row
@@ -2158,7 +2167,7 @@ class ProjectManager:
         self._note_unheard(results, uid, end.fields)
         return RENDERED, end.fields["audio_path"], row
 
-    def _render_line(self, row, engine, voice_config, config):
+    def _render_line(self, row, engine, voice_config, config, cancel_check):
         """_rendered_fields of a line that generate_chunk_audio marked "generating"; raises when it cannot be
         rendered."""
         if not engine:
@@ -2178,7 +2187,9 @@ class ProjectManager:
             requests = row.lines.requests(row.content())
             parts = [f"{temp_path[:-4]}_{n}.wav" for n in range(len(requests))]
             for request, path in zip(requests, parts):
-                engine.generate_voice(request, row.canonical, voice_config, path)
+                # CLAUDE CODE: A line that has its first part is rendered to its end.
+                with dropped_when(cancel_check if path == parts[0] else None):
+                    engine.generate_voice(request, row.canonical, voice_config, path)
             return self._rendered_fields(_join_parts(parts, temp_path), row, requests[0], config)
         finally:
             for path in (temp_path, *parts):
@@ -2703,11 +2714,11 @@ class ProjectManager:
                 progress_callback(results, total)
 
         def render(row):
-            # CLAUDE CODE: A line is marked only when its own render starts, so a cancel, which lets
-            # the renders that have started end, leaves the others as they were.
+            # CLAUDE CODE: A line is marked only when a worker takes it, and released when a cancel
+            # comes before the engine gets to it: the others stay as they were.
             if cancel_check and cancel_check():
                 return None
-            return self.generate_chunk_audio(row.uid, row, results)
+            return self.generate_chunk_audio(row.uid, row, results, cancel_check)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(render, row): row.uid for row in rows if row.uid not in unusable}
@@ -2898,9 +2909,9 @@ class ProjectManager:
             results["audio_seconds"] += self._clip_seconds(end.fields["audio_path"])
             return check
 
-        # CLAUDE CODE: The engine reports each line when its clip is written: the clip is
-        # stored and its check starts at once, while the batch renders on. Its end waits in _unsaved_clips (where a check result
-        # that comes first is applied) and is recorded with the batch.
+        # CLAUDE CODE: The engine reports each line when its clip is written: the clip is stored and its check starts at
+        # once, while the batch renders on. Its end waits in _unsaved_clips (where a check result that comes first is
+        # applied) and is recorded with the batch.
         def on_item(part):
             uid = line_of[part]
             waiting[uid].discard(part)
