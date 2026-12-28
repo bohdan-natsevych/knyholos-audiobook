@@ -1481,6 +1481,8 @@ def test_get_chunks():
     if not isinstance(data, list):
         raise TestFailure(f"Expected list, got {type(data).__name__}")
     shared["has_chunks"] = len(data) > 0
+    if [row for row in data if not isinstance(row.get("check_blocks"), bool)]:
+        raise TestFailure("A line does not say whether its check keeps its clip out of a final (check_blocks)")
     if data:
         shared["chunk0_original"] = {
             "text": data[0].get("text", ""),

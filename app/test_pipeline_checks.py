@@ -10677,7 +10677,7 @@ class CurrentClipTests(unittest.TestCase):
         self.save(self.edited("C", voice="Aiden"))
         self.assertEqual(self.pm.reset_interrupted_renders(), 4)
         self.assertEqual(self.saved_statuses(), ["done", "pending", "pending", "done"])
-        self.assertTrue(project.check_failed(self.pm.load_chunks()[0]))     # the clip keeps its failed check
+        self.assertTrue(project.check_failed(self.pm.load_chunks()[0], True))     # the clip keeps its failed check
 
     def test_lines_left_generating_wait_while_their_clips_cannot_be_judged(self):
         """At the start the settings, the voices or a reference may be unreadable: those lines stay "generating" until
@@ -11372,7 +11372,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
         self.pm.update_chunk(uid_at(self.pm, 1), {"instruct": "tense"})
         line = self.pm.load_chunks()[1]
-        self.assertEqual((line["status"], project.check_failed(line)), ("done", True))
+        self.assertEqual((line["status"], project.check_failed(line, True)), ("done", True))
         # Saving unchanged fields (the Editor saves a row before rendering it) keeps the status.
         self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Three!", "instruct": "", "speaker": "A"})
         self.assertEqual(self.pm.load_chunks()[2]["status"], "done")
@@ -11588,7 +11588,7 @@ class ProjectTests(unittest.TestCase):
         with mock.patch.object(clip_check, "needs_check", lambda text, policy: True):
             line, lines = self.pm.load_chunks()[0], self.pm._lines_now()
             fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", lines.signature(line),
-                                             _request("One."), _settings(), lines.voice(line)[1])
+                                             _request("One."), lines.voice(line)[1])
         uid = line["uid"]
         change_lines(self.pm, {uid: fields})
         self.pm._apply_check_result(self.pm._check_job({"uid": uid, "text": "One.", **fields}, lines.voice(line)[1]),
@@ -15034,7 +15034,7 @@ class ProjectApiTests(ProjectAppCase):
             with mock.patch.object(clip_check, "needs_check", lambda text, policy: True):
                 line, lines = self.pm.load_chunks()[0], self.pm._lines_now()
                 fields, _ = self.pm._clip_fields("One.", "voicelines/x.wav", lines.signature(line),
-                                                 _request("One."), _settings(), lines.voice(line)[1])
+                                                 _request("One."), lines.voice(line)[1])
             uid = line["uid"]
             change_lines(self.pm, {uid: fields})
             self.pm._apply_check_result(self.pm._check_job({"uid": uid, "text": "One.", **fields}, lines.voice(line)[1]),
@@ -15478,6 +15478,8 @@ class ExportTests(ProjectAppCase):
         self.exported()
         take = self.pm.load_chunks()[1]["clip_version"]
         change_lines(self.pm, {uid: {"check": project.new_check("failed", take, "ends early")}})
+        self.assertEqual(len(self.content()), size)     # the checks are off
+        self.configure(check_clips=True)
         self.assertIn("have a clip that no check passed: #2 (ends early)", self.download()[1])
         change_lines(self.pm, {uid: {"check": project.new_check("passed", take)}})
         self.assertEqual(len(self.content()), size)
@@ -16433,7 +16435,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.assertEqual((len(heard), [t for t in self.engine.texts if not t.endswith(("0.", "2."))]), (checked, texts))
                 row = self.pm.load_chunks()[1]
                 # The line keeps the take that failed, with its check.
-                self.assertEqual((row["status"], row.get("error"), row["instruct"], project.check_failed(row)),
+                self.assertEqual((row["status"], row.get("error"), row["instruct"], project.check_failed(row, True)),
                                  ("pending", None, "Louder.", True) if during else ("done", None, "", True))
                 self.pm.save_check_results()
                 self.assert_clips_belong_to_their_rows()
@@ -16627,8 +16629,8 @@ class RenderByUidTests(ProjectAppCase):
                              "u6": "it has no text", "u7": "it lost its speaker in a failed script chunk"})
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()],
                                  ["done", "done", "done", "done", "pending", "error", "pending", "pending"])
-                self.assertEqual([project.check_failed(c) for c in self.pm.load_chunks()[2:4]], [True, True])
-                self.assertIn("8 line(s) requested: 2 done (0 of them not checked), 3 failed, 0 uncertain, 0 cancelled, "
+                self.assertEqual([project.check_failed(c, True) for c in self.pm.load_chunks()[2:4]], [True, True])
+                self.assertIn("8 line(s) requested: 2 done, 3 failed, 0 uncertain, 0 cancelled, "
                               "2 skipped, 1 changed meanwhile; 11 render(s), 7 clip(s) heard twice", job.logs[-1])
 
     def test_identical_failures_have_their_own_ids(self):
@@ -17125,7 +17127,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(self.state(), ("done", "failed", False))
         self.assertEqual((row["error"], row["check"]["take"], row["check"]["reason"], row["check"]["heard"],
                           row["check"]["accepted"]), (None, row["clip_version"], "ends early", "This is", None))
-        self.assertTrue(project.check_failed(row))
+        self.assertTrue(project.check_failed(row, True))
         self.assertEqual((job.state, job.outputs["failed"]), ("failed", 1))
         self.assertIn("#1 (ends early)", self.final_export())
         self.assertIn("2 of 3 lines have no up-to-date audio", self.final_export(allow_partial=True))   # nor has a preview any
@@ -17138,7 +17140,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(self.state(), ("done", "failed", True))
         self.assertEqual((old["check"]["accepted"]["take"], old["check"]["accepted"]["note"]),
                          (old["clip_version"], "the name is misheard"))
-        self.assertFalse(project.check_failed(old))
+        self.assertFalse(project.check_failed(old, True))
         self.render_job("line", ["u0"])     # a new take, which fails too
         row = self.pm.line("u0")[1]
         self.assertNotEqual(row["clip_version"], old["clip_version"])
@@ -17218,17 +17220,19 @@ class RenderByUidTests(ProjectAppCase):
         self.whisper(lambda text: (heard.append(text), (True, text, None))[1])
         utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
-        why = f"its clip was not checked: {project.CHECKS_OFF}"
-        self.assert_ended(job, "succeeded", requested=3, done=3, unverified=3, attempts=3,
-                          reasons={"u0": why, "u1": why, "u2": why})
-        self.assertIn("The clip checks are off", "\n".join(job.logs))
+        self.assert_ended(job, "succeeded", requested=3, done=3, attempts=3)
+        self.assertNotRegex("\n".join(job.logs), "check")
         self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], [("done", "unverified", False)] * 3)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.resume_interrupted_checks(), 0)    # a start with the checks off
+        self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
+        with mock.patch.object(self.app, "_queue_unheard_clips"):
+            self.switch_checks(True)
         refusal = self.final_export()
-        for words in ("#1 (not checked: the clip checks are off)", "switch the clip checks on", "Check Clips", "Accept"):
+        for words in ("#1 (not checked: the clip checks are off)", "press Check Clips", "Accept"):
             self.assertIn(words, refusal)
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u1", "u2"])
+        self.switch_checks(False)
         self.assertEqual(self.request("POST", "/api/config", {"tts": {"check_clips": True}}).status_code, 200)
         self.pm.clip_checker.wait()
         self.assertEqual(sorted(heard), [f"This is line number {n}." for n in range(3)])
@@ -17386,7 +17390,7 @@ class RenderByUidTests(ProjectAppCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips()["failed"], {"u0": "ends early"})
         self.assertEqual(self.state("u0"), ("done", "failed", False))       # listed again
-        self.assertTrue(project.check_failed(self.pm.line("u0")[1]))
+        self.assertTrue(project.check_failed(self.pm.line("u0")[1], True))
         self.assertEqual(unchecked_uids(self.pm), ["u0"])
         self.assertIn("#1 (ends early)", self.final_export())
         self.assertEqual(self.state("u1"), ("done", "passed", True))
@@ -17466,16 +17470,170 @@ class RenderByUidTests(ProjectAppCase):
         go.set()
         thread.join(30)
 
-    def test_a_render_with_the_checks_off_counts_its_unheard_clips(self):
-        self.new_lines([f"This is line number {n}." for n in range(3)])
-        job = self.render_job("/api/generate_batch_fast", ["u0", "u1"])     # the checks are off
-        why = f"its clip was not checked: {project.CHECKS_OFF}"
-        self.assert_ended(job, "succeeded", requested=2, done=2, unverified=2, attempts=2, reasons={"u0": why, "u1": why})
-        self.assertIn("2 done (2 of them not checked)", job.logs[-1])
+    # --- The checks switched off: no check blocks anything --------------------
+
+    def switch_checks(self, on):
+        """Save the setting as Setup does; the fake engine stays."""
+        with mock.patch.object(self.pm, "reset_engine", lambda save: save()):
+            reply = self.request("POST", "/api/config", {"tts": {"check_clips": on}})
+        self.assertEqual(reply.status_code, 200, reply.text)
+
+    def held_whisper(self, check):
+        """whisper(check), whose first hearing waits: returns (it has begun, let it go on)."""
+        hearing, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def held(text):
+            if not hearing.is_set():
+                hearing.set()
+                release.wait(20)
+            return check(text)
+        self.whisper(held)
+        return hearing, release
+
+    def test_with_the_checks_off_every_rendered_clip_goes_into_a_final(self):
+        """Clips that nobody heard, that failed and that are uncertain; what they are stays as it is."""
+        found = {"This is line number 0.": _failed("ends early"), "This is line number 1.": clip_check.check_result("uncertain", "identifier", 0)}
+        self.whisper(lambda text: (text not in found, "This is", found.get(text)))
+        self.render_job("/api/generate_batch_fast", ["u0", "u1"])
+        self.render_job("line", ["u0"])
+        utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
+        self.render_job("line", ["u2"])
+        rows = self.request("GET", "/api/chunks").json()
+        self.assertEqual([row["check_blocks"] for row in rows], [False] * 3)
+        states = [("done", "failed", False), ("done", "uncertain", False), ("done", "unverified", False)]
+        self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], states)
+        for allow_partial in (False, True):
+            self.assertEqual(self.final_export(allow_partial), ["u0", "u1", "u2"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok, message = self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()), allow_partial=True)
+        self.assertEqual((ok, "PARTIAL" in message), (True, False), message)
+        self.assertFalse(self.pm.clip_review("u0")[0]["can_accept"])
+        stages = self.request("GET", "/api/project/status").json()["stages"]
+        self.assertEqual((stages["to_render"], stages["unheard"]), ([], 0))
+        # A line that is not rendered still blocks.
+        self.pm.update_chunk("u2", {"instruct": "Softly."})
+        self.assertIn("#3 (out of date)", self.final_export())
+        self.assertEqual(self.request("GET", "/api/project/status").json()["stages"]["to_render"], ["u2"])
+        # On again, the gate holds again, and no state was made up.
+        self.render_job("line", ["u2"])
+        utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
+        self.assertEqual([row["check_blocks"] for row in self.request("GET", "/api/chunks").json()], [True] * 3)
+        self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], states)
+        self.assertIn("3 of 3 lines have a clip that no check passed", self.final_export())
+        self.assertTrue(self.pm.clip_review("u0")[0]["can_accept"])
+        stages = self.request("GET", "/api/project/status").json()["stages"]
+        self.assertEqual((stages["to_render"], stages["unheard"]), (["u0"], 1))
+        # Nothing says that the checks are off while the settings cannot be used.
+        with open(self.config, "w") as f:
+            f.write("{broken")
+        self.assertTrue(self.pm.checks_on())
+        with self.assertRaises(utils.ProjectFileError):
+            self.final_export()
+
+    def test_a_final_made_with_the_checks_off_is_outdated_once_they_are_on(self):
+        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
+        self.switch_checks(False)
+        with mock.patch.object(self.app, "_require_text_integrity", lambda: text_integrity.lines_digest(self.pm.load_chunks())), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()))[0])
+            self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
+            self.switch_checks(True)
+            final = self.request("GET", "/api/exports").json()["final"]["mp3"]
+            self.assertEqual((final["current"], "a clip that no check passed" in final["outdated"]), (False, True))
+            self.switch_checks(False)
+            self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
+
+    def test_the_checks_switched_off_while_a_render_waits_for_them(self):
+        hearing, release = self.held_whisper(lambda text: (False, "This is", _failed("ends early")))
+        ended = []
+        thread = threading.Thread(target=lambda: ended.append(self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])))
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread.start()
+            self.assertTrue(hearing.wait(20))
+            deadline = time.time() + 20
+            while len(self.pm.clip_checker.jobs()) < 3 and time.time() < deadline:
+                time.sleep(.02)
+            self.switch_checks(False)
+            thread.join(10)     # not for the clip that Whisper hears
+            self.assertEqual(len(ended), 1)
+            self.assert_ended(ended[0], "succeeded", requested=3, done=3, attempts=3)
+            self.assertEqual([self.state(uid)[1] for uid in ("u0", "u1", "u2")], ["checking", "unverified", "unverified"])
+            self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
+            release.set()
+            self.pm.clip_checker.wait()
+        # One hearing of the two that a defect needs is no verdict.
+        self.assertEqual([self.state(uid)[1] for uid in ("u0", "u1", "u2")], ["unverified"] * 3)
+        self.assertEqual((self.final_export(), len(self.engine.texts)), (["u0", "u1", "u2"], 3))
+
+    def test_the_checks_switched_off_end_the_retries(self):
+        def check(text):
+            if len(self.engine.texts) == 2:     # the first retry
+                self.switch_checks(False)
+            return False, f"This is {len(self.engine.texts)}", _failed("ends early", len(self.engine.texts))
+        for off_at_once in (False, True):
+            with self.subTest(off_at_once):
+                self.whisper(check)
+                self.engine.texts.clear()
+                first = self.pm.generate_chunks_batch
+
+                def batch(*args, **kwargs):
+                    if off_at_once and kwargs.get("retry_of"):
+                        self.switch_checks(False)
+                    return first(*args, **kwargs)
+                with mock.patch.object(self.pm, "generate_chunks_batch", batch):
+                    job = self.render_job("/api/generate_batch_fast", ["u0"])
+                attempts = 1 if off_at_once else 2
+                self.assert_ended(job, "succeeded", requested=1, done=1, attempts=attempts, second_hearings=job.outputs["second_hearings"])
+                self.assertEqual(len(self.engine.texts), attempts)
+
+    def test_a_retry_that_broke_the_line_fails_it_also_without_the_checks(self):
+        def broken():
+            self.switch_checks(False)
+            raise RuntimeError("no sound")
+
+        def check(text):
+            self.engine.during[text] = broken
+            return False, "This is", _failed("ends early")
+        self.whisper(check)
+        job = self.render_job("/api/generate_batch_fast", ["u0"])
+        self.assertEqual((job.state, job.outputs["done"], job.outputs["failed"]), ("failed", 0, 1))
+        self.assertIn("no sound", job.outputs["reasons"]["u0"])
+
+    def test_check_clips_hears_also_with_the_checks_off(self):
+        """Somebody asked for it; the verdicts block nothing."""
+        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.switch_checks(False)
+        self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sorted(self.pm.check_existing_clips()["failed"]), ["u0", "u1", "u2"])
+        self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
+
+    def test_the_checks_switched_off_cancel_check_clips_and_the_queue(self):
+        hearing, release = self.held_whisper(lambda text: (True, text, None))
+        self.pm.clip_checker._on_busy = self.pm._checks_busy
+        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
+        self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
+        utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.pm.check_existing_clips()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread.start()
+            self.assertTrue(hearing.wait(20))
+            queue = self.pm.jobs.latest("clip_check")
+            self.switch_checks(False)
+            thread.join(10)
+            self.assertEqual([result["stopped"] for result in results], [True])
+            release.set()
+            self.pm.clip_checker.wait()
+        self.assertEqual(queue.state, "cancelled")
+        self.assertEqual([self.state(uid)[1] for uid in ("u0", "u1", "u2")], ["passed", "unverified", "unverified"])
 
     def test_a_preview_names_the_clips_nobody_heard(self):
         self.new_lines([f"This is line number {n}." for n in range(3)])
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])     # the checks are off
+        utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
 
         with contextlib.redirect_stdout(io.StringIO()):
             ok, message = self.pm.merge_audio(text_integrity.lines_digest(self.pm.load_chunks()), allow_partial=True)
@@ -21201,9 +21359,11 @@ class StageStateTests(ProjectAppCase):
         for uid in uids:
             self.pm.update_chunk(uid, {"text": "This line has more than enough words for a check."})
         self.render(0)
-        self.assertEqual((self.stages()["to_render"], self.stages()["unheard"]), ([uids[1]], 1))
+        self.assertEqual((self.stages()["to_render"], self.stages()["clips"]), ([uids[1]], 1))
         self.render(1)
-        self.assertEqual((self.stages()["to_render"], self.stages()["clips"], self.stages()["unheard"]), ([], 2, 2))
+        self.assertEqual((self.stages()["to_render"], self.stages()["clips"], self.stages()["unheard"]), ([], 2, 0))
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": True}}, self.config)
+        self.assertEqual((self.stages()["to_render"], self.stages()["unheard"]), ([], 2))
         voices = self.read_voices()
         self.write("voice_config.json", {**voices, "A": {"type": "custom", "voice": "Vivian"}})
         before = self.read_lines()
@@ -22251,6 +22411,30 @@ class RealAppStageTests(ProjectAppCase):
         self.assertEqual((done, "SAVED_VOICE" in output, self.sent, self.voices()), (False, True, [], {"Narrator": mine}))
         self.assertTrue(self.run_choice(preset_voice="Vivian", saved_voice="replace")[0])
         self.assertEqual(self.voices(), {"Narrator": {"type": "custom", "voice": "Vivian"}})
+
+    def test_with_the_checks_off_a_run_goes_to_the_finished_file(self):
+        """With clips that nobody heard, and with one that failed its check before."""
+        lines = ["One whole day went by in the old town.", "Two more days went by in the old town."]
+        with open(self.book, "w", encoding="utf-8") as f:
+            f.write("\n\n***\n\n".join(lines))
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=_heard_alike(
+            lambda path, text, language, whole: (True, text, None) if text == lines[0] else (False, "Two", _failed("ends early"))))
+        done, output = self.run_choice()
+        self.assertEqual((done, "no check passed" in output), (False, True), output)
+        with mock.patch.object(self.pm, "reset_engine", lambda save: save()):
+            self.request("POST", "/api/config", {"tts": {"check_clips": False}})
+        self.sent.clear()
+        done, output = self.run_choice()
+        self.assertTrue(done, output)
+        self.assertEqual(self.sent, ["merge"])
+        self.assertEqual([project.check_state(c) for c in self.pm.load_chunks()], ["passed", "failed"])
+        self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
+        self.sent.clear()
+        done, output = self.run_choice(resume=False)
+        self.assertTrue(done, output)
+        self.assertEqual(self.sent, ["upload", "generate_script", "generate_batch_fast", "merge"])
+        self.assertEqual([project.check_state(c) for c in self.pm.load_chunks()], ["unverified"] * 2)
+        self.assertNotIn("checked", output)
 
     def test_a_guest_in_a_book_with_one_narrator(self):
         self.assertTrue(self.run_choice()[0])

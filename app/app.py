@@ -52,7 +52,8 @@ from runtime_stages import persona_stage, runtime_stage, server_stages
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import AcceptRefused, HearingRefused, LineGone, ProjectManager, invalidated_texts, throughput_text
+from project import (AcceptRefused, HearingRefused, LineGone, ProjectManager, check_blocks, invalidated_texts,
+                     throughput_text)
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
@@ -782,7 +783,7 @@ def _require_lines_of_this_book():
 def _require_final(plan=None) -> tuple[str, str]:
     """409 unless the lines can make a final export: the one rule for making one, for its download and for what the
     Results view shows. After the text gate no line may lack its speaker (ProjectManager.fallback_rows: renders skip
-    them, so only a preview can do without them), and every line needs a current clip whose check is satisfied
+    them, so only a preview can do without them), and every line needs a current clip whose check does not block
     (ProjectManager.final_refusal; `unready`: {uid: why}). `plan`: ProjectManager.export_plan, when it was made just
     now. Returns (the lines_digest of _require_text_integrity, the timeline of that final)."""
     lines_digest = _require_text_integrity()
@@ -1168,8 +1169,8 @@ async def save_config(partial: Dict[str, Any]):
     # CLAUDE CODE: Without usable settings no clip check can be queued again at startup or after an open.
     if was_unusable and not _project_busy():
         _resume_lines("Settings saved")
-    elif not checked_before and config_store.load(CONFIG_PATH).tts.check_clips:
-        _queue_unheard_clips()
+    elif checked_before != (check_clips := config_store.load(CONFIG_PATH).tts.check_clips):
+        _queue_unheard_clips() if check_clips else project_manager.drop_checks()
     return {"status": "saved"}
 
 def _queue_unheard_clips():
@@ -1999,10 +2000,12 @@ async def get_chunks(request: Request, since: Optional[str] = None):
     # X-Chunks-Version names the list sent; a request with since=<that version> gets
     # {"since", "order", "rows"} with only the rows that changed (ProjectManager.chunk_list_changes),
     # or the whole list when that version is no longer known.
+    # check_blocks: whether the check of the clip of a rendered line keeps it out of a final (project.check_blocks).
     etag = f'"{project_manager.chunks_tag()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
-    chunks = project_manager.refresh_stale()
+    checks_on = project_manager.checks_on()
+    chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on)} for chunk in project_manager.refresh_stale()]
     version, changes = project_manager.chunk_list_changes(chunks, since)
     headers = {"ETag": etag, "Cache-Control": "no-cache", "X-Chunks-Version": version}
     if changes is None:
@@ -2279,10 +2282,10 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         job.log(f"  {text}")
     for why, uids in by_why.items():
         job.log(f"  {len(uids)} line(s) are done, but unchecked{row_numbers(uids)}: {why}")
-    job.log("{requested} line(s) requested: {done} done ({unverified} of them not checked), {failed} failed, "
+    job.log("{requested} line(s) requested: {done} done{unchecked}, {failed} failed, "
             "{uncertain} uncertain, {cancelled} cancelled, {skipped} skipped, "
             "{invalidated} changed meanwhile; {attempts} render(s), {second_hearings} clip(s) heard twice"
-            .format(**outputs))
+            .format(**outputs, unchecked=f" ({outputs['unverified']} of them not checked)" if outputs["unverified"] else ""))
     if error:
         raise jobs.JobFailed(error, outputs)
     if results["stopped"]:

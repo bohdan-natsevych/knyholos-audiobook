@@ -241,7 +241,7 @@
                                     <input class="form-check-input" type="checkbox" id="check-clips">
                                     <label class="form-check-label" for="check-clips">Whisper check</label>
                                 </div>
-                                <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). Off renders faster and nothing is re-rendered.</div>
+                                <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). Off renders faster, nothing is re-rendered, and every rendered clip counts as checked.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Retry Passes</label>
@@ -2555,38 +2555,34 @@
             return false;
         }
 
-        // CLAUDE CODE: The check of a line's take (chunk.check), by the rules of project.take_check, check_state and
-        // check_satisfied: a check of another take counts as never made ("unverified").
+        // CLAUDE CODE: The check of a line's take (chunk.check), by the rules of project.take_check and check_state: a
+        // check of another take counts as never made ("unverified"). Whether it keeps the clip out of the final comes from
+        // the server with each line (chunk.check_blocks); with the clip checks off none does.
         function takeCheck(chunk) {
             const check = chunk.check;
             return check && check.take === chunk.clip_version ? check : null;
         }
         const checkState = chunk => takeCheck(chunk)?.state || 'unverified';
-        // An acceptance given to a clip that nobody had heard does not cover a later failed or uncertain check of the take.
-        const HEARD_WRONG = ['failed', 'uncertain'];
-        function checkSatisfied(chunk) {
-            const check = takeCheck(chunk);
-            if (!check) return false;
-            if (['passed', 'exempt'].includes(check.state)) return true;
-            return check.accepted?.take === check.take
-                && (!HEARD_WRONG.includes(check.state) || HEARD_WRONG.includes(check.accepted.state));
-        }
-        // A take that failed its check and was not accepted: Render Pending renders it again (an uncertain one it leaves).
-        const checkFailed = chunk => checkState(chunk) === 'failed' && !checkSatisfied(chunk);
+        // A clip that the user has to listen to: its check failed or is uncertain, and nobody accepted it.
+        const heardWrong = chunk => chunk.status === 'done' && chunk.check_blocks && ['failed', 'uncertain'].includes(checkState(chunk));
+        // Render Pending renders a failed one again (an uncertain one it leaves).
+        const checkFailed = chunk => heardWrong(chunk) && checkState(chunk) === 'failed';
         const isChecking = chunk => chunk.status === 'done' && ['pending', 'checking'].includes(checkState(chunk));
-        const isUnchecked = chunk => chunk.status === 'done' && checkState(chunk) === 'unverified' && !checkSatisfied(chunk);
+        const isUnchecked = chunk => chunk.status === 'done' && chunk.check_blocks && checkState(chunk) === 'unverified';
 
         // CLAUDE CODE: One badge for what became of the render (status) and of the check of its take, plus why the
-        // render failed or the check is not satisfied: a clip that was heard gets a Review button that compares the line
-        // with what Whisper heard, one that nobody heard an Accept button.
+        // render failed or the check blocks: a clip that was heard gets a Review button that compares the line
+        // with what Whisper heard, one that nobody heard an Accept button. A failed or uncertain check that does not
+        // block (the checks are off) is shown as information.
         function statusCellHtml(chunk) {
-            const check = takeCheck(chunk) || {}, state = checkState(chunk), accepted = checkSatisfied(chunk) && check.accepted;
+            const check = takeCheck(chunk) || {}, state = checkState(chunk), blocks = chunk.check_blocks;
+            const accepted = !blocks && check.accepted;
             let [label, color] = [chunk.status, { generating: 'warning', error: 'danger' }[chunk.status] || 'secondary'];
             if (chunk.status === 'done') {
                 [label, color] = accepted ? ['accepted', 'success']
-                    : { passed: ['done', 'success'], exempt: ['done', 'success'], pending: ['checking', 'info'],
-                        checking: ['checking', 'info'], failed: ['failed check', 'danger'], uncertain: ['uncertain', 'warning'],
-                        unverified: ['unchecked', 'secondary'] }[state];
+                    : !blocks && !isChecking(chunk) ? ['done', 'success']
+                    : { pending: ['checking', 'info'], checking: ['checking', 'info'], failed: ['failed check', 'danger'],
+                        uncertain: ['uncertain', 'warning'], unverified: ['unchecked', 'secondary'] }[state];
             }
             const title = chunk.status === 'done' && state === 'exempt' ? ' title="Too short for the clip check of its voice"' : '';
             let html = `<span class="badge bg-${color}"${title}>${escapeHtml(label)}</span>`;
@@ -2601,8 +2597,8 @@
             } else if (state === 'passed' && check.confirmed?.length) {
                 html += `<div class="small text-muted mt-1">by a confirmed hearing of ${escapeHtml(check.confirmed.map(([identifier]) => identifier).join(', '))}</div>` + reviewBtn;
             } else if (state === 'failed' || state === 'uncertain') {
-                html += `<div class="small text-${state === 'failed' ? 'danger' : 'warning'} mt-1">${escapeHtml(check.reason || state)}</div>` + reviewBtn;
-            } else if (state === 'unverified') {
+                html += `<div class="small text-${!blocks ? 'muted' : state === 'failed' ? 'danger' : 'warning'} mt-1">${blocks ? '' : 'its check: '}${escapeHtml(check.reason || state)}</div>` + reviewBtn;
+            } else if (state === 'unverified' && blocks) {
                 html += `<div class="small text-muted mt-1">${escapeHtml(check.reason || 'never checked')}</div>`
                     + `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="acceptClips([seenTake(lineOf(rowUid(this)))])" title="Let this clip go into the final as it is; asks for a note">Accept</button>`;
             }
@@ -2959,9 +2955,9 @@
         window.acceptUnchecked = () => {
             const seen = cachedChunks.filter(c => (c.text || '').trim() && isUnchecked(c)).map(seenTake);
             if (!seen.length) return;
-            acceptClips(seen, `${seen.length} clip(s) were never checked by anyone (the clip checks were off, could not run `
+            acceptClips(seen, `${seen.length} clip(s) were never checked by anyone (the clip checks were off then, could not run `
                 + 'or did not end). Accept them all as they are? A final export takes accepted clips; one that fails a check '
-                + 'later is listed again. Check Clips with the checks on hears them instead.');
+                + 'later is listed again. Check Clips hears them instead.');
         };
 
         // CLAUDE CODE: How many clips wait for their check (the job "clip_check" hears them), with its Cancel, and the
@@ -3194,6 +3190,7 @@
                         if (cached !== chunk) showSavedLine(rowByUid.get(chunk.uid), chunk);
                         if (playing || !cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
                                 || cached.clip_version !== chunk.clip_version || cached.error !== chunk.error
+                                || cached.check_blocks !== chunk.check_blocks
                                 || JSON.stringify(cached.check || null) !== JSON.stringify(chunk.check || null)) {
                             updateChunkRow(chunk, cached);
                         }
@@ -3590,8 +3587,8 @@
                 // The job ends when the clip was checked too.
                 const { done, failed, uncertain, cancelled, reasons } = job.outputs, reason = reasons?.[uid] || job.error;
                 const line = cachedChunks.find(c => c.uid === uid);
-                if (failed && line && line.status === 'done' && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
-                else if (uncertain && line && line.status === 'done' && checkState(line) === 'uncertain') showToast(`The check of the new clip cannot tell (${takeCheck(line).reason}): listen to it, and accept it if the line is complete.`, 'warning');
+                if (failed && line && checkFailed(line)) showToast(`The new clip of the line failed its check: ${reason}. Listen to it.`, 'error');
+                else if (uncertain && line && heardWrong(line)) showToast(`The check of the new clip cannot tell (${takeCheck(line).reason}): listen to it, and accept it if the line is complete.`, 'warning');
                 else if (job.state === 'failed') showToast(`The render of the line failed: ${reason}`, 'error');
                 else if (cancelled) showToast('The line was not rendered: cancelled', 'info');
                 else if (!done) showToast(`The line has no current clip of this render: ${reason}`, 'warning');
@@ -3862,13 +3859,12 @@
 
         document.getElementById('btn-merge').addEventListener('click', async () => {
              // The server marks lines whose clip no longer matches their text or voice as pending.
-             // CLAUDE CODE: A final needs every check satisfied too; a preview takes every clip that can be heard.
+             // CLAUDE CODE: No check may block a final (check_blocks); a preview takes every clip that can be heard.
              let missing = 0, unchecked = 0;
              try {
                  const current = (await API.get('/api/chunks')).filter(c => (c.text || '').trim());
-                 const heardWrong = c => ['failed', 'uncertain'].includes(checkState(c)) && !checkSatisfied(c);
                  missing = current.filter(c => c.status !== 'done' || heardWrong(c)).length;
-                 unchecked = current.filter(c => c.status === 'done' && !heardWrong(c) && !checkSatisfied(c)).length;
+                 unchecked = current.filter(c => c.status === 'done' && c.check_blocks && !heardWrong(c)).length;
              } catch (e) {
                  showToast('Merge failed: ' + e.message, 'error');
                  return;
@@ -4803,7 +4799,7 @@
             if (tab === 'editor') {
                 const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-uid]')].map(tr => [tr.dataset.uid, tr]));
                 return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(c.uid), status: c.status,
-                                                         heard: c.status === 'done' && ['failed', 'uncertain'].includes(checkState(c)) && !checkSatisfied(c) }))
+                                                         heard: heardWrong(c) }))
                     .filter(item => (item.status === 'error' || item.heard || speakerFlags.has(item.key)
                                      || rowDiscrepancies.has(item.key) || fallbackRows.has(item.key)) && item.el);
             }

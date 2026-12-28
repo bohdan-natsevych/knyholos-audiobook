@@ -265,7 +265,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
-- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). With **Second Hearing** on (off by default) a clip that failed or is uncertain is heard once more with other settings first (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered. On by default. A final merge or export takes a clip only once its check passed or you accepted it: with the checks off (or when Whisper cannot run) the clips are "unchecked"; turn the checks on, which queues them at once (and every start queues those still unheard; **Cancel** under **Check Clips** stops it), press **Check Clips**, or accept them with a note (**Accept unchecked** in the Editor). An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
+- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). With **Second Hearing** on (off by default) a clip that failed or is uncertain is heard once more with other settings first (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered. On by default. With the checks on, a final merge or export takes a clip only once its check passed or you accepted it. A clip that nobody heard, because Whisper could not run or its check did not end, is "unchecked": press **Check Clips**, or accept such clips with a note (**Accept unchecked** in the Editor); every start queues those still unheard (**Cancel** under **Check Clips** stops it). With the checks off every rendered clip counts as checked, also one that failed before, and a check that waits is dropped; what was heard stays in the Editor as information. Turning the checks on queues the clips that nobody heard at once, and the rule holds again. An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
 - **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
 - **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
@@ -361,7 +361,7 @@ Fine-tune your audiobook before export:
 
 A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
 
-Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check or are uncertain.
+Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and, with the clip checks on, clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check or are uncertain.
 
 A clip that the check cannot judge is **uncertain**, not failed: a code, a number or a negation was heard differently, a Latin word was spelled another way, or, with **Second Hearing** on, the two hearings disagree. Nothing renders it again, and a final takes it only once you accepted it. When Whisper writes a code its own way, **Accept this hearing of «…» for the whole book** in the line's review: every line whose code is heard that way then passes, without a render, and **Take back the hearing** there undoes it.
 
@@ -593,7 +593,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
 # What is left of the work on the lines ("stages"; null while a file cannot be used): script_language, whether the script
 # was made from another book than the current one (other_book), "review" of the script (none, partial or done), whether the lines have edits
 # that a new review would drop (edited), the uids that are left to render (to_render; null until GET /api/chunks has
-# divided a new script into lines), how many lines have a clip (clips) and how many clips nobody has checked (unheard)
+# divided a new script into lines), how many lines have a clip (clips) and how many clips wait for a check
+# (unheard; 0 while the clip checks are off)
 curl http://127.0.0.1:4200/api/project/status
 
 # Convert a book with one narrator to a multi-voice book, keeping its lines and clips; NARRATOR gets the narrator's voice
@@ -653,7 +654,7 @@ A request about one line names it by its `uid` in the list of chunks, not by its
 
 The two batch renders take the `uids` of their lines, each once, and render them in this order. They also need `chunks_version`, the `X-Chunks-Version` of the `/api/chunks` reply that the lines were chosen from; when the app does not know this version any more, the answer is 409 with `lines_changed` and nothing is rendered: get the chunks again. A line that was edited, deleted or given another voice while its render was waiting or running gets no clip from it: it keeps the clip and the status that it has without this render. Lines without text are not rendered: `skipped_empty` in the reply has their uids.
 
-The `outputs` of every render job count each requested line once: `requested` = `done` + `failed` (no clip, or one that failed its check, also when another render gave the line a newer clip since) + `cancelled` (not rendered before the cancel) + `skipped` (without a speaker or without text) + `invalidated` (changed meanwhile). `reasons` says why for each uid that is failed, skipped or invalidated, and for each that is done but whose clip was not checked. The job ends when its own clips are checked, that of a single line too. `attempts` is the number of renders, retries included. The job is `failed` when a line failed or the render broke off, and `cancelled` when it was stopped; skipped and invalidated lines alone leave it `succeeded`.
+The `outputs` of every render job count each requested line once: `requested` = `done` + `failed` (no clip, or one that failed its check, also when another render gave the line a newer clip since) + `cancelled` (not rendered before the cancel) + `skipped` (without a speaker or without text) + `invalidated` (changed meanwhile). `reasons` says why for each uid that is failed, skipped or invalidated, and for each that is done but whose clip was not checked (none while the clip checks are off). The job ends when its own clips are checked, that of a single line too. `attempts` is the number of renders, retries included. The job is `failed` when a line failed or the render broke off, and `cancelled` when it was stopped; skipped and invalidated lines alone leave it `succeeded`.
 
 ```bash
 # Compare the lines with the whole book (stored; ?force=true compares again although nothing changed)
@@ -664,7 +665,8 @@ curl -X POST http://127.0.0.1:4200/api/text_check/approve \
   -H "Content-Type: application/json" \
   -d '{"ids": ["<id>"], "note": "typo in the book"}'
 
-# Get all chunks
+# Get all chunks. check_blocks: whether the check of a rendered line's clip keeps it out of a final (never while
+# tts.check_clips is off)
 curl http://127.0.0.1:4200/api/chunks
 
 # Update a chunk
@@ -696,7 +698,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_batch_fast \
   -H "Content-Type: application/json" \
   -d '{"uids": ["<uid>", "<uid>"], "chunks_version": "<X-Chunks-Version>", "voice_revision": "<X-Voices-Revision>"}'
 
-# Merge all chunks into final audiobook (409 while lines are missing, out of date or not checked: "unready" names them)
+# Merge all chunks into final audiobook (409 while lines are missing, out of date or, with the
+# clip checks on, not checked: "unready" names them)
 curl -X POST http://127.0.0.1:4200/api/merge
 
 # Merge a partial preview without the missing lines
@@ -704,10 +707,10 @@ curl -X POST http://127.0.0.1:4200/api/merge \
   -H "Content-Type: application/json" \
   -d '{"allow_partial": true}'
 
-# Check rendered clips that were never checked (409 when the project has no lines). The outputs of its job have the
-# number of clips "checked", "failed", "uncertain" (the check cannot tell: listen to them), "unchecked" and "invalidated"
-# (the line was deleted or got another clip before the check, which is no failure); the job is failed when clips could
-# not be checked
+# Check rendered clips that were never checked, also while the clip checks are off (409 when the project has no lines).
+# The outputs of its job have the number of clips "checked", "failed", "uncertain" (the check cannot tell: listen to
+# them), "unchecked" and "invalidated" (the line was deleted or got another clip before the check, which is no failure);
+# the job is failed when clips could not be checked
 curl -X POST http://127.0.0.1:4200/api/check_clips
 
 # Accept clips as they are (failed, uncertain or unchecked), with a note. Each line names the take (clip_version) and the
