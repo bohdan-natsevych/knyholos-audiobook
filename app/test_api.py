@@ -16,6 +16,7 @@ change and delete what they find.
 
 import argparse
 import contextlib
+import hashlib
 import http.server
 import io
 import json
@@ -924,6 +925,8 @@ def test_upload_txt_drops_markup():
         return  # server on another machine: the saved file cannot be read here
     with open(path, encoding="utf-8") as f:
         saved = f.read()
+    if get("/api/config").json()["uploaded_sha256"] != hashlib.sha256(content).hexdigest():
+        raise TestFailure("The config does not name the file as it was uploaded")
     if saved != "<Дом,>произнёс голос.\n\nКонец.":
         raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
 

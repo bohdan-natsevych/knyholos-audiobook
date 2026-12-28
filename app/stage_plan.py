@@ -11,12 +11,15 @@ OPTIONS = {
     "voice_source": ("preset", "manual_clone", "designed_once", "personas"),
     "clone_engine": ("drama3", "qwen"),
     "review": ("none", "ordinary", "contextual"),
+    # What to do about a voice of the one narrator that somebody chose in the browser and that is not the choice's.
+    "saved_voice": ("ask", "keep", "replace"),
 }
 # What the narrator's voice is made from, by voice_source: further keys of the choice.
 VOICE_DETAILS = {"preset": ("preset_voice",), "manual_clone": ("clip", "transcript"),
                  "designed_once": ("description", "sample"), "personas": ()}
 PRESET_VOICES = ("Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu", "Vivian")
 NARRATOR = "Narrator"       # the label of the one narrator
+NO_SPEAKER = "(no speaker)"     # what GET /api/routes calls the lines without one
 REVIEW_WINDOW = 4           # entries shown on each side of a batch in the contextual review
 PERSONA_BATCH = 40
 
@@ -25,15 +28,18 @@ GPU_SERVERS = ("llm", "design", "drama3")
 _SERVER_DOWNLOADS = {"llm": ("llama.cpp", "llm"), "design": ("audio.cpp", "design"), "drama3": ("audio.cpp", "drama3")}
 _ENGINE_DOWNLOADS = {"drama3": _SERVER_DOWNLOADS["drama3"], "qwen_base": ("qwen base",), "qwen_custom": ("qwen custom",)}
 SIZES_GB = {"llama.cpp": 0.8, "llm": 35.2, "audio.cpp": 0.9, "drama3": 24.6, "design": 4.2,
-            "qwen base": 4.3, "qwen custom": 4.3, "whisper": 1.6}
+            "qwen base": 4.3, "qwen custom": 4.3, "qwen design": 4.3, "whisper": 1.6}
 
 ORDER = ("import", "script", "review", "compile", "design", "voice", "render", "checks", "export")
-# What a run that starts over does once, whatever the project has.
-_ANEW = {"import", "script", "compile", "design", "voice"}
+# What a run that starts over does once, whatever the project has. The voice of one narrator is none of it: voice_state
+# says whether it is the choice's.
+_ANEW = {"single": {"import", "script"}, "multi": {"import", "script", "compile", "design"}}
 
 
-def choice_problems(choice: dict) -> list[str]:
+def choice_problems(choice: dict | None) -> list[str]:
     """Why no plan can be made for the choice."""
+    if choice is None:
+        return ["Choose what to make first: run Step 3."]
     problems = [f"{key} is {choice.get(key)!r}: use one of {', '.join(values)}"
                 for key, values in OPTIONS.items() if choice.get(key) not in values]
     if not problems and (choice["narration"] == "multi") != (choice["voice_source"] == "personas"):
@@ -49,20 +55,67 @@ def missing_details(choice: dict) -> list[str]:
     return [key for key in VOICE_DETAILS[choice["voice_source"]] if not (choice.get(key) or "").strip()]
 
 
-def _stage(name, path, body=None, *, server=None, models=False, downloads=()):
-    """`server`: the one of GPU_SERVERS that the stage needs, `models`: whether the app loads a model on the GPU for it.
-    Everything else leaves the GPU before."""
+def voice_wish(choice: dict, clip_sha256: str | None = None) -> dict:
+    """What the choice makes the narrator's voice from. `clip_sha256`: the digest of its clip, which is no file name."""
+    return {"voice_source": choice["voice_source"],
+            **{key: clip_sha256 if key == "clip" else choice.get(key) for key in VOICE_DETAILS[choice["voice_source"]]}}
+
+
+def voice_state(choice: dict, saved: dict | None, usable: bool, record: dict | None, clip_sha256: str | None = None) -> str:
+    """How the voice of the one narrator is related to the choice. `saved`: its settings, None without a voice; `usable`:
+    whether something renders it; `record`: the voice that a run gave this book, {"settings", "made_from": voice_wish}.
+    "none", "choice" (it is that of the choice), "given" (a run gave it, and the choice needs another one) or "other"
+    (somebody chose or changed it in the browser)."""
+    if not saved:
+        return "none"
+
+    def heard(settings):
+        return [settings.get(key) for key in ("type", "voice", "ref_audio", "ref_text", "alias_of")]
+    wish = voice_wish(choice, clip_sha256)
+    if record and record["made_from"] == wish and heard(saved) == heard(record["settings"]):
+        fits = True
+    elif saved.get("alias_of"):
+        fits = False
+    elif choice["voice_source"] == "preset":
+        fits = (saved.get("type"), saved.get("voice")) == ("custom", choice["preset_voice"])
+    else:       # nobody can tell from a clip in the app which file it was
+        fits = (choice["voice_source"] == "designed_once" and saved.get("type") == "clone"
+                and (saved.get("description"), saved.get("ref_text")) == (choice["description"], choice["sample"]))
+    if fits:
+        return "choice" if usable else "given"
+    return "given" if record and record["settings"] == saved else "other"
+
+
+def _gets_voice(choice, state) -> bool:
+    """Whether the one narrator needs the voice of the choice, instead of the one it has."""
+    return state["narrator"] in state["routes"] and (
+        state["voice"] in ("none", "given") or (state["voice"] == "other" and choice["saved_voice"] == "replace"))
+
+
+def _stage(name, path, body=None, *, server=None, models=False, unloads=None, downloads=()):
+    """`server`: the one of GPU_SERVERS that the stage needs, `models`: whether the app loads a model on the GPU for it,
+    `unloads`: whether the app drops those it has loaded before (default: when it needs none itself). Everything else
+    leaves the GPU before."""
     stops = [other for other in GPU_SERVERS if other != server] if server or models else []
+    unloads = bool(server) and not models if unloads is None else unloads
     return {"name": name, "services": ["app", *([server] if server else [])],
-            "stops": stops + (["app models"] if server and not models else []),
+            "stops": stops + (["app models"] if unloads else []),
             "downloads": list(dict.fromkeys([*_SERVER_DOWNLOADS.get(server, ()), *downloads])),
             "api": {"method": "POST", "path": path, "body": body or {}}}
+
+
+def _design_stage(state, path, body, downloads=()):
+    if (state or {}).get("design_engine") == "pytorch":     # a model of the app designs
+        return _stage("design", path, body, models=True, unloads=True, downloads=("qwen design", *downloads))
+    return _stage("design", path, body, server="design", downloads=downloads)
 
 
 def _render_engines(choice, state) -> set[str]:
     """The engines (routing.Route) that the lines are rendered by: those of the voices they have, and that of the voices
     that the choice makes for the others."""
     routes = (state or {}).get("routes") or {"": {"error": ""}}
+    if choice["narration"] == "single" and state and state["routes"] and _gets_voice(choice, state):
+        routes = {**routes, state["narrator"]: {"error": ""}}
     engines = {route["engine"] for route in routes.values() if "error" not in route}
     if any("error" in route for route in routes.values()):
         engines.add("qwen_custom" if choice["voice_source"] == "preset"
@@ -71,13 +124,16 @@ def _render_engines(choice, state) -> set[str]:
 
 
 def _stages(choice, state, anew, retry) -> dict:
-    """{name: stage} of every stage that the choice can need. `anew`: whether the run starts over; `retry`: whether the
-    script stage only asks again for the lines that lost their speakers. What a body lacks is known only when the stage
-    starts: the ids and revisions of the book, the lines and the voices, and the file of an upload."""
+    """{name: stage} of every stage that the choice can need. `anew`: those that a run which starts over
+    still has to do; `retry`: whether the script stage only asks again for the lines that lost their speakers. What a
+    body lacks is known only when the stage starts: the ids and revisions of the book, the lines and the voices, and the
+    file of an upload."""
     single = choice["narration"] == "single"
     checks = (state or {}).get("checks", True)
     engines = _render_engines(choice, state)
-    personas = {"advanced": True, "batch_size": PERSONA_BATCH, "new_only": not anew}
+
+    def personas(name):
+        return {"advanced": True, "batch_size": PERSONA_BATCH, "new_only": name not in anew, f"{name}_only": True}
     narrator = (state or {}).get("narrator") or NARRATOR
     script = {"only_failed": retry, **({"single_speaker": True, "speaker_name": NARRATOR} if single else {})}
     stages = [_stage("import", "/api/upload"),
@@ -87,13 +143,11 @@ def _stages(choice, state, anew, retry) -> dict:
             contextual = choice["review"] == "contextual"
             stages.append(_stage("review", "/api/review_script" + ("_contextual" if contextual else ""),
                                  {"window_size": REVIEW_WINDOW} if contextual else {}, server="llm"))
-        stages += [_stage("compile", "/api/generate_personas", {**personas, "compile_only": True}, server="llm"),
-                   _stage("design", "/api/generate_personas", {**personas, "design_only": True}, server="design",
-                          downloads=("whisper",))]
+        stages += [_stage("compile", "/api/generate_personas", personas("compile"), server="llm"),
+                   _design_stage(state, "/api/generate_personas", personas("design"), ("whisper",))]
     elif choice["voice_source"] == "designed_once":
-        stages.append(_stage("design", "/api/voice_design/preview", {
-            "description": choice.get("description"), "sample_text": choice.get("sample"),
-            "language": choice["language"]}, server="design"))
+        stages.append(_design_stage(state, "/api/voice_design/preview", {
+            "description": choice.get("description"), "sample_text": choice.get("sample"), "language": choice["language"]}))
     elif choice["voice_source"] == "manual_clone":
         stages.append(_stage("voice", "/api/clone_voices/upload"))
     else:
@@ -108,29 +162,31 @@ def _stages(choice, state, anew, retry) -> dict:
     return {stage["name"]: stage for stage in stages}
 
 
-def book_stem(name: str | None) -> str:
-    """What the names of a book file and of the text that the app made of it have in common."""
-    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    return name.rsplit(".", 1)[0].casefold()
-
-
-def project_state(config: dict, status: dict, routes: dict, compiled: bool, exports: dict) -> dict:
+def project_state(config: dict, status: dict, routes: dict, compiled: bool, exports: dict,
+                  book_sha256: str | None = None) -> dict:
     """What plan_stages needs to know of a project, from the replies of GET /api/config, /api/project/status (without
-    an error), /api/routes, /api/personas/status?new_only=true ("compile_current") and /api/exports."""
-    return {**status["stages"], "book": config["current_file"], "lines": status["lines"], "narration": status["narration"]["mode"],
-            "narrator": status["narration"]["narrator"] if status["lines"] else None,
+    an error), /api/routes, /api/personas/status?new_only=true ("compile_current") and /api/exports; for a choice with
+    one narrator also "voice" (voice_state). `book_sha256`: the digest of the choice's book file, None for the book of
+    the project, whatever it is."""
+    narration = status["narration"]
+    return {**status["stages"], "book": config["current_file"], "source_id": config["source_id"],
+            "same_book": book_sha256 in (None, config["uploaded_sha256"]), "lines": status["lines"], "narration": narration["mode"],
+            "narrator": narration.get("relabelled", narration["narrator"]) if status["lines"] else None,
             "retry": bool(status["retry_lines"] or status["waiting_answers"]), "routes": routes, "compiled": compiled,
-            "checks": config["tts"]["check_clips"],
+            "checks": config["tts"]["check_clips"], "design_engine": config["tts"]["voice_design_engine"],
             "final": bool((exports.get("final") or {}).get("mp3", {}).get("current"))}
 
 
 def conflict(choice: dict, state: dict) -> str | None:
     """Why the lines of the project are not those of the choice, None when they can be. A run that goes on with them
     would mix two books or two ways to narrate one."""
-    if not state["lines"] or state["other_book"]:
+    if not state["lines"]:
         return None
-    if choice.get("book") and state["book"] and book_stem(choice["book"]) != book_stem(state["book"]):
-        return f"the project has the lines of {state['book']}, not of {choice['book']}"
+    if not state["same_book"]:
+        return (f"{choice['book']} is not the book of the project ({state['book'] or 'its file is gone'}): it is another one, "
+                "or its file changed since the upload")
+    if state["other_book"]:     # the choice's book was uploaded over them: it gets its own
+        return None
     if state["narration"] != choice["narration"]:
         return (f'the script of the project was made for "{state["narration"]}" narration, not "{choice["narration"]}"'
                 + (" (2. Script in the browser converts it to a multi-voice book, with its lines and clips)"
@@ -140,13 +196,35 @@ def conflict(choice: dict, state: dict) -> str | None:
     return None
 
 
+def _replaces_lines(choice, state, done) -> bool:
+    return (not choice["resume"] and "script" not in done) or not state["lines"] or state["other_book"]
+
+
+def _voices_that_stay(choice, state) -> dict:
+    """What is known of the voices when the run replaces the lines: only one narrator of the same book keeps its own."""
+    stays = choice["narration"] == "single" and state["same_book"] and state["narrator"] == NARRATOR
+    return {"narrator": NARRATOR, "voice": state["voice"] if stays else "none",
+            "routes": {NARRATOR: state["routes"].get(NARRATOR, {"error": ""}) if stays else {"error": ""}}}
+
+
+def voice_conflict(choice: dict, state: dict, done=()) -> str | None:
+    """Why the run would end without the choice's voice or lose one that somebody chose; None when neither can be."""
+    if choice["narration"] != "single" or choice["saved_voice"] != "ask":
+        return None
+    if _replaces_lines(choice, state, done):
+        state = {**state, **_voices_that_stay(choice, state)}
+    if state["voice"] != "other" or state["narrator"] not in state["routes"]:
+        return None
+    return f"{state['narrator']} has a voice in 3. Voices that is not the one of the choice"
+
+
 def lacking_stages(choice: dict, state: dict) -> set[str]:
     """The stages that a project needs to get from its state to a final MP3, each judged alone."""
     if not state["lines"] or state["other_book"]:
-        same = state["book"] and (not choice.get("book") or book_stem(choice["book"]) == book_stem(state["book"]))
-        return {"script"} if same else {"import", "script"}
+        return {"script"} if state["book"] and state["same_book"] else {"import", "script"}
     multi = choice["narration"] == "multi"
-    voiceless = any("error" in route for route in state["routes"].values())
+    voiceless = (any("error" in route for speaker, route in state["routes"].items() if speaker != NO_SPEAKER) if multi
+                 else _gets_voice(choice, state))
     # A review replaces all lines: edits and clips would be lost.
     reviewed = state["review"] == "done" or state["edited"] or state["clips"]
     lacking = {
@@ -172,28 +250,30 @@ def plan_stages(choice: dict, state: dict | None = None, done=(), skip=()) -> li
     problems = choice_problems(choice)
     if problems:
         raise ValueError("; ".join(problems))
-    anew = set() if choice["resume"] else _ANEW - set(done)
+    anew = set() if choice["resume"] else _ANEW[choice["narration"]] - set(done)
     if state is None:
-        return list(_stages(choice, None, not choice["resume"], False).values())
-    lacking = lacking_stages(choice, state)
-    fresh_lines = bool(anew & {"import", "script"} or not state["lines"] or state["other_book"])
+        return list(_stages(choice, None, anew, False).values())
+    lacking, fresh_lines = lacking_stages(choice, state), _replaces_lines(choice, state, done)
     if fresh_lines:
-        # What the project has is about to be replaced: nothing of it is a reason to do or leave a stage.
-        state = {**state, "routes": {}, "narrator": None}
-    stages = _stages(choice, state, bool(anew), "script" in lacking and not fresh_lines)
-    planned = ((anew | lacking) & stages.keys()) - set(skip)
+        # The lines are about to be replaced: nothing of them is a reason to do or leave a stage.
+        state = {**state, **_voices_that_stay(choice, state)}
+        if not state["same_book"]:      # also when another project was opened since its upload
+            lacking.add("import")
+    stages = _stages(choice, state, anew, "script" in lacking and not fresh_lines)
+    kept = {"voice", "design"} if choice["narration"] == "single" and not _gets_voice(choice, state) else set()
+    planned = ((anew | lacking) & stages.keys()) - set(skip) - kept
     # What a stage changes is new work for all after it. Lines that got their speakers back are the exception: only
     # those that still lack something need a review or a voice.
     first = min((ORDER.index(name) for name in planned if fresh_lines or name != "script"), default=len(ORDER))
     if "script" in planned and not fresh_lines:
         first = min(first, ORDER.index("render") - 1)
     return [stage for name, stage in stages.items() if name in planned
-            or (ORDER.index(name) > first and name not in skip)]
+            or (ORDER.index(name) > first and name not in {*skip, *kept})]
 
 
 def one_stage(choice: dict, state: dict, name: str) -> dict:
     """The stage `name` of the choice for the project, whatever that lacks. Raises ValueError when the choice has none."""
-    stages = _stages(choice, state, False, state["retry"])
+    stages = _stages(choice, state, (), state["retry"])
     if name not in stages:
         raise ValueError(f"this choice has no {name} stage, only {', '.join(stages)}")
     return stages[name]
@@ -206,30 +286,28 @@ def required_settings(choice: dict, servers: dict) -> dict:
     if choice["voice_source"] != "preset":
         needed["tts"] = {"clone_engine": choice["clone_engine"]}
     for service in GPU_SERVERS:
-        if any(service in stage["services"] for stage in _stages(choice, None, False, False).values()):
+        if any(service in stage["services"] for stage in _stages(choice, None, (), False).values()):
             for section, values in servers.get(service, {}).items():
                 needed[section] = {**needed.get(section, {}), **values}
     return needed
 
 
-def describe(stages: list[dict], present=(), sizes=None) -> list[str]:
+def describe(stages: list[dict], present=()) -> list[str]:
     """The plan as text: the stages with their servers, then what is downloaded and how much disk that takes.
     `present`: the downloads that are there."""
     names = {"app": "Alexandria", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Alexandria"}
-    sizes = {**SIZES_GB, **(sizes or {})}
     lines = [f"  {n}. {stage['name']:<7} runs {' + '.join(names[s] for s in stage['services'])}"
              + (f"; stops {', '.join(names[s] for s in stage['stops'])}" if stage["stops"] else "")
              for n, stage in enumerate(stages, 1)]
     needed = list(dict.fromkeys(name for stage in stages for name in stage["downloads"]))
     missing = [name for name in needed if name not in present]
-    lines.append("Downloads: " + (", ".join(f"{name} {sizes[name]} GB" for name in missing) if missing else "none"))
+    lines.append("Downloads: " + (", ".join(f"{name} {SIZES_GB[name]} GB" for name in missing) if missing else "none"))
     return lines
 
 
-def download_gb(stages: list[dict], present=(), sizes=None) -> float:
+def download_gb(stages: list[dict], present=()) -> float:
     """How much disk the missing downloads of the plan take."""
-    sizes = {**SIZES_GB, **(sizes or {})}
-    return sum(sizes[name] for name in {name for stage in stages for name in stage["downloads"]} - set(present))
+    return sum(SIZES_GB[name] for name in {name for stage in stages for name in stage["downloads"]} - set(present))
 
 
 def settings_changes(current: dict, wanted: dict, prefix="") -> list[tuple]:

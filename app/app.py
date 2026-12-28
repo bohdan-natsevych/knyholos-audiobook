@@ -30,8 +30,8 @@ import zipfile
 import subprocess
 import aiofiles
 import anyio
-from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, get_speaker, load_speaker_lines,
-                   project_book, read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
+from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
+                   load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -1129,11 +1129,13 @@ def _with_prompt_texts(config: dict) -> dict:
 
 @app.get("/api/config")
 async def get_config():
-    """The settings and the current book. 409 for an invalid config.json, with `config`: the
+    """The settings and the current book ("uploaded_sha256": the digest of its file as it was uploaded, before its text
+    was taken from it). 409 for an invalid config.json, with `config`: the
     settings that a save starts from."""
     source = _current_source()
     book = {"current_file": os.path.basename(source[0]) if source else None,
-            "source_id": source[1] if source else None}
+            "source_id": source[1] if source else None,
+            "uploaded_sha256": _read_state().get("uploaded_sha256") if source else None}
     try:
         return {**_with_prompt_texts(config_store.effective(CONFIG_PATH)), **book}
     except config_store.ConfigError as e:
@@ -1495,6 +1497,7 @@ async def upload_file(file: UploadFile = File(...)):
         # CLAUDE CODE: Other requests were served while the file was read.
         _require_project_ready()
         _require_project_idle()
+        uploaded_sha256 = file_sha256(upload_path)      # _convert_upload can write over the file
         converted_path = _convert_upload(upload_path)
         book_id = source_id(converted_path)
         state, current = _read_state(), _current_source()
@@ -1525,7 +1528,7 @@ async def upload_file(file: UploadFile = File(...)):
         project_manager.forget_confirmed_hearings()
         project_manager.exports.forget()
     # The book becomes current only once its text is in place.
-    state["input_file_path"] = file_path
+    state.update(input_file_path=file_path, uploaded_sha256=uploaded_sha256)
     atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
 
     return {"filename": stored_name, "path": file_path, "source_id": book_id, "backup": backup,

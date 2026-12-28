@@ -613,9 +613,9 @@ def _load_script_progress(fingerprint):
             {**new_stats(), **progress.get("stats", {})})
 
 
-def _write_script_output(all_entries, book_content, language, source_chunks, narration):
+def _write_script_output(all_entries, book_content, language, source_chunks, narration, book_id):
     """Write annotated_script.json (with the source chunks its entries' "src" refers to, for
-    the review, and the project's narration mode, see utils.read_narration), clear stale
+    the review, the source_id of its book, and the project's narration mode, see utils.read_narration), clear stale
     chunks.json and print the comparison of the script with the whole book."""
     output_path = data_path("annotated_script.json")
     chunks_path = data_path("chunks.json")
@@ -626,7 +626,7 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
         # state.json open for a moment too.
         clear_lines_or_exit(chunks_path)
         save_narration(data_dir(), **narration)
-        atomic_json_write({"language": language, "chunks": source_chunks}, SCRIPT_SOURCES_PATH)
+        atomic_json_write({"language": language, "source_id": book_id, "chunks": source_chunks}, SCRIPT_SOURCES_PATH)
         atomic_json_write(all_entries, output_path)
 
     spoken = [e for e in all_entries if e.get("structure") != SCENE_BREAK]
@@ -925,7 +925,7 @@ def retry_finished_script(client, model_name, failed, chunks, marks, system_prom
         sys.exit(1)
 
 
-def run_single_speaker(book_content, speaker_name, instruct, language, chunk_size):
+def run_single_speaker(book_content, speaker_name, instruct, language, chunk_size, book_id):
     """Bypass the LLM and emit one entry per text segment, all attributed
     to a single speaker. Used for first-person memoirs, non-fiction, etc.,
     where character detection is unnecessary."""
@@ -948,7 +948,7 @@ def run_single_speaker(book_content, speaker_name, instruct, language, chunk_siz
         sys.exit(1)
 
     _write_script_output(entries, book_content, language, source_chunks,
-                         {"mode": "single", "narrator": speaker_name})
+                         {"mode": "single", "narrator": speaker_name}, book_id)
     if os.path.exists(SCRIPT_PROGRESS_PATH):
         os.remove(SCRIPT_PROGRESS_PATH)
 
@@ -978,7 +978,7 @@ def main():
         print(f"Error: Input file not found: {input_file_path}")
         sys.exit(1)
 
-    book_content = read_book(input_file_path)
+    book_content, book_id = read_book(input_file_path), source_id(input_file_path)
 
     print(f"Read {len(book_content)} characters")
 
@@ -986,7 +986,7 @@ def main():
     if args.single_speaker:
         print(f"Single-speaker mode: attributing all narration to '{args.speaker_name}'")
         run_single_speaker(book_content, args.speaker_name, args.instruct, language,
-                           config["generation"]["chunk_size"])
+                           config["generation"]["chunk_size"], book_id)
         return
 
     if not os.path.exists(app_config_path):
@@ -1045,7 +1045,7 @@ def main():
         from character_guide import GuideSectionFailed, build_character_guide
         try:
             character_guide = build_character_guide(
-                client, model_name, source_id(input_file_path), book_content, split_into_chunks,
+                client, model_name, book_id, book_content, split_into_chunks,
                 section_chars=guide_section_chars, max_tokens=sampling["max_tokens"],
                 language=language,
             )
@@ -1065,12 +1065,12 @@ def main():
         sys.exit(1)
 
     failed = sorted({e["src"] + 1 for e in all_entries if e.get(_FAILED_MARK)})
-    _write_script_output(_as_script(all_entries), book_content, language, chunks, MULTI_VOICE)
+    _write_script_output(_as_script(all_entries), book_content, language, chunks, MULTI_VOICE, book_id)
     if failed:
         # CLAUDE CODE: Only now, since the entries are nowhere else before. After a stop in between, the next
         # run asks for the failed parts of these entries and writes the script again.
         stats = _load_script_progress(fingerprint)[2]
-        atomic_json_write({"fingerprint": fingerprint, "source_id": source_id(input_file_path), "script_written": True,
+        atomic_json_write({"fingerprint": fingerprint, "source_id": book_id, "script_written": True,
                            "stats": stats}, SCRIPT_PROGRESS_PATH)
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {len(chunks)} chunks have parts that could not be turned into a "
               f"script that matches their text: chunk(s) {', '.join(map(str, failed))}. The text of these parts is "

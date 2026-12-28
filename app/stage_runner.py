@@ -2,9 +2,10 @@
 
 The app is the only one that knows what is done: before every stage the runner asks it again and plans anew. The runner
 keeps in a file which job it waits for, so that a kernel that was restarted goes on with that job and starts nothing
-twice, and which stages a run that starts over has behind it.
+twice, which stages a run that starts over has behind it, and which voice it gave the narrator.
 Only the standard library: the notebook's kernel, another Python than the app's, imports it."""
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -27,6 +28,10 @@ _NEEDED = {"import", "compile", "design", "voice"}
 _JOB_TASKS = {"script": "script", "review": "review", "compile": "persona", "design": "persona", "render": "audio",
               "checks": "audio", "export": "audio"}
 _SHOWN = 20     # differences between the book and the lines
+# The voice settings that a voice from the choice sets or, with null, clears.
+_VOICE_FIELDS = ("voice", "ref_audio", "ref_text", "description", "alias_of", "seed", "character_style", "default_style",
+                 "adapter_id", "adapter_path", "persona_ref")
+_EMPTY_RECORD = {"choice": None, "done": [], "job": None, "voice": None}
 
 
 class Stopped(Exception):
@@ -95,9 +100,12 @@ def job_end(job):
     return text
 
 
-def _wish(choice):
-    """What a choice asks for, whether or not it goes on with what is there."""
-    return {key: value for key, value in choice.items() if key != "resume"}
+def _file_sha256(path, what):
+    """The digest of a file that the choice names."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        raise Stopped(f"there is no {what} file {path!r}: set {what.upper()} in the choice.") from None
 
 
 class Runner:
@@ -125,7 +133,7 @@ class Runner:
     def _unload_app_models(self):
         self.post("/api/unload", {})
 
-    def state(self, choice):
+    def state(self, choice, book_sha256=None):
         """stage_plan.project_state of the project of the app."""
         config, status = self.get("/api/config"), self.get("/api/project/status")
         if status["interrupted_open"]:
@@ -133,17 +141,33 @@ class Runner:
         if status["error"]:
             raise Stopped(status["error"])
         multi = choice["narration"] == "multi" and status["narration"]["mode"] == "multi" and status["lines"]
-        return stage_plan.project_state(
+        state = stage_plan.project_state(
             config, status, self.get("/api/routes"),
-            multi and self.get("/api/personas/status?new_only=true")["compile_current"], self.get("/api/exports"))
+            multi and self.get("/api/personas/status?new_only=true")["compile_current"], self.get("/api/exports"), book_sha256)
+        if choice["narration"] == "single":
+            state["voice"] = self._voice_state(choice, state)
+        return state
+
+    def _voice_state(self, choice, state):
+        name, given = state["narrator"], self.record["voice"]
+        saved = next((voice["config"] for voice in self.get("/api/voices") if voice["name"] == name and voice["has_voice"]), None)
+        return stage_plan.voice_state(choice, saved, "error" not in state["routes"].get(name, {"error": ""}),
+                                      given if given and given["book"] == state["source_id"] else None, self._clip_sha256(choice))
+
+    @staticmethod
+    def _clip_sha256(choice):
+        """None without the clip: a stage that needs it says so."""
+        if choice["voice_source"] == "manual_clone" and os.path.isfile(choice.get("clip") or ""):
+            return _file_sha256(choice["clip"], "clip")
+        return None
 
     # --- The record ----------------------------------------------------------
 
     def _read_record(self):
         try:
-            return {"choice": None, "done": [], "job": None, **json.loads(self.record_path.read_text(encoding="utf-8"))}
+            return {**_EMPTY_RECORD, **json.loads(self.record_path.read_text(encoding="utf-8"))}
         except (OSError, ValueError):
-            return {"choice": None, "done": [], "job": None}
+            return dict(_EMPTY_RECORD)
 
     def _write_record(self, **changes):
         self.record.update(changes)
@@ -276,24 +300,35 @@ class Runner:
 
     def plan(self, choice):
         """What run would do now, for a person to read. Raises Stopped when it could not begin."""
+        self._require_choice(choice)
         self.record = self._read_record()
+        script = self._script_of(choice)
+        done = self.record["done"] if not choice["resume"] and self.record["choice"] == script else []
+        state = self.state(choice, script["book_sha256"])
+        self._require_own_project(choice, state, done)
+        return stage_plan.plan_stages(choice, state, done)
+
+    @staticmethod
+    def _require_choice(choice):
         problems = stage_plan.choice_problems(choice)
         if problems:
             raise Stopped("; ".join(problems))
-        state, done = self.state(choice), self._behind(choice)
-        self._require_same_book(choice, state, done)
-        return stage_plan.plan_stages(choice, state, done)
 
-    def _behind(self, choice):
-        """The stages that a run which starts over has behind it."""
-        return self.record["done"] if not choice["resume"] and self.record["choice"] == _wish(choice) else []
+    @staticmethod
+    def _script_of(choice):
+        """What the script of the choice is made from. A run that has started over does so again only when this changes."""
+        return {"book_sha256": _file_sha256(choice["book"], "book") if choice.get("book") else None,
+                "language": choice["language"], "narration": choice["narration"]}
 
-    def _require_same_book(self, choice, state, done):
-        """Stop when the choice goes on with lines that are not its own."""
+    def _require_own_project(self, choice, state, done):
+        """Stop when the choice goes on with lines that are not its own, or with a voice that somebody else chose."""
         replaces = not choice["resume"] and "script" not in done
         if not replaces and (why := stage_plan.conflict(choice, state)):
             raise Stopped(f"{why}. Open the project that you mean (2. Script in the browser), change the choice, or start over "
                           "with RESUME = False" + ("" if choice["resume"] else f" after deleting {self.record_path}") + ".")
+        if why := stage_plan.voice_conflict(choice, state, done):
+            raise Stopped(f'{why}. To make the audiobook with the voice that is there, set SAVED_VOICE = "keep" in the choice; '
+                          'to replace it by the voice of the choice, set SAVED_VOICE = "replace".')
 
     def run_stage(self, choice, name):
         """Do one stage of the choice, with its servers, whatever the project lacks. Returns as run does."""
@@ -313,10 +348,8 @@ class Runner:
 
     def _take_part(self, choice):
         """What every run begins with."""
-        problems = stage_plan.choice_problems(choice)
-        if problems:
-            raise Stopped("; ".join(problems))
-        self.start["app"]()
+        self._require_choice(choice)
+        self._start_or_stop(self.start["app"])
         self.record = self._read_record()
         self.take_up()
 
@@ -327,68 +360,80 @@ class Runner:
             stage = stage_plan.one_stage(choice, state, name)
         except ValueError as e:
             raise Stopped(str(e)) from None
-        self._require_details(choice, stage)
+        if self._is_narrator_voice(choice, name) and state["voice"] == "other" and choice["saved_voice"] != "replace":
+            raise Stopped(f"{state['narrator']} has another voice in 3. Voices. To replace it by the voice of the choice, set "
+                          'SAVED_VOICE = "replace".')
+        self._require_details(choice, [stage])
         self.make_ready(stage)
         self._do(stage, choice, state)
 
     def _run(self, choice, wanted):
         self._take_part(choice)
         self._require_settings(wanted)
-        self._begin(choice)
+        script = self._script_of(choice)
+        self._begin(choice, script)
         runs, first = Counter(), True
         while True:
             for task in ("clip_check", "line"):     # its clips are part of what is judged next
                 if job_id := self._running(task):
                     self.follow(job_id)
-            state = self.state(choice)
+            state = self.state(choice, script["book_sha256"])
             tried = {name for name, count in runs.items() if count >= TRIES.get(name, 1)}
             done = self.record["done"]
             plan = stage_plan.plan_stages(choice, state, done, tried)
-            self._require_same_book(choice, state, done)
+            self._require_own_project(choice, state, done)
             unfinished = tried & _NEEDED & stage_plan.lacking_stages(choice, state)
             if unfinished:
                 raise Stopped(f"The {sorted(unfinished)[0]} stage ended, but Alexandria says that its work is not complete: "
-                              + self._voices_text(state))
+                              + (self._voices_text(state["routes"]) or "look at the log above."))
             if first:
                 self._say_what_it_does(choice, state, plan)
                 first = False
             if not plan:
                 break
             stage = plan[0]
-            self._require_details(choice, stage)
-            self._require_person(stage, state)
+            self._require_details(choice, plan)
+            self._require_person(choice, stage, state)
             print(f"\n=== {stage['name']} ({time.strftime('%H:%M')}) ===")
             self.make_ready(stage)
             if self._do(stage, choice, state):
                 runs[stage["name"]] += 1
-        final = self.get("/api/exports")["final"]["mp3"]
+        final = self.get("/api/exports")["final"].get("mp3")
+        if not final or not final["current"]:
+            why = final["outdated"] if final else "The project has no final MP3 any more."
+            raise Stopped(f"{why} It changed during the run: run this cell again.")
         print(f"\nDone ({time.strftime('%H:%M')}). The audiobook is {final['path']} in the Alexandria folder; "
               "5. Result in the browser downloads it and makes an M4B.")
 
     def make_ready(self, stage):
         """Free the GPU of what the stage does not use, get what is missing, and start its services: the one place that
         does it."""
+        for name in stage["stops"]:
+            self._start_or_stop(self.stop[name])
+        for name in stage["downloads"]:
+            self._start_or_stop(self.download, name)
+        for name in stage["services"]:
+            self._start_or_stop(self.start[name])
+
+    @staticmethod
+    def _start_or_stop(function, *args):
+        """Call a function of the notebook, whose errors say what a person has to do."""
         try:
-            for name in stage["stops"]:
-                self.stop[name]()
-            for name in stage["downloads"]:
-                self.download(name)
-            for name in stage["services"]:
-                self.start[name]()
+            function(*args)
         except (RuntimeError, OSError) as e:
             raise Stopped(str(e)) from None
 
-    def _begin(self, choice):
+    def _begin(self, choice, script):
         if choice["resume"]:
             self._write_record(choice=None, done=[], unknown=None)
-        elif self.record["choice"] != _wish(choice):
-            self._write_record(choice=_wish(choice), done=[], unknown=None)
+        elif self.record["choice"] != script:
+            self._write_record(choice=script, done=[], unknown=None)
         elif self.record.get("unknown"):
             raise Stopped("Nobody knows whether the new script was written before Alexandria was started again. Look at "
                           "4. Editor in the browser. If it has the new lines, set RESUME = True; if not, delete "
                           f"{self.record_path}. Then run this cell again.")
         elif self.record["done"]:
-            print("Going on with the run that this choice has started over. To start over once more, delete "
+            print("Going on with the run that has started over. To start over once more, delete "
                   f"{self.record_path}.")
 
     def _require_settings(self, wanted):
@@ -407,46 +452,60 @@ class Runner:
         print("Stages: " + (", ".join(names) or "nothing is left to do"))
         if "script" in names and state["lines"] and not plan[names.index("script")]["api"]["body"]["only_failed"]:
             status = self.get("/api/project/status")
-            print(f"The new script replaces the {state['lines']} lines of {state['book']} with their edits and clips; "
+            whose = f"another book than {state['book']}" if state["other_book"] else state["book"]
+            print(f"The new script replaces the {state['lines']} lines of {whose} with their edits and clips; "
                   "Alexandria saves the project as an automatic backup first (2. Script, Projects).")
             if status["retry_excluded"]:
                 print(f"{status['retry_excluded']} of them lost their speakers in failed script chunks. The LLM could be asked "
                       "for these alone only with the settings and the character guide of that script.")
         if "script" in names or "import" in names:
             return
-        if choice["narration"] == "single" and "voice" not in names and "design" not in names:
-            print(f"{state['narrator']} keeps the voice that it has in 3. Voices: the choice only gives one to a narrator "
-                  "without a voice.")
+        if choice["narration"] == "single" and state["voice"] == "other" and choice["saved_voice"] == "keep":
+            print(f"{state['narrator']} keeps the voice that it has in 3. Voices, which is not the one of the choice.")
         if choice["narration"] == "multi" and choice["review"] != "none" and "review" not in names and state["review"] != "done":
             print("The script has no complete review, but a review would drop the edits and clips of the lines: "
                   "Step 7 reviews it if you want that.")
 
-    def _require_details(self, choice, stage):
-        if stage["name"] == "import" and not os.path.isfile(choice.get("book") or ""):
-            raise Stopped(f"there is no book file {choice.get('book')!r}: set BOOK in the choice.")
-        if stage["name"] in ("voice", "design"):
+    def _require_details(self, choice, stages):
+        """Stop when the choice lacks something that one of the stages needs."""
+        names = {stage["name"] for stage in stages}
+        if "import" in names and not choice.get("book"):
+            raise Stopped("there is no book: set BOOK in the choice.")
+        if names & {"voice", "design"}:
             missing = stage_plan.missing_details(choice)
             if missing:
                 raise Stopped(f"voice_source {choice['voice_source']!r} needs {' and '.join(missing).upper()} in the choice.")
             if choice["voice_source"] == "manual_clone" and not os.path.isfile(choice["clip"]):
                 raise Stopped(f"there is no clip {choice['clip']!r}: set CLIP in the choice.")
 
-    def _require_person(self, stage, state):
+    def _require_person(self, choice, stage, state):
         """Stop where only a person can decide. Nothing is approved or accepted here."""
+        if stage["name"] in ("import", "script", "review"):     # they change the lines or their speakers
+            return
+        if nobody := state["routes"].get(stage_plan.NO_SPEAKER):
+            raise Stopped(f"Some lines have no speaker ({nobody['error']}). Give them one in 4. Editor, then run this cell again.")
+        # Persona generation gives each character a voice, the choice only the narrator.
+        voices = self._voices_text({speaker: route for speaker, route in state["routes"].items()
+                                    if not (speaker == state["narrator"] and self._is_narrator_voice(choice, stage["name"]))})
+        if voices and (choice["narration"] == "single" or stage["name"] not in ("compile", "design")):
+            raise Stopped(voices[0].upper() + voices[1:])
         if stage["name"] in ("render", "export"):
             check = self.get("/api/text_check", timeout=600)
             if check["unresolved"] or check["fallback_lines"]:
                 raise Stopped(f"{text_check_text(check)}\nIn the browser, 4. Editor: fix or approve each difference (Text check), "
                               "and give these lines their speakers or mark Speaker is fine. Then run this cell again.")
-            nobody = state["routes"].get("(no speaker)")
-            if nobody:
-                raise Stopped(f"Some lines have no speaker ({nobody['error']}). Give them one in 4. Editor, then run this cell again.")
 
     @staticmethod
-    def _voices_text(state):
-        errors = [f"{speaker}: {route['error']}" for speaker, route in state["routes"].items() if "error" in route]
+    def _is_narrator_voice(choice, name):
+        """Whether the stage makes the voice of the one narrator."""
+        return name == "voice" or (name == "design" and choice["narration"] == "single")
+
+    @staticmethod
+    def _voices_text(routes):
+        """What to do about the speakers without a voice; "" when each has one."""
+        errors = [f"{speaker}: {route['error']}" for speaker, route in routes.items() if "error" in route]
         return ("\n  ".join(["these speakers have no voice that can be used:", *errors[:_SHOWN]])
-                + "\nGive them one in 3. Voices, then run this cell again." if errors else "look at the log above.")
+                + "\nGive them one in 3. Voices, then run this cell again." if errors else "")
 
     def _do(self, stage, choice, state):
         """Do one stage. Returns False when other work was in its way: the plan is made again."""
@@ -454,8 +513,8 @@ class Runner:
         if name == "import":
             reply = http_upload(self.url + path, choice["book"])
             print(f"{reply['filename']} is the book" + (f"; the project before it is saved as {reply['backup']}." if reply["backup"] else "."))
-        elif name == "voice" or (name == "design" and choice["narration"] == "single"):
-            self._narrator_voice(name, choice, state)
+        elif self._is_narrator_voice(choice, name):
+            self._narrator_voice(choice, state)
         else:
             if name == "script":
                 body["source_id"] = self.get("/api/config")["source_id"]
@@ -478,13 +537,13 @@ class Runner:
         self._write_record(done=[*self.record["done"], name])
         if name == "design":
             raise Stopped(f"the narrator's voice is designed. Listen to it in 3. Voices ({state['narrator'] or stage_plan.NARRATOR}). "
-                          "If it is right, run this cell again: it goes on with this voice. If not, change DESCRIPTION or SAMPLE, "
-                          "set RESUME = False and run it again, or choose another voice in 3. Voices.")
+                          "If it is right, run this cell again: it goes on with this voice. If not, change DESCRIPTION or SAMPLE "
+                          'and run it again, or choose another voice in 3. Voices and set SAVED_VOICE = "keep".')
         return True
 
-    def _narrator_voice(self, name, choice, state):
-        """Give the narrator the voice of the choice."""
-        narrator = state["narrator"] or stage_plan.NARRATOR
+    def _narrator_voice(self, choice, state):
+        """Give the narrator the voice of the choice, and note in the record that a run gave it."""
+        narrator, made_from = state["narrator"] or stage_plan.NARRATOR, stage_plan.voice_wish(choice, self._clip_sha256(choice))
         if choice["voice_source"] == "preset":
             voice = {"type": "custom", "voice": choice["preset_voice"]}
         elif choice["voice_source"] == "manual_clone":
@@ -503,8 +562,10 @@ class Runner:
             clip = next(entry["filename"] for entry in self.get("/api/voice_design/list") if entry["id"] == saved["voice_id"])
             voice = {"type": "clone", "ref_audio": f"designed_voices/{clip}", "ref_text": choice["sample"],
                      "description": choice["description"]}
-        self.post("/api/save_voice_config", {"revision": self._revision("/api/voices", "X-Voices-Revision"),
-                                             "voices": {narrator: voice}})
+        saved = self.post("/api/save_voice_config", {"revision": self._revision("/api/voices", "X-Voices-Revision"),
+                                                     "voices": {narrator: {**dict.fromkeys(_VOICE_FIELDS), **voice}}})
+        self._write_record(voice={"book": self.get("/api/config")["source_id"], "settings": saved["voices"][narrator],
+                                  "made_from": made_from})
         print(f"{narrator} has its voice.")
 
 

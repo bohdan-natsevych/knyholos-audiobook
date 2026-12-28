@@ -29,9 +29,10 @@ def _read(root: str, name: str) -> dict:
         return {}
 
 
-def script_language(root: str) -> str | None:
-    """The `language` setting that the script was made with; None without a script."""
-    return _read(root, SCRIPT_SOURCES).get("language")
+def script_source(root: str) -> tuple[str | None, str | None]:
+    """The `language` setting that the script was made with and the source_id of its book, None where nobody knows."""
+    sources = _read(root, SCRIPT_SOURCES)
+    return sources.get("language"), sources.get("source_id")
 
 
 def review_state(root: str, entries: list[dict]) -> str:

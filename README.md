@@ -134,7 +134,7 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 ### Option D: Local Notebook (Windows, single GPU)
 
-`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38.6 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. The run stops where you have to decide something (a difference from the book, a line without a speaker, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
+`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38.6 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
 
 ## First Launch — What to Expect
 
@@ -484,7 +484,7 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 
 **Runtime files in the Alexandria folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
 - `character_guide.json` - whole-book character guide and the id of its book
-- `script_sources.json` - the book passage behind each script entry (used by the review)
+- `script_sources.json` - the book passage behind each script entry (used by the review), with the language and the `source_id` of the book that the script was made from
 - `review_result.json` - which script the last review wrote, and the ranges of it that it could not review
 - `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
 - `recognition_variants.json` - the hearings of codes that you accepted for the whole book
@@ -519,7 +519,8 @@ Alexandria exposes a REST API for programmatic access:
 curl http://127.0.0.1:4200/api/capabilities
 
 # Get every setting, with its default when config.json does not have it (an empty prompt is the
-# one shipped for the book's language). 409 for an invalid config.json, with "problems" and "config": the
+# one shipped for the book's language), and the current book: current_file, source_id (its text) and
+# uploaded_sha256 (the file as it was uploaded). 409 for an invalid config.json, with "problems" and "config": the
 # settings a save starts from
 curl http://127.0.0.1:4200/api/config
 
@@ -589,8 +590,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": false, "single_speaker": true, "speaker_name": "Narrator"}'
 
-# What is left of the work on the lines ("stages"; null while a file cannot be used): script_language, whether the lines
-# are those of another book (other_book), "review" of the script (none, partial or done), whether the lines have edits
+# What is left of the work on the lines ("stages"; null while a file cannot be used): script_language, whether the script
+# was made from another book than the current one (other_book), "review" of the script (none, partial or done), whether the lines have edits
 # that a new review would drop (edited), the uids that are left to render (to_render; null until GET /api/chunks has
 # divided a new script into lines), how many lines have a clip (clips) and how many clips nobody has checked (unheard)
 curl http://127.0.0.1:4200/api/project/status

@@ -431,7 +431,7 @@ class UploadTests(unittest.TestCase):
         path = self.upload("book.epub", _epub_bytes(body))["path"]
         with mock.patch.object(generate_script, "_write_script_output") as written, \
                 contextlib.redirect_stdout(io.StringIO()):
-            generate_script.run_single_speaker(utils.read_book(path), "Narrator", "n", "Russian", 3000)
+            generate_script.run_single_speaker(utils.read_book(path), "Narrator", "n", "Russian", 3000, "book")
         entries = written.call_args.args[0]
         self.assertEqual([(e["text"], e.get("structure")) for e in entries],
                          [("Вступление.", None), ("Глава 1", HEADING),
@@ -448,9 +448,9 @@ class UploadTests(unittest.TestCase):
         def script(text):
             with mock.patch.object(generate_script, "_write_script_output") as written, \
                     contextlib.redirect_stdout(io.StringIO()):
-                generate_script.run_single_speaker(text, "Narrator", "n", "Russian", 100000)
+                generate_script.run_single_speaker(text, "Narrator", "n", "Russian", 100000, "book")
             return written.call_args.args
-        entries, _, _, sources, _ = script(book)
+        entries, _, _, sources, *_ = script(book)
         self.assertEqual(entries, script(plain)[0])
         self.assertNotRegex("".join(e["text"].replace("\n\n", "") for e in entries), r"[\n\t]|  ")
         self.assertEqual(entries[-1]["text"], "Конец\n\nтут.")
@@ -4717,7 +4717,7 @@ class ReviewRunTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
                 generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
                 SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
-            generate_script.run_single_speaker("\n\n***\n\n".join(chunks), "Ольга", "n", "Russian", 3000)
+            generate_script.run_single_speaker("\n\n***\n\n".join(chunks), "Ольга", "n", "Russian", 3000, "book")
         before = self.script()
 
         def reply(batch):
@@ -4752,7 +4752,7 @@ class ReviewRunTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
                         generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
                         SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
-                    generate_script.run_single_speaker(book, "Ольга", "n", "Russian", 3000)
+                    generate_script.run_single_speaker(book, "Ольга", "n", "Russian", 3000, "book")
                 utils.save_narration(self.root, "multi", "Ольга", unreviewed=True)
                 headings = [("Глава 1", "NARRATOR"), ("Глава 2", "NARRATOR")]
 
@@ -13230,7 +13230,7 @@ class ProjectApiTests(ProjectAppCase):
                 with _read_for(self.pm.chunks_path, tries), contextlib.redirect_stdout(out), \
                         mock.patch.object(generate_script, "SCRIPT_SOURCES_PATH", os.path.join(self.root, "script_sources.json")):
                     try:
-                        generate_script._write_script_output(new, "New.", "English", ["New."], utils.MULTI_VOICE)
+                        generate_script._write_script_output(new, "New.", "English", ["New."], utils.MULTI_VOICE, "book")
                     except SystemExit as e:
                         code = e.code
                 self.assertEqual(code, exit_code)
@@ -13251,7 +13251,7 @@ class ProjectApiTests(ProjectAppCase):
         def replace_lines():
             with mock.patch.object(generate_script, "SCRIPT_SOURCES_PATH", os.path.join(self.root, "script_sources.json")), \
                     contextlib.redirect_stdout(io.StringIO()):
-                generate_script._write_script_output(new, "New.", "English", ["New."], utils.MULTI_VOICE)
+                generate_script._write_script_output(new, "New.", "English", ["New."], utils.MULTI_VOICE, "book")
 
         def read_then_wait():
             chunks = real()
@@ -21164,16 +21164,37 @@ class StageStateTests(ProjectAppCase):
         os.remove(os.path.join(self.root, "annotated_script.json"))
         self.assertEqual(self.stages(), self.NEW)
 
-    def test_the_script_has_its_language(self):
+    def test_the_script_has_its_language_and_book(self):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
                 generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
                 SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
-            generate_script.run_single_speaker("Раз. Два.", "Рассказчик", "", "Russian", 3000)
-        self.assertEqual(self.stages()["script_language"], "Russian")
+            generate_script.run_single_speaker("Раз. Два.", "Рассказчик", "", "Russian", 3000, self.source_id)
+        self.assertEqual((self.stages()["script_language"], self.stages()["other_book"]), ("Russian", False))
 
-    def test_lines_of_another_book(self):
-        with mock.patch.object(self.pm, "lines_of_another_book", return_value=True):
+    def test_lines_of_another_book_are_told_by_its_id(self):
+        """However short or alike the books are, and without a comparison of their words."""
+        self.write("script_sources.json", {"language": "English", "source_id": self.source_id, "chunks": ["One. Two."]})
+        with mock.patch.object(self.pm, "lines_of_another_book", side_effect=AssertionError("too slow for a status")):
+            self.assertFalse(self.stages()["other_book"])
+            self.upload(b"One. Two. Three.", "book.txt")
             self.assertTrue(self.stages()["other_book"])
+            self.upload(b"One. Two.", "other.txt")
+            self.assertFalse(self.stages()["other_book"])
+            self.upload(b"One. Two. Three.", "book.txt")
+            for name in ("chunks.json", "annotated_script.json"):
+                os.remove(os.path.join(self.root, name))
+            self.assertFalse(self.stages()["other_book"])       # there are no lines
+
+    def test_the_digest_of_the_book_as_it_was_sent(self):
+        self.assertIsNone(self.request("GET", "/api/config").json()["uploaded_sha256"])
+        for name, sent in (("a.txt", b"Salt &amp; pepper."), ("b.epub", _epub_bytes("Salt.")), ("c.txt", b"Salt.")):
+            with self.subTest(name):
+                book = self.upload(sent, name)["source_id"]
+                config = self.request("GET", "/api/config").json()
+                self.assertEqual((config["source_id"], config["uploaded_sha256"]), (book, hashlib.sha256(sent).hexdigest()))
+        os.remove(os.path.join(self.root, "uploads", book, "c.txt"))
+        config = self.request("GET", "/api/config").json()
+        self.assertEqual((config["current_file"], config["uploaded_sha256"]), (None, None))
 
     def test_the_lines_that_are_left_to_render(self):
         uids = uids_at(self.pm, (0, 1))
@@ -21240,9 +21261,9 @@ class StageStateTests(ProjectAppCase):
 class StagePlanTests(unittest.TestCase):
     """stage_plan: what a choice runs, and what a project still lacks of it."""
     CHOICE = {"language": "Russian", "narration": "multi", "voice_source": "personas", "clone_engine": "drama3",
-              "review": "contextual", "resume": True}
-    ONE = {**CHOICE, "narration": "single", "voice_source": "preset"}
-    STATE = {"book": "book.txt", "lines": 3, "narration": "multi", "narrator": "NARRATOR", "retry": False, "routes": {
+              "review": "contextual", "resume": True, "saved_voice": "ask"}
+    ONE = {**CHOICE, "narration": "single", "voice_source": "preset", "preset_voice": "Ryan"}
+    STATE = {"book": "book.txt", "same_book": True, "voice": "none", "design_engine": "audiocpp", "lines": 3, "narration": "multi", "narrator": "NARRATOR", "retry": False, "routes": {
                  "NARRATOR": {"engine": "drama3"}, "ANNA": {"engine": "drama3"}}, "compiled": True, "checks": True,
              "final": True, "script_language": "Russian", "other_book": False, "review": "done", "edited": False,
              "to_render": [], "clips": 3, "unheard": 0}
@@ -21322,11 +21343,10 @@ class StagePlanTests(unittest.TestCase):
                 # A review would drop them.
                 ({"review": "none", "clips": 0, "edited": True}, []), ({"review": "none", "clips": 1}, []),
                 ({"lines": 0}, everything), ({"other_book": True}, everything),
-                ({"lines": 0, "book": None}, ["import", *everything])):
+                ({"lines": 0, "book": None}, ["import", *everything]),
+                ({"lines": 0, "same_book": False}, ["import", *everything])):
             with self.subTest(change):
                 self.assertEqual(self.names({}, change), stages)
-        self.assertEqual(self.names({"book": "C:/b/Book.epub"}, {"lines": 0}), everything)
-        self.assertEqual(self.names({"book": "C:/b/other.txt"}, {"lines": 0}), ["import", *everything])
         self.assertEqual(self.names({"review": "none"}, {"review": "none", "clips": 0}), [])
         self.assertEqual(self.names({}, {"checks": False, "unheard": 3, "to_render": ["a"]}), ["render", "export"])
         # The second time without the parts that failed twice.
@@ -21345,8 +21365,74 @@ class StagePlanTests(unittest.TestCase):
         stages = stage_plan.plan_stages({**self.CHOICE, **choice}, {**self.STATE, **after}, ["import", "script", "review"])
         self.assertEqual([(s["name"], s["api"]["body"].get("new_only")) for s in stages[:2]], [("compile", False), ("design", False)])
         self.assertEqual(self.names(choice, done=everything[:5]), [])
+        # Only a stage that it has not behind it makes voices anew: a new speaker gets one, nobody else.
+        olga = {"routes": {**self.STATE["routes"], "OLGA": {"error": "no voice"}}, "compiled": False}
+        for done, new_only in ((everything[:4], [True, False]), (everything[:5], [True, True])):
+            stages = stage_plan.plan_stages({**self.CHOICE, **choice}, {**self.STATE, **olga}, done)
+            self.assertEqual([(s["name"], s["api"]["body"]["new_only"]) for s in stages[:2]],
+                             list(zip(("compile", "design"), new_only)))
         one = {**self.ONE, **choice}
-        self.assertEqual(self.names(one, {"narration": "single"}, done=["import", "script"]), ["voice", "render", "checks", "export"])
+        self.assertEqual(self.names(one, self.SINGLE, done=["import", "script"]), ["voice", "render", "checks", "export"])
+
+    SINGLE = {"narration": "single", "narrator": "Narrator", "routes": {"Narrator": {"error": "no voice"}}, "voice": "none"}
+
+    def test_the_voice_of_one_narrator(self):
+        """`voice`: how the voice that the narrator has is related to the choice."""
+        end = ["render", "checks", "export"]
+        other = {**self.SINGLE, "routes": {"Narrator": {"engine": "drama3"}}}
+        for voice, saved_voice, stages, asks in (
+                ("none", "ask", ["voice", *end], False), ("choice", "ask", [], False), ("given", "keep", ["voice", *end], False),
+                ("other", "ask", [], True), ("other", "keep", [], False), ("other", "replace", ["voice", *end], False)):
+            with self.subTest(voice, saved_voice=saved_voice):
+                choice, state = {**self.ONE, "saved_voice": saved_voice}, {**self.STATE, **other, "voice": voice}
+                plan = stage_plan.plan_stages(choice, state)
+                self.assertEqual([s["name"] for s in plan], stages)
+                if stages:      # by the engine of the voice that the narrator gets
+                    self.assertEqual(plan[1]["downloads"], ["qwen custom", "whisper"])
+                self.assertEqual(bool(stage_plan.voice_conflict(choice, state)), asks)
+                # A new script of the same book keeps the voices, another book has none of them.
+                anew = {**choice, "resume": False}
+                self.assertEqual("voice" in [s["name"] for s in stage_plan.plan_stages(anew, state)], bool(stages))
+                self.assertEqual(bool(stage_plan.voice_conflict(anew, state)), asks)
+                for change in ({"same_book": False}, {"narrator": "NARRATOR"}):
+                    self.assertIn("voice", [s["name"] for s in stage_plan.plan_stages(anew, {**state, **change})])
+                    self.assertIsNone(stage_plan.voice_conflict(anew, {**state, **change}))
+        # A guest without a voice is no reason to give the narrator another one.
+        guest = {**other, "voice": "choice", "routes": {**other["routes"], "GUEST": {"error": "no voice"}}}
+        self.assertEqual(self.names(self.ONE, {**guest, "to_render": ["a"]}), end)
+
+    def test_how_a_saved_voice_is_related_to_the_choice(self):
+        ryan, clone = {"type": "custom", "voice": "Ryan"}, {"type": "clone", "ref_audio": "clone_voices/a.wav", "ref_text": "One."}
+        designed = {**clone, "ref_audio": "designed_voices/d.wav", "description": "Calm."}
+        by_clip = {**self.ONE, "voice_source": "manual_clone", "clip": "a.wav", "transcript": "One."}
+        by_words = {**self.ONE, "voice_source": "designed_once", "description": "Calm.", "sample": "One."}
+
+        def given(settings, choice, clip=None):
+            return {"settings": settings, "made_from": stage_plan.voice_wish(choice, clip)}
+        for choice, clip, saved, record, usable, expected in (
+                (self.ONE, None, None, None, False, "none"), (self.ONE, None, ryan, None, True, "choice"),
+                (self.ONE, None, {**ryan, "seed": 5}, given(ryan, self.ONE), True, "choice"),
+                (self.ONE, None, {**ryan, "alias_of": "B"}, None, True, "other"),
+                ({**self.ONE, "preset_voice": "Vivian"}, None, ryan, given(ryan, self.ONE), True, "given"),
+                ({**self.ONE, "preset_voice": "Vivian"}, None, ryan, None, True, "other"),
+                (by_clip, "1", clone, given(clone, by_clip, "1"), True, "choice"),
+                (by_clip, "1", clone, given(clone, by_clip, "1"), False, "given"),      # e.g. its file is gone
+                ({**by_clip, "clip": "copy.wav"}, "1", clone, given(clone, by_clip, "1"), True, "choice"),
+                (by_clip, "2", clone, given(clone, by_clip, "1"), True, "given"),
+                ({**by_clip, "transcript": "Two."}, "1", clone, given(clone, by_clip, "1"), True, "given"),
+                (by_clip, "1", {**clone, "ref_text": "Two."}, given(clone, by_clip, "1"), True, "other"),
+                (by_clip, "1", clone, None, True, "other"),
+                (by_words, None, designed, None, True, "choice"),
+                ({**by_words, "description": "Loud."}, None, designed, given(designed, by_words), True, "given"),
+                ({**by_words, "description": "Loud."}, None, designed, None, True, "other")):
+            with self.subTest(choice["voice_source"], saved=saved, record=bool(record), clip=clip, expected=expected):
+                self.assertEqual(stage_plan.voice_state(choice, saved, usable, record, clip), expected)
+
+    def test_voice_design_inside_the_app_needs_no_server(self):
+        for choice, more in ((self.CHOICE, ["whisper"]), ({**self.ONE, "voice_source": "designed_once"}, [])):
+            stages = stage_plan.plan_stages(choice, {**self.STATE, "lines": 0, "design_engine": "pytorch"})
+            self.assertEqual(next((s["services"], s["stops"], s["downloads"]) for s in stages if s["name"] == "design"),
+                             (["app"], ["llm", "design", "drama3", "app models"], ["qwen design", *more]))
 
     def test_the_servers_are_those_of_the_voices_that_the_lines_have(self):
         def render(**routes):
@@ -21361,10 +21447,12 @@ class StagePlanTests(unittest.TestCase):
 
     def test_lines_that_are_not_those_of_the_choice(self):
         for choice, change, why in (
-                ({}, {}, None), ({"book": "C:\\b\\BOOK.epub"}, {}, None), ({"book": "/b/other.txt"}, {}, "the lines of book.txt"),
+                ({}, {}, None), ({"book": "/b/book.txt"}, {"same_book": False}, "/b/book.txt is not the book of the project (book.txt)"),
+                ({"book": "/b/a.txt"}, {"same_book": False, "book": None}, "not the book of the project (its file is gone)"),
                 ({}, {"narration": "single"}, "converts it to a multi-voice book"), (self.ONE, {}, 'for "multi" narration'),
                 ({"language": "English"}, {}, "made as Russian, not English"), ({"language": "English"}, {"script_language": None}, None),
-                ({"book": "/b/other.txt"}, {"lines": 0}, None), ({"book": "/b/other.txt"}, {"other_book": True}, None)):
+                ({"book": "/b/a.txt"}, {"lines": 0, "same_book": False}, None), ({}, {"other_book": True}, None),
+                ({"book": "/b/a.txt"}, {"other_book": True, "same_book": False}, "not the book of the project")):
             with self.subTest(choice, **change):
                 found = stage_plan.conflict({**self.CHOICE, **choice}, {**self.STATE, **change})
                 self.assertIn(why, found) if why else self.assertIsNone(found)
@@ -21372,19 +21460,21 @@ class StagePlanTests(unittest.TestCase):
     def test_choices_that_cannot_be_planned(self):
         for change, words in (({"language": "German"}, "language is 'German'"), ({"review": None}, "review is None"),
                               ({"voice_source": "preset"}, "personas"), ({"narration": "single"}, "personas"),
-                              ({**self.ONE, "preset_voice": "Olga"}, "preset_voice is 'Olga': use one of Aiden, ")):
+                              ({**self.ONE, "preset_voice": "Olga"}, "preset_voice is 'Olga': use one of Aiden, "),
+                              ({"saved_voice": "no"}, "saved_voice is 'no': use one of ask, keep, replace")):
             with self.subTest(change), self.assertRaisesRegex(ValueError, words):
                 stage_plan.plan_stages({**self.CHOICE, **change})
+        self.assertIn("Step 3", stage_plan.choice_problems(None)[0])
         self.assertEqual(stage_plan.missing_details({**self.ONE, "voice_source": "manual_clone", "clip": "a.wav", "transcript": " "}),
                          ["transcript"])
         self.assertEqual(stage_plan.missing_details(self.CHOICE), [])
 
     def test_the_plan_as_text(self):
         stages = stage_plan.plan_stages(self.CHOICE)
-        text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "whisper"], sizes={"llm": 20}))
+        text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "whisper"]))
         self.assertIn("2. script  runs Alexandria + LLM; stops voice design, Drama 3, models in Alexandria", text)
-        self.assertTrue(text.endswith("Downloads: llm 20 GB, design 4.2 GB"), text)
-        self.assertEqual(stage_plan.download_gb(stages, ["llama.cpp", "audio.cpp", "drama3", "whisper"], {"llm": 20}), 24.2)
+        self.assertTrue(text.endswith("Downloads: llm 35.2 GB, design 4.2 GB"), text)
+        self.assertAlmostEqual(stage_plan.download_gb(stages, ["llama.cpp", "audio.cpp", "drama3", "whisper"]), 39.4)
         self.assertEqual(stage_plan.describe([], [])[-1], "Downloads: none")
 
     def test_settings_that_differ(self):
@@ -21415,12 +21505,12 @@ class _NotebookApp:
     how often it is still running}. `fails` {stage: the ends of its next jobs, as fields of the job}."""
 
     def __init__(self, language="Russian"):
-        self.config = {"language": language, "current_file": None, "source_id": None, "api_key": "x",
-                       "tts": {"clone_engine": "drama3", "check_clips": True}}
+        self.config = {"language": language, "current_file": None, "source_id": None, "uploaded_sha256": None, "api_key": "x",
+                       "tts": {"clone_engine": "drama3", "check_clips": True, "voice_design_engine": "audiocpp"}}
         self.stages = {"script_language": None, "other_book": False, "review": "none", "edited": False,
                        "to_render": [], "clips": 0, "unheard": 0}
         self.lines, self.narration, self.retry, self.excluded = 0, {"mode": "multi", "narrator": "NARRATOR"}, 0, 0
-        self.routes, self.compiled, self.final = {}, False, False
+        self.routes, self.voices, self.compiled, self.final = {}, {}, False, False
         self.check = {"unresolved": 0, "fallback_lines": 0, "discrepancies": []}
         self.jobs, self.latest, self.polls, self.fails, self.events, self.error = {}, {}, {}, {}, [], None
         self.answers = lambda method, path: None      # may raise before a request is seen
@@ -21461,14 +21551,16 @@ class _NotebookApp:
                         "interrupted_open": None, "error": self.error, "lines": self.lines, "retry_lines": self.retry,
                         "retry_excluded": self.excluded, "waiting_answers": None, "narration": self.narration, "stages": self.stages},
                     "/api/personas/status?new_only=true": {"compile_current": self.compiled},
-                    "/api/exports": {"final": {"mp3": {"current": self.final, "path": "exports/mp3/book.mp3"}} if self.final else {}},
-                    "/api/chunks": [], "/api/voices": [],
+                    "/api/exports": {"final": {"mp3": {"current": self.final, "outdated": None if self.final else "The book changed.",
+                                               "path": "exports/mp3/book.mp3"}} if self.final is not None else {}},
+                    "/api/chunks": [], "/api/voices": [{"name": name, "config": self.voices.get(name, {}),
+                                                        "has_voice": name in self.voices} for name in self.routes],
                     "/api/voice_design/list": [{"id": "d", "filename": "d.wav"}]}[path]
         return self.post(path, self.body(data))
 
     def post(self, path, body):
         if path == "/api/upload":
-            self.config.update(current_file="book.txt", source_id="s")
+            self.has_book(body.split(b"\r\n\r\n", 1)[1].rpartition(b"\r\n--")[0])
             return {"filename": "book.txt", "backup": None}
         if path == "/api/clone_voices/upload":
             return {"filename": "c.wav"}
@@ -21477,10 +21569,13 @@ class _NotebookApp:
         if path == "/api/voice_design/save":
             return {"voice_id": "d"}
         if path == "/api/save_voice_config":
-            self.saved = body["voices"]
-            self.routes = {name: {"engine": "qwen_custom" if voice["type"] == "custom" else self.clone_engine()}
-                           for name, voice in body["voices"].items()}
-            return {"status": "saved"}
+            for name, sent in body["voices"].items():
+                voice = {**self.voices.get(name, {}), **sent}
+                self.voices[name] = {key: value for key, value in voice.items() if value is not None}
+                self.routes[name] = {"engine": "qwen_custom" if sent["type"] == "custom" else self.clone_engine()}
+            if self.lines and self.stages["to_render"] == []:       # their clips have another voice
+                self.stages["to_render"], self.final = ["a", "b", "c"], False
+            return {"status": "saved", "voices": {name: self.voices[name] for name in body["voices"]}}
         if path == "/api/unload":
             return {"status": "noop"}
         kind, task = {"/api/generate_script": ("script", "script"), "/api/review_script": ("review", "review"),
@@ -21491,6 +21586,13 @@ class _NotebookApp:
         if busy:
             self.refuse(409, "busy", job={"id": busy["id"], "kind": busy["kind"]})
         return {"job_id": self.begin(kind, task, body)["id"]}
+
+    def has_book(self, content):
+        """This file was uploaded."""
+        digest = hashlib.sha256(content).hexdigest()
+        if self.config["uploaded_sha256"] != digest:
+            self.voices, self.stages["other_book"] = {}, bool(self.lines)
+        self.config.update(current_file="book.txt", source_id=digest[:16], uploaded_sha256=digest)
 
     def begin(self, kind, task, body=None):
         job = {"id": f"{kind}{len(self.jobs) + 1}", "kind": kind, "state": "running", "error": None, "outputs": {},
@@ -21578,6 +21680,13 @@ class StageRunnerTests(unittest.TestCase):
             done = self.runner().run({"book": self.book, **choice, **changes}, wanted)
         return done, out.getvalue()
 
+    def record(self):
+        with open(os.path.join(self.folder, "run.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def bodies(self, kind):
+        return [job["body"] for job in self.app.jobs.values() if job["kind"] == kind]
+
     def did(self, *prefixes):
         """The events with one of the prefixes since the last call."""
         events, self.app.events = self.app.events, []
@@ -21626,7 +21735,7 @@ class StageRunnerTests(unittest.TestCase):
                         self.assertEqual(self.requests(), requests)
                         self.assertIn("exports/mp3/book.mp3", output)
                         if voice:
-                            self.assertEqual(self.app.saved, {"Narrator": voice})
+                            self.assertEqual(self.app.voices, {"Narrator": voice})
                         os.remove(os.path.join(self.folder, "run.json"))
 
     def test_identical_failures_end_promptly(self):
@@ -21644,8 +21753,7 @@ class StageRunnerTests(unittest.TestCase):
         with mock.patch.object(self, "sleep", side_effect=KeyboardInterrupt):
             done, output = self.run_choice(self.MULTI)
         self.assertEqual((done, "What runs in Alexandria goes on" in output), (False, True))
-        with open(os.path.join(self.folder, "run.json")) as f:
-            self.assertEqual(json.load(f)["job"]["id"], "script1")
+        self.assertEqual(self.record()["job"]["id"], "script1")
         for _ in range(2):
             with mock.patch.object(self, "sleep", side_effect=KeyboardInterrupt):
                 self.assertFalse(self.run_choice(self.MULTI)[0])
@@ -21656,7 +21764,7 @@ class StageRunnerTests(unittest.TestCase):
 
     def test_a_job_that_the_browser_started_is_waited_for(self):
         job = self.app.begin("script", "script", {"only_failed": False})
-        self.app.config.update(current_file="book.txt", source_id="s")
+        self.app.has_book(b"One.")
         self.app.polls["script"] = 2
         done, output = self.run_choice(self.MULTI)
         self.assertTrue(done, output)
@@ -21754,12 +21862,59 @@ class StageRunnerTests(unittest.TestCase):
         self.assertEqual(self.requests(), ["upload", "generate_script", "review_script_contextual", "generate_personas"])
         done, output = self.run_choice(self.MULTI, resume=False)
         self.assertTrue(done, output)
-        self.assertIn("Going on with the run that this choice has started over", output)
+        self.assertIn("Going on with the run that has started over", output)
         self.assertEqual(self.requests(), ["generate_personas", "generate_personas", "generate_batch_fast", "check_clips", "merge"])
         self.assertTrue(self.run_choice(self.MULTI, resume=False)[0])
         self.assertEqual(self.requests(), [])
-        self.assertTrue(self.run_choice(self.MULTI, resume=False, review="none")[0])     # another choice
-        self.assertEqual(self.requests()[:2], ["upload", "generate_script"])
+        # Only what the script is made from makes another one: the book, the language and the narration.
+        self.app.final = False
+        self.assertTrue(self.run_choice(self.MULTI, resume=False, review="none", clone_engine="qwen", preset_voice="Vivian")[0])
+        self.assertEqual(self.requests(), ["merge"])
+        copy = os.path.join(self.folder, "copy.txt")
+        shutil.copy(self.book, copy)
+        self.assertTrue(self.run_choice(self.MULTI, resume=False, book=copy)[0])
+        self.assertEqual(self.requests(), [])
+        with open(copy, "a") as f:
+            f.write(" Two.")
+        for changes in ({"book": copy}, {"book": copy, "language": "English"}):
+            self.app.config["language"] = changes.get("language", "Russian")
+            self.assertTrue(self.run_choice(self.MULTI, resume=False, **changes)[0])
+            self.assertEqual(self.requests()[:2], ["upload", "generate_script"], changes)
+
+    def test_a_new_speaker_gets_a_voice_and_the_others_keep_theirs(self):
+        """Also in a run that has started over and has everything behind it."""
+        self.assertTrue(self.run_choice(self.MULTI, resume=False)[0])
+        self.assertEqual([body["new_only"] for kind in ("compile", "design") for body in self.bodies(kind)], [False, False])
+        self.app.jobs.clear()
+        self.app.routes["OLGA"], self.app.compiled, self.app.final = {"error": "no voice"}, False, False
+        self.assertTrue(self.run_choice(self.MULTI, resume=False)[0])
+        self.assertEqual([body["new_only"] for kind in ("compile", "design") for body in self.bodies(kind)], [True, True])
+
+    def test_another_book_is_told_by_its_text(self):
+        """Not by its name: another file of the same name, or the same one after a correction."""
+        self.assertTrue(self.run_choice(self.MULTI)[0])
+        self.did("")
+        other = os.path.join(self.folder, "other", "book.txt")
+        os.mkdir(os.path.dirname(other))
+        with open(other, "w") as f:
+            f.write("Quite another book.")
+        for plan in (True, False):
+            if plan:
+                with self.assertRaisesRegex(stage_runner.Stopped, "is not the book of the project"):
+                    self.runner().plan({**self.MULTI, "book": other})
+            else:
+                done, output = self.run_choice(self.MULTI, book=other)
+                self.assertEqual((done, "is not the book of the project (book.txt)" in output), (False, True), output)
+        self.assertEqual(self.requests(), [])
+        # In the browser: the project has the lines of the book before, and this one gets a script.
+        self.app.has_book(b"Quite another book.")
+        done, output = self.run_choice(self.MULTI, book=other)
+        self.assertTrue(done, output)
+        self.assertIn("3 lines of another book than book.txt", output)
+        self.assertEqual(self.requests()[0], "generate_script")
+        self.app.lines, self.app.stages["other_book"] = 3, True
+        done, output = self.run_choice(self.MULTI)      # neither the lines nor the book are those of the choice
+        self.assertEqual((done, self.requests()), (False, []), output)
 
     def test_the_plan_of_a_run(self):
         def plan(**changes):
@@ -21768,7 +21923,8 @@ class StageRunnerTests(unittest.TestCase):
         self.assertEqual(plan(), everything)
         self.app.fails["review"] = [dict(self.ENDED)]
         self.assertFalse(self.run_choice(self.MULTI, resume=False)[0])
-        self.assertEqual((plan(resume=False), plan(), plan(resume=False, clone_engine="qwen")), (everything[2:], everything[2:], everything))
+        self.assertEqual((plan(resume=False), plan(), plan(resume=False, clone_engine="qwen")), (everything[2:],) * 3)
+        self.assertEqual(plan(resume=False, language="English"), everything)
         for changes, words in (({"language": "English"}, "made as Russian, not English"), ({"review": "some"}, "review is 'some'")):
             with self.subTest(changes), self.assertRaisesRegex(stage_runner.Stopped, words):
                 plan(**changes)
@@ -21805,6 +21961,8 @@ class StageRunnerTests(unittest.TestCase):
                 ({"lines": 3, "narration": {"mode": "multi", "narrator": "NARRATOR"}}, 'made for "multi" narration', [])):
             with self.subTest(change):
                 self.app = _NotebookApp()
+                if "lines" in change:
+                    self.app.has_book(b"One.")
                 for name, value in change.items():
                     setattr(self.app, name, value)
                 done, output = self.run_choice(self.ONE)
@@ -21858,21 +22016,133 @@ class StageRunnerTests(unittest.TestCase):
                 self.assertIn(words, output)
                 self.assertNotIn("/api/save_voice_config", self.did(""))
 
-    def test_a_voice_that_the_narrator_has_stays(self):
+    END = ["generate_batch_fast", "check_clips", "merge"]
+
+    def test_the_final_has_the_voice_of_the_choice(self):
+        """A voice that a run gave is replaced by that of a changed choice, in both kinds of runs."""
+        clone = {"voice_source": "manual_clone", "clip": self.clip, "transcript": "One."}
+        designed = {"voice_source": "designed_once", "description": "Calm.", "sample": "One."}
+        for resume in (True, False):
+            self.app = _NotebookApp()
+            self.assertTrue(self.run_choice(self.ONE, resume=resume)[0])
+            self.did("")
+            for change, requests, voice in (
+                    ({"preset_voice": "Vivian"}, ["save_voice_config"], {"type": "custom", "voice": "Vivian"}),
+                    (clone, ["clone_voices/upload", "save_voice_config"],
+                     {"type": "clone", "ref_audio": "clone_voices/c.wav", "ref_text": "One."}),
+                    ({**clone, "transcript": "Two."}, ["clone_voices/upload", "save_voice_config"],
+                     {"type": "clone", "ref_audio": "clone_voices/c.wav", "ref_text": "Two."}),
+                    (designed, ["voice_design/preview", "voice_design/save", "save_voice_config"],
+                     {"type": "clone", "ref_audio": "designed_voices/d.wav", "ref_text": "One.", "description": "Calm."}),
+                    ({}, ["save_voice_config"], {"type": "custom", "voice": "Ryan"})):
+                with self.subTest(resume=resume, **change):
+                    done, output = self.run_choice(self.ONE, resume=resume, **change)
+                    if change == designed:
+                        self.assertFalse(done)
+                        self.assertEqual(self.requests(), requests)
+                        done, output = self.run_choice(self.ONE, resume=resume, **change)
+                        requests = []
+                    self.assertTrue(done, output)
+                    self.assertEqual((self.requests(), self.app.voices), ([*requests, *self.END], {"Narrator": voice}))
+                    self.assertTrue(self.run_choice(self.ONE, resume=resume, **change)[0])
+                    self.assertEqual(self.requests(), [])
+            os.remove(os.path.join(self.folder, "run.json"))
+
+    def test_a_voice_that_was_chosen_by_hand_is_never_replaced(self):
+        for resume in (True, False):
+            with self.subTest(resume=resume):
+                self.app = _NotebookApp()
+                self.assertTrue(self.run_choice(self.ONE, resume=resume)[0])
+                self.did("")
+                self.app.voices["Narrator"] = mine = {"type": "custom", "voice": "Serena"}
+                self.app.stages["to_render"], self.app.final = ["a"], False
+                for again in range(2):
+                    done, output = self.run_choice(self.ONE, resume=resume)
+                    self.assertEqual((done, self.did(""), self.app.voices), (False, [], {"Narrator": mine}), output)
+                    for words in ("Narrator", "3. Voices", 'SAVED_VOICE = "keep"', 'SAVED_VOICE = "replace"'):
+                        self.assertIn(words, output)
+                with self.assertRaisesRegex(stage_runner.Stopped, "SAVED_VOICE"):
+                    self.runner().plan({**self.ONE, "book": self.book, "resume": resume})
+                done, output = self.run_choice(self.ONE, resume=resume, saved_voice="keep")
+                self.assertTrue(done, output)
+                self.assertIn("Narrator keeps the voice", output)
+                self.assertEqual((self.requests(), self.app.voices), (self.END, {"Narrator": mine}))
+                # Its other settings go with it.
+                self.app.voices["Narrator"].update(alias_of="B", character_style="Slow.", seed=5)
+                self.assertTrue(self.run_choice(self.ONE, resume=resume, saved_voice="replace")[0])
+                self.assertEqual((self.requests(), self.app.voices),
+                                 (["save_voice_config", *self.END], {"Narrator": {"type": "custom", "voice": "Ryan"}}))
+                os.remove(os.path.join(self.folder, "run.json"))
+
+    def test_a_voice_of_another_book_is_not_one_that_the_run_gave(self):
+        self.assertTrue(self.run_choice(self.ONE)[0])
+        self.app.config["source_id"] = "another project"
+        self.assertIn("SAVED_VOICE", self.run_choice(self.ONE, preset_voice="Vivian")[1])
+
+    def test_a_guest_without_a_voice_stops_before_any_server(self):
+        """In a book with one narrator, whose voice stays."""
         self.assertTrue(self.run_choice(self.ONE)[0])
         self.did("")
-        self.app.final = False
-        done, output = self.run_choice(self.ONE, preset_voice="Vivian")
-        self.assertTrue(done)
-        self.assertIn("Narrator keeps the voice that it has", output)
-        self.assertEqual(self.requests(), ["merge"])
+        self.app.routes["GUEST"], self.app.stages["to_render"], self.app.final = {"error": "no voice"}, ["b"], False
+        voices = json.dumps(self.app.voices)
+        done, output = self.run_choice(self.ONE)
+        self.assertEqual((done, "GUEST: no voice" in output, self.did("")), (False, True, []), output)
+        self.assertEqual(json.dumps(self.app.voices), voices)
+
+    def test_lines_without_a_speaker_stop_before_the_personas(self):
+        self.assertTrue(self.run_choice(self.MULTI)[0])
+        self.did("")
+        self.app.routes["(no speaker)"] = {"error": "the line has no speaker"}
+        self.app.stages["to_render"], self.app.final = ["b"], False
+        for routes in ({}, {"OLGA": {"error": "no voice"}}):
+            self.app.routes.update(routes)
+            done, output = self.run_choice(self.MULTI)
+            self.assertEqual((done, self.did("")), (False, []), output)
+            self.assertIn("Some lines have no speaker", output)
+
+    def test_an_edit_at_the_end_of_the_export(self):
+        real = self.app.end
+
+        def end(job):
+            real(job)
+            if job["kind"] == "export":
+                self.app.stages["to_render"], self.app.final = ["b"], False
+        self.app.end = end
+        done, output = self.run_choice(self.ONE)
+        self.assertFalse(done, output)
+        self.assertNotIn("Done (", output)
+        self.assertIn("STOPPED: The book changed", output)
+        self.app.end = real
+        self.assertTrue(self.run_choice(self.ONE)[0])
+
+    def test_what_a_later_stage_lacks_is_asked_for_first(self):
+        clone = {"voice_source": "manual_clone", "clip": self.clip, "transcript": ""}
+        for change, words in ((clone, "TRANSCRIPT"), ({**clone, "clip": "gone.wav", "transcript": "One."}, "no clip 'gone.wav'"),
+                              ({"voice_source": "designed_once", "description": "", "sample": "x"}, "DESCRIPTION")):
+            for resume in (True, False):
+                with self.subTest(change, resume=resume):
+                    done, output = self.run_choice(self.ONE, resume=resume, **change)
+                    self.assertEqual((done, words in output, self.did("")), (False, True, []), output)
+
+    def test_an_app_that_does_not_start_ends_the_run(self):
+        runner = self.runner()
+
+        def broken():
+            raise RuntimeError("Alexandria is not installed yet. Run Step 2 first.")
+        runner.start["app"] = broken
+        for call in (lambda: runner.run({**self.ONE, "book": self.book}), lambda: runner.run_stage(self.MULTI, "compile"),
+                     lambda: self.runner().run(None)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertFalse(call())
+            self.assertRegex(out.getvalue(), "STOPPED: .*Step [23]")
 
     def test_one_stage_alone(self):
         def one(name, **changes):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 return self.runner().run_stage({"book": self.book, **self.MULTI, **changes}, name), out.getvalue()
-        self.app.config.update(current_file="book.txt", source_id="s")
+        self.app.has_book(b"One.")
         self.app.lines, self.app.routes = 3, {"ANNA": {"error": "no voice"}}
         self.assertEqual(one("compile"), (True, mock.ANY))
         self.assertEqual(self.did("start", "stop", "/"), ["stop design", "stop drama3", "/api/unload", "start llm", "/api/generate_personas"])
@@ -21915,9 +22185,9 @@ class RealAppStageTests(ProjectAppCase):
         self.pm.clip_checker = clip_check.ClipChecker(
             self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (True, text, None))
         utils.atomic_json_write({"language": "English", "generation": {"character_guide_section_chars": 0}}, self.config)
-        self.book = os.path.join(self.root, "Моя книга.txt")
+        self.book = os.path.join(self.root, "Моя книга.txt")        # "&amp;": not kept as it is sent
         with open(self.book, "w", encoding="utf-8") as f:
-            f.write("One day.\n\n***\n\nTwo days.")
+            f.write("One &amp; a day.\n\n***\n\nTwo days.")
         patcher = mock.patch.object(stage_runner, "_open", self.open_request)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -21950,8 +22220,8 @@ class RealAppStageTests(ProjectAppCase):
                 self.sent.clear()
                 done, output = self.run_choice(resume=resume)
                 self.assertTrue(done, output)
-                self.assertEqual(self.sent, ["upload", "generate_script", "save_voice_config", "generate_batch_fast", "merge"])
-                self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["One day.", "Two days."])
+                self.assertEqual(self.sent, ["upload", "generate_script", *["save_voice_config"] * resume, "generate_batch_fast", "merge"])
+                self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["One & a day.", "Two days."])
                 self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
         self.sent.clear()
         self.assertTrue(self.run_choice()[0])
@@ -21962,6 +22232,62 @@ class RealAppStageTests(ProjectAppCase):
         self.pm.engine.texts.clear()
         self.assertTrue(self.run_choice()[0])
         self.assertEqual((self.sent, self.pm.engine.texts), (["generate_batch_fast", "merge"], ["Two days."]))
+
+    def voices(self):
+        return utils.read_json_object(self.app.VOICE_CONFIG_PATH)
+
+    def test_another_preset_voice(self):
+        self.assertTrue(self.run_choice()[0])
+        self.sent.clear()
+        done, output = self.run_choice(preset_voice="Vivian")
+        self.assertTrue(done, output)
+        self.assertEqual((self.sent, self.voices()), (["save_voice_config", "generate_batch_fast", "merge"],
+                                                      {"Narrator": {"type": "custom", "voice": "Vivian"}}))
+        self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
+        mine = {"type": "custom", "voice": "Serena", "character_style": "Slow."}
+        self.save_voices({"Narrator": mine})
+        self.sent.clear()
+        done, output = self.run_choice(preset_voice="Vivian")
+        self.assertEqual((done, "SAVED_VOICE" in output, self.sent, self.voices()), (False, True, [], {"Narrator": mine}))
+        self.assertTrue(self.run_choice(preset_voice="Vivian", saved_voice="replace")[0])
+        self.assertEqual(self.voices(), {"Narrator": {"type": "custom", "voice": "Vivian"}})
+
+    def test_a_guest_in_a_book_with_one_narrator(self):
+        self.assertTrue(self.run_choice()[0])
+        self.save_voices({"Narrator": {"type": "custom", "voice": "Vivian"}})
+        self.pm.update_chunk(uids_at(self.pm, (1,))[0], {"speaker": "GUEST"})
+        self.sent.clear()
+        done, output = self.run_choice(saved_voice="keep")
+        self.assertEqual((done, "GUEST" in output, self.sent, self.voices()),
+                         (False, True, [], {"Narrator": {"type": "custom", "voice": "Vivian"}}))
+
+    def test_a_short_book_over_the_lines_of_another(self):
+        self.assertTrue(self.run_choice()[0])
+        other = os.path.join(self.root, "x", "Моя книга.txt")
+        os.mkdir(os.path.dirname(other))
+        with open(other, "w", encoding="utf-8") as f:
+            f.write("Seven grey ships sail north.")
+        self.sent.clear()
+        done, output = self.run_choice(book=other)
+        self.assertEqual((done, "is not the book of the project" in output, self.sent), (False, True, []))
+        with open(other, "rb") as f:
+            self.request("POST", "/api/upload", files={"file": ("b.txt", f.read(), "text/plain")})
+        done, output = self.run_choice()        # it was uploaded by mistake
+        self.assertEqual((done, self.sent), (False, []), output)
+        self.assertTrue(self.run_choice(book=other)[0])
+        self.assertEqual(self.sent[0], "generate_script")
+        self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["Seven grey ships sail north."])
+
+    def test_an_edit_while_the_export_ends(self):
+        real = self.pm._export
+
+        def export(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.pm.update_chunk(uids_at(self.pm, (1,))[0], {"instruct": "Softly."})
+            return result
+        with mock.patch.object(self.pm, "_export", export):
+            done, output = self.run_choice()
+        self.assertEqual((done, "no up-to-date audio" in output), (False, True), output)
 
     def test_a_text_check_stops_before_the_render(self):
         self.assertTrue(self.run_choice()[0])
@@ -22094,6 +22420,8 @@ class NotebookTests(unittest.TestCase):
         text = self.call("show_plan", self.nb["CHOICE"])
         for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 67 GB of downloads"):
             self.assertIn(words, text)
+        for wrong, words in ((None, "Step 3"), ({**self.nb["CHOICE"], "review": "all"}, "review is 'all'")):
+            self.assertRegex(self.call("show_plan", wrong), "^This choice cannot run now: .*" + words)
         self.files("Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-bf16.gguf",
                    "huggingface/hub/models--openai--whisper-large-v3-turbo/snapshots/1/model.safetensors")
         self.assertNotIn("whisper", self.call("show_plan", self.nb["CHOICE"]).partition("Downloads")[2])
@@ -22114,8 +22442,9 @@ class NotebookTests(unittest.TestCase):
         self.alive.clear()
         for n in range(2):
             text = self.call("start_app")
-            self.assertIn("llm.model_name: 'mine' -> 'qwen4-35b-a3b'", text)
-            self.assertIn("They stay", text)
+            self.assertIn("other settings than this notebook", text)
+            self.assertIn("save_settings() (Step 4) shows them", text)
+            self.assertNotIn("->", text)
             self.assertNotIn("secret", text)
             self.assertEqual((config_store.effective(self.config_path), len(self.posted)), (before, 1))
         self.assertEqual([name for name, _ in self.started], ["app", "app"])
@@ -22215,6 +22544,18 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[1:], (self.CHOICE, {
             "language": "English", "llm": {"base_url": "http://127.0.0.1:8080/v1", "model_name": "qwen4-35b-a3b"},
             "tts": {"clone_engine": "drama3", "voice_design_url": "http://127.0.0.1:8036", "drama3_url": "http://127.0.0.1:8035"}}))
+        self.assertIn("STOPPED: Choose what to make first: run Step 3.", self.call("run_choice", None))
+
+    def test_the_voice_design_step_asks_for_the_personas_that_step_7b_compiles(self):
+        [step] = [source for source in self.code if "/api/personas/status" in source and source.startswith("start_app()")]
+        asked, called = [], []
+        self.nb.update({name: lambda *args, name=name: called.append(name) for name in (
+            "start_app", "stop_tts", "stop_llm", "start_llm", "start_designer")})
+        self.nb["http_json"] = lambda url, **kwargs: asked.append(url) or {"compile_current": True}
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(step, self.nb)
+        self.assertTrue(asked[0].endswith("/api/personas/status?new_only=true"))
+        self.assertEqual(called, ["start_app", "stop_tts", "stop_llm", "start_designer"])
 
     def test_a_pc_with_little_memory_gets_one_warning(self):
         for ram, warnings in ((31.8, 1), (47.9, 0)):
