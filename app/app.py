@@ -20,8 +20,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from typing import Annotated, Any, List, Literal, Optional, Dict
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 import re
+import socket
 import time
 import unicodedata
 import queue
@@ -34,13 +35,16 @@ from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock,
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
+import devices
 import failed_parts
 import jobs
 import paths
 import persona_stages
 import project_store
+import ref_check
 import routing
 import text_integrity
+import tts
 import voice_assets
 from character_guide import load_for
 from ref_check import reference_problems
@@ -157,6 +161,10 @@ class LinesNotReady(HTTPException):
 @app.exception_handler(routing.RouteError)
 async def route_error(request: Request, e: routing.RouteError):
     return JSONResponse({"detail": str(e), "route_errors": {e.speaker: e.reason}}, status_code=409)
+
+@app.exception_handler(devices.DeviceError)
+async def device_error(request: Request, e: devices.DeviceError):
+    return JSONResponse({"detail": str(e)}, status_code=409)
 
 @app.exception_handler(LinesNotReady)
 async def lines_not_ready(request: Request, e: LinesNotReady):
@@ -327,86 +335,25 @@ app.add_middleware(FileSends)
 # --- System Helpers ---
 
 def get_gpu_stats():
-    """Get current GPU memory and utilization stats."""
+    """The memory of the GPU that Alexandria renders on: what this process uses of it (the TTS models), in GB, and what
+    all programs do, in GiB like Task Manager. None without a usable GPU.
+    CLAUDE CODE: The page polls it, so what all programs use comes from nvidia-smi: torch would make a CUDA context."""
     try:
-        import torch
-    except ImportError:
-        return None
-
-    if not torch.cuda.is_available():
-        return None
-
-    stats = {}
+        setting = config_store.load(CONFIG_PATH).tts.device
+    except ProjectFileError:
+        setting = "auto"
     try:
-        # Memory stats (works for both NVIDIA and AMD ROCm)
-        allocated = torch.cuda.memory_allocated() / 1e9  # GB
-        reserved = torch.cuda.memory_reserved() / 1e9    # GB
-        total = torch.cuda.get_device_properties(0).total_memory / 1e9  # GB
-
-        stats['allocated_gb'] = allocated
-        stats['reserved_gb'] = reserved
-        stats['total_gb'] = total
-        stats['allocated_percent'] = (allocated / total * 100) if total > 0 else 0
-
-        # Try to get utilization via rocm-smi for AMD GPUs
-        try:
-            result = subprocess.run(
-                ['/opt/rocm/bin/rocm-smi', '--showuse', '--json'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            if result.returncode == 0:
-                data = json.loads(result.stdout)
-                for card_key, card_data in data.items():
-                    if not isinstance(card_data, dict):
-                        continue
-                    for key in ('GPU use (%)', 'GPU Use (%)', 'GPU Activity'):
-                        gpu_use_str = card_data.get(key)
-                        if gpu_use_str is not None and gpu_use_str != 'N/A':
-                            stats['utilization_percent'] = float(gpu_use_str)
-                            break
-                    break
-        except Exception:
-            stats['utilization_percent'] = None
-
-    except Exception as e:
-        logger.debug(f"Could not get GPU stats: {e}")
+        device = devices.resolve(setting)
+    except devices.DeviceError:
         return None
-
-    # CLAUDE CODE: The values above only count this process (the TTS models).
-    # The LLM runs in a separate server, so also report what the whole GPU uses.
-    device = _gpu_device_memory()
-    if device:
-        stats['device_used_gb'], stats['device_total_gb'] = device
-        stats['device_used_percent'] = device[0] / device[1] * 100 if device[1] else 0
-
+    own, total = devices.own_memory(device), device.total_bytes
+    stats = {"name": device.name, "allocated_gb": own["allocated"] / 1e9, "reserved_gb": own["reserved"] / 1e9,
+             "total_gb": total / 1e9, "allocated_percent": own["allocated"] / total * 100}
+    card = (devices.cards() or {}).get(device.uuid)
+    if card and card["total_bytes"] and card["used_bytes"] is not None:
+        stats.update(device_used_gb=card["used_bytes"] / 1024 ** 3, device_total_gb=card["total_bytes"] / 1024 ** 3,
+                     device_used_percent=card["used_bytes"] / card["total_bytes"] * 100)
     return stats
-
-def _gpu_device_memory():
-    """(used GB, total GB) of GPU 0 across all processes, in GiB like Task Manager.
-
-    Uses nvidia-smi so that polling never creates a CUDA context (which would
-    take ~0.3-0.5 GB of VRAM in this process). Falls back to torch only when
-    this process already has a context.
-    """
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=3, check=True,
-        ).stdout.strip().splitlines()[0]
-        used_mib, total_mib = (float(x) for x in out.split(","))
-        return used_mib / 1024, total_mib / 1024
-    except Exception:
-        pass
-    try:
-        import torch
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            free, total = torch.cuda.mem_get_info(0)
-            return (total - free) / 1024 ** 3, total / 1024 ** 3
-    except Exception:
-        pass
-    return None
 
 def get_ram_stats():
     """(used GB, total GB) of system RAM across all processes, in GiB like Task Manager."""
@@ -434,7 +381,7 @@ def check_disk_space(path, required_gb):
 @app.get("/api/system/stats")
 async def get_system_stats():
     """Return GPU and Disk statistics."""
-    gpu = get_gpu_stats()
+    gpu = await run_in_threadpool(get_gpu_stats)     # the first import of torch can take a minute
     # Check root dir for disk space
     has_space, free_gb = check_disk_space(DATA_DIR, 1.0) # 1GB threshold for generic warning
     
@@ -446,6 +393,107 @@ async def get_system_stats():
             "low_space": not has_space
         }
     }
+
+RUNTIME_WAIT_SECONDS = 3     # for PyTorch, whose first import takes longer
+
+def _runtime_stage(process=None, device=None, precision=None, detail=None) -> dict:
+    return {"process": process, "device": device and dataclasses.asdict(device), "precision": precision, "detail": detail}
+
+def _is_this_pc(host: str) -> bool:
+    """Whether `host` of a server's address is this PC, as far as that can be told without a name server."""
+    import psutil
+    addresses = (address.address.split("%")[0] for of_card in psutil.net_if_addrs().values() for address in of_card)
+    return host.startswith("127.") or host in {"localhost", "::1", socket.gethostname().lower(), *addresses}
+
+def _listening_process(url: str) -> tuple[dict | None, str | None]:
+    """The process {"pid", "name"} on this PC that serves `url`, or None and why it is not known. Sends it nothing."""
+    try:
+        import psutil
+    except ImportError:
+        return None, "psutil, which names the processes, is not installed."
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port or {"http": 80, "https": 443}[parts.scheme]
+    except (ValueError, KeyError):
+        host = None
+    if not host:
+        return None, "Its address in the settings is no URL."
+    if not _is_this_pc(host):
+        return None, f"It is on another machine ({host}), which does not say."
+    try:
+        found = [c for c in psutil.net_connections("tcp") if c.status == psutil.CONN_LISTEN and c.laddr.port == port
+                 and (c.laddr.ip in (host, "0.0.0.0", "::") or host == "localhost" and c.laddr.ip in ("127.0.0.1", "::1"))]
+    except psutil.Error:
+        return None, "The system does not say which process serves its address."
+    if not found:
+        return None, f"It is not running: nothing listens on port {port}."
+    # A server of this address goes before one of every address, as the system does it.
+    pid = min(found, key=lambda c: c.laddr.ip in ("0.0.0.0", "::")).pid
+    if not pid:
+        return None, "The system does not say which process serves its address."
+    try:
+        name = psutil.Process(pid).name()
+    except psutil.Error:
+        name = None
+    return {"pid": pid, "name": name}, None
+
+def _server_stages(urls: Dict[str, str]) -> Dict[str, dict]:
+    """The stages of GET /api/runtime for these servers {stage: URL}."""
+    processes = {stage: _listening_process(url) for stage, url in urls.items()}
+    serving = any(process for process, _ in processes.values())
+    of_process, cards = (devices.cards_of_processes(), devices.cards()) if serving else (None, None)
+
+    def described(process, problem):
+        if not process:
+            return _runtime_stage(detail=problem)
+        uuids = sorted((of_process or {}).get(process["pid"], ()))
+        if of_process is None or cards is None:
+            return _runtime_stage(process, detail="nvidia-smi does not answer, and the server does not say its device and precision.")
+        if len(uuids) != 1 or uuids[0] not in cards:
+            return _runtime_stage(process, detail=(
+                f"It uses {len(uuids)} GPUs: {', '.join(uuids)}." if len(uuids) > 1 else
+                "nvidia-smi names no GPU for this process, and the server does not say its device and precision."))
+        card = cards[uuids[0]]
+        return _runtime_stage(process, devices.Device(None, "cuda", card["name"], uuids[0], card["total_bytes"]), detail=(
+            "The server does not say its precision, nor which part of its model is in RAM."))
+    return {stage: described(*found) for stage, found in processes.items()}
+
+@app.get("/api/runtime")
+async def get_runtime():
+    """Where each stage computes: {stage: {"process": {"pid", "name"}, "device", "precision", "detail"}} for the TTS models
+    in this process, Whisper of the clip checks, and the servers of the LLM, Drama 3 and voice design. What the app cannot
+    know is null, and `detail` says why. It loads no model and asks no server, so it answers also while they work."""
+    config = config_store.effective(CONFIG_PATH)
+    here = {"pid": os.getpid(), "name": os.path.basename(sys.executable)}
+    servers = {"llm": config["llm"]["base_url"], "drama3": config["tts"]["drama3_url"]}
+    local = {"tts": False}      # {stage in this process: whether it is that of the voice design model}
+    if routing.design_route(config).provider == "local":
+        local["design"] = True
+    else:
+        servers["design"] = config["tts"]["voice_design_url"]
+    loaded = {placement.model_id == routing.QWEN_DESIGN_MODEL: placement for placement in tts.placements()}
+    device, detail = None, None
+
+    async def next_device():
+        nonlocal device, detail
+        if all(design in loaded for design in local.values()):
+            return
+        try:
+            device = await asyncio.wait_for(asyncio.to_thread(devices.resolve, config["tts"]["device"]), RUNTIME_WAIT_SECONDS)
+            detail = "No model is loaded. The next one goes to this device, and its precision is chosen then."
+        except asyncio.TimeoutError:
+            detail = "No model is loaded, and PyTorch, which knows the devices, is still being loaded: ask again."
+        except devices.DeviceError as e:
+            detail = f"No model is loaded, and none can be: {e}"
+
+    stages, _ = await asyncio.gather(asyncio.to_thread(_server_stages, servers), next_device())
+    for stage, design in local.items():
+        placement = loaded.get(design)
+        stages[stage] = (_runtime_stage(here, placement.device, placement.precision) if placement else
+                         _runtime_stage(here, device, detail=detail))
+    stages["whisper"] = _runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
+                                       ref_check.is_loaded() else "Not loaded yet: the first clip check loads it.")
+    return {"stages": {stage: stages[stage] for stage in ("tts", "whisper", "llm", "drama3", "design")}}
 
 # Data Models
 class VoiceConfigItem(BaseModel):
@@ -829,11 +877,27 @@ def _without_empty_lines(uids: List[str]) -> tuple[List[str], List[str]]:
     return [uid for uid in uids if uid not in empty], [uid for uid in uids if uid in empty]
 
 
+def _rendered_here(speakers) -> bool:
+    """Whether a model in this process renders one of these speakers."""
+    return any(getattr(route, "provider", None) == "local" for route in project_manager.routes(speakers).values())
+
+
+async def _know_devices():
+    """Let a thread import PyTorch, which can take a minute, when a voice is rendered in this process: _require_routes
+    asks it for the device and must not wait. Call it before the first check of a render."""
+    try:
+        needed = _rendered_here(read_json_object(VOICE_CONFIG_PATH))
+    except (ProjectFileError, OSError):
+        return      # the checks say it
+    if needed:
+        await run_in_threadpool(devices.usable)
+
+
 def _require_routes(uids: List[str]):
     """409 while nothing renders the voice of one of the lines `uids` (routing.resolve; all such
-    speakers are named), or the direction of one is too long (all such lines are named). Call it for
-    every render, after _require_text_integrity and _without_fallback_rows, and without an await
-    before the work starts."""
+    speakers are named), the direction of one is too long (all such lines are named), or this process renders one and
+    the device of the settings cannot be used (DeviceError). Call it for every render, after _require_text_integrity and
+    _without_fallback_rows, and without an await before the work starts; _know_devices comes before all checks."""
     asked = set(uids)
     speakers = {get_speaker(chunk) for chunk in project_manager.load_chunks()
                 if chunk["uid"] in asked and chunk.get("text", "").strip()}
@@ -849,6 +913,8 @@ def _require_routes(uids: List[str]):
         more = f"; and {len(too_long) - 5} more" if len(too_long) > 5 else ""
         raise LinesNotReady(f"Lines whose direction is too long ({len(too_long)}): {named}{more}",
                             direction_errors={uid: reason for uid, (_, _, reason) in too_long.items()})
+    if _rendered_here(speakers):
+        devices.resolve(config_store.load(CONFIG_PATH).tts.device)
 
 
 def _log_skipped_rows(job: jobs.Job, skipped: List[str], empty: List[str]):
@@ -2083,6 +2149,7 @@ async def delete_chunk(uid: str):
 
 @app.post("/api/chunks/{uid}/generate")
 async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_tasks: BackgroundTasks):
+    await _know_devices()
     _require_lines_kept()
     _, line = project_manager.line(uid)
     if not line.get("text", "").strip():
@@ -2312,6 +2379,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     """Generate multiple chunks in parallel using configured worker count.
     `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
     _without_empty_lines)."""
+    await _know_devices()
     _require_lines_kept()
     project_manager.jobs.require_free("render")
     _require_current_lines(request)
@@ -2338,6 +2406,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     `batch_seed` in the reply is the seed of the lines whose voice has none of its own, -1 for a random one.
     `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
     _without_empty_lines)."""
+    await _know_devices()
     _require_lines_kept()
     project_manager.jobs.require_free("render")
     _require_current_lines(request)
@@ -2670,6 +2739,8 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
             result["warning"] = (f"This preview cannot be saved as a voice: {'; '.join(problems)}. "
                                  "Change the sample text or the description and generate another one.")
         return result
+    except devices.DeviceError:
+        raise
     except Exception as e:
         logger.error(f"Voice design preview failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))

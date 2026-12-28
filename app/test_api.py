@@ -760,6 +760,10 @@ def test_external_mode_is_rejected():
     refused_settings("tts.clone_engine", {"espeech": {"tts": {"clone_engine": "espeech"}}})
 
 
+def test_devices_other_than_a_cuda_gpu_are_rejected():
+    refused_settings("tts.device", {device: {"tts": {"device": device}} for device in ("cpu", "mps", "cuda")})
+
+
 def test_deferred_voice_types_are_rejected():
     """No voice can get such a type; a stored one stays when the other voices are saved."""
     require_local()
@@ -826,6 +830,40 @@ def test_system_stats():
         raise TestFailure(f"disk.free_gb should be numeric, got {type(disk['free_gb']).__name__}")
     if not isinstance(disk["low_space"], bool):
         raise TestFailure(f"disk.low_space should be bool, got {type(disk['low_space']).__name__}")
+
+
+def test_runtime():
+    """The processes and devices of all stages, while no server of the settings answers. A server here is this test."""
+    before = get("/api/config").json()["tts"]
+    with socket.socket() as closed, answering_server(200, "audio/wav", b"") as (drama3_url, asked):
+        closed.bind(("127.0.0.1", 0))       # bound, not listening
+        try:
+            assert_status(post("/api/config", json={"tts": {
+                "drama3_url": drama3_url, "voice_design_engine": "audiocpp",
+                "voice_design_url": f"http://127.0.0.1:{closed.getsockname()[1]}"}}), 200)
+            started = time.time()
+            r = get("/api/runtime")
+            took = time.time() - started
+        finally:
+            assert_status(post("/api/config", json={"tts": {name: before[name] for name in (
+                "drama3_url", "voice_design_engine", "voice_design_url")}}), 200)
+    assert_status(r, 200)
+    stages = r.json()["stages"]
+    if list(stages) != ["tts", "whisper", "llm", "drama3", "design"]:
+        raise TestFailure(f"Unexpected stages: {stages}")
+    for name, stage in stages.items():
+        if list(stage) != ["process", "device", "precision", "detail"]:
+            raise TestFailure(f"Unexpected fields of {name}: {stage}")
+        if None in (stage["process"], stage["device"], stage["precision"]) and not stage["detail"]:
+            raise TestFailure(f"Nothing says why this is not known: {name}: {stage}")
+    if stages["design"]["process"] or "not running" not in stages["design"]["detail"]:
+        raise TestFailure(f"A server that does not run has a process: {stages['design']}")
+    if (stages["drama3"]["process"] or {}).get("pid") != os.getpid() or asked:
+        raise TestFailure(f"Expected this process, asked nothing: {stages['drama3']}, asked for {asked}")
+    if stages["whisper"]["device"]["kind"] != "cpu" or stages["tts"]["precision"] is not None:
+        raise TestFailure(f"Unexpected device or precision: {stages}")
+    if took > 6:
+        raise TestFailure(f"The reply took {took:.1f} s")
 
 
 # ── Section: Fresh instance ─────────────────────────────────
@@ -2371,7 +2409,7 @@ def test_one_narrator_renders_without_llm_and_designer():
             with answering_server(200, "audio/wav", read(wav)) as (drama3_url, asked):
                 ok(post("/api/config", json={
                     "llm": {"base_url": f"http://127.0.0.1:{llm.getsockname()[1]}/v1"},
-                    "tts": {"device": "cpu", "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False,
+                    "tts": {"device": "auto", "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False,
                             "voice_design_url": f"http://127.0.0.1:{designer.getsockname()[1]}"}}))
                 ok(upload_text(f"{TEST_PREFIX}offline.txt", "Chapter 1\n\nThe rain fell.".encode()))
                 generate_with_one_narrator("Olga")
@@ -2379,9 +2417,14 @@ def test_one_narrator_renders_without_llm_and_designer():
                 ok(post_voices({"Olga": RYAN}))
                 if (route := ok(get("/api/routes")))["Olga"]["engine"] != "qwen_custom":
                     raise TestFailure(f"Unexpected route of a preset voice: {route}")
-                line, state = rendered_line()
-                if (line["status"], state) != ("error", "failed") or b"Loading Qwen3-TTS CustomVoice" not in read(os.path.join(root, "server.log")):
-                    raise TestFailure(f"The preset voice did not come to its model: {line}")
+                while "ask again" in ((local := ok(get("/api/runtime"))["stages"]["tts"])["detail"] or ""):
+                    time.sleep(1)       # PyTorch is still being imported
+                if local["device"]:
+                    line, state = rendered_line()
+                    if (line["status"], state) != ("error", "failed") or b"Loading Qwen3-TTS CustomVoice" not in read(os.path.join(root, "server.log")):
+                        raise TestFailure(f"The preset voice did not come to its model: {line}")
+                else:       # no GPU here: refused before a job
+                    assert_status(post(line_url(0, "/generate"), json=with_voices()), 409)
 
                 with open(wav, "rb") as f:
                     reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
@@ -3623,11 +3666,13 @@ def run_all_tests():
     run_test("capabilities_are_exactly_the_core_set", test_capabilities_are_exactly_the_core_set)
     run_test("auto_ukrainian_and_unknown_languages_are_rejected", test_auto_ukrainian_and_unknown_languages_are_rejected)
     run_test("external_mode_is_rejected", test_external_mode_is_rejected)
+    run_test("devices_other_than_a_cuda_gpu_are_rejected", test_devices_other_than_a_cuda_gpu_are_rejected)
     run_test("deferred_voice_types_are_rejected", test_deferred_voice_types_are_rejected)
     run_test("deferred_endpoints_are_closed", test_deferred_endpoints_are_closed)
 
     section("System Stats")
     run_test("system_stats", test_system_stats)
+    run_test("runtime", test_runtime)
 
     section("Fresh instance")
     run_test("fresh_config_has_no_current_file", test_fresh_config_has_no_current_file)

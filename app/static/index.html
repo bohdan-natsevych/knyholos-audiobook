@@ -134,12 +134,10 @@
                             <div class="col-md-4" id="tts-device-group">
                                 <label class="form-label">Device</label>
                                 <select class="form-select" id="tts-device">
-                                    <option value="auto">Auto (best available)</option>
-                                    <option value="cuda:0">CUDA GPU 0</option>
-                                    <option value="cuda:1">CUDA GPU 1</option>
-                                    <option value="cpu">CPU</option>
+                                    <option value="auto">Auto (first NVIDIA GPU)</option>
+                                    <option value="cuda:0">NVIDIA GPU 0</option>
                                 </select>
-                                <div class="form-text">Device for local model inference</div>
+                                <div class="form-text">The GPU of the Qwen models that run in Alexandria. The Drama 3, voice design and LLM servers have settings of their own; the clip checks run on the CPU.</div>
                             </div>
                             <div class="col-md-3" id="tts-language-group">
                                 <label class="form-label">Language</label>
@@ -5711,6 +5709,7 @@
                     const total = (whole ? stats.gpu.device_total_gb : stats.gpu.total_gb).toFixed(1);
                     const percent = whole ? stats.gpu.device_used_percent : stats.gpu.allocated_percent;
                     gpuEl.textContent = `GPU ${used}/${total} GB`;
+                    gpuWrap.title = stats.gpu.name;
                     if (percent > 90) {
                         gpuWrap.classList.add('text-danger');
                         gpuWrap.classList.remove('text-light');
@@ -5720,6 +5719,7 @@
                     }
                 } else {
                     gpuEl.textContent = 'N/A';
+                    gpuWrap.title = '';
                 }
 
                 const ramEl = document.getElementById('sys-ram-val');

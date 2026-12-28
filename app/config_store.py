@@ -7,6 +7,7 @@ every field, so a reader never needs a default of its own.
 import copy
 import json
 import os
+import re
 from typing import Annotated, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo
@@ -43,18 +44,33 @@ def instead_of(capability: str, value) -> str | None:
     return _INSTEAD.get(capability, {}).get(str(value))
 
 
+def is_device(setting: str) -> bool:
+    """Whether tts.device may be `setting`: "auto", or "cuda:<index>" for a card that need not be there
+    (devices.resolve says so before a render)."""
+    return re.fullmatch(r"auto|cuda:(0|[1-9][0-9]*)", setting) is not None
+
+
 _KEEP_DEFAULTS = "keep defaults that are not offered"   # validation context of _usable_part
+
+
+def _refusal(value: str, reason: str | None = None) -> PydanticCustomError:
+    shown = value if len(value) <= 60 else value[:60] + "..."
+    return PydanticCustomError("not_available", "{problem}", {"problem": reason or not_available(shown or '""')})
 
 
 def offered(capability: str) -> AfterValidator:
     """For a model's field: its value must be one that CAPABILITIES[capability] names."""
     def check(value: str, info: ValidationInfo) -> str:
         if value not in CAPABILITIES[capability] and info.context != _KEEP_DEFAULTS:
-            shown = value if len(value) <= 60 else value[:60] + "..."
-            raise PydanticCustomError("not_available", "{problem}", {
-                "problem": instead_of(capability, value) or not_available(shown or '""')})
+            raise _refusal(value, instead_of(capability, value))
         return value
     return AfterValidator(check)
+
+
+def _known_device(value: str) -> str:
+    if not is_device(value):
+        raise _refusal(value)
+    return value
 
 
 class _Settings(BaseModel):
@@ -73,7 +89,8 @@ class LLMConfig(_Settings):
 class TTSConfig(_Settings):
     mode: Annotated[str, offered("tts_modes")] = "local"
     url: str = "http://127.0.0.1:7860"  # "external" mode only
-    device: str = "auto"  # "auto", "cuda:0", "cpu", etc.
+    # CLAUDE CODE: What Qwen models in Alexandria run on: "cuda:<index>", or "auto" for the first usable GPU (devices.py).
+    device: Annotated[str, AfterValidator(_known_device)] = "auto"
     # CLAUDE CODE: Engine for clone voices, in every language. "drama3": Fish Audio Drama 3
     # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
     # line's instruct as a "[direction]"; the server renders one line at a time. "qwen": Qwen3-TTS

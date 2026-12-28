@@ -249,7 +249,7 @@ Each character detected in the script gets a voice card. For each speaker:
 Configure connections to your LLM and TTS engine. If `config.json` has settings that are unknown or invalid, the tab names them and shows the valid ones, with defaults in place of the rest; check them and click **Save Configuration**. Until then everything that needs the settings is refused.
 
 **TTS Settings:**
-- **Device** - `auto` (recommended), `cuda`, `cpu`, or `mps`
+- **Device** - The NVIDIA GPU of the Qwen models that run in Alexandria: `auto` (recommended, the first one that PyTorch can use) or `cuda:<index>`. This release renders on no other device; an index that is not there is refused before a render, with the GPUs that are
 - **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
 - **Parallel Workers** - Batch size for fast batch rendering (higher = more VRAM usage)
 - **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
@@ -553,6 +553,14 @@ curl -X POST http://127.0.0.1:4200/api/config \
 curl -X POST http://127.0.0.1:4200/api/config/impact \
   -H "Content-Type: application/json" \
   -d '{"tts": {"clone_instruct_mode": "reference_only"}}'
+```
+
+### Runtime
+```bash
+# Which process and device each stage computes on, and in which precision: the TTS models in Alexandria
+# (tts), Whisper of the clip checks (whisper), and the servers of the LLM, Drama 3 and voice design. What
+# Alexandria cannot know is null, and "detail" says why. Loads no model
+curl http://127.0.0.1:4200/api/runtime
 ```
 
 ### Script Generation
@@ -977,7 +985,6 @@ For script generation, non-thinking models work best:
 ### Out of memory errors
 - Reduce **Parallel Workers** (batch size)
 - Close other GPU-intensive applications
-- Try `device: cpu` as a fallback (much slower)
 
 ### Broken or tiny MP3 files (428 bytes)
 Conda's bundled ffmpeg on Windows often lacks the MP3 encoder (libmp3lame). Alexandria now detects this and automatically falls back to WAV, but if you want MP3 output:

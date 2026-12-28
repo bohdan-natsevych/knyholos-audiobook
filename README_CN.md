@@ -233,7 +233,6 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 - 在设置中降低 **Max Chars/Batch**（特别是使用克隆声音且参考音频较长时）
 - 降低 **Parallel Workers**（批量大小）
 - 关闭其他 GPU 密集型应用程序
-- 如果仍然不行，尝试 `device: cpu`（速度会慢很多）
 
 ### MP3 文件损坏或很小（428 字节）
 Conda 自带的 ffmpeg 在 Windows 上通常缺少 MP3 编码器（libmp3lame）。Alexandria 会自动检测并回退到 WAV 格式。如需 MP3 输出：

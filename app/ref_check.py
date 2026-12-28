@@ -13,11 +13,12 @@ import re
 import threading
 
 import config_store
+import devices
 
 ASR_MODEL = "openai/whisper-large-v3-turbo"
 # On CPU, because during persona generation the GPU already holds the
 # VoiceDesign model and part of the LLM, and during rendering the TTS model.
-ASR_DEVICE = "cpu"
+ASR_DEVICE = devices.CPU
 
 # CLAUDE CODE: The stress marks of a Cyrillic word, which are no letters of it, and the letters that a grave
 # accent makes of "е" and "и" in composed text.
@@ -50,14 +51,20 @@ def _get_asr():
             import torch
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-            print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE}) to check clips...")
+            print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE.torch_name}) to check clips...")
             processor = WhisperProcessor.from_pretrained(ASR_MODEL)
-            model = WhisperForConditionalGeneration.from_pretrained(ASR_MODEL, dtype=torch.float32)
+            model = WhisperForConditionalGeneration.from_pretrained(
+                ASR_MODEL, dtype=getattr(torch, devices.precision(ASR_DEVICE)))
             # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
             default = sorted(set(model.generation_config.suppress_tokens or []))
             no_digits = sorted(set(default) | set(digit_token_ids(processor.tokenizer)))
-            _asr = (processor, model.to(ASR_DEVICE).eval(), default, no_digits)
+            _asr = (processor, model.to(ASR_DEVICE.torch_name).eval(), default, no_digits)
     return _asr
+
+
+def is_loaded():
+    """Whether this process has loaded Whisper."""
+    return _asr is not None
 
 
 def set_cpu_threads(threads):
@@ -131,7 +138,7 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False, decodin
             waveform = torchaudio.functional.resample(waveform, sr, rate)
         features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
         with torch.inference_mode():
-            ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe",
+            ids = model.generate(features.to(ASR_DEVICE.torch_name), language=language, task="transcribe",
                                  suppress_tokens=suppress, **DECODINGS[decoding])
         texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
     return " ".join(t for t in texts if t)

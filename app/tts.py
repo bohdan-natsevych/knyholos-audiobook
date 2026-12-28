@@ -4,10 +4,14 @@ import json
 import threading
 import shutil
 import uuid
+import weakref
+from dataclasses import dataclass
+
 import numpy as np
 import soundfile as sf
 
 import audiocpp_design
+import devices
 import drama3_tts
 import routing
 from paths import data_dir, data_path
@@ -33,6 +37,26 @@ def effective_seed(batch_seed, voice_data):
         return int(batch_seed)
     seed = (voice_data or {}).get("seed", -1)
     return int(seed) if seed not in (None, "") else -1
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a model that this process has loaded computes, and in what."""
+    model_id: str
+    device: devices.Device
+    precision: str
+
+
+# CLAUDE CODE: Every engine that is in use. A save of the settings makes a new one, while a render that began before
+# goes on with the old one and its model.
+_engines = weakref.WeakSet()
+_engines_lock = threading.Lock()
+
+
+def placements() -> list[Placement]:
+    """The Placement of each TTS model that is loaded in this process."""
+    with _engines_lock:
+        return [placement for engine in _engines if (placement := engine.placement)]
 
 
 class TTSEngine:
@@ -75,6 +99,7 @@ class TTSEngine:
         self._local_lora_model = None
         self._warmup_needed = True  # cleared after first batch warmup
         self._lora_adapter_path = None  # track which adapter is currently loaded
+        self.placement = None  # Placement of the loaded model; only one stays loaded (_unload_other_qwen_models)
         self._gradio_client = None
 
         # Clone prompt cache: speaker_name ->
@@ -92,6 +117,8 @@ class TTSEngine:
         self._voice_design_url = tts_config["voice_design_url"]
         self._voice_design_model = tts_config["voice_design_model"]
         self._design_client = None
+        with _engines_lock:
+            _engines.add(self)
 
     def reference_error(self, speaker, voice_config):
         """Why the reference clip of `speaker` (not an alias) cannot be rendered with, None when it can or the
@@ -122,9 +149,15 @@ class TTSEngine:
         return self._design_client
 
     def check_voice_design(self):
-        """Raise audiocpp_design.DesignError when voice design needs a server that is not running."""
+        """Raise audiocpp_design.DesignError when voice design needs a server that is not running, or a GPU that is
+        not there."""
         if self._design_route.provider != "local":
             self._voice_design_client().check()
+            return
+        try:
+            devices.resolve(self._device)
+        except devices.DeviceError as e:
+            raise audiocpp_design.DesignError(str(e)) from e
 
     @staticmethod
     def _clone_refs(speaker, voice_config):
@@ -171,7 +204,7 @@ class TTSEngine:
     def _estimate_max_batch_size(self, model, clone_prompt_tokens=0,
                                 ref_text_chars=0, max_text_chars=0,
                                 max_new_tokens=None):
-        """Estimate how many sequences fit in free VRAM based on KV cache math.
+        """Estimate how many sequences fit in the free VRAM of the loaded model's device, based on KV cache math.
 
         Uses the talker's architecture (num_layers, num_kv_heads, head_dim) to
         calculate KV cache bytes per token, then estimates total tokens per
@@ -180,8 +213,7 @@ class TTSEngine:
         Returns max batch size (>= 1).  Falls back to a large default on CPU
         or if the model config is inaccessible.
         """
-        import torch
-        if not torch.cuda.is_available():
+        if self.placement.device.kind == "cpu":
             return 9999
         max_new_tokens = max_new_tokens or self._max_new_tokens
 
@@ -193,8 +225,7 @@ class TTSEngine:
         except AttributeError:
             return 9999  # can't read config, skip estimation
 
-        dtype_bytes = 2  # bf16
-        kv_per_token = num_layers * 2 * num_kv_heads * head_dim * dtype_bytes
+        kv_per_token = num_layers * 2 * num_kv_heads * head_dim * devices.NUMBER_BYTES[self.placement.precision]
 
         # Total tokens per sequence (worst case: padded to longest + full generation)
         overhead = 10  # role tokens + prefix + special tokens
@@ -207,14 +238,13 @@ class TTSEngine:
         mem_per_seq = total_tokens * kv_per_token * OVERHEAD_FACTOR
 
         # Available = driver-level free + PyTorch reserved-but-unallocated
-        free_driver, _ = torch.cuda.mem_get_info()
-        reserved_unused = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-        free_total = free_driver + reserved_unused
+        memory = devices.memory(self.placement.device)
+        free_total = memory["free"] + memory["reserved"] - memory["allocated"]
 
         budget = int(free_total * 0.8)
-        max_batch = max(1, budget // mem_per_seq)
+        max_batch = max(1, int(budget // mem_per_seq))
 
-        print(f"VRAM estimate: {free_total / 1e9:.1f}GB free, "
+        print(f"VRAM estimate on {self.placement.device.torch_name}: {free_total / 1e9:.1f}GB free, "
               f"{total_tokens} tok/seq ({clone_prompt_tokens} prompt + "
               f"{ref_text_tokens + text_tokens} text + {max_new_tokens} gen), "
               f"{mem_per_seq / 1e6:.0f}MB/seq -> max_batch={max_batch}")
@@ -298,21 +328,24 @@ class TTSEngine:
         except Exception as e:
             print(f"Warmup failed (non-fatal): {e}")
 
-    def _resolve_device(self):
-        """Resolve 'auto' device to the best available."""
-        if self._device != "auto":
-            return self._device
+    def _load_local(self, attr, model_id, title):
+        """Load a Qwen3-TTS model, which becomes that of `attr`, in place of the others. The only place that decides on
+        which device and in which precision a model of this process runs. Raises DeviceError before anything is
+        loaded or unloaded. The caller holds _model_lock."""
+        device = devices.resolve(self._device)
+        self._enable_rocm_optimizations()
 
-        try:
-            import torch
-            if torch.cuda.is_available():
-                return "cuda"
-            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                return "mps"
-        except ImportError:
-            pass
-        return "cpu"
+        import torch
+        from qwen_tts import Qwen3TTSModel
 
+        self._unload_other_qwen_models(keep=attr)
+        self.placement = None
+        precision = devices.precision(device)
+        print(f"Loading {title} on {device.torch_name} ({device.name}, {precision})...")
+        model = self._load_model(Qwen3TTSModel, model_id,
+                                 {"dtype": getattr(torch, precision), "device_map": device.torch_name})
+        self.placement = Placement(model_id, device, precision)
+        return model
 
     def _enable_rocm_optimizations(self):
         """Apply ROCm-specific optimizations. No-op on NVIDIA/CPU.
@@ -529,22 +562,8 @@ class TTSEngine:
             if self._local_custom_model is not None:
                 return self._local_custom_model
 
-            self._enable_rocm_optimizations()
-
-            import torch
-            from qwen_tts import Qwen3TTSModel
-
-            device = self._resolve_device()
-            dtype = torch.bfloat16 if "cuda" in device else torch.float32
-
-            self._unload_other_qwen_models(keep="_local_custom_model")
-            print(f"Loading Qwen3-TTS CustomVoice model on {device} ({dtype})...")
-            load_kwargs = {"dtype": dtype}
-            if device != "cpu":
-                load_kwargs["device_map"] = device
-            self._local_custom_model = self._load_model(
-                Qwen3TTSModel, routing.QWEN_CUSTOM_MODEL, load_kwargs,
-            )
+            self._local_custom_model = self._load_local("_local_custom_model", routing.QWEN_CUSTOM_MODEL,
+                                                        "Qwen3-TTS CustomVoice model")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_custom_model)
             print("CustomVoice model loaded.")
@@ -559,20 +578,8 @@ class TTSEngine:
             if self._local_clone_model is not None:
                 return self._local_clone_model
 
-            self._enable_rocm_optimizations()
-
-            import torch
-            from qwen_tts import Qwen3TTSModel
-
-            device = self._resolve_device()
-            dtype = torch.bfloat16 if "cuda" in device else torch.float32
-
-            self._unload_other_qwen_models(keep="_local_clone_model")
-            print(f"Loading {routing.QWEN_BASE_MODEL} (voice cloning) on {device} ({dtype})...")
-            load_kwargs = {"dtype": dtype}
-            if device != "cpu":
-                load_kwargs["device_map"] = device
-            self._local_clone_model = self._load_model(Qwen3TTSModel, routing.QWEN_BASE_MODEL, load_kwargs)
+            self._local_clone_model = self._load_local("_local_clone_model", routing.QWEN_BASE_MODEL,
+                                                       f"{routing.QWEN_BASE_MODEL} (voice cloning)")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_clone_model)
             print("Voice cloning model loaded.")
@@ -587,22 +594,8 @@ class TTSEngine:
             if self._local_design_model is not None:
                 return self._local_design_model
 
-            self._enable_rocm_optimizations()
-
-            import torch
-            from qwen_tts import Qwen3TTSModel
-
-            device = self._resolve_device()
-            dtype = torch.bfloat16 if "cuda" in device else torch.float32
-
-            self._unload_other_qwen_models(keep="_local_design_model")
-            print(f"Loading Qwen3-TTS VoiceDesign model on {device} ({dtype})...")
-            load_kwargs = {"dtype": dtype}
-            if device != "cpu":
-                load_kwargs["device_map"] = device
-            self._local_design_model = self._load_model(
-                Qwen3TTSModel, routing.QWEN_DESIGN_MODEL, load_kwargs,
-            )
+            self._local_design_model = self._load_local("_local_design_model", routing.QWEN_DESIGN_MODEL,
+                                                        "Qwen3-TTS VoiceDesign model")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_design_model)
             print("VoiceDesign model loaded.")
@@ -621,6 +614,8 @@ class TTSEngine:
             if self._local_lora_model is not None and self._lora_adapter_path == adapter_path:
                 return self._local_lora_model
 
+            from peft import PeftModel
+
             # Unload previous adapter if switching
             if self._local_lora_model is not None:
                 print(f"Unloading previous LoRA adapter ({self._lora_adapter_path})...")
@@ -630,24 +625,7 @@ class TTSEngine:
                 self._lora_prompt_cache.clear()
                 self._clear_gpu_cache()
 
-            self._enable_rocm_optimizations()
-
-            import torch
-            from qwen_tts import Qwen3TTSModel
-            from peft import PeftModel
-
-            device = self._resolve_device()
-            dtype = torch.bfloat16 if "cuda" in device else torch.float32
-
-            self._unload_other_qwen_models(keep="_local_lora_model")
-            print(f"Loading Qwen3-TTS Base model + LoRA adapter on {device} ({dtype})...")
-            load_kwargs = {"dtype": dtype}
-            if device != "cpu":
-                load_kwargs["device_map"] = device
-
-            model = self._load_model(
-                Qwen3TTSModel, routing.QWEN_BASE_MODEL, load_kwargs,
-            )
+            model = self._load_local("_local_lora_model", routing.QWEN_BASE_MODEL, "Qwen3-TTS Base model + LoRA adapter")
 
             # Wrap the talker with the LoRA adapter
             model.model.talker = PeftModel.from_pretrained(
@@ -682,6 +660,7 @@ class TTSEngine:
             self._lora_prompt_cache.clear()
             self._clone_prompt_cache.clear()
             self._warmup_needed = True
+            self.placement = None
             if unloaded:
                 print(f"Unloaded TTS models: {', '.join(unloaded)}")
                 self._clear_gpu_cache()

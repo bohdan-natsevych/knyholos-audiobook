@@ -53,6 +53,7 @@ import clip_check
 import config_store
 import audiocpp_design
 import default_prompts
+import devices
 import drama3_tts
 import exports
 import failed_parts
@@ -5344,6 +5345,7 @@ class ConfigStoreTests(unittest.TestCase):
                                   "Auto", "Ukrainian", "French", "Chinese", "russian", "Klingon")),
                               *(({"tts": {"clone_engine": engine}}, "tts.clone_engine") for engine in (
                                   "espeech", "qwen_stress", "Drama3")),
+                              *(({"tts": {"device": device}}, "tts.device") for device in ("cpu", "mps", "cuda")),
                               ({"tts": {"mode": "external"}}, "tts.mode")):
             value = partial.get("language") or next(iter(partial["tts"].values()))
             with self.subTest(value):
@@ -5455,6 +5457,12 @@ class ConfigStoreTests(unittest.TestCase):
         for capability in ("clone_engines", "voice_types", "tts_modes"):
             for value in config_store.CAPABILITIES[capability]:
                 self.assertRegex(names, rf"\b{value}: '")
+
+    def test_the_page_offers_only_devices_that_can_be_saved(self):
+        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
+            values = re.findall(r'<option value="([^"]*)"', re.search(r'id="tts-device">(.*?)</select>', f.read(), re.S)[1])
+        self.assertEqual(values, ["auto", "cuda:0"])
+        self.assertTrue(all(map(config_store.is_device, values)))
 
     def test_the_stages_have_no_llm_settings_of_their_own(self):
         for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
@@ -6838,6 +6846,233 @@ class VoiceDesignClientTests(unittest.TestCase):
             t.join()
         self.assertEqual(len(self.server.bodies), 3)
         self.assertEqual(self.server.max_active, 1)
+
+
+class _FakeCuda:
+    """torch.cuda of a PC with these cards, in torch's order: {name, uuid, capability, total, free, reserved, allocated}.
+    `asked` has the index of each card whose memory was asked for, or that was made the current one."""
+    OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+
+    def __init__(self, cards, built_for=("sm_61", "sm_75", "sm_80", "sm_86")):
+        self.cards, self.built_for, self.current, self.asked = cards, built_for, 0, []
+
+    def is_available(self):
+        return bool(self.cards)
+
+    def device_count(self):
+        return len(self.cards)
+
+    def get_arch_list(self):
+        return list(self.built_for)
+
+    def get_device_properties(self, index):
+        card = self.cards[index]
+        major, minor = card["capability"]
+        return types.SimpleNamespace(name=card["name"], uuid=card["uuid"], total_memory=card["total"], major=major, minor=minor)
+
+    @contextlib.contextmanager
+    def device(self, index):
+        self.asked.append(index)
+        before, self.current = self.current, index
+        try:
+            yield
+        finally:
+            self.current = before
+
+    def is_bf16_supported(self, including_emulation=True):
+        return including_emulation or self.cards[self.current]["capability"][0] >= 8
+
+    def _of(self, index, *fields):
+        self.asked.append(index)
+        return tuple(self.cards[index][field] for field in fields)
+
+    def mem_get_info(self, index):
+        return self._of(index, "free", "total")
+
+    def memory_reserved(self, index):
+        return self._of(index, "reserved")[0]
+
+    def memory_allocated(self, index):
+        return self._of(index, "allocated")[0]
+
+    def empty_cache(self):
+        pass
+
+
+def _card(n, capability=(8, 6), **memory):
+    return {"name": f"Card {n}", "uuid": f"0000000{n}-aaaa", "capability": capability, "total": 12 * 10 ** 9,
+            "free": 10 * 10 ** 9, "reserved": 0, "allocated": 0, **memory}
+
+
+def _fake_torch(*cards, hip=None, cuda="12.8", mps=False, **kwargs):
+    """The module torch of a PC with these cards (_card)."""
+    return types.SimpleNamespace(
+        __version__="2.7.0", version=types.SimpleNamespace(hip=hip, cuda=cuda), cuda=_FakeCuda(cards, **kwargs),
+        backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: mps)),
+        bfloat16="torch.bfloat16", float16="torch.float16", float32="torch.float32", manual_seed=lambda seed: None)
+
+
+def _nvidia_smi(**answers):
+    """subprocess.run of nvidia-smi: {the first word of the query: the lines of the reply}; another query fails."""
+    def run(command, **kwargs):
+        query = command[1].removeprefix("--query-").split("=")[0].replace("-", "_")
+        if query not in answers:
+            raise FileNotFoundError("nvidia-smi")
+        return types.SimpleNamespace(stdout="\n".join(answers[query]) + "\n", returncode=0)
+    return mock.patch.object(devices.subprocess, "run", run)
+
+
+GPU = devices.Device(0, "cuda", "Card 0", "GPU-00000000-aaaa", 12 * 10 ** 9)
+
+
+class DeviceTests(unittest.TestCase):
+    """devices: what a model in this process runs on, and the engine that asks it."""
+
+    def torch(self, *cards, **kwargs):
+        """From here on torch is that of a PC with these cards."""
+        fake = _fake_torch(*cards, **kwargs)
+        patcher = mock.patch.dict(sys.modules, {"torch": fake})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fake
+
+    def refused(self, setting):
+        with self.assertRaises(devices.DeviceError) as caught:
+            devices.resolve(setting)
+        return str(caught.exception)
+
+    MODEL = types.SimpleNamespace(model=types.SimpleNamespace(talker=types.SimpleNamespace(config=types.SimpleNamespace(
+        num_hidden_layers=28, num_key_value_heads=8, hidden_size=1024, num_attention_heads=16))))
+
+    def estimate(self, setting, precision="bfloat16"):
+        """How many lines the engine puts into one call of a model that is loaded on this device."""
+        engine = tts.TTSEngine(_settings(device=setting))
+        engine.placement = tts.Placement("model", devices.resolve(setting), precision)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return engine._estimate_max_batch_size(self.MODEL, max_text_chars=300)
+
+    def test_every_card_has_its_own_memory(self):
+        cuda = self.torch(_card(0), _card(1, free=100 * 10 ** 6, reserved=80 * 10 ** 6, allocated=30 * 10 ** 6)).cuda
+        self.assertEqual([d.torch_name for d in devices.usable()], ["cuda:0", "cuda:1"])
+        self.assertEqual(devices.memory(devices.resolve("cuda:1")),
+                         {"free": 100 * 10 ** 6, "reserved": 80 * 10 ** 6, "allocated": 30 * 10 ** 6})
+        self.assertEqual(set(cuda.asked), {1})
+        self.assertGreater(self.estimate("cuda:0"), 5)
+        self.assertEqual(self.estimate("cuda:1"), 1)
+
+    def test_a_number_of_the_estimate_is_as_large_as_the_precision_says(self):
+        self.torch(_card(0))
+        half, full = self.estimate("auto"), self.estimate("auto", "float32")
+        self.assertIn(full, (half // 2, half // 2 + 1))
+
+    def test_the_cpu_asks_no_card(self):
+        cuda = self.torch(_card(0)).cuda
+        memory = devices.memory(devices.CPU)
+        self.assertEqual((memory["reserved"], memory["allocated"], cuda.asked), (0, 0, []))
+        self.assertNotEqual(memory["free"], 10 * 10 ** 9)
+        self.assertEqual((devices.precision(devices.CPU), cuda.asked), ("float32", []))
+
+    def test_auto_is_the_first_card_by_its_index(self):
+        self.torch(_card(0), _card(1))
+        self.assertEqual(devices.resolve("auto"), GPU)
+        self.assertEqual(devices.resolve("auto").torch_name, "cuda:0")
+
+    def test_an_index_that_is_not_there_is_refused_with_what_is(self):
+        self.torch(_card(0), _card(1))
+        reason = self.refused("cuda:2")
+        for part in ("cuda:2", "cuda:0 (Card 0)", "cuda:1 (Card 1)"):
+            self.assertIn(part, reason)
+
+    def test_visible_device_remapping(self):
+        """CUDA_VISIBLE_DEVICES=1: torch's first card is the second one of nvidia-smi, and the page shows that one."""
+        import app
+        self.torch(_card(1, reserved=2 * 10 ** 9, allocated=10 ** 9))
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "1"}), _nvidia_smi(gpu=[
+                "GPU-00000000-aaaa, 11000, 12288, Card 0", "GPU-00000001-aaaa, 3072, 12288, Card 1"]):
+            self.assertEqual(devices.resolve("cuda:0").uuid, "GPU-00000001-aaaa")
+            stats = app.get_gpu_stats()
+        self.assertEqual((stats["name"], stats["device_used_gb"], stats["device_total_gb"], stats["reserved_gb"]),
+                         ("Card 1", 3, 12, 2))
+
+    def test_the_page_never_shows_another_card(self):
+        import app
+        cuda = self.torch(_card(1)).cuda
+        for answers in ({"gpu": ["GPU-00000000-aaaa, 11000, 12288, Card 0"]}, {}):
+            with _nvidia_smi(**answers):
+                stats = app.get_gpu_stats()
+            self.assertEqual((stats["name"], stats["total_gb"], "device_used_gb" in stats), ("Card 1", 12, False))
+        # CLAUDE CODE: torch asks for the free memory of a card with a CUDA context, which takes memory there.
+        with mock.patch.object(cuda, "mem_get_info", side_effect=AssertionError("a CUDA context")), _nvidia_smi():
+            app.get_gpu_stats()
+
+    def test_precision_follows_device_support(self):
+        """The card that is asked about need not be the current one, and torch counts emulation as support."""
+        self.torch(_card(0), _card(1, capability=(7, 5)))
+        self.assertEqual([devices.precision(d) for d in devices.usable()], ["bfloat16", "float32"])
+
+    def test_a_card_that_this_pytorch_has_no_kernels_for(self):
+        self.torch(_card(0, capability=(5, 2)), _card(1, capability=(12, 0)), _card(2, capability=(8, 9)))
+        self.assertEqual(devices.resolve("auto").torch_name, "cuda:2")
+        reason = self.refused("cuda:1")
+        self.assertIn("cuda:1 (Card 1: PyTorch 2.7.0 has no kernels", reason)
+
+    def test_a_pc_without_a_usable_gpu_is_told_why(self):
+        """Before any model is loaded or dropped, for each model that can run in this process."""
+        for name, kwargs, reason in (
+                ("no CUDA", {"cuda": None}, "without CUDA"),
+                ("no card", {}, "finds no NVIDIA GPU"),
+                ("ROCm", {"hip": "6.3", "cuda": None}, "ROCm is not available in this release"),
+                ("MPS", {"cuda": None, "mps": True}, "MPS is not available in this release")):
+            with self.subTest(name):
+                self.torch(**kwargs)
+                self.assertIn(reason, self.refused("auto"))
+                engine = tts.TTSEngine(_settings(device="auto"))
+                engine._local_design_model = engine._local_custom_model = None
+                with (mock.patch.object(engine, "_load_model", side_effect=AssertionError("a model is loaded")),
+                      mock.patch.dict(sys.modules, {"qwen_tts": mock.Mock(), "peft": mock.Mock()})):
+                    for load in (engine._init_local_custom, engine._init_local_clone, engine._init_local_design,
+                                 lambda: engine._init_local_lora("adapter")):
+                        with self.assertRaisesRegex(devices.DeviceError, reason):
+                            load()
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            self.assertIn("PyTorch is not installed", self.refused("auto"))
+        self.torch(_card(0))
+        for setting in ("cpu", "mps", "cuda", "dml", "privateuseone:0", "cuda:-1", "cuda:x"):
+            self.assertIn(f"{setting} is not available in this release", self.refused(setting))
+
+    def test_a_design_run_without_a_usable_gpu_stops_before_the_llm(self):
+        self.torch(cuda=None)
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "without CUDA"):
+            tts.TTSEngine(_settings(voice_design_engine="pytorch")).check_voice_design()
+
+    def test_every_model_is_loaded_where_and_as_the_device_says(self):
+        for capability, precision in (((8, 6), "bfloat16"), ((7, 5), "float32")):
+            self.torch(_card(0), _card(1, capability=capability))
+            engine, loaded = tts.TTSEngine(_settings(device="cuda:1")), []
+
+            def load(cls, model_id, load_kwargs):
+                loaded.append(load_kwargs)
+                return mock.Mock()
+            with (mock.patch.object(engine, "_load_model", load), contextlib.redirect_stdout(io.StringIO()),
+                  mock.patch.dict(sys.modules, {"qwen_tts": mock.Mock(), "peft": mock.Mock()})):
+                for init, model_id in ((engine._init_local_custom, routing.QWEN_CUSTOM_MODEL),
+                                       (engine._init_local_clone, routing.QWEN_BASE_MODEL),
+                                       (engine._init_local_design, routing.QWEN_DESIGN_MODEL),
+                                       (lambda: engine._init_local_lora("adapter"), routing.QWEN_BASE_MODEL)):
+                    init()
+                    self.assertEqual(loaded.pop(), {"dtype": f"torch.{precision}", "device_map": "cuda:1"})
+                    self.assertEqual((engine.placement.model_id, engine.placement.device.uuid, engine.placement.precision),
+                                     (model_id, "GPU-00000001-aaaa", precision))
+                self.assertIn(engine.placement, tts.placements())
+                engine.unload_models()
+            self.assertIsNone(engine.placement)
+
+    def test_only_a_device_of_this_release_can_be_saved(self):
+        for setting in ("auto", "cuda:0", "cuda:1"):
+            self.assertEqual(_settings(device=setting)["tts"]["device"], setting)
+        for setting in ("cpu", "mps", "cuda", "dml", "cuda:", "cuda:01", "CUDA:0", ""):
+            with self.assertRaisesRegex(Exception, "is not available in this release"):
+                _settings(device=setting)
 
 
 class TTSSettingsTests(unittest.TestCase):
@@ -11722,6 +11957,9 @@ class ProjectAppCase(unittest.TestCase):
                     VOICE_CONFIG_PATH=os.path.join(self.root, "voice_config.json"))):
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(devices, "_cards", lambda: [(GPU, None)])
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.pm = project.ProjectManager(self.root)
         self.pm.engine = _Engine()
         patcher = mock.patch.object(app_module, "project_manager", self.pm)
@@ -12122,6 +12360,103 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.request("POST", f"/api/jobs/{job['id']}/cancel").json(),
                          {"status": "ended", "job_id": job["id"], "state": "failed"})
         self.assertEqual(self.request("GET", "/api/status/script").json(), none)
+
+    def test_a_device_that_is_not_there_is_refused_before_a_render(self):
+        """For lines that Alexandria renders itself; those of Drama 3 need no device of the settings."""
+        utils.atomic_json_write({"tts": {"device": "cuda:1", "check_clips": False}}, self.config)
+        before = self.read("chunks.json")
+        requests = ((f"/api/chunks/{uid_at(self.pm, 0)}/generate", self.render_request()),
+                    ("/api/generate_batch", self.batch([0, 1])), ("/api/generate_batch_fast", self.batch([0, 1])))
+        for url, body in requests:
+            r = self.request("POST", url, body.model_dump())
+            self.assertEqual(r.status_code, 409, url)
+            self.assertIn("cuda:1", r.json()["detail"])
+            self.assertIn("cuda:0 (Card 0)", r.json()["detail"])
+        self.assertEqual((self.read("chunks.json"), self.pm.jobs.latest("audio"), self.pm.jobs.latest("line")), (before, None, None))
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
+        utils.atomic_json_write({"A": clone, "B": clone}, os.path.join(self.root, "voice_config.json"))
+        # The Designer's preview says it too.
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = self.request("POST", "/api/generate_batch_fast", self.batch([0, 1]).model_dump())
+            self.assertEqual(r.status_code, 200, r.text)
+            utils.atomic_json_write({"tts": {"device": "cuda:1", "voice_design_engine": "pytorch"}}, self.config)
+            self.pm.engine = None
+            r = self.request("POST", "/api/voice_design/preview", {"description": "Low.", "sample_text": "Hello."})
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("cuda:0 (Card 0)", r.json()["detail"])
+
+    def runtime(self, listening=(), cards=("GPU-00000000-aaaa, 100, 12288, Card 0",), apps=(), **tts_cfg):
+        """The stages of GET /api/runtime while the processes `listening` [(port, pid)] serve, by what nvidia-smi says."""
+        utils.atomic_json_write({"llm": {"base_url": tts_cfg.pop("llm", "http://localhost:8080/v1")}, "tts": tts_cfg}, self.config)
+        sockets = [types.SimpleNamespace(status="LISTEN", pid=pid, laddr=types.SimpleNamespace(ip="127.0.0.1", port=port))
+                   for port, pid in listening]
+        import psutil
+        with (mock.patch.object(psutil, "net_connections", lambda kind: sockets),
+              mock.patch.object(psutil, "Process", lambda pid: types.SimpleNamespace(name=lambda: f"server{pid}.exe")),
+              mock.patch.object(tts, "_engines", engines := set()), _nvidia_smi(gpu=cards, compute_apps=apps)):
+            engines.update(self.engines)
+            r = self.request("GET", "/api/runtime")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["stages"]
+
+    engines = ()
+
+    def test_runtime_names_process_device_and_precision(self):
+        stages = self.runtime([(8080, 11), (8035, 12)], apps=["11, GPU-00000000-aaaa", "99, GPU-00000001-aaaa"])
+        self.assertEqual(list(stages), ["tts", "whisper", "llm", "drama3", "design"])
+        for stage in stages.values():
+            self.assertEqual(list(stage), ["process", "device", "precision", "detail"])
+        card = {"kind": "cuda", "name": "Card 0", "uuid": "GPU-00000000-aaaa", "total_bytes": 12288 * 1024 ** 2}
+        llm, drama3, design = stages["llm"], stages["drama3"], stages["design"]
+        self.assertEqual((llm["process"], llm["device"]), ({"pid": 11, "name": "server11.exe"}, {**card, "index": None}))
+        self.assertIsNone(llm["precision"])
+        self.assertIn("does not say", llm["detail"])
+        # A process that nvidia-smi does not name: not a word on its device.
+        self.assertEqual((drama3["process"]["pid"], drama3["device"], drama3["precision"]), (12, None, None))
+        self.assertIn("nvidia-smi", drama3["detail"])
+        self.assertEqual((design["process"], design["device"], design["precision"]), (None, None, None))
+        self.assertIn("not running", design["detail"])
+        self.assertEqual((stages["whisper"]["process"]["pid"], stages["whisper"]["device"]["kind"], stages["whisper"]["precision"]),
+                         (os.getpid(), "cpu", "float32"))
+        local = stages["tts"]
+        self.assertEqual((local["process"]["pid"], local["device"]["index"], local["precision"]), (os.getpid(), 0, None))
+        self.assertIn("No model is loaded", local["detail"])
+
+    def test_runtime_never_guesses(self):
+        remote = self.runtime([(8080, 11)], llm="https://llm.example.com:8080/v1")["llm"]
+        self.assertEqual((remote["process"], remote["device"], remote["precision"]), (None, None, None))
+        self.assertIn("another machine", remote["detail"])
+        two = self.runtime([(8080, 11)], apps=["11, GPU-00000000-aaaa", "11, GPU-00000001-aaaa"])["llm"]
+        self.assertIsNone(two["device"])
+        self.assertIn("2 GPUs", two["detail"])
+        hidden = self.runtime([(8080, None)])["llm"]
+        self.assertEqual((hidden["process"], hidden["device"]), (None, None))
+        self.assertIsNone(self.runtime([(8080, 11)], llm="no address")["llm"]["process"])
+        missing = self.runtime(device="cuda:3")["tts"]
+        self.assertIsNone(missing["device"])
+        self.assertIn("cuda:0 (Card 0)", missing["detail"])
+
+    def test_runtime_shows_the_model_that_is_loaded(self):
+        """Also that of an engine whose render began before the settings were changed."""
+        gpu = dataclasses.replace(GPU, index=1)
+        for model_id, stage, other in ((routing.QWEN_BASE_MODEL, "tts", "design"), (routing.QWEN_DESIGN_MODEL, "design", "tts")):
+            self.engines = [mock.Mock(placement=tts.Placement(model_id, gpu, "bfloat16"))]
+            stages = self.runtime(voice_design_engine="pytorch")
+            self.assertEqual((stages[stage]["device"]["index"], stages[stage]["precision"], stages[stage]["detail"]),
+                             (1, "bfloat16", None))
+            self.assertEqual((stages[other]["device"]["index"], stages[other]["precision"]), (0, None))
+
+    def test_runtime_does_not_wait_for_pytorch(self):
+        """The first import of torch can take a minute."""
+        loaded = threading.Event()
+        self.addCleanup(loaded.set)
+        with mock.patch.object(devices, "resolve", lambda setting: loaded.wait(20)), \
+                mock.patch.object(self.app, "RUNTIME_WAIT_SECONDS", 0.2):
+            threading.Timer(1.5, loaded.set).start()
+            local = self.runtime()["tts"]
+        self.assertIsNone(local["device"])
+        self.assertIn("PyTorch", local["detail"])
 
     def test_a_job_cancelled_before_its_first_line_changes_nothing(self):
         before = self.read("chunks.json")
