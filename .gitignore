@@ -40,7 +40,7 @@ audiobook.mp3
 chunks.json
 script_progress.json
 review_progress.json
-review_failed.json
+review_result.json
 script_sources.json
 text_check.json
 recognition_variants.json

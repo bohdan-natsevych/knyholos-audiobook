@@ -78,6 +78,7 @@ import utils
 import voice_assets
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
 import script_check
+import script_stages
 from script_check import BookPassage, carry_field, entry_problems, locate_passage, text_problems
 
 
@@ -3702,7 +3703,7 @@ class GuideOfTheBookTests(unittest.TestCase):
             return '{"ВЕРА": {"features": ["calm"]}, "description": "A calm voice."}', "stop"
         out = io.StringIO()
         files = {name: self.path(os.path.basename(getattr(module, name))) for name in
-                 ("SCRIPT_PROGRESS_PATH", "SCRIPT_SOURCES_PATH", "REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH")
+                 ("SCRIPT_PROGRESS_PATH", "SCRIPT_SOURCES_PATH", "REVIEW_PROGRESS_PATH", "REVIEW_RESULT_PATH")
                  if hasattr(module, name)}
         with mock.patch.multiple(module, OpenAI=lambda **kw: FakeClient(reply), **files), \
                 mock.patch.object(character_guide, "GUIDE_PATH", self.path("character_guide.json")), \
@@ -3888,7 +3889,7 @@ class ReviewTests(unittest.TestCase):
 
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         state_paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
-                 for name in ("REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH", "SCRIPT_SOURCES_PATH")}
+                 for name in ("REVIEW_PROGRESS_PATH", "REVIEW_RESULT_PATH", "SCRIPT_SOURCES_PATH")}
         elsewhere = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, elsewhere)
         with contextlib.ExitStack() as stack:
@@ -4650,7 +4651,7 @@ class ReviewRunTests(unittest.TestCase):
         out, code = io.StringIO(), 0
         with contextlib.ExitStack() as stack:
             for name, file in (("REVIEW_PROGRESS_PATH", "review_progress.json"),
-                               ("REVIEW_FAILED_PATH", "review_failed.json"),
+                               ("REVIEW_RESULT_PATH", "review_result.json"),
                                ("SCRIPT_SOURCES_PATH", "script_sources.json")):
                 stack.enter_context(mock.patch.object(review_script, name, os.path.join(self.root, file)))
             stack.enter_context(mock.patch.dict(
@@ -4878,7 +4879,7 @@ class ReviewRunTests(unittest.TestCase):
                     (lines[5], 1, None), ("", None, None), (lines[6], 1, None), (lines[7], 1, None), (lines[8], 1, None),
                     (" ".join(lines[9:]), 1, None)])
                 self.assertIn("merged 2 consecutive narrator entries", output)
-                with open(os.path.join(self.root, "review_failed.json"), encoding="utf-8") as f:
+                with open(os.path.join(self.root, "review_result.json"), encoding="utf-8") as f:
                     self.assertEqual([reviewed[start:end] for start, end in json.load(f)["ranges"]], [[reviewed[7]]])
                 # A retry of the script finds the lines without speakers, in the script and in the Editor's rows.
                 for rows in ([], pm.load_chunks()):
@@ -5078,11 +5079,23 @@ class ReviewRunTests(unittest.TestCase):
         self.assertEqual(self.script(), script)
         stats = self.stats(output)
         self.assertEqual((stats["failed_batches"], stats["rejected_text"], stats["restored_runs"]), (1, 3, 0))
-        with open(os.path.join(self.root, "review_failed.json"), encoding="utf-8") as f:
+        with open(os.path.join(self.root, "review_result.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["ranges"], [[2, 4]])
         asked = []
         code, _ = self.review(lambda batch: asked.append(batch) or self.lines(2))
         self.assertEqual((code, asked), (0, [1]))
+
+    def test_a_complete_review_is_recorded_and_the_next_one_asks_for_every_batch(self):
+        for wrong, state in ((3, "partial"), (None, "done")):
+            with self.subTest(state):
+                self.review(lambda batch: ["Другие слова."] if batch == wrong else self.lines(batch))
+                self.assertEqual(script_stages.review_state(self.root, self.script()), state)
+                self.assertEqual(script_stages.review_state(self.root, self.script()[1:]), "none")
+                if wrong:
+                    os.remove(os.path.join(self.root, "review_result.json"))
+        code, output = self.review(self.lines)
+        self.assertEqual((code, self.stats(output)["replies"]), (0, len(self.LINES) // 2))
+        self.assertNotIn("Retrying", output)
 
     def test_validation_stats_go_on_after_a_resume(self):
         self.write("annotated_script.json",
@@ -5203,7 +5216,7 @@ class ReviewRunTests(unittest.TestCase):
 
     def test_checkpoint_and_failed_ranges_of_the_old_check_are_ignored(self):
         self.review(lambda batch: self.lines(batch) if batch < 3 else ["Другие слова."])
-        self.assertTrue(os.path.exists(os.path.join(self.root, "review_failed.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "review_result.json")))
         asked = []
         with mock.patch.object(review_script, "CHECK_VERSION", 1):
             self.review(lambda batch: asked.append(batch) or (self.lines(batch) if batch == 1 else self.down()))
@@ -6300,6 +6313,19 @@ class JobTests(unittest.TestCase):
         self.assertEqual((first.state, first.error, second.state), ("failed", "stopped", "running"))
         self.assertIs(self.jobs.active(), second)
         self.assertIs(self.jobs.latest("audio"), second)
+
+    def test_a_job_says_how_long_its_log_has_been_quiet(self):
+        with mock.patch.object(time, "time", lambda: now[0]):
+            now = [130.0]
+            job = self.jobs.reserve("script")
+            job.last_sign = 100.0
+            self.assertEqual(job.summary()["quiet_seconds"], 30)
+            self.jobs.start(job)
+            self.assertEqual(job.summary()["quiet_seconds"], 0)
+            now[0] = 140.0
+            job.log("Chunk 1")
+            now[0] = 145.5
+            self.assertEqual(job.summary()["quiet_seconds"], 5.5)
 
     def test_immediate_cancel(self):
         job, work = self.jobs.reserve("render"), mock.Mock()
@@ -10803,7 +10829,7 @@ class LanguageProfileTests(unittest.TestCase):
             return '{"NARRATOR": {"features": ["calm"]}, "description": "A calm voice."}', "stop"
         out, module = io.StringIO(), sys.modules[name]
         files = {"SCRIPT_PROGRESS_PATH": "script_progress.json", "SCRIPT_SOURCES_PATH": "script_sources.json",
-                 "REVIEW_PROGRESS_PATH": "review_progress.json", "REVIEW_FAILED_PATH": "review_failed.json",
+                 "REVIEW_PROGRESS_PATH": "review_progress.json", "REVIEW_RESULT_PATH": "review_result.json",
                  "GUIDE_PATH": "character_guide.json"}
         with mock.patch.multiple(module, OpenAI=lambda **kw: FakeClient(reply),
                                  **{k: self.path(v) for k, v in files.items() if hasattr(module, k)}), \
@@ -18674,6 +18700,21 @@ class PersonaStageTests(ProjectAppCase):
                     with open(self.path(name), "wb") as f:
                         f.write(data)
 
+    def test_the_status_of_a_run_for_new_speakers_only(self):
+        self.run_personas(self.ADVANCED)
+        self.edit_line("ANNA", "Good night.")
+
+        def current(new_only):
+            return self.request("GET", f"/api/personas/status?new_only={new_only}").json()["compile_current"]
+        # Every speaker still has a voice, so a run for new speakers makes nothing.
+        self.assertEqual((current("false"), current("true")), (False, True))
+        self.write("voice_config.json", {s: v for s, v in self.read("voice_config.json").items() if s != "ANNA"})
+        self.assertEqual((current("false"), current("true")), (False, False))
+        self.assertEqual(self.run_personas(self.ADVANCED, "--compile-only", "--new-only").code, 0)
+        self.assertTrue(current("true"))
+        run = self.run_personas(self.ADVANCED, "--design-only", "--new-only", llm=False)
+        self.assertEqual((run.code, run.designs), (0, ["The voice of ANNA."]), run.output)
+
     def test_edited_line_makes_compilation_stale(self):
         for change, reason in (
                 (lambda: None, None),
@@ -21087,6 +21128,110 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(pm.resume_interrupted_checks(), 0)
         self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * 3)
         self.assertEqual(self.wholes, [])
+
+
+class StageStateTests(ProjectAppCase):
+    """What GET /api/project/status says of the stages: which of them has work left."""
+    NEW = {"script_language": None, "other_book": False, "review": "none", "edited": False, "to_render": [],
+           "clips": 0, "unheard": 0}
+
+    def stages(self):
+        return self.request("GET", "/api/project/status").json()["stages"]
+
+    def write(self, name, data):
+        utils.atomic_json_write(data, os.path.join(self.root, name))
+
+    def render(self, *indices):
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.generate_chunks_parallel(uids_at(self.pm, indices), 1)
+        self.assertEqual(result["failed"], [])
+
+    def read_voices(self):
+        return utils.read_json_object(self.app.VOICE_CONFIG_PATH)
+
+    def read_lines(self):
+        with open(self.app.CHUNKS_PATH, "rb") as f:
+            return f.read()
+
+    def test_a_new_script_and_none(self):
+        self.assertEqual(self.stages(), {**self.NEW, "to_render": uids_at(self.pm, (0, 1))})
+        os.remove(os.path.join(self.root, "chunks.json"))
+        self.assertEqual(self.stages(), {**self.NEW, "to_render": None})
+        self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))      # the Editor divides the script when it is opened
+        os.remove(os.path.join(self.root, "annotated_script.json"))
+        self.assertEqual(self.stages(), self.NEW)
+
+    def test_the_script_has_its_language(self):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.multiple(
+                generate_script, SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json"),
+                SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
+            generate_script.run_single_speaker("Раз. Два.", "Рассказчик", "", "Russian", 3000)
+        self.assertEqual(self.stages()["script_language"], "Russian")
+
+    def test_lines_of_another_book(self):
+        with mock.patch.object(self.pm, "lines_of_another_book", return_value=True):
+            self.assertTrue(self.stages()["other_book"])
+
+    def test_the_lines_that_are_left_to_render(self):
+        uids = uids_at(self.pm, (0, 1))
+        for uid in uids:
+            self.pm.update_chunk(uid, {"text": "This line has more than enough words for a check."})
+        self.render(0)
+        self.assertEqual((self.stages()["to_render"], self.stages()["unheard"]), ([uids[1]], 1))
+        self.render(1)
+        self.assertEqual((self.stages()["to_render"], self.stages()["clips"], self.stages()["unheard"]), ([], 2, 2))
+        voices = self.read_voices()
+        self.write("voice_config.json", {**voices, "A": {"type": "custom", "voice": "Vivian"}})
+        before = self.read_lines()
+        self.assertEqual(self.stages()["to_render"], uids[:1])
+        self.assertEqual(self.read_lines(), before)
+        self.write("voice_config.json", voices)
+        rows = self.pm.load_chunks()
+        for row, state in zip(rows, ("failed", "uncertain")):
+            row["check"] = project.new_check(state, row["clip_version"], "x")
+        write_lines(self.pm, rows)
+        self.assertEqual((self.stages()["to_render"], self.stages()["unheard"]), ([uids[0]], 0))
+        # An edit makes the clip stale; a line without text has nothing to render.
+        self.pm.update_chunk(uids[1], {"text": "Two and more."})
+        self.assertEqual(self.stages()["to_render"], uids)
+        self.pm.update_chunk(uids[1], {"text": " "})
+        self.assertEqual(self.stages()["to_render"], uids[:1])
+
+    def test_edits_that_a_review_would_drop(self):
+        for change in ({"text": "One!"}, {"speaker": "B"}, {"instruct": "Softly."}, {"pause_after": 900}):
+            with self.subTest(change):
+                os.remove(self.app.CHUNKS_PATH)
+                [uid] = uids_at(self.pm, (0,))
+                self.assertFalse(self.stages()["edited"])
+                self.pm.update_chunk(uid, change)
+                self.assertTrue(self.stages()["edited"])
+        # The Editor divides the same words into other lines when the settings change: no edit.
+        self.write("annotated_script.json", [{"speaker": "A", "text": "One is long. Two is long.", "instruct": ""}])
+        for texts in (["One is long. Two is long."], ["One is long.", "Two is long."]):
+            write_lines(self.pm, [{"speaker": "A", "text": text, "instruct": "", "status": "pending"} for text in texts])
+            self.assertFalse(self.stages()["edited"])
+        rows = self.pm.load_chunks()
+        rows[0]["speaker_ok"] = True
+        write_lines(self.pm, rows)
+        self.assertTrue(self.stages()["edited"])
+
+    def test_a_file_that_cannot_be_used_leaves_the_stages_unknown(self):
+        for name in ("chunks.json", "voice_config.json", "annotated_script.json"):
+            with self.subTest(name):
+                path = os.path.join(self.root, name)
+                with open(path, "rb") as f:
+                    before = f.read()
+                with open(path, "w") as f:
+                    f.write("{broken")
+                status = self.request("GET", "/api/project/status").json()
+                self.assertIsNone(status["stages"])
+                self.assertIn(name, status["error"])
+                with open(path, "wb") as f:
+                    f.write(before)
+        self.write(project_store.OPEN_JOURNAL, {"revision": "r", "backup": None, "started_at": "x"})
+        with mock.patch.object(self.pm, "refresh_stale") as refresh:
+            self.assertIsNone(self.stages())
+        refresh.assert_not_called()
 
 
 if __name__ == "__main__":

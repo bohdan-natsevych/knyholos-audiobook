@@ -3,7 +3,6 @@ import sys
 import json
 import re
 import argparse
-import hashlib
 import threading
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -22,14 +21,14 @@ from utils import (atomic_json_write, clear_lines_or_exit, fix_mixed_script_spea
                    lines_lock, multi_voice_or_exit, read_json_object, read_or_exit, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
+from script_stages import REVIEW_RESULT, SCRIPT_SOURCES, digest, script_digest
 from speaker_checks import check_lines, load_inputs, undecided_note, unnamed_labels
 from paths import config_path, data_dir, data_path
 
 REVIEW_PROGRESS_PATH = data_path("review_progress.json")
-# Ranges of the script that the last review could not review, for a retry.
-REVIEW_FAILED_PATH = data_path("review_failed.json")
+REVIEW_RESULT_PATH = data_path(REVIEW_RESULT)
 REVIEW_FORMAT_VERSION = "review-v6"
-SCRIPT_SOURCES_PATH = data_path("script_sources.json")
+SCRIPT_SOURCES_PATH = data_path(SCRIPT_SOURCES)
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
@@ -481,10 +480,6 @@ def plan_review_batches(entries, batch_size, spans=None):
     return batches
 
 
-def _sha(data):
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-
-
 def _load_json(path):
     if not os.path.exists(path):
         return None
@@ -580,15 +575,16 @@ def main():
         "context_window": window, "merge_narrators": merge_narrators_enabled,
         "check": CHECK_VERSION, "language": language, "guide": guide,
     }
-    settings_sha = _sha(settings)
+    settings_sha = digest(settings)
 
     # CLAUDE CODE: A previous partial review leaves a record of the batches it
     # could not review. If the script is still exactly what that review wrote
     # (and the settings and the guide are the same), only those ranges are reviewed again.
-    retry = _load_json(REVIEW_FAILED_PATH)
+    retry = _load_json(REVIEW_RESULT_PATH)
     spans = None
-    if retry and retry.get("script_sha") == _sha(entries) and retry.get("settings_sha") == settings_sha:
-        spans = [tuple(r) for r in retry.get("ranges", [])]
+    if (retry and retry["ranges"] and retry["script_sha"] == script_digest(entries)
+            and retry["settings_sha"] == settings_sha):
+        spans = [tuple(r) for r in retry["ranges"]]
         print(f"Retrying the {len(spans)} part(s) a previous review could not review: "
               + ", ".join(f"entries {s + 1}-{e}" for s, e in spans))
 
@@ -620,8 +616,8 @@ def main():
     else:
         print("Book file not found (state.json); reviewing without speaker checks and character guide")
 
-    fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
-                        "sources": source_chunks, "speaker_flags": flags})
+    fingerprint = digest({"settings": settings, "entries": entries, "batches": batches,
+                          "sources": source_chunks, "speaker_flags": flags})
     progress = _load_json(REVIEW_PROGRESS_PATH)
     results, stats = [], new_stats()
     resumed = bool(progress) and progress.get("fingerprint") == fingerprint
@@ -808,11 +804,8 @@ def main():
     with lines_lock(chunks_path):
         clear_lines_or_exit(chunks_path)
         atomic_json_write(output, script_path)
-    if failed_ranges:
-        atomic_json_write({"script_sha": _sha(output), "settings_sha": settings_sha,
-                           "ranges": failed_ranges}, REVIEW_FAILED_PATH)
-    elif os.path.exists(REVIEW_FAILED_PATH):
-        os.remove(REVIEW_FAILED_PATH)
+    atomic_json_write({"script_sha": script_digest(output), "settings_sha": settings_sha, "ranges": failed_ranges},
+                      REVIEW_RESULT_PATH)
     if os.path.exists(REVIEW_PROGRESS_PATH):
         os.remove(REVIEW_PROGRESS_PATH)
 

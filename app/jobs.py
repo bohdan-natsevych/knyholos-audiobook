@@ -109,6 +109,7 @@ class Job:
     cancel: threading.Event = dataclasses.field(default_factory=threading.Event)
     started_at: float | None = None
     finished_at: float | None = None
+    last_sign: float = dataclasses.field(default_factory=time.time)     # when it was accepted, started or logged last
     from_earlier_app: bool = False      # it was started before this app (running_stage)
 
     @property
@@ -121,15 +122,16 @@ class Job:
         return f"{text} (it was started before the app was started again)" if self.from_earlier_app else text
 
     def log(self, message: str):
+        self.last_sign = time.time()
         self.logs.append(message)
         if len(self.logs) > MAX_LOG_LINES:
             self.logs.pop(0)
 
     def summary(self) -> dict:
-        """The job as the API returns it."""
+        """The job as the API returns it. `quiet_seconds`: how long ago it was accepted, started or wrote to its log."""
         return {"id": self.id, "kind": self.kind, "scope": self.scope, "state": self.state, "error": self.error,
                 "outputs": self.outputs, "logs": list(self.logs), "started_at": self.started_at,
-                "finished_at": self.finished_at}
+                "finished_at": self.finished_at, "quiet_seconds": max(0, time.time() - self.last_sign)}
 
 
 class JobConflict(Exception):
@@ -182,7 +184,8 @@ class JobRegistry:
         `not_started`."""
         with self._lock:
             if job.state == "queued" and not job.cancel.is_set():
-                job.state, job.started_at = "running", time.time()
+                job.started_at = job.last_sign = time.time()
+                job.state = "running"
                 return True
         self.finish(job, "cancelled", outputs=not_started)
         return False

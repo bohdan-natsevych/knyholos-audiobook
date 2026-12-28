@@ -1784,10 +1784,10 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
             "design_only": request.design_only, "backup": backup}
 
 @app.get("/api/personas/status")
-async def get_personas_status():
-    """How far the last persona run got and whether its results are those of the current lines and settings
-    (persona_stages.status)."""
-    return persona_stages.status(DATA_DIR, config_store.effective(CONFIG_PATH))
+async def get_personas_status(new_only: bool = False):
+    """How far the last persona run got and whether its results are those of the current lines and settings, for a run
+    with this `new_only` (persona_stages.status)."""
+    return persona_stages.status(DATA_DIR, config_store.effective(CONFIG_PATH), new_only)
 
 
 def _reference_language(ref_audio: Optional[str]) -> Optional[str]:
@@ -2573,9 +2573,11 @@ async def get_project_status():
     their speakers a script retry asks the LLM for (retry_lines) or leaves as they are (retry_skips), or would ask
     for if the settings and the character guide were those of the script (retry_excluded; all three null while a file
     that cannot be used hides them), whether answers of the last one wait, the narration mode, and in earlier_run
-    that a stage process runs which was started before the app was started again."""
+    that a stage process runs which was started before the app was started again. `stages`: what is left of the work on
+    the lines (ProjectManager.stages), null while a file that cannot be used or an interrupted open hides it."""
     stage = project_manager.jobs.active(*jobs.STAGES)
     interrupted, lines, asked, kept, excluded, waiting, narration, errors = None, None, None, None, None, None, None, []
+    stages = None
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:
@@ -2594,6 +2596,10 @@ async def get_project_status():
         narration = _narration()
     except (ProjectFileError, OSError) as e:
         errors.append(str(e))
+    try:
+        stages = None if interrupted else project_manager.stages()
+    except (ProjectFileError, OSError) as e:
+        errors.append(str(e))
 
     def read_guide():
         """As its readers do: only while it is switched on."""
@@ -2607,7 +2613,7 @@ async def get_project_status():
         except (ProjectFileError, OSError) as e:
             errors.append(str(e))
     return {"interrupted_open": interrupted, "lines": lines, "retry_lines": asked, "retry_skips": kept,
-            "retry_excluded": excluded, "waiting_answers": waiting, "narration": narration,
+            "retry_excluded": excluded, "waiting_answers": waiting, "narration": narration, "stages": stages,
             "earlier_run": str(jobs.JobConflict(stage)) if stage and stage.from_earlier_app else None,
             "error": " ".join(dict.fromkeys(errors)) or None}
 

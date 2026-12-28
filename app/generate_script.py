@@ -15,6 +15,7 @@ from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, struc
 from character_guide import guide_label_fixes, load_for
 from jobs import stage_run
 from paths import config_path, data_dir, data_path
+from script_stages import SCRIPT_SOURCES
 from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers,
@@ -248,7 +249,7 @@ SCRIPT_FORMAT_VERSION = "script-v7"
 # CLAUDE CODE: Source text before a chunk (and, for a failed part of one, behind it) that the LLM
 # sees as context, so a dialogue that crosses the boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
-SCRIPT_SOURCES_PATH = data_path("script_sources.json")
+SCRIPT_SOURCES_PATH = data_path(SCRIPT_SOURCES)
 # CLAUDE CODE: What a run counts about the LLM's replies; kept in the script checkpoint.
 STAT_NAMES = ("replies", "accepted_first_try", "retries", "rejected_text", "rejected_format", "cut_off",
               "restored_runs", "repaired_words", "unscripted_chunks")
@@ -625,7 +626,7 @@ def _write_script_output(all_entries, book_content, language, source_chunks, nar
         # state.json open for a moment too.
         clear_lines_or_exit(chunks_path)
         save_narration(data_dir(), **narration)
-        atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
+        atomic_json_write({"language": language, "chunks": source_chunks}, SCRIPT_SOURCES_PATH)
         atomic_json_write(all_entries, output_path)
 
     spoken = [e for e in all_entries if e.get("structure") != SCENE_BREAK]

@@ -1465,6 +1465,8 @@ def test_personas_status():
     voiced = bool(voices) and all(v["has_voice"] and not v["problems"] for v in voices)
     if r.json() != {"stage": "none", "speakers": [], "lines_current": False, "compile_current": voiced}:
         raise TestFailure(f"Expected no persona run, got {r.text}")
+    assert_status(get("/api/personas/status?new_only=true"), 200)
+    assert_status(get("/api/personas/status?new_only=perhaps"), 422)
 
 
 # ── Section 7: Chunks ───────────────────────────────────────
@@ -3007,7 +3009,7 @@ def test_open_recovers_from_unreadable_chunks():
     r = get("/api/project/status")
     assert_status(r, 200)
     status = r.json()
-    if status["lines"] is not None or "chunks.json" not in (status["error"] or ""):
+    if status["lines"] is not None or status["stages"] is not None or "chunks.json" not in (status["error"] or ""):
         raise TestFailure(f"The status does not name the unreadable file: {status}")
     r = post(f"/api/projects/{name}/open")
     assert_status(r, 200)
@@ -3015,6 +3017,11 @@ def test_open_recovers_from_unreadable_chunks():
         raise TestFailure(f"The backup of the damaged project is not listed: {r.json()}")
     assert_status(get("/api/chunks"), 200)
     status = get("/api/project/status").json()
+    stages = status.pop("stages")
+    uids = {c["uid"] for c in get("/api/chunks").json()}
+    if stages.keys() != {"script_language", "review", "edited", "other_book", "to_render", "clips", "unheard"} \
+            or not set(stages["to_render"]) <= uids or stages["review"] not in ("none", "partial", "done"):
+        raise TestFailure(f"Unexpected stages: {stages}")
     if status != {"interrupted_open": None, "lines": len(get("/api/chunks").json()), "retry_lines": 0,
                   "retry_skips": 0, "retry_excluded": 0, "waiting_answers": None,
                   "narration": {"mode": "multi", "narrator": "narrator", "unreviewed": True}, "earlier_run": None,

@@ -25,6 +25,7 @@ import failed_parts
 import paths
 import routing
 import script_check
+import script_stages
 import text_integrity
 import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_sha256, get_speaker, load_speaker_lines,
@@ -1979,6 +1980,35 @@ class ProjectManager:
             else:
                 self._done_clips = done
             return chunks, damaged, lines
+
+    def stages(self):
+        """What is left of the work on the lines, for GET /api/project/status:
+        "script_language", "review" (script_stages.review_state) and "edited": whether the lines have edits that a new
+        review of the script would drop; "other_book": lines_of_another_book; "to_render": the uids of the lines that
+        Render Pending renders (its rule in index.html is the same), None while the script is not divided into lines
+        yet (GET /api/chunks does that); "clips": how many lines have one; "unheard": how many clips Check Clips would
+        hear. Reads the project, never writes it. Raises ProjectFileError or OSError."""
+        script = read_json_list(self.script_path) if os.path.exists(self.script_path) else []
+        voice_config, config = self._load_voice_config(), self._load_config()
+        lines = _LineRoutes(voice_config, config).read_references(self._references_in_use)
+        with self._chunks_lock:
+            rows = read_lines(self.chunks_path) if os.path.exists(self.chunks_path) else []
+            self._merge_unsaved(rows)
+        done = [c for c in rows if c.get("status") == "done"]
+        damaged = self._damaged_clips({(c.get("audio_path"), c.get("clip_bytes")) for c in done})
+        done = [c for c in done if (c.get("audio_path"), c.get("clip_bytes")) not in damaged and lines.is_current(c)]
+        finished = {id(c) for c in done if not check_failed(c)}
+        divided = all(c.get("uid") for c in rows) and (rows or not script)
+        return {
+            "script_language": script_stages.script_language(self.root_dir),
+            "review": script_stages.review_state(self.root_dir, script),
+            "edited": bool(rows) and script_stages.edited(rows, _grouped(script, voice_config, config)),
+            "other_book": self.lines_of_another_book(),
+            "to_render": [c["uid"] for c in rows if (c.get("text") or "").strip() and c.get("status") != "generating"
+                          and id(c) not in finished] if divided else None,
+            "clips": sum(bool(c.get("audio_path")) for c in rows),
+            "unheard": sum(not check_satisfied(c) and check_state(c) in ("pending", "checking", "unverified")
+                           for c in done)}
 
     def lines_made_stale(self, new_config):
         """What saving `new_config` (all settings) would do to the rendered lines: how many

@@ -15,7 +15,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
 - **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review, personas and the Editor's speaker checks all read it, but only the guide of the current book.
-- **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
+- **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_result.json`).
 - **Russian voices** - Clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Whisper hears every Drama 3 clip in full and re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
@@ -294,7 +294,7 @@ Every script reply must reproduce its part of the book word for word. Words that
 5. Invalid instruct fields (physical actions instead of voice directions) are corrected
 6. The speaker of every character entry is checked against the book passage and the character guide
 
-Each review reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_failed.json`, and the next review with the same settings reviews only those.
+Each review reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_result.json`, and the next review with the same settings reviews only those.
 
 Review prompts are customizable in `prompts/<language>/review_prompts.txt` (same format as `default_prompts.txt`).
 
@@ -485,7 +485,7 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 **Runtime files in the Alexandria folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
 - `character_guide.json` - whole-book character guide and the id of its book
 - `script_sources.json` - the book passage behind each script entry (used by the review)
-- `review_failed.json` - ranges a partial review could not fix
+- `review_result.json` - which script the last review wrote, and the ranges of it that it could not review
 - `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
 - `recognition_variants.json` - the hearings of codes that you accepted for the whole book
 
@@ -589,6 +589,12 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": false, "single_speaker": true, "speaker_name": "Narrator"}'
 
+# What is left of the work on the lines ("stages"; null while a file cannot be used): script_language, whether the lines
+# are those of another book (other_book), "review" of the script (none, partial or done), whether the lines have edits
+# that a new review would drop (edited), the uids that are left to render (to_render; null until GET /api/chunks has
+# divided a new script into lines), how many lines have a clip (clips) and how many clips nobody has checked (unheard)
+curl http://127.0.0.1:4200/api/project/status
+
 # Convert a book with one narrator to a multi-voice book, keeping its lines and clips; NARRATOR gets the narrator's voice
 curl -X POST http://127.0.0.1:4200/api/project/narration \
   -H "Content-Type: application/json" \
@@ -599,7 +605,7 @@ curl -X POST http://127.0.0.1:4200/api/project/narration \
 curl http://127.0.0.1:4200/api/status/script
 
 # One job, by the job_id in the reply of every request that starts work: wait here for its "state", which alone
-# says that the work was done
+# says that the work was done. "quiet_seconds": how long ago it wrote to its log
 curl http://127.0.0.1:4200/api/jobs/job_id_here
 
 # Cancel one job. What it has finished stays
@@ -768,6 +774,8 @@ curl -X POST http://127.0.0.1:4200/api/generate_personas \
 # How far the last run got, and whether its lines and compiled personas are those of now. Reply:
 # {"stage": "none" | "discovered" | "compiled" | "designed", "speakers": [...], "lines_current": true, "compile_current": true}
 curl http://127.0.0.1:4200/api/personas/status
+# The same for a run with "new_only"
+curl "http://127.0.0.1:4200/api/personas/status?new_only=true"
 
 # Check persona generation status. A run that designs voices succeeds only when every speaker it was asked for has a
 # voice; "without_voice" in its outputs names the others

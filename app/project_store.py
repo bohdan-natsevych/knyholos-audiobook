@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 
 import clip_check
 import exports
+import script_stages
 import utils
 import voice_assets
 
@@ -32,9 +33,9 @@ OPEN_JOURNAL = ".project_open.json"
 
 TEXT_CHECK = "text_check.json"
 PERSONA_FILES = ("persona_lines.json", "persona_progress.json")
-COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", "script_sources.json",
+COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", script_stages.SCRIPT_SOURCES,
                 "character_guide.json", "script_progress.json", "review_progress.json",
-                "review_failed.json", *PERSONA_FILES, TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE,
+                script_stages.REVIEW_RESULT, *PERSONA_FILES, TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE,
                 "m4b_cover.jpg")
 COPIED_DIRS = ("persona_refs",)
 CLIPS_DIR = "voicelines"
