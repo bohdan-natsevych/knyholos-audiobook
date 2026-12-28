@@ -28,7 +28,7 @@ import script_check
 import text_integrity
 import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_sha256, get_speaker, load_speaker_lines,
-                   lines_lock, project_book, read_book, read_json_list, read_json_object, read_narration,
+                   lines_lock, project_book, read_book, read_json_list, read_json_object, read_lines, read_narration,
                    replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry
@@ -414,7 +414,7 @@ def editor_lines(root_dir, config):
     becomes then. Writes nothing. Raises ProjectFileError for a file that cannot be used."""
     lines = load_speaker_lines(root_dir)
     try:
-        if not lines or read_json_list(os.path.join(root_dir, "chunks.json")):
+        if not lines or read_lines(os.path.join(root_dir, "chunks.json")):
             return lines
     except FileNotFoundError:
         pass
@@ -1576,7 +1576,7 @@ class ProjectManager:
         return read_json_object(self.voice_config_path)
 
     def _read_chunks(self):
-        chunks = read_json_list(self.chunks_path)
+        chunks = read_lines(self.chunks_path)
         # CLAUDE CODE: "uid" is a chunk's permanent identity (audio file names,
         # render results); "id" is only its current row position. Chunks that
         # arrive without a unique uid (restored or older files) get one here.
@@ -1998,7 +1998,7 @@ class ProjectManager:
             now = None
         with self._chunks_lock:
             # CLAUDE CODE: Not _read_chunks, which writes the uids it adds.
-            chunks = read_json_list(self.chunks_path)
+            chunks = read_lines(self.chunks_path)
             self._merge_unsaved(chunks)
         rendered = {n: (c["audio_path"], c.get("clip_bytes")) for n, c in enumerate(chunks)
                     if c.get("status") in ("done", "error") and c.get("audio_path")}

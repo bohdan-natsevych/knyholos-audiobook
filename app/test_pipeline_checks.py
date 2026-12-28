@@ -13068,6 +13068,29 @@ class ProjectApiTests(ProjectAppCase):
                     self.assertIsNone(self.app._project_busy())
                 os.remove(os.path.join(self.root, name))
 
+    def test_lines_with_an_unknown_check_are_a_file_that_cannot_be_used(self):
+        """The app starts and says so, like for any other damaged project file, and leaves the file as it is."""
+        self.partial_script()
+        good = self.read("chunks.json")
+        for check in ({"ok": True, "heard": "One."}, {"take": "x"}, {"state": "passed"}, "passed"):
+            with self.subTest(check=check):
+                rows = json.loads(good)
+                rows[1]["check"] = check
+                utils.atomic_json_write(rows, self.app.CHUNKS_PATH)
+                damaged = self.read("chunks.json")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.app._resume_lines("Startup")
+                self.assertRegex(out.getvalue(), r"Startup: chunks.json is unreadable \(.*line 2")
+                self.assertRegex(self.status()["error"], "^chunks.json is unreadable")
+                self.assertIsNone(self.status()["lines"])
+                for read in (self.pm.load_chunks, self.pm.refresh_stale):
+                    self.assertRaises(utils.ProjectFileError, read)
+                self.assertRaises(utils.ProjectFileError, project_store._parse, "chunks.json", damaged.encode("utf-8")
+                                  if isinstance(damaged, str) else damaged)
+                self.assertEqual(self.read("chunks.json"), damaged)
+        os.remove(self.app.CHUNKS_PATH)     # as the message says: the lines are made from the script again
+        self.assertEqual(len(self.pm.load_chunks()), 2)
+
     def test_the_request_says_whether_it_is_a_retry(self):
         for body in ({}, {"single_speaker": True}, {"single_speaker": True, "only_failed": True}):
             with self.subTest(body), self.assertRaisesRegex(ValueError, "only_failed"):

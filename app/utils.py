@@ -158,6 +158,21 @@ def read_json_list(path):
     return data
 
 
+def usable_lines(path, lines):
+    """`lines`, the list that chunks.json at `path` holds. Raises ProjectFileError when the clip check of one is none
+    that project.new_check makes: nobody can tell then whether its clip was verified."""
+    for n, line in enumerate(lines, 1):
+        check = line.get("check") if isinstance(line, dict) else None
+        if check and not (isinstance(check, dict) and {"take", "state"} <= check.keys()):
+            raise ProjectFileError(path, f"unknown clip check data in line {n}")
+    return lines
+
+
+def read_lines(path):
+    """The lines of chunks.json at `path`, raising as read_json_list and usable_lines do."""
+    return usable_lines(path, read_json_list(path))
+
+
 def read_json_object(path):
     """The object that a settings file (config.json, voice_config.json) holds; {} when there
     is no file. Raises ProjectFileError when it does not parse or holds something else, and
@@ -428,16 +443,16 @@ def get_speaker(entry):
 def load_speaker_lines(root_dir):
     """[{"speaker", "text"}] of every script line: from chunks.json (the Editor's
     lines, with its relabels and edits) when it has lines, else from
-    annotated_script.json; [] when neither does. Raises as read_json_list does for
+    annotated_script.json; [] when neither does. Raises as read_lines does for
     a file that is there but cannot be read.
 
     Script generation and review delete chunks.json, so it is never older than
     annotated_script.json. Only speaker and text are returned, so a value derived
     from the lines stays the same while clips render.
     """
-    for name in ("chunks.json", "annotated_script.json"):
+    for name, read in (("chunks.json", read_lines), ("annotated_script.json", read_json_list)):
         try:
-            entries = read_json_list(os.path.join(root_dir, name))
+            entries = read(os.path.join(root_dir, name))
         except FileNotFoundError:
             continue
         if entries:
