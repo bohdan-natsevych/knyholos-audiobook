@@ -134,7 +134,7 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 ### Option D: Local Notebook (Windows, single GPU)
 
-`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with a Qwen GGUF model for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. The GPU is shared, so the notebook runs the work in stages (script and review, personas, audio), each started by its own cell; the persona stage runs the LLM next to the voice design server, and the audio stage stops both and starts the Drama 3 server. Open it in VS Code with a Python 3.10 kernel and run the steps in order. Models are kept in `alexandria_local_models/` next to the repo.
+`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38.6 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. The run stops where you have to decide something (a difference from the book, a line without a speaker, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
 
 ## First Launch — What to Expect
 
@@ -1054,6 +1054,9 @@ Alexandria/
 │   ├── persona_prompts.py     # Persona prompt loader (prompts/<language>/persona_prompts.txt)
 │   ├── project.py             # Chunk management & batch generation
 │   ├── parse_voices.py        # Voice extraction
+│   ├── script_stages.py       # What a script and its review were made from
+│   ├── stage_plan.py          # Local notebook: the stages that a choice needs
+│   ├── stage_runner.py        # Local notebook: runs them through the API
 │   ├── config.json            # Runtime configuration (gitignored)
 │   ├── static/index.html      # Web UI
 │   ├── test_api.py            # API tests (on their own temporary server)

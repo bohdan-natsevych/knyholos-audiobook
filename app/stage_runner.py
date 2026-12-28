@@ -95,6 +95,11 @@ def job_end(job):
     return text
 
 
+def _wish(choice):
+    """What a choice asks for, whether or not it goes on with what is there."""
+    return {key: value for key, value in choice.items() if key != "resume"}
+
+
 class Runner:
     """`url` of the app, `record`: the file that the runner keeps, `start` and `stop`: {service: function} for the
     services of stage_plan (all but "app models", which the app unloads itself), `download(name)`: get a download of the
@@ -269,6 +274,27 @@ class Runner:
         printed why and what to do; the same call goes on from there. `wanted`: the settings that the app must have."""
         return self._until_stopped(self._run, choice, wanted or {})
 
+    def plan(self, choice):
+        """What run would do now, for a person to read. Raises Stopped when it could not begin."""
+        self.record = self._read_record()
+        problems = stage_plan.choice_problems(choice)
+        if problems:
+            raise Stopped("; ".join(problems))
+        state, done = self.state(choice), self._behind(choice)
+        self._require_same_book(choice, state, done)
+        return stage_plan.plan_stages(choice, state, done)
+
+    def _behind(self, choice):
+        """The stages that a run which starts over has behind it."""
+        return self.record["done"] if not choice["resume"] and self.record["choice"] == _wish(choice) else []
+
+    def _require_same_book(self, choice, state, done):
+        """Stop when the choice goes on with lines that are not its own."""
+        replaces = not choice["resume"] and "script" not in done
+        if not replaces and (why := stage_plan.conflict(choice, state)):
+            raise Stopped(f"{why}. Open the project that you mean (2. Script in the browser), change the choice, or start over "
+                          "with RESUME = False" + ("" if choice["resume"] else f" after deleting {self.record_path}") + ".")
+
     def run_stage(self, choice, name):
         """Do one stage of the choice, with its servers, whatever the project lacks. Returns as run does."""
         return self._until_stopped(self._run_stage, choice, name)
@@ -318,10 +344,7 @@ class Runner:
             tried = {name for name, count in runs.items() if count >= TRIES.get(name, 1)}
             done = self.record["done"]
             plan = stage_plan.plan_stages(choice, state, done, tried)
-            replaces = not choice["resume"] and "script" not in done or not state["lines"]
-            if not replaces and (why := stage_plan.conflict(choice, state)):
-                raise Stopped(f"{why[0].upper()}{why[1:]}. Open the project that you mean (2. Script in the browser), change the "
-                              f"choice, or start over with RESUME = False{self._start_over_hint(choice)}.")
+            self._require_same_book(choice, state, done)
             unfinished = tried & _NEEDED & stage_plan.lacking_stages(choice, state)
             if unfinished:
                 raise Stopped(f"The {sorted(unfinished)[0]} stage ended, but Alexandria says that its work is not complete: "
@@ -355,15 +378,11 @@ class Runner:
         except (RuntimeError, OSError) as e:
             raise Stopped(str(e)) from None
 
-    def _start_over_hint(self, choice):
-        return "" if choice["resume"] else f" after deleting {self.record_path}"
-
     def _begin(self, choice):
-        wish = {key: value for key, value in choice.items() if key != "resume"}
         if choice["resume"]:
             self._write_record(choice=None, done=[], unknown=None)
-        elif self.record["choice"] != wish:
-            self._write_record(choice=wish, done=[], unknown=None)
+        elif self.record["choice"] != _wish(choice):
+            self._write_record(choice=_wish(choice), done=[], unknown=None)
         elif self.record.get("unknown"):
             raise Stopped("Nobody knows whether the new script was written before Alexandria was started again. Look at "
                           "4. Editor in the browser. If it has the new lines, set RESUME = True; if not, delete "

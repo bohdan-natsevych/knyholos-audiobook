@@ -6,6 +6,7 @@ Run from app/: python -m unittest test_pipeline_checks
 """
 import test_support  # noqa: F401  (first: points the data root at a temp folder)
 
+import ast
 import asyncio
 import collections
 import contextlib
@@ -21760,6 +21761,18 @@ class StageRunnerTests(unittest.TestCase):
         self.assertTrue(self.run_choice(self.MULTI, resume=False, review="none")[0])     # another choice
         self.assertEqual(self.requests()[:2], ["upload", "generate_script"])
 
+    def test_the_plan_of_a_run(self):
+        def plan(**changes):
+            return [s["name"] for s in self.runner().plan({"book": self.book, **self.MULTI, **changes})]
+        everything = ["import", "script", "review", "compile", "design", "render", "checks", "export"]
+        self.assertEqual(plan(), everything)
+        self.app.fails["review"] = [dict(self.ENDED)]
+        self.assertFalse(self.run_choice(self.MULTI, resume=False)[0])
+        self.assertEqual((plan(resume=False), plan(), plan(resume=False, clone_engine="qwen")), (everything[2:], everything[2:], everything))
+        for changes, words in (({"language": "English"}, "made as Russian, not English"), ({"review": "some"}, "review is 'some'")):
+            with self.subTest(changes), self.assertRaisesRegex(stage_runner.Stopped, words):
+                plan(**changes)
+
     def test_nobody_knows_how_the_new_script_ended(self):
         """The app was started again while the script stage of a run that starts over worked."""
         self.app.polls["script"] = 9
@@ -21975,6 +21988,244 @@ class RealAppStageTests(ProjectAppCase):
                         self.assertEqual((reply.status_code, reply.json().get("job_id")), (200, "j"), reply.text)
                         command = start.call_args.args[2]
                         self.assertEqual("--new-only" in command, resume and stage["name"] in ("compile", "design"))
+
+
+@unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
+class NotebookTests(unittest.TestCase):
+    """alexandria_local_steps_run.ipynb: the functions of its first code cell with an app and servers that only answer."""
+    PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(stage_plan.__file__))), "alexandria_local_steps_run.ipynb")
+    CHOICE = {**StagePlanTests.CHOICE, "language": "English"}
+    CHECK = "# ---------------- System check"
+
+    @classmethod
+    def setUpClass(cls):
+        with open(cls.PATH, encoding="utf-8") as f:
+            cls.cells = json.load(f)["cells"]
+        cls.code = ["".join(cell["source"]) for cell in cls.cells if cell["cell_type"] == "code"]
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        app = os.path.join(self.root, "app")
+        os.makedirs(os.path.join(app, "env", "Scripts"))
+        os.mkdir(os.path.join(self.root, "models"))
+        for name in ("app.py", "env/Scripts/python.exe"):
+            open(os.path.join(app, name), "w").close()
+        self.config_path = os.path.join(app, "config.json")
+        path = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), path))
+        self.nb = {"__name__": "notebook"}
+        source = self.code[0].replace('ALEXANDRIA_DIR = ""', f"ALEXANDRIA_DIR = {self.root!r}").replace(
+            'MODELS_DIR = ""', f"MODELS_DIR = {os.path.join(self.root, 'models')!r}")
+        self.helpers, _, self.system_check = source.partition(self.CHECK)
+        exec(compile(self.helpers, "notebook", "exec"), self.nb)
+        self.alive, self.started, self.stopped, self.posted, self.running = set(), [], [], [], None
+        self.nb.update(
+            start_process=self.start_process, stop_process=self.stop_process, port_open=lambda port: False,
+            process_running=lambda name: 7 if name in self.alive else None, server_health=lambda url: True,
+            gpu_memory=lambda: None, http_json=self.http_json, webbrowser=mock.Mock(), print_gpu_memory=lambda: None)
+        patcher = mock.patch.object(self.nb["time"], "sleep", lambda seconds: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_process(self, name, cmd, cwd, env, log_path):
+        self.alive.add(name)
+        self.started.append((name, [str(c) for c in cmd]))
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"===== 2026-12-28 10:00:00 {' '.join(str(c) for c in cmd)}\nloading\n")
+
+    def stop_process(self, name):
+        self.stopped.append(name)
+        was = name in self.alive
+        self.alive.discard(name)
+        return was
+
+    def http_json(self, url, payload=None, timeout=10):
+        """Alexandria with its real settings (config_store), and an LLM."""
+        if url.endswith("/api/config"):
+            if payload is not None:
+                self.posted.append(payload)
+                config_store.save(self.config_path, payload)
+            return config_store.effective(self.config_path)
+        if "/api/status/" in url:
+            return {"running": url.endswith(f"/{self.running}")}
+        if url.endswith("/v1/chat/completions"):
+            self.asked = payload["messages"][0]["content"]
+            return {"choices": [{"message": {"content": "Once."}}], "timings": {"predicted_per_second": 20.0}}
+        return {"status": "ok"}
+
+    def call(self, name, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.nb[name](*args)
+        self.result = result
+        return out.getvalue()
+
+    def files(self, *names):
+        for name in names:
+            path = os.path.join(self.root, "models", *name.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+
+    def test_every_cell_can_run(self):
+        """Its code is valid and uses only names that the first cell, the cells before or Python define."""
+        known = set(self.nb) | set(dir(__builtins__) if not isinstance(__builtins__, dict) else __builtins__)
+        for source in self.code:
+            tree = ast.parse(source)
+            names = [node for node in ast.walk(tree) if isinstance(node, ast.Name)]
+            known |= {node.id for node in names if isinstance(node.ctx, ast.Store)}
+            known |= {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.ExceptHandler))}
+            known |= {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                      for alias in node.names}
+            known |= {arg.arg for node in ast.walk(tree) if isinstance(node, ast.arguments) for arg in node.args + node.kwonlyargs}
+            self.assertEqual({node.id for node in names if node.id not in known}, set(), source[:80])
+
+    def test_only_one_llm_is_left(self):
+        text = "\n".join("".join(cell["source"]) for cell in self.cells)
+        for gone in ("LLM_PRESET", "GPU_LAYERS_9B", "Qwen3.6", "qwen3.6", "Qwen3.5", "qwen3.5", "Rough estimate", "run_stages"):
+            self.assertNotIn(gone, text)
+
+    def test_the_choice_of_the_notebook_has_a_plan(self):
+        [choice] = [source for source in self.code if source.startswith("BOOK = ")]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exec(choice, self.nb)
+        self.assertEqual(output.getvalue(), "NEXT: the cell below.\n")
+        text = self.call("show_plan", self.nb["CHOICE"])
+        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 67 GB of downloads"):
+            self.assertIn(words, text)
+        self.files("Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-bf16.gguf",
+                   "huggingface/hub/models--openai--whisper-large-v3-turbo/snapshots/1/model.safetensors")
+        self.assertNotIn("whisper", self.call("show_plan", self.nb["CHOICE"]).partition("Downloads")[2])
+
+    def test_a_first_start_saves_the_settings_and_no_later_one_does(self):
+        self.nb["CHOICE"] = {**self.CHOICE, "clone_engine": "qwen"}
+        text = self.call("start_app")
+        self.assertIn("tts.clone_engine: 'drama3' -> 'qwen'", text)
+        config = config_store.effective(self.config_path)
+        self.assertEqual((config["language"], config["tts"]["clone_engine"], config["tts"]["check_threads"],
+                          config["generation"]["review_parallel"]), ("English", "qwen", 2, 2))
+        self.assertEqual(len(self.posted), 1)
+        # The user changes settings; the app is started again, and is running the second time.
+        config_store.save(self.config_path, {"language": "Russian", "llm": {"api_key": "secret", "model_name": "mine"},
+                                             "tts": {"pause_between_speakers_ms": 700}})
+        before = config_store.effective(self.config_path)
+        self.nb["port_open"] = lambda port: "app" in self.alive
+        self.alive.clear()
+        for n in range(2):
+            text = self.call("start_app")
+            self.assertIn("llm.model_name: 'mine' -> 'qwen4-35b-a3b'", text)
+            self.assertIn("They stay", text)
+            self.assertNotIn("secret", text)
+            self.assertEqual((config_store.effective(self.config_path), len(self.posted)), (before, 1))
+        self.assertEqual([name for name, _ in self.started], ["app", "app"])
+        # A run needs some of them.
+        needed = stage_plan.required_settings(self.nb["CHOICE"], self.nb["SERVER_SETTINGS"])
+        self.assertEqual([name for name, *_ in stage_plan.settings_changes(before, needed)], ["language", "llm.model_name"])
+
+    def test_saving_the_settings_shows_them_first_and_waits_for_no_task(self):
+        config_store.save(self.config_path, {"language": "Russian", "llm": {"api_key": "secret"}, "tts": {"pause_same_speaker_ms": 9}})
+        self.nb["CHOICE"], self.running = self.CHOICE, "persona"
+        with self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Alexandria"):
+            self.call("save_settings")
+        self.assertEqual(self.posted, [])
+        self.running = None
+        text = self.call("save_settings")
+        self.assertIn("  language: 'Russian' -> 'English'\n", text)
+        self.assertTrue(text.endswith("Saved.\n"))
+        self.assertNotIn("secret", text)
+        config = config_store.effective(self.config_path)
+        self.assertEqual((config["language"], config["llm"]["api_key"], config["tts"]["pause_same_speaker_ms"]), ("English", "secret", 9))
+        self.assertIn("has the settings", self.call("save_settings"))
+        self.assertEqual(len(self.posted), 1)
+
+    def test_a_server_that_runs_with_the_same_settings_stays(self):
+        self.files("gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                   "gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                   f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
+        self.nb["CHOICE"] = self.CHOICE
+        self.assertIn("LLM server is ready: qwen4-35b-a3b, mode solo, 20.0 tokens/s", self.call("start_llm"))
+        self.assertIn("three little pigs", self.asked)
+        self.assertIn("The LLM server runs already", self.call("start_llm"))
+        self.assertEqual((len(self.started), self.stopped), (1, ["llm"]))
+        self.call("start_llm", "shared")
+        commands = [" ".join(cmd) for _, cmd in self.started]
+        self.assertEqual([re.search(r"--n-cpu-moe \d+$", c).group() for c in commands], ["--n-cpu-moe 26", "--n-cpu-moe 36"])
+        for command in commands:
+            self.assertIn("-ngl 99 -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 2", command)
+        self.alive.clear()
+        self.call("start_llm", "shared")
+        self.assertEqual(len(self.started), 3)
+
+    def test_the_voice_servers_are_tested_in_the_language_of_the_book(self):
+        config_store.save(self.config_path, {})
+        self.files(f"audio.cpp/{self.nb['AUDIOCPP_VERSION']}/bin/audiocpp_server.exe", "Drama-3-GGUF/" + self.nb["DRAMA3_FILE"],
+                   "Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/" + self.nb["DESIGN_FILE"])
+        bodies = []
+        speech = mock.MagicMock()
+        speech.return_value.__enter__.return_value.read.return_value = b"RIFF"
+        speech.side_effect = lambda request, timeout: bodies.append(json.loads(request.data)) or mock.DEFAULT
+        with mock.patch.object(self.nb["urllib"].request, "urlopen", speech):
+            for language, sentence in (("English", "This is a test."), ("Russian", "Проверка.")):
+                self.nb["CHOICE"] = {**self.CHOICE, "language": language}
+                for start, name in (("start_tts", "tts"), ("start_designer", "design")):
+                    self.alive.clear()
+                    self.assertIn(" is ready: http://127.0.0.1:80", self.call(start))
+                    self.assertEqual((self.started[-1][0], bodies[-1]["input"]), (name, sentence))
+                self.assertEqual(bodies[-1]["options"]["language"], language)
+            asked = len(bodies)
+            self.assertIn("runs already", self.call("start_designer"))
+        self.assertEqual(len(bodies), asked)
+
+    def test_the_downloads_of_a_plan(self):
+        """Small zips and files in place of the real ones."""
+        asked = []
+
+        def download(url, dest, attempts=5):
+            asked.append(url)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if str(dest).endswith(".zip"):
+                with zipfile.ZipFile(dest, "w") as z:
+                    z.writestr("llama/llama-server.exe" if "bin-win" in dest.name and dest.name.startswith("llama") else
+                               "audiocpp_server.exe" if "-bin-" in dest.name else "cuda.dll", "x")
+            else:
+                open(dest, "w").close()
+            return dest
+        self.nb["download"] = download
+        for name in stage_plan.SIZES_GB:
+            with self.subTest(name):
+                self.assertFalse(self.nb["downloaded"](name))
+                before = len(asked)
+                text = self.call("get_download", name)
+                own = name in self.nb["APP_MODELS"]     # Alexandria downloads these
+                self.assertEqual((self.nb["downloaded"](name), len(asked) > before, "Alexandria downloads" in text),
+                                 (not own, not own, own))
+                before = len(asked)
+                self.call("get_download", name)
+                self.assertEqual(len(asked), before)
+        self.assertTrue(os.path.exists(os.path.join(self.nb["find_llama_server"]().parent, "cuda.dll")))
+        self.assertEqual(len(asked), 2 + 2 + 2 + 3 + 1)
+
+    def test_a_run_uses_the_servers_of_the_notebook(self):
+        runner = self.nb["runner"]()
+        self.assertEqual({"app", *runner.stop} - {"app models"}, set(runner.start))
+        self.assertEqual(set(runner.start), {"app", *stage_plan.GPU_SERVERS})
+        with mock.patch.object(self.nb["stage_runner"].Runner, "run", autospec=True, return_value=True) as run:
+            self.call("run_choice", self.CHOICE)
+        self.assertEqual(run.call_args.args[1:], (self.CHOICE, {
+            "language": "English", "llm": {"base_url": "http://127.0.0.1:8080/v1", "model_name": "qwen4-35b-a3b"},
+            "tts": {"clone_engine": "drama3", "voice_design_url": "http://127.0.0.1:8036", "drama3_url": "http://127.0.0.1:8035"}}))
+
+    def test_a_pc_with_little_memory_gets_one_warning(self):
+        for ram, warnings in ((31.8, 1), (47.9, 0)):
+            self.nb.update(ram_gb=lambda: ram, app_ready=lambda: (True, ""), gpu_memory=lambda: ("RTX", 1.0, 12.0))
+            out = io.StringIO()
+            with self.subTest(ram), contextlib.redirect_stdout(out):
+                exec(compile(self.CHECK + self.system_check, "notebook", "exec"), self.nb)
+            text = out.getvalue()
+            self.assertEqual(text.count("WARNING"), warnings, text)
+            self.assertEqual("took up to 38.6 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
+            self.assertTrue(text.endswith("NEXT: Step 3.\n"))
 
 
 if __name__ == "__main__":
