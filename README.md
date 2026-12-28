@@ -382,7 +382,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 - **Parallel Workers** setting controls batch size (higher values use more VRAM)
 
 ### Result Tab
-Lists every export with its date and length: finals and partial previews, and whether each is of the book as it is now ("current") or of an earlier state ("outdated", with the reason). A current final can be downloaded; a preview is only for listening.
+Lists every export with its date and length: finals and partial previews, and whether each is of the book as it is now ("current") or of an earlier state ("outdated", with the reason). Every MP3 and M4B can be heard, also an outdated one; only a current final can be downloaded.
 
 - **MP3** - Standard merged audiobook, made by **Merge All** in the Editor
 - **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
@@ -800,8 +800,8 @@ curl http://127.0.0.1:4200/api/exports
 # The same for the M4B audiobook
 curl http://127.0.0.1:4200/api/audiobook_m4b --output audiobook.m4b
 
-# A partial preview (of "allow_partial"), only for listening: mp3, m4b or audacity
-curl http://127.0.0.1:4200/api/exports/preview/mp3 --output preview.mp3
+# A preview (of "allow_partial"), or a final MP3 or M4B to listen to, also an outdated one: "path" of /api/exports
+curl http://127.0.0.1:4200/exports/mp3/name_here.mp3 --output preview.mp3
 
 # Export to Audacity (per-speaker tracks + LOF + labels)
 curl -X POST http://127.0.0.1:4200/api/export_audacity

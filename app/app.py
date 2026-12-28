@@ -1891,12 +1891,14 @@ _exports_now = (None, None)     # what _current_timelines found last: (what it d
 
 def _current_timelines() -> dict:
     """{"final": (timeline of the lines as they are now, why they make no final), "preview": (timeline, None)}.
-    CLAUDE CODE: The Results view asks every few seconds, so the lines are read again only after a change."""
+    CLAUDE CODE: The Results view asks every few seconds and a download in parts for each part, so the lines are read
+    again only after a change."""
     global _exports_now
     depends = [project_manager.chunks_tag()]
-    for name in (project_store.TEXT_CHECK, "state.json", project_store.OPEN_JOURNAL):
+    book = _read_state().get("input_file_path") or ""
+    for path in (project_store.TEXT_CHECK, "state.json", project_store.OPEN_JOURNAL, book):
         try:
-            stat = os.stat(os.path.join(DATA_DIR, name))
+            stat = os.stat(os.path.join(DATA_DIR, path))
             depends.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
         except OSError:
             depends.append(None)
@@ -1917,42 +1919,51 @@ def _current_timelines() -> dict:
 @app.get("/api/exports")
 async def get_exports():
     """The finals and previews (exports.Exports.read) whose files are still there. Each has `current`: whether it is of
-    the book as it is now, and for a final whether its download is allowed (the rule of _send_export); and `outdated`,
-    the reason why not."""
-    listed = project_manager.exports.read()
+    the book as it is now, and for a final whether its download is allowed (_send_final); and `outdated`, the reason why
+    not."""
+    listed = {role: {kind: entry for kind, entry in entries.items() if project_manager.exports.is_there(entry)}
+              for role, entries in project_manager.exports.read().items()}
+    if not any(listed.values()):
+        return listed
     try:
         now = _current_timelines()
     except (ProjectFileError, OSError) as e:
         now = dict.fromkeys(listed, (None, str(e)))
+    return {role: {kind: {**entry, "current": (why := _outdated(entry, now[role])) is None, "outdated": why}
+                   for kind, entry in entries.items()} for role, entries in listed.items()}
 
-    def shown(role, entry):
-        timeline, why = now[role]
-        outdated = None if timeline == entry["timeline"] else why or _OUTDATED
-        return {**entry, "current": outdated is None, "outdated": outdated}
-    return {role: {kind: shown(role, entry) for kind, entry in entries.items() if project_manager.exports.is_there(entry)}
-            for role, entries in listed.items()}
+def _outdated(entry: dict, now: tuple) -> Optional[str]:
+    """Why an export is not of the book as it is now; None when it is. `now`: of its role in _current_timelines."""
+    timeline, why = now
+    return None if timeline == entry["timeline"] else why or _OUTDATED
 
-def _send_export(role: str, kind: str):
-    """The file of an export; 404 without one, and for a final 409 while _require_final refuses one or the book is not
-    the one that it was made from. A preview is sent as it is: it is only for listening."""
+def _send_final(kind: str):
+    """The download of a final; 404 without one, 409 while _require_final refuses one or the book is not the one that it
+    was made from."""
     _require_project_ready()
     what, name, media_type = _EXPORTS[kind]
-    entry = project_manager.exports.read()[role].get(kind)
+    entry = project_manager.exports.read()["final"].get(kind)
     if entry is None or not project_manager.exports.is_there(entry):
-        raise HTTPException(status_code=404, detail=f"There is no {what}{' preview' if role == 'preview' else ''} yet: "
-                                                    "export it first.")
-    if role == "final" and _require_final()[1] != entry["timeline"]:
-        raise HTTPException(status_code=409, detail=_OUTDATED)
-    return FileResponse(project_manager.exports.path(entry), filename=f"{'preview_' if role == 'preview' else ''}{name}",
-                        media_type=media_type)
+        raise HTTPException(status_code=404, detail=f"There is no {what} yet: export it first.")
+    outdated = _outdated(entry, _current_timelines()["final"])
+    if outdated:
+        raise HTTPException(status_code=409, detail=outdated)
+    return FileResponse(project_manager.exports.path(entry), filename=name, media_type=media_type)
 
 @app.get("/api/audiobook")
 async def get_audiobook():
-    return _send_export("final", "mp3")
+    return _send_final("mp3")
 
-@app.get("/api/exports/preview/{kind}")
-async def get_preview(kind: Literal["mp3", "m4b", "audacity"]):
-    return _send_export("preview", kind)
+@app.get("/exports/{kind}/{name}")
+async def get_export_to_listen(kind: str, name: str):
+    """An export by its `path` of GET /api/exports, for a player: any preview, and a final that can be heard, both also
+    when they are outdated; 404 once another export has taken its place. A final is downloaded with _send_final."""
+    _require_project_ready()
+    listed = project_manager.exports.read()
+    for entry in (listed["preview"].get(kind), listed["final"].get(kind) if kind != "audacity" else None):
+        if entry and entry["path"] == f"exports/{kind}/{name}" and project_manager.exports.is_there(entry):
+            return FileResponse(project_manager.exports.path(entry), media_type=_EXPORTS[kind][2])
+    raise HTTPException(status_code=404, detail="This export is not there any more: load the list of exports again.")
 
 # --- Chunk Management Endpoints ---
 
@@ -2147,7 +2158,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
 
 @app.get("/api/export_audacity")
 async def get_audacity_export():
-    return _send_export("final", "audacity")
+    return _send_final("audacity")
 
 class M4bExportRequest(BaseModel):
     per_chunk_chapters: bool = False
@@ -2181,7 +2192,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
 
 @app.get("/api/audiobook_m4b")
 async def get_audiobook_m4b():
-    return _send_export("final", "m4b")
+    return _send_final("m4b")
 
 @app.post("/api/m4b_cover")
 async def upload_m4b_cover(file: UploadFile = File(...)):

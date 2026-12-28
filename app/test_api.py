@@ -2776,15 +2776,15 @@ def test_open_after_a_stopped_player():
     name = f"{TEST_PREFIX}no_mp3"
     assert_status(save_project(name), 200)
     # CLAUDE CODE: Too long for the connection's buffers, so the server is still sending it when the player stops.
-    put_export(shared["data_dir"], "preview", 256 * 1024 * 1024)
-    with requests.get(f"{BASE_URL}/api/exports/preview/mp3", stream=True, timeout=30) as player:
+    path = put_export(shared["data_dir"], "preview", 256 * 1024 * 1024)
+    with requests.get(f"{BASE_URL}/{path}", stream=True, timeout=30) as player:
         assert_status(player, 200)
         next(player.iter_content(1))
     r = post(f"/api/projects/{name}/open")
     assert_status(r, 200)
     if r.json()["left_files"]:
         raise TestFailure(f"Files of a stopped player are still in use: {r.json()['left_files']}")
-    assert_status(get("/api/exports/preview/mp3"), 404)
+    assert_status(get(f"/{path}"), 404)
 
 
 def test_generate_script_saves_a_backup():
@@ -3099,7 +3099,7 @@ def test_exports_lists_current_and_outdated():
         require("after an edit", {"audacity": False}, {}, 409)
         ended_job(post("/api/export_audacity", json={"allow_partial": True}))
         require("after a preview", {"audacity": False}, {"audacity": True}, 409)
-        assert_status(get("/api/exports/preview/audacity"), 200)
+        assert_status(get("/" + ok(get("/api/exports"))["preview"]["audacity"]["path"]), 200)
         ok(post("/api/projects/exports/open"))
         require("after the project of the final was opened", {"audacity": True}, {}, 200)
         ok(upload_text(f"{TEST_PREFIX}other.txt", b"Another book."))
@@ -3474,9 +3474,9 @@ def test_get_audiobook_m4b():
     assert_status(r, 200)
 
 
-def test_get_preview():
-    assert_status(get("/api/exports/preview/mp3"), 404)
-    assert_status(get("/api/exports/preview/other"), 422)
+def test_listen_to_an_export_that_is_not_there():
+    for path in (f"/exports/mp3/{'0' * 32}-{'0' * 8}.mp3", "/exports/other/x.mp3"):
+        assert_status(get(path), 404, path)
 
 
 def test_get_audacity_export():
@@ -3776,7 +3776,7 @@ def run_all_tests():
     run_test("get_audiobook", test_get_audiobook)
     run_test("get_audiobook_m4b", test_get_audiobook_m4b)
     run_test("get_audacity_export", test_get_audacity_export)
-    run_test("get_preview", test_get_preview)
+    run_test("listen_to_an_export_that_is_not_there", test_listen_to_an_export_that_is_not_there)
 
     section("Generation (TTS/LLM)")
     run_test("generate_script", test_generate_script, requires_full=True)

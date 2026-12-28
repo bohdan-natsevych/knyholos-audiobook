@@ -11724,12 +11724,12 @@ class ProjectAppCase(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
         return caught.exception.detail
 
-    def request(self, method, url, body=None, files=None):
+    def request(self, method, url, body=None, files=None, headers=None):
         """The reply to an HTTP request, after the work that it started has ended."""
         async def send():
             transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
             async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
-                return await client.request(method, url, json=body, files=files)
+                return await client.request(method, url, json=body, files=files, headers=headers)
         return asyncio.run(send())
 
     def revision(self):
@@ -14414,7 +14414,7 @@ class _TakeEngine(_Engine):
 
 
 class ExportTests(ProjectAppCase):
-    """Merge and exports: exports/, its list exports.json, and the downloads."""
+    """Merge and exports: exports/ with its list, the downloads, and what the page plays."""
 
     POST = {"mp3": "/api/merge", "m4b": "/api/merge_m4b", "audacity": "/api/export_audacity"}
     GET = {"mp3": "/api/audiobook", "m4b": "/api/audiobook_m4b", "audacity": "/api/export_audacity"}
@@ -14476,14 +14476,17 @@ class ExportTests(ProjectAppCase):
     def named(self):
         return sorted(entry["path"] for entries in self.listed().values() for entry in entries.values())
 
+    def url(self, kind, preview):
+        return "/" + self.listed()["preview"][kind]["path"] if preview else self.GET[kind]
+
     def content(self, kind="mp3", preview=False):
-        reply = self.request("GET", f"/api/exports/preview/{kind}" if preview else self.GET[kind])
+        reply = self.request("GET", self.url(kind, preview))
         self.assertEqual(reply.status_code, 200, reply.text if reply.status_code != 200 else "")
         return reply.content
 
     def download(self, kind="mp3", preview=False):
         """(status, digest of the file or why there is none) of a download."""
-        reply = self.request("GET", f"/api/exports/preview/{kind}" if preview else self.GET[kind])
+        reply = self.request("GET", self.url(kind, preview))
         ok = reply.status_code == 200
         return reply.status_code, hashlib.sha256(reply.content).hexdigest() if ok else reply.json()["detail"]
 
@@ -14506,7 +14509,7 @@ class ExportTests(ProjectAppCase):
                 self.assertEqual(len(data), entry["size"])
                 for length in self.lengths(kind, data):
                     self.assertAlmostEqual(length, 2.5, delta=0.05)
-                self.assertEqual(self.download(kind, preview=True)[0], 404)
+                self.assertEqual(self.listed()["preview"], {})
         self.assertEqual(self.files(), self.named())
 
     def test_no_length_is_taken_from_a_header(self):
@@ -14718,12 +14721,47 @@ class ExportTests(ProjectAppCase):
         self.assertIn("#1 (audio file missing)", self.download()[1])
 
     def test_a_missing_or_changed_file_is_not_sent(self):
-        path = os.path.join(self.root, self.exported()["path"])
+        rel = self.exported()["path"]
+        path = os.path.join(self.root, rel)
         with open(path, "ab") as f:
             f.write(b"x")
-        self.assertEqual(self.download()[0], 404)
+        self.assertEqual((self.download()[0], self.request("GET", f"/{rel}").status_code), (404, 404))
         os.remove(path)
-        self.assertEqual(self.download()[0], 404)
+        self.assertEqual((self.download()[0], self.request("GET", f"/{rel}").status_code), (404, 404))
+
+    def test_an_outdated_final_can_be_heard_until_it_is_replaced(self):
+        old = self.exported()
+        url, data = f"/{old['path']}", self.content()
+        self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 900})
+        self.assertEqual(self.download(), (409, self.CHANGED))
+        reply = self.request("GET", url)
+        self.assertEqual((reply.status_code, reply.content, reply.headers["content-type"]), (200, data, "audio/mpeg"))
+        self.assertNotIn("attachment", reply.headers.get("content-disposition", ""))
+        new = self.exported()
+        self.assertEqual((self.request("GET", url).status_code, self.request("GET", f"/{new['path']}").status_code), (404, 200))
+
+    def test_only_a_listed_export_is_sent_to_a_player(self):
+        zipped, own = self.exported("audacity")["path"], "exports/mp3/My Book.mp3"
+        self.put(own, _export_path("mp3", "x"))
+        for path in (zipped, own, _export_path("mp3", "x"), "exports/mp3/..%2F..%2Fstate.json", "exports/exports.json"):
+            with self.subTest(path):
+                self.assertEqual(self.request("GET", f"/{path}").status_code, 404)
+
+    def test_ranges_of_a_download_ask_the_lines_only_after_a_change(self):
+        """A download in parts, or one that goes on after a break."""
+        self.exported()
+        size = len(self.content())
+        self.assertEqual(self.download()[0], 200)       # the first one stored the text check
+        with mock.patch.object(self.pm, "export_plan", wraps=self.pm.export_plan) as plan:
+            for start in range(0, 400, 100):
+                reply = self.request("GET", self.GET["mp3"], headers={"Range": f"bytes={start}-{start + 99}"})
+                self.assertEqual((reply.status_code, reply.headers["content-range"]),
+                                 (206, f"bytes {start}-{start + 99}/{size}"))
+            plan.assert_not_called()
+            self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 900})
+            self.assertEqual(self.download(), (409, self.CHANGED))
+        os.remove(os.path.join(self.root, "uploads", "x", "book.txt"))
+        self.assertIn("the book of this project is missing", self.download()[1])
 
     def results(self):
         """{role: {kind: why the export is outdated, None while it is current}} of GET /api/exports."""
@@ -14779,6 +14817,16 @@ class ExportTests(ProjectAppCase):
         with open(self.pm.exports.list_path, "w") as f:
             f.write("{broken")
         self.assertEqual(self.request("GET", "/api/exports").status_code, 409)
+
+    def test_a_poll_without_exports_does_not_ask_the_lines(self):
+        with mock.patch.object(self.pm, "export_plan", wraps=self.pm.export_plan) as plan:
+            self.assertEqual(self.results(), {"final": {}, "preview": {}})
+            plan.assert_not_called()
+            path = os.path.join(self.root, self.exported()["path"])
+            os.remove(path)
+            plan.reset_mock()
+            self.assertEqual(self.results(), {"final": {}, "preview": {}})
+            plan.assert_not_called()
 
     def test_a_poll_of_the_results_asks_the_lines_only_after_a_change(self):
         self.exported()

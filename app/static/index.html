@@ -1072,7 +1072,8 @@
                 </div>
                 <div class="card-body">
                     <div id="exports-list" class="mb-3"></div>
-                    <audio id="main-audio" controls class="w-100 mb-3 d-none"></audio>
+                    <!-- CLAUDE CODE: It also plays outdated finals, which the browser must not offer as a download. -->
+                    <audio id="main-audio" controls controlslist="nodownload" oncontextmenu="return false" class="w-100 mb-3 d-none"></audio>
                     <div class="text-center">
                         <button class="btn btn-outline-primary" onclick="exportAudacity()">
                             <i class="fas fa-headphones me-2"></i>Export to Audacity
@@ -3865,7 +3866,7 @@
                           unchecked && `${unchecked} clip(s) are not checked yet (Check Clips, or Accept them)`].filter(Boolean);
              const question = why.length
                  ? `${why.join('; ')}. Merge a PARTIAL PREVIEW? (The final audiobook needs every line rendered and every clip checked or accepted.)`
-                 : "Merge all audio chunks into the final audiobook?";
+                 : "Merge all audio chunks into the final audiobook? It takes the place of the last final MP3.";
              if (!await showConfirm(question)) return;
 
              try {
@@ -3886,7 +3887,6 @@
             m4b: { name: 'M4B', url: '/api/audiobook_m4b', file: 'audiobook.m4b' },
             audacity: { name: 'Audacity tracks (zip)', url: '/api/export_audacity', file: 'audacity_export.zip' },
         };
-        const fileParam = entry => `?v=${encodeURIComponent(entry.path)}`;     // another file is never taken from the cache
         let exportsAsked = 0;       // counts the requests of loadExports
         let exportsShown = null;    // the reply that the table shows
 
@@ -3897,7 +3897,8 @@
         }
 
         // CLAUDE CODE: The only source of the Results view: what the server lists. Only a final of the book as it is now
-        // has a download; a preview can be heard.
+        // has a download; every MP3 and M4B can be heard, also an outdated one. A request without an answer of the app
+        // (a proxy such as Colab's drops some) leaves the list and the player as they are.
         async function loadExports() {
             const asked = ++exportsAsked;
             const container = document.getElementById('exports-list');
@@ -3905,7 +3906,7 @@
             try {
                 listed = await API.get('/api/exports');
             } catch (e) {
-                if (asked !== exportsAsked) return;
+                if (asked !== exportsAsked || !e.reply) return;
                 exportsShown = null;
                 container.innerHTML = `<p class="text-danger mb-0">The exports could not be read: ${escapeHtml(e.message)}</p>`;
                 closePlayerUnless([]);
@@ -3915,8 +3916,7 @@
             exportsShown = JSON.stringify(listed);
             const entries = Object.keys(EXPORTS).flatMap(kind => ['final', 'preview']
                 .filter(role => listed[role][kind]).map(role => ({ kind, role, ...listed[role][kind] })));
-            const playable = entries.filter(e => e.kind !== 'audacity' && (e.role === 'preview' || e.current));
-            closePlayerUnless(playable.map(e => e.path));
+            closePlayerUnless(entries.map(e => e.path));
             container.innerHTML = !entries.length
                 ? '<p class="text-muted mb-0">Nothing was exported yet. <b>Merge All</b> in the Editor makes the MP3.</p>'
                 : `<table class="table table-sm align-middle mb-0">
@@ -3930,8 +3930,8 @@
                             <td class="export-state">${e.current ? '<span class="badge bg-success">current</span>'
                                 : `<span class="badge bg-secondary">outdated</span> <small class="text-muted">${escapeHtml(e.outdated)}</small>`}</td>
                             <td class="text-end text-nowrap">
-                                ${playable.includes(e) ? `<button class="btn btn-sm btn-outline-primary" onclick="playExport('${e.kind}', '${e.role}')"><i class="fas fa-play me-1"></i>Listen</button>` : ''}
-                                ${e.role === 'final' && e.current ? `<a class="btn btn-sm btn-outline-dark" href="${EXPORTS[e.kind].url}${escapeHtml(fileParam(e))}" download="${EXPORTS[e.kind].file}"><i class="fas fa-download me-1"></i>Download</a>` : ''}
+                                ${e.kind !== 'audacity' ? `<button class="btn btn-sm btn-outline-primary" onclick="playExport('${e.kind}', '${e.role}')"><i class="fas fa-play me-1"></i>Listen</button>` : ''}
+                                ${e.role === 'final' && e.current ? `<a class="btn btn-sm btn-outline-dark" href="${EXPORTS[e.kind].url}?v=${encodeURIComponent(e.path)}" download="${EXPORTS[e.kind].file}"><i class="fas fa-download me-1"></i>Download</a>` : ''}
                             </td>
                         </tr>`).join('')}</tbody></table>`;
         }
@@ -3941,10 +3941,10 @@
         }, 5000);
 
         window.playExport = (kind, role) => {
-            const entry = JSON.parse(exportsShown)[role][kind];
+            const { path } = JSON.parse(exportsShown)[role][kind];
             const audio = document.getElementById('main-audio');
-            audio.dataset.path = entry.path;
-            audio.src = (role === 'final' ? EXPORTS[kind].url : `/api/exports/preview/${kind}`) + fileParam(entry);
+            audio.dataset.path = path;
+            audio.src = `/${path}`;
             audio.classList.remove('d-none');
             audio.play().catch(() => {});       // the browser wants a click on the player first
         };
@@ -4107,7 +4107,7 @@
             if (lines === 0 && !error) return null;
             return [error, `"${filename}" becomes the project's book.`,
                     lines !== 0 && `The Editor keeps its ${lines === null ? '' : `${lines} `}lines from the current book until Generate Script runs.`,
-                    'If it is another book, no speaker has a voice any more, also not NARRATOR: the clips stay in the voice libraries, and the backup has the voices.',
+                    'If it is another book, no speaker has a voice any more, also not NARRATOR, and the finished exports go: the clips stay in the voice libraries, and the backup has the voices and the exports.',
                     unsaved && `The last change of the voice settings is not in that backup, because it cannot be saved: ${unsaved}`,
                     BACKUP_FIRST].filter(Boolean).join(' ');
         }
@@ -4348,7 +4348,7 @@
         }
 
         async function openProject(name) {
-            if (!await showConfirm(`Open "${name}"? The current project is saved as a backup revision first.`)) return;
+            if (!await showConfirm(`"${name}" takes the place of the current project with its finished exports. ${BACKUP_FIRST}`)) return;
             const unsaved = await unsavedVoices();
             // CLAUDE CODE: An open repairs what refuses the save, so it must stay possible.
             if (unsaved && !await showConfirm(`The last change of the voice settings cannot be saved: ${unsaved} Open "${name}" without that change?`)) return;
