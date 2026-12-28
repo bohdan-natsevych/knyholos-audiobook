@@ -2469,7 +2469,8 @@ async def list_projects():
 
 @app.post("/api/projects/save")
 async def save_project(request: ProjectSaveRequest):
-    """Save the working project under a name."""
+    """Save the working project under a name. `left_out` of the reply names the damaged files that it is saved without:
+    with exports/exports.json the exports are missing too."""
     _require_project_ready()
     _require_project_idle()
     try:
@@ -2481,7 +2482,8 @@ async def save_project(request: ProjectSaveRequest):
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"The project could not be saved: {e}")
     logger.info(f"Project saved as '{manifest['name']}'")
-    return {"status": "saved", "name": manifest["name"], "lines": manifest["lines"], "clips": manifest["clips"]}
+    return {"status": "saved", "name": manifest["name"], "lines": manifest["lines"], "clips": manifest["clips"],
+            "left_out": manifest["left_out"]}
 
 @app.post("/api/projects/{name}/open")
 async def open_project(name: str):
@@ -2560,7 +2562,8 @@ async def get_project_status():
         source = _current_source()
         load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
     for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_json_object(VOICE_CONFIG_PATH), read_guide,
-                 lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings, project_manager.exports.read):
+                 lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings,
+                 project_manager.exports.read):
         try:
             read()
         except (ProjectFileError, OSError) as e:

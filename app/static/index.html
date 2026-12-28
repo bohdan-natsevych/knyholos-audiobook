@@ -4170,8 +4170,11 @@
                     saved = await save(true);
                 }
                 nameInput.value = '';
+                const damaged = saved.left_out;
                 showToast(`Project "${saved.name}" saved: ${saved.lines} lines, ${saved.clips} clips.`
-                    + (left.length ? ` Without the new clip of ${left.join(', ')}: it has no Reference Text yet.` : ''), left.length ? 'warning' : 'success');
+                    + (left.length ? ` Without the new clip of ${left.join(', ')}: it has no Reference Text yet.` : '')
+                    + (damaged.length ? ` Without ${damaged.includes('exports/exports.json') ? 'the exports and ' : ''}${damaged.join(', ')}: damaged.` : ''),
+                    left.length || damaged.length ? 'warning' : 'success');
                 loadProjects();
             } catch (e) {
                 showToast('The project was not saved: ' + e.message, 'error', 10000);

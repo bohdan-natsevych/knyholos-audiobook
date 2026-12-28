@@ -37,11 +37,6 @@ module.exports = {
   }, {
     method: "fs.rm",
     params: {
-      path: "exports.json"
-    }
-  }, {
-    method: "fs.rm",
-    params: {
       path: "exports"
     }
   }, {

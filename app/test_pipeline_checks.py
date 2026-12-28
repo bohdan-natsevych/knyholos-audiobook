@@ -11628,10 +11628,15 @@ def command_of(task):
     return task.args[1].args[0]
 
 
-def _export_entry(kind, name, data, timeline="t"):
-    """The entry of exports.json for a file with these bytes."""
-    return {"path": f"exports/{kind}/{name}.{exports.KINDS[kind]}", "timeline": timeline, "complete": True,
-            "created_at": "2026-01-01T00:00:00", "duration_s": 1.0, "format": exports.KINDS[kind], "size": len(data)}
+def _export_path(kind, name):
+    """The path of an export as the app names it, another one for each `name`."""
+    return f"exports/{kind}/{hashlib.md5(name.encode()).hexdigest()}-{'0' * 8}.{exports.KINDS[kind]}"
+
+
+def _export_entry(path, data):
+    """The entry of the list of exports for a file with these bytes."""
+    return {"path": path, "timeline": "t", "complete": True, "created_at": "2026-01-01T00:00:00", "duration_s": 1.0,
+            "format": path.rsplit(".")[-1], "size": len(data)}
 
 
 class ProjectAppCase(unittest.TestCase):
@@ -12224,11 +12229,11 @@ class ProjectApiTests(ProjectAppCase):
             for step in ("_write_timeline", "_check_tracks") if kind == "audacity" else (
                     "_write_timeline", "_run_ffmpeg", "_check_length"):
                 with self.subTest(kind, step=step):
-                    path = os.path.join(self.root, "exports", kind, f"old.{exports.KINDS[kind]}")
+                    path = os.path.join(self.root, _export_path(kind, "old"))
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     with open(path, "wb") as f:
                         f.write(b"old")
-                    listed = {"final": {kind: _export_entry(kind, "old", b"old")}, "preview": {}}
+                    listed = {"final": {kind: _export_entry(_export_path(kind, "old"), b"old")}, "preview": {}}
                     utils.atomic_json_write(listed, self.pm.exports.list_path)
                     tasks = self.app.BackgroundTasks()
                     job = self.pm.jobs.get(asyncio.run(start(tasks))["job_id"])
@@ -14451,9 +14456,22 @@ class ExportTests(ProjectAppCase):
         return self.pm.exports.read()
 
     def files(self):
-        """Everything in exports/ but empty folders."""
-        return sorted(os.path.relpath(os.path.join(folder, name), self.root).replace(os.sep, "/")
-                      for folder, _, names in os.walk(os.path.join(self.root, "exports")) for name in names)
+        """Everything in exports/ but its list and empty folders."""
+        found = [os.path.relpath(os.path.join(folder, name), self.root).replace(os.sep, "/")
+                 for folder, _, names in os.walk(os.path.join(self.root, "exports")) for name in names]
+        return sorted(rel for rel in found if rel != "exports/exports.json")
+
+    def put(self, *rels, data=b"mine"):
+        for rel in rels:
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+
+    def start_app(self):
+        """What a start of the app does with the files."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app._resume_lines("Startup")
 
     def named(self):
         return sorted(entry["path"] for entries in self.listed().values() for entry in entries.values())
@@ -14848,7 +14866,8 @@ class ExportTests(ProjectAppCase):
         for content in ("{broken", "[]", '{"final": []}', '{"other": {}}', '{"final": {"mp3": {}}}',
                         json.dumps({"final": {"mp3": {**old, "path": "exports/mp3/../../state.json"}}}),
                         json.dumps({"final": {"mp3": {**old, "path": "state.json"}}}),
-                        json.dumps({"final": {"mp3": {**old, "path": "exports/m4b/x.m4b"}}})):
+                        json.dumps({"final": {"mp3": {**old, "path": "exports/mp3/My Book.mp3"}}}),
+                        json.dumps({"final": {"mp3": {**old, "path": _export_path("m4b", "x")}}})):
             with self.subTest(content):
                 with open(self.pm.exports.list_path, "w") as f:
                     f.write(content)
@@ -14857,21 +14876,51 @@ class ExportTests(ProjectAppCase):
                     self.assertIn("exports.json is unreadable", self.export().error)
                 self.assertIn("exports.json is unreadable", self.download()[1])
                 self.assertIn("exports.json is unreadable", self.request("GET", "/api/project/status").json()["error"])
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.app._resume_lines("Startup")
+                self.start_app()
                 self.assertEqual(self.files(), [old["path"]])   # nobody knows that it is an old one
 
     def test_what_a_killed_export_left_goes_at_the_next_start(self):
         final = self.exported()
-        for rel in ("exports/.tmp-0f/book.wav", f"exports/mp3/{'0' * 32}-00000000.mp3", "exports/m4b/x.m4b"):
-            os.makedirs(os.path.dirname(os.path.join(self.root, rel)), exist_ok=True)
-            with open(os.path.join(self.root, rel), "wb") as f:
-                f.write(b"x")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.app._resume_lines("Startup")
-        self.assertEqual((self.files(), os.listdir(os.path.join(self.root, "exports"))),
-                         ([final["path"]], ["m4b", "mp3"]))
+        self.put(f"exports/.tmp-{'0' * 32}/book.flac", _export_path("mp3", "x"), _export_path("m4b", "x"))
+        self.start_app()
+        self.assertEqual((self.files(), sorted(os.listdir(os.path.join(self.root, "exports")))),
+                         ([final["path"]], ["exports.json", "m4b", "mp3"]))
         self.assertEqual(len(self.content()), final["size"])
+
+    def test_the_files_of_the_user_in_the_folder_stay(self):
+        """Every way that deletes exports: a start, the next export, and another book. The names are nearly the app's."""
+        name = self.exported()["path"].rsplit("/")[-1][:-4]
+        own = sorted(["exports/notes.txt", "exports/.tmp-0f/x.wav", "exports/mp3/My Book.mp3", f"exports/mp3/{name} - Copy.mp3",
+                      f"exports/mp3/{name}.m4b", f"exports/mp3/{name[:-1]}.mp3", f"exports/mp3/sub/{name}.mp3",
+                      f"exports/other/{name}.mp3", f"exports/mp3/{name}.mp3.part"])
+        self.put(*own)
+        self.start_app()
+        self.assertEqual(self.files(), sorted([*own, *self.named()]))
+        self.render(0)
+        self.exported()
+        self.assertEqual(self.files(), sorted([*own, *self.named()]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.upload(b"Another book.")
+        self.assertEqual(self.files(), own)
+
+    def test_exports_whose_list_is_gone_stay(self):
+        """The user deleted a damaged list: nobody knows what the files are, now and after the next exports."""
+        kept = {}
+        for kind in ("mp3", "m4b"):
+            path = self.exported(kind)["path"]
+            with open(os.path.join(self.root, path), "rb") as f:
+                kept[path] = f.read()
+        os.remove(self.pm.exports.list_path)
+        self.start_app()
+        self.assertEqual(self.files(), sorted(kept))
+        for kind in ("audacity", "m4b", "m4b"):
+            self.exported(kind)
+            self.start_app()
+        found = [rel for rel in self.files() if rel not in self.named()]
+        self.assertEqual(found, sorted(re.sub("([^/]+)$", r"unlisted-\1", path) for path in kept))
+        for path, data in zip(sorted(kept), found):
+            with open(os.path.join(self.root, data), "rb") as f:
+                self.assertEqual(f.read(), kept[path])
 
     def test_an_export_that_a_player_holds(self):
         """Windows neither replaces nor deletes an open file."""
@@ -14889,6 +14938,12 @@ class ExportTests(ProjectAppCase):
             self.assertEqual(len(self.content()), new["size"])
         self.exported("m4b")
         self.assertEqual(self.files(), self.named())
+        old = self.listed()["final"]["mp3"]
+        with mock.patch.object(os, "remove", held), contextlib.redirect_stdout(io.StringIO()):
+            self.upload(b"Another book.")
+        self.assertEqual(self.files(), [old["path"]])
+        self.start_app()
+        self.assertEqual(self.files(), [])
 
     def test_exports_that_end_at_once_keep_each_other(self):
         """The list is read, written and cleaned up by one export at a time."""
@@ -14901,7 +14956,8 @@ class ExportTests(ProjectAppCase):
 
         def publish(n):
             try:
-                self.pm.exports.publish(made[n], exports.ROLES[n % 2], kinds[n % 3], f"t{n}", True, 1.0, lambda: f"t{n}")
+                self.pm.exports.publish(made[n], exports.ROLES[n % 2], kinds[n % 3], f"{n:032x}", True, 1.0,
+                                        lambda: f"{n:032x}")
             except Exception as e:
                 errors.append(e)
         threads = [threading.Thread(target=publish, args=(n,)) for n in range(len(made))]
@@ -14944,9 +15000,17 @@ class ExportTests(ProjectAppCase):
             f.write("{broken")
         with contextlib.redirect_stdout(io.StringIO()):
             backup = self.upload()["backup"]
-            self.assertEqual(self.files(), [])
+            self.assertEqual((self.files(), self.listed()), ([], {"final": {}, "preview": {}}))
             self.open(backup)
         self.assertEqual((self.files(), self.listed()["final"]), ([final["path"]], {}))
+
+    def test_the_reply_of_a_save_names_a_damaged_list(self):
+        self.exported()
+        save = lambda name: self.request("POST", "/api/projects/save", {"name": name}).json()["left_out"]
+        self.assertEqual(save("whole"), [])
+        with open(self.pm.exports.list_path, "w") as f:
+            f.write("{broken")
+        self.assertEqual(save("broken"), ["exports/exports.json"])
 
 
 class RenderByUidTests(ProjectAppCase):
@@ -18327,7 +18391,7 @@ class PersonaStageTests(ProjectAppCase):
 
 class ProjectRevisionTests(unittest.TestCase):
     CLIP = "voicelines/voiceline_u1_ВАЛЬДОР.wav"
-    MP3 = "exports/mp3/a.mp3"
+    MP3 = _export_path("mp3", "a")
 
     def setUp(self):
         self.root = self._temp_dir()
@@ -18376,8 +18440,8 @@ class ProjectRevisionTests(unittest.TestCase):
         """These are the finals, one for each kind, each with its path as content."""
         for rel in rels:
             self._write(rel, rel.encode())
-        self._write_json("exports.json", {"preview": {}, "final": {
-            rel.split("/")[1]: _export_entry(rel.split("/")[1], rel.split("/")[2].split(".")[0], rel.encode()) for rel in rels}})
+        self._write_json("exports/exports.json", {"preview": {}, "final": {
+            rel.split("/")[1]: _export_entry(rel, rel.encode()) for rel in rels}})
 
     def _write_wav(self, rel, level):
         buffer = io.BytesIO()
@@ -18428,7 +18492,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self._write_json("text_check.json", {"source_id": "y", "discrepancies": []})
         self._write_json("persona_refs/b.json", {})
         os.remove(self._path(self.MP3))
-        self._write_exports("exports/mp3/b.mp3", "exports/m4b/b.m4b")
+        self._write_exports(_export_path("mp3", "b"), _export_path("m4b", "b"))
 
     def _project(self):
         """_snapshot without the other book, which Open leaves in uploads/."""
@@ -18458,7 +18522,7 @@ class ProjectRevisionTests(unittest.TestCase):
             "state": {"input_file_path": rel, "other": 1},
             "source": {"name": "Книга.txt", "source_id": utils.source_id(self.book), "path": rel},
             "lines": 3, "clips": 1, "missing_clips": ["voicelines/gone.wav"], "outside": [],
-            "damaged": [], "config": True})
+            "damaged": [], "left_out": [], "config": True})
         self.assertEqual(manifest["files"][self.CLIP], {"size": os.path.getsize(self._path(self.CLIP)), "link": True})
         self.assertEqual(manifest["files"]["chunks.json"], {
             "size": os.path.getsize(self._path("chunks.json")), "link": False,
@@ -18504,13 +18568,13 @@ class ProjectRevisionTests(unittest.TestCase):
             self._open()
 
     def test_open_without_a_saved_file_removes_the_working_one(self):
-        for rel in ("state.json", "chunks.json", "exports.json", self.MP3):
+        for rel in ("state.json", "chunks.json", "exports/exports.json", self.MP3):
             os.remove(self._path(rel))
         before = self._snapshot()
         self._save()
         self._write_json("state.json", {"input_file_path": self.book})
         self._write_json("chunks.json", [])
-        self._write_exports("exports/mp3/b.mp3")
+        self._write_exports(_export_path("mp3", "b"))
         self._open()
         # No line names the clip, so it was not saved.
         del before[self.CLIP]
@@ -18819,8 +18883,8 @@ class ProjectRevisionTests(unittest.TestCase):
                             self._write_json(rel, {})
                     for rel, data in complete.items():
                         self._write(rel, data)
-                    self._write_exports(self.MP3, "exports/m4b/a.m4b")
-                    self._write("exports/audacity/x.zip", b"which the list does not name")
+                    self._write_exports(self.MP3, _export_path("m4b", "a"))
+                    self._write(_export_path("audacity", "x"), b"which the list does not name")
                     for rel in shared:
                         self._write(rel, b"mine")
                     self._write_json("persona_refs/a.json", {})
@@ -18887,7 +18951,7 @@ class ProjectRevisionTests(unittest.TestCase):
                     self.assertEqual(self._read(self._saved(backup, "clone_voices/a.wav")), b"another clip")
 
     def test_a_changed_or_missing_export_does_not_refuse_the_revision(self):
-        m4b = "exports/m4b/a.m4b"
+        m4b = _export_path("m4b", "a")
         self._write_exports(self.MP3, m4b)
         self._save()
         backup = project_store.save_auto_revision(self.root, self.config, "x")
@@ -18909,12 +18973,38 @@ class ProjectRevisionTests(unittest.TestCase):
             self._open()
 
     def test_only_the_exports_of_the_list_are_saved(self):
-        self._write("exports/mp3/old.mp3", b"a player held it when its list entry was replaced")
-        self._write("exports/.tmp-0f/book.wav", b"of a killed export")
-        listed = lambda manifest: [rel for rel in manifest["files"] if rel.startswith("exports/")]
+        old = _export_path("mp3", "old")
+        self._write(old, b"a player held it when its list entry was replaced")
+        self._write(f"exports/.tmp-{'0' * 32}/book.flac", b"of a killed export")
+        self._write("exports/mp3/My Book.mp3", b"the user's own")
+        listed = lambda manifest: [rel for rel in manifest["files"] if rel.startswith("exports/") and not rel.endswith(".json")]
         self.assertEqual(listed(self._save()), [self.MP3])
         backup = project_store.save_auto_revision(self.root, self.config, "x")
-        self.assertEqual(sorted(listed(project_store.validate_revision(self.root, backup))), [self.MP3, "exports/mp3/old.mp3"])
+        self.assertEqual(sorted(listed(project_store.validate_revision(self.root, backup))), sorted([self.MP3, old]))
+
+    def test_open_leaves_the_files_of_the_user_in_the_exports_folder(self):
+        self._save()
+        own = ["exports/My Book.mp3", "exports/mp3/My Book.mp3", self.MP3.replace("/mp3/", "/m4b/"), self.MP3 + ".bak",
+               self.MP3.replace(".mp3", " - Copy.mp3"), f"exports/.tmp-{'0' * 32}.mp3", "exports/mp3/sub/x.mp3"]
+        for rel in own:
+            self._write(rel, b"mine")
+        old, link = _export_path("mp3", "old"), f"{self.MP3}.tmp-{'0' * 32}"
+        self._write(old, b"of the project before")
+        self._write(link, b"of an open that was killed")
+        project_store.recover_interrupted_saves(self.root)
+        self.assertFalse(os.path.exists(self._path(link)))
+        self.assertEqual(self._open()["left_files"], [])
+        self.assertFalse(os.path.exists(self._path(old)))
+        for rel in own:
+            self.assertEqual(self._read(rel), b"mine", rel)
+
+    def test_a_save_names_the_damaged_files_that_it_leaves_out(self):
+        self.assertEqual(self._save()["left_out"], [])
+        self._write("exports/exports.json", b"{broken")
+        self._write("text_check.json", b"{broken")
+        manifest = self._save("b")
+        self.assertEqual(manifest["left_out"], ["exports/exports.json", "text_check.json"])
+        self.assertEqual([rel for rel in manifest["files"] if rel.startswith("exports/")], [])
 
     def test_file_in_use_that_the_revision_lacks_is_left_and_listed(self):
         self._save()
@@ -18936,7 +19026,7 @@ class ProjectRevisionTests(unittest.TestCase):
         before = self._project()
         self._save()
         self._change_everything()
-        other = "exports/m4b/b.m4b"
+        other = _export_path("m4b", "b")
         remove = os.remove
 
         def refuse_held(path, *args, **kwargs):
@@ -19142,7 +19232,7 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertEqual(project_store.list_revisions(root), [])
 
     def test_any_file_open_would_delete_is_work(self):
-        for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", "exports/mp3/a.mp3",
+        for rel in ("voice_config.json", "voicelines/x.wav", "voicelines/X.WAV", self.MP3,
                     "state.json", "persona_refs/a.json"):
             with self.subTest(rel):
                 self.root = self._temp_dir()

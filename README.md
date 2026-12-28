@@ -461,12 +461,14 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 
 ## Output Files
 
-**Final Audiobook and previews** (folder `exports/`, listed in `exports.json`):
+**Final Audiobook and previews** (folder `exports/`, listed in `exports/exports.json`):
 - `exports/mp3/<name>.mp3` - Combined audiobook with natural pauses
 - `exports/m4b/<name>.m4b` - The same with chapters (see below)
 - `exports/audacity/<name>.zip` - One track per speaker (see below)
 
-There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. Copy an audiobook that you want to keep out of the folder: the next export of its kind deletes it.
+There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared, since the app does not store them: after a change of these, export again too.
+
+The next export of its kind deletes the last one. To keep it, copy or rename it: Alexandria deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -700,7 +702,7 @@ curl -X POST http://127.0.0.1:4200/api/chunks/accept \
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, exports and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them.
+A saved project holds the book, script, voices, rendered clips, exports and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, a damaged `exports/exports.json` only the exports, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them, and `left_out` of the reply names them.
 
 ```bash
 # List saved projects

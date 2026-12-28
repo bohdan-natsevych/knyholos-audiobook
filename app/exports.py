@@ -1,9 +1,9 @@
-"""CLAUDE CODE: The merged files of the book: exports/ in the data root and their list, exports.json.
+"""CLAUDE CODE: The merged files of the book: exports/ in the data root with their list, exports.json.
 
 A final holds the whole verified book, a preview what can be heard of it; each kind has one of both at most. An export
 is a new file under a new name and is never written into, so neither a player that holds the old file nor a run that
 stops half way can damage one. The list is written after the file is in its place, and what it names no more is deleted
-after that."""
+after that. The user can keep files of their own in the folder: only made_as says which ones are the app's."""
 import contextlib
 import hashlib
 import json
@@ -18,13 +18,33 @@ from datetime import datetime
 import utils
 
 EXPORTS_DIR = "exports"
-LIST_FILE = "exports.json"
+LIST_FILE = f"{EXPORTS_DIR}/exports.json"
 # CLAUDE CODE: {kind: the extension of its files}.
 KINDS = {"mp3": "mp3", "m4b": "m4b", "audacity": "zip"}
 ROLES = ("final", "preview")
-_TEMP_PREFIX = ".tmp-"
+TEMP = "temp"
+_TEMP_NAME = r"\.tmp-[0-9a-f]{32}"
+_FILES = {kind: re.compile(rf"{EXPORTS_DIR}/{kind}/[0-9a-f]{{32}}-[0-9a-f]{{8}}\.{ext}({_TEMP_NAME})?")
+          for kind, ext in KINDS.items()}
 _ENTRY_FIELDS = {"path": str, "timeline": str, "complete": bool, "created_at": str, "duration_s": (int, float),
                  "format": str, "size": int}
+
+
+def made_as(rel: str) -> str | None:
+    """What the app made under this path of the data root, by the exact form of the names that it gives: the kind of a
+    finished export, TEMP for a file or folder that only a killed run leaves, None for anything else. Whatever deletes
+    in exports/ must ask it."""
+    for kind, form in _FILES.items():
+        if name := form.fullmatch(rel):
+            return TEMP if name[1] else kind
+    return TEMP if re.fullmatch(f"{EXPORTS_DIR}/{_TEMP_NAME}", rel) else None
+
+
+def finished_files(data_dir: str) -> list[str]:
+    """The finished exports in the data root, also those that the list does not name."""
+    folders = {kind: os.path.join(data_dir, EXPORTS_DIR, kind) for kind in KINDS}
+    return [rel for kind, folder in folders.items() for name in (os.listdir(folder) if os.path.isdir(folder) else [])
+            if made_as(rel := f"{EXPORTS_DIR}/{kind}/{name}") == kind]
 
 
 def timeline_digest(chunks: list[dict], pauses: list[int]) -> str:
@@ -65,7 +85,7 @@ def usable(listed) -> bool:
     def is_entry(kind, entry):
         return (kind in KINDS and isinstance(entry, dict)
                 and all(isinstance(entry.get(key), what) for key, what in _ENTRY_FIELDS.items())
-                and re.fullmatch(rf"{EXPORTS_DIR}/{kind}/[\w-]+\.{KINDS[kind]}", entry["path"]))
+                and made_as(entry["path"]) == kind)
     return set(listed) <= set(ROLES) and all(
         isinstance(entries, dict) and all(is_entry(*item) for item in entries.items()) for entries in listed.values())
 
@@ -77,11 +97,14 @@ class Exports:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
         self.folder = os.path.join(data_dir, EXPORTS_DIR)
-        self.list_path = os.path.join(data_dir, LIST_FILE)
+        self.list_path = self._path(LIST_FILE)
         self.lock = threading.RLock()
 
+    def _path(self, rel):
+        return os.path.join(self.data_dir, *rel.split("/"))
+
     def path(self, entry: dict) -> str:
-        return os.path.join(self.data_dir, *entry["path"].split("/"))
+        return self._path(entry["path"])
 
     def read(self) -> dict:
         """{"final": {kind: entry}, "preview": {kind: entry}}; an entry is {"path", "timeline" (timeline_digest),
@@ -102,8 +125,7 @@ class Exports:
     @contextlib.contextmanager
     def temp_folder(self):
         """A folder for a file that is being made; a run that is killed leaves it for remove_leftovers."""
-        os.makedirs(self.folder, exist_ok=True)
-        folder = os.path.join(self.folder, _TEMP_PREFIX + uuid.uuid4().hex)
+        folder = os.path.join(self.folder, f".tmp-{uuid.uuid4().hex}")
         os.makedirs(folder)
         try:
             yield folder
@@ -121,6 +143,8 @@ class Exports:
             old = listed[role].get(kind)
             if timeline != now and old and old["timeline"] == now and self.is_there(old):
                 return None, now
+            if not os.path.exists(self.list_path):
+                self._give_away()
             rel = f"{EXPORTS_DIR}/{kind}/{timeline}-{uuid.uuid4().hex[:8]}.{KINDS[kind]}"
             entry = {"path": rel, "timeline": timeline, "complete": complete,
                      "created_at": datetime.now().isoformat(timespec="seconds"), "duration_s": round(duration_s, 3),
@@ -139,12 +163,16 @@ class Exports:
 
     def _remove_unlisted(self, listed):
         """Delete the exports that the list does not name; one that is in use stays for the next time."""
-        kept = {os.path.normcase(rel) for rel in listed_files(listed)}
-        for kind in KINDS:
-            folder = os.path.join(self.folder, kind)
-            for name in os.listdir(folder) if os.path.isdir(folder) else []:
-                if os.path.normcase(f"{EXPORTS_DIR}/{kind}/{name}") not in kept:
-                    _remove_unless_in_use(os.path.join(folder, name))
+        for rel in set(finished_files(self.data_dir)) - set(listed_files(listed)):
+            _remove_unless_in_use(self._path(rel))
+
+    def _give_away(self):
+        """Without a list nobody knows what the finished exports are, and the next list would make them old ones: they
+        get names that are not the app's, so it never deletes them."""
+        for rel in finished_files(self.data_dir):
+            folder, name = os.path.split(self._path(rel))
+            with contextlib.suppress(OSError):
+                utils.replace_with_retries(os.path.join(folder, name), os.path.join(folder, f"unlisted-{name}"), 5)
 
     def remove_leftovers(self):
         """Delete what a killed run left: its temporary folder, and a file that never got into the list or whose
@@ -152,7 +180,7 @@ class Exports:
         deleted: nobody knows which ones it named."""
         with self.lock:
             for name in os.listdir(self.folder) if os.path.isdir(self.folder) else []:
-                if name.startswith(_TEMP_PREFIX):
+                if made_as(f"{EXPORTS_DIR}/{name}") == TEMP:
                     shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
             if os.path.exists(self.list_path):
                 self._remove_unlisted(self.read())
@@ -160,8 +188,9 @@ class Exports:
     def forget(self):
         """Drop the exports of a book that another one replaces. Call it only after the backup."""
         with self.lock:
-            utils.remove_with_retries(self.list_path)
-            self._remove_unlisted({})
+            if os.path.isdir(self.folder):
+                utils.atomic_json_write({}, self.list_path)
+                self._remove_unlisted({})
 
 
 def _remove_unless_in_use(path):

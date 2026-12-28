@@ -134,7 +134,7 @@ def _is_linked(rel):
 
 
 def _is_export(rel):
-    return rel.startswith(exports.EXPORTS_DIR + "/")
+    return exports.made_as(rel) in exports.KINDS
 
 
 def _revision_names(data_dir):
@@ -161,12 +161,6 @@ def _working_clips(data_dir):
             if name.lower().endswith(".wav") and os.path.isfile(os.path.join(folder, name))]
 
 
-def _working_exports(data_dir):
-    """Every finished file in exports/, for the reason of _working_clips."""
-    return [rel for kind in exports.KINDS for rel in _files_under(data_dir, f"{exports.EXPORTS_DIR}/{kind}")
-            if not _LINK_TEMP.fullmatch(rel)]
-
-
 def _parse(rel, data):
     """The content of the _PARSED file `rel`; raises ProjectFileError when it is unusable."""
     can_delete = rel != "voice_config.json"
@@ -188,7 +182,7 @@ def has_work(data_dir: str) -> bool:
     return (any(os.path.exists(os.path.join(data_dir, name))
                 for name in (STATE_FILE, *COPIED_FILES))
             or any(_files_under(data_dir, name) for name in COPIED_DIRS)
-            or bool(_working_clips(data_dir)) or bool(_working_exports(data_dir)))
+            or bool(_working_clips(data_dir)) or bool(exports.finished_files(data_dir)))
 
 
 class _Writer:
@@ -327,7 +321,7 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
         if os.path.isfile(_path(data_dir, rel)):
             writer.add(rel, link=True)
     if allow_damaged:
-        for rel in [*_working_clips(data_dir), *_working_exports(data_dir)]:
+        for rel in [*_working_clips(data_dir), *exports.finished_files(data_dir)]:
             writer.add(rel, link=True)
 
     if opening:
@@ -350,7 +344,8 @@ def _save_files(data_dir, config_file, folder, allow_damaged, opening):
     return {"state": state, "source": source,
             "lines": len(chunks or parsed.get("annotated_script.json", [])),
             "clips": len(clips) - len(missing), "missing_clips": missing,
-            "outside": outside, "damaged": damaged, "files": writer.files, "config": has_config}
+            "outside": outside, "damaged": damaged, "left_out": sorted(writer.left_out),
+            "files": writer.files, "config": has_config}
 
 
 def _files_under(data_dir, name):
@@ -364,8 +359,8 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     """Save the working project as projects/<sanitized name>/ and return its manifest.
 
     Raises FileExistsError when the name is taken and not `overwrite`, and RevisionError
-    when the project cannot be saved completely; only a damaged text_check.json,
-    persona_lines.json or persona_progress.json is left out without an error. `allow_damaged` saves what there is: a
+    when the project cannot be saved completely; only a damaged file that can be made again (_REMADE) is left out
+    without an error and listed in "left_out", exports.json with the exports. `allow_damaged` saves what there is: a
     project file or config that does not parse is kept as it is and listed in the manifest's
     "damaged", a book, reference or clip outside the data root is left out and its path
     listed in "outside", and every WAV in voicelines/ and every export is saved, also one that nothing names
@@ -463,10 +458,10 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
 
     clips_dir = os.path.join(data_dir, CLIPS_DIR)
     clips = os.listdir(clips_dir) if os.path.isdir(clips_dir) else []
-    for rel in [*(f"{CLIPS_DIR}/{name}" for name in clips), *_files_under(data_dir, exports.EXPORTS_DIR)]:
-        if _LINK_TEMP.fullmatch(rel):
-            with contextlib.suppress(OSError):
-                os.remove(_path(data_dir, rel))
+    for rel in [*(f"{CLIPS_DIR}/{name}" for name in clips if _LINK_TEMP.fullmatch(name)),
+                *(rel for rel in _files_under(data_dir, exports.EXPORTS_DIR) if exports.made_as(rel) == exports.TEMP)]:
+        with contextlib.suppress(OSError):
+            os.remove(_path(data_dir, rel))
     return restored
 
 
@@ -779,7 +774,7 @@ def _remove_other_audio(data_dir, files):
     """Delete the working clips and exports that are not in `files`; returns those in use."""
     kept = _file_ids(data_dir, files)
     left = []
-    for rel in [*_working_clips(data_dir), *_working_exports(data_dir)]:
+    for rel in [*_working_clips(data_dir), *exports.finished_files(data_dir)]:
         path = _path(data_dir, rel)
         try:
             if os.path.isfile(path) and _file_id(path) not in kept:

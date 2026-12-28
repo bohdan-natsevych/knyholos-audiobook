@@ -2678,7 +2678,7 @@ def test_project_save_and_open_round_trip():
         r = save_project(PROJECT)
         assert_status(r, 200)
         lines = len(get("/api/chunks").json())
-        if r.json() != {"status": "saved", "name": PROJECT, "lines": lines, "clips": r.json().get("clips")}:
+        if r.json() != {"status": "saved", "name": PROJECT, "lines": lines, "clips": r.json().get("clips"), "left_out": []}:
             raise TestFailure(f"Unexpected answer to a save: {r.json()}")
 
         assert_status(post(line_url(0), json={"text": f"{TEST_PREFIX}later", "pause_after": 500}), 200)
@@ -2759,13 +2759,13 @@ def test_project_open_resets_editor_versions():
 
 def put_export(data_dir, role, size):
     """Put an MP3 of so many zero bytes into the data root as its only export; returns the path it is listed with."""
-    path = f"exports/mp3/{uuid.uuid4().hex}.mp3"
+    path = f"exports/mp3/{uuid.uuid4().hex}-{uuid.uuid4().hex[:8]}.mp3"
     os.makedirs(os.path.join(data_dir, "exports", "mp3"), exist_ok=True)
     with open(os.path.join(data_dir, path), "wb") as f:
         f.truncate(size)
     entry = {"path": path, "timeline": "x", "complete": False, "created_at": "2026-01-01T00:00:00", "duration_s": 1.0,
              "format": "mp3", "size": size}
-    with open(os.path.join(data_dir, "exports.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(data_dir, "exports", "exports.json"), "w", encoding="utf-8") as f:
         json.dump({role: {"mp3": entry}}, f)
     return path
 
