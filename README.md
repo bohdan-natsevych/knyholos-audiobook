@@ -361,7 +361,9 @@ Fine-tune your audiobook before export:
 
 A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
 
-Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check.
+Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check or are uncertain.
+
+A clip that the check cannot judge is **uncertain**, not failed: a code, a number or a negation was heard differently, a Latin word was spelled another way, or two hearings disagree. Nothing renders it again, and a final takes it only once you accepted it. When Whisper writes a code its own way, **Accept this hearing of «…» for the whole book** in the line's review: every line whose code is heard that way then passes, without a render, and **Take back the hearing** there undoes it.
 
 ### Render Modes
 
@@ -485,6 +487,7 @@ Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so i
 - `script_sources.json` - the book passage behind each script entry (used by the review)
 - `review_failed.json` - ranges a partial review could not fix
 - `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
+- `recognition_variants.json` - the hearings of codes that you accepted for the whole book
 
 **Audacity Export (per-speaker tracks):**
 ```
@@ -699,6 +702,14 @@ curl -X POST http://127.0.0.1:4200/api/check_clips
 curl -X POST http://127.0.0.1:4200/api/chunks/accept \
   -H "Content-Type: application/json" \
   -d '{"takes": {"<uid>": {"take": "<clip_version>", "state": "unverified"}}, "note": "listened to them"}'
+
+# Accept for the whole book what the check heard in the place of a code that it is uncertain about ("confirmable" of
+# GET /api/chunks/<uid>/check_review); `passed` in the reply: the lines that pass by it now. DELETE with the take and a
+# pair of "confirmed" takes a hearing back (`uncertain`: the lines that do not pass any more). 409 for another take or
+# pair than the review shows
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/confirm_hearing \
+  -H "Content-Type: application/json" \
+  -d '{"take": "<clip_version>", "identifier": "<identifier>", "heard": "<heard form>"}'
 ```
 
 ### Projects

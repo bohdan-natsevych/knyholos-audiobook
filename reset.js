@@ -37,6 +37,16 @@ module.exports = {
   }, {
     method: "fs.rm",
     params: {
+      path: "text_check.json"
+    }
+  }, {
+    method: "fs.rm",
+    params: {
+      path: "recognition_variants.json"
+    }
+  }, {
+    method: "fs.rm",
+    params: {
       path: "exports"
     }
   }, {
