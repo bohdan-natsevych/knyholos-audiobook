@@ -73,6 +73,7 @@ import review_script
 import routing
 import speaker_checks
 import spoken_forms
+import server_process
 import stage_plan
 import stage_runner
 import text_integrity
@@ -21634,7 +21635,9 @@ class StagePlanTests(unittest.TestCase):
         text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "whisper"]))
         self.assertIn("2. script  runs Alexandria + LLM; stops voice design, Drama 3, models in Alexandria", text)
         self.assertTrue(text.endswith("Downloads: llm 35.2 GB, design 4.2 GB"), text)
-        self.assertAlmostEqual(stage_plan.download_gb(stages, ["llama.cpp", "audio.cpp", "drama3", "whisper"]), 39.4)
+        there = dict.fromkeys(("llama.cpp", "audio.cpp", "drama3", "whisper"), 100)
+        self.assertAlmostEqual(stage_plan.download_gb(stages, there), 39.4)
+        self.assertAlmostEqual(stage_plan.download_gb(stages, {**there, "llm": 30.0, "audio.cpp": 0}), 11.4)   # 2.0 with its files
         self.assertEqual(stage_plan.describe([], [])[-1], "Downloads: none")
 
     def test_settings_that_differ(self):
@@ -21656,8 +21659,164 @@ class StagePlanTests(unittest.TestCase):
         """It is another Python, without the packages of the app."""
         app = os.path.dirname(os.path.abspath(stage_plan.__file__))
         run = subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
-                              f"import sys; sys.path.insert(0, {app!r}); import stage_runner, stage_plan"], capture_output=True, text=True)
+                              f"import sys; sys.path.insert(0, {app!r}); import stage_runner, stage_plan, server_process"], capture_output=True, text=True)
         self.assertEqual((run.returncode, run.stderr), (0, ""))
+
+
+class PreflightTests(unittest.TestCase):
+    """stage_plan.preflight, with the numbers of the PC that was measured: a card of 12.0 GB whose desktop takes 0.4-2.4 GB."""
+    LLM = {"name": "script", "gpu": ["llm"], "downloads": ["llama.cpp", "llm"]}
+    DESIGN = {"name": "design", "gpu": ["design"], "downloads": ["audio.cpp", "design"]}
+    DRAMA3 = {"name": "render", "gpu": ["drama3"], "downloads": ["audio.cpp", "drama3"]}
+    QWEN = {"name": "render", "gpu": ["app models"], "downloads": ["qwen custom"]}
+    MIXED = {"name": "render", "gpu": ["drama3", "app models"], "downloads": []}
+    EXPORT = {"name": "export", "gpu": [], "downloads": []}
+    STAGES = (LLM, DESIGN, DRAMA3, QWEN)
+
+    def room(self, held=2.1, total=12.0, **changes):
+        """What is free on that PC while programs hold `held` GB of its card."""
+        return {"gpu_name": "NVIDIA GeForce RTX 3060", "gpu_free_gb": total - held, "gpu_total_gb": total, "gpu_programs": ["game.exe"],
+                "ram_free_gb": 40.0, "ram_total_gb": 47.9, "models_disk_gb": 600.0, "data_disk_gb": None,
+                "there_gb": dict.fromkeys(stage_plan.SIZES_GB, 1000.0), **changes}
+
+    def stops(self, stage, **changes):
+        return [f["text"] for f in stage_plan.preflight(stage, self.room(**changes)) if f["stops"]]
+
+    def warnings(self, stage, **changes):
+        return [f["text"] for f in stage_plan.preflight(stage, self.room(**changes)) if not f["stops"]]
+
+    def test_the_measured_pc_starts_every_stage(self):
+        for held in (0.4, 1.0, 2.0, 2.4, 3.5):
+            for stage in (*self.STAGES, self.EXPORT):
+                with self.subTest(stage["gpu"], held=held):
+                    self.assertEqual(stage_plan.preflight(stage, self.room(held)), [])
+
+    def test_gpu_memory(self):
+        """The server of another stage is still on the card, beside a desktop of 0.4 GB."""
+        for stage, held in ((self.LLM, 10.1), (self.LLM, 3.9), (self.DESIGN, 11.8), (self.DESIGN, 10.1),
+                            (self.DRAMA3, 11.8), (self.DRAMA3, 3.9), (self.QWEN, 11.8), (self.QWEN, 10.1)):
+            with self.subTest(stage["gpu"], held=held):
+                [text] = self.stops(stage, held=held)
+                self.assertRegex(text, rf"needs \d+\.\d GB of free GPU memory, and {12 - held:.1f} of 12\.0 GB are free")
+                self.assertIn("game.exe", text)
+                self.assertTrue(stage_plan.preflight(stage, self.room(held))[0]["waits"])
+        self.assertIn("N_CPU_MOE", self.stops(self.LLM, held=5)[0])
+        self.assertIn("DRAMA3_CPU_EXPERT_LAYERS", self.stops(self.DRAMA3, held=5)[0])
+        # A card that is too small is no question of time, and more layers in RAM are a way out.
+        [found] = stage_plan.preflight(self.LLM, self.room(1, total=8.0))
+        self.assertEqual((found["stops"], found["waits"]), (True, False))
+        self.assertEqual(self.stops(self.LLM, held=1, total=8.0, layers={"llm": 36}), [])
+        self.assertEqual(self.stops(self.DRAMA3, held=1, total=8.0, layers={"drama3": 40}), [])
+        self.assertEqual(self.stops(self.LLM, layers={"llm": 20}), [])      # nobody measured it: the server tells
+        # What runs already has its memory, and nobody can judge what nobody measured or what nvidia-smi does not say.
+        for changes in ({"loaded": ["llm"]}, {"unknown": ["llm"]}, {"gpu_free_gb": None, "gpu_total_gb": None}):
+            with self.subTest(changes):
+                self.assertEqual(self.stops(self.LLM, **{"held": 11.8, **changes}), [])
+
+    def test_two_engines_do_not_fit_a_card_of_12_gb(self):
+        for changes in ({}, {"held": 0.4}, {"held": 10.6, "loaded": ["drama3"]}, {"held": 6.0, "loaded": ["app models"]}):
+            with self.subTest(changes):
+                [text] = self.stops(self.MIXED, **changes)
+                self.assertIn("one engine", text)
+        self.assertEqual(self.stops(self.MIXED, held=2, total=24.0), [])
+        self.assertEqual(self.stops(self.MIXED, held=11.9, loaded=["drama3", "app models"]), [])
+
+    def test_ram_only_warns(self):
+        for changes in ({"ram_free_gb": 20.0}, {"ram_free_gb": 12.0, "ram_total_gb": 15.8}):
+            for stage in (self.LLM, self.DRAMA3):
+                with self.subTest(stage["gpu"], **changes):
+                    self.assertEqual(self.stops(stage, **changes), [])
+                    [text] = self.warnings(stage, **changes)
+                    self.assertRegex(text, rf"\d+\.\d GB of RAM.* {changes['ram_free_gb']:.1f} of "
+                                           rf"{changes.get('ram_total_gb', 47.9):.1f} GB are free")
+        for stage in (self.DESIGN, self.QWEN):      # nobody measured theirs
+            self.assertEqual(stage_plan.preflight(stage, self.room(ram_free_gb=1.0)), [])
+        self.assertEqual(self.warnings(self.LLM, ram_free_gb=1.0, loaded=["llm"]), [])
+
+    def test_disk(self):
+        missing = {**dict.fromkeys(stage_plan.SIZES_GB, 1000.0), "llama.cpp": 0, "llm": 0}
+        [text] = self.stops(self.LLM, there_gb=missing, models_disk_gb=30.0)
+        self.assertRegex(text, r"37\.\d GB of free disk space .*llama\.cpp, llm.* and 30\.0 GB are free")
+        self.assertEqual(self.stops(self.LLM, there_gb=missing, models_disk_gb=40.0), [])
+        self.assertEqual(self.stops(self.LLM, there_gb={**missing, "llama.cpp": 9, "llm": 30.0}, models_disk_gb=6.0), [])   # a part is there
+        self.assertEqual(len(self.stops(self.LLM, there_gb={**missing, "llama.cpp": 9, "llm": 30.0}, models_disk_gb=5.0)), 1)
+        self.assertEqual(self.stops(self.EXPORT, models_disk_gb=0.1), [])
+        # The clips of a render, on the drive of the models or on another one.
+        for changes in ({"models_disk_gb": 3.0}, {"data_disk_gb": 3.0}):
+            self.assertEqual(len(self.stops(self.QWEN, **changes)), 1)
+        self.assertEqual(self.stops(self.QWEN, models_disk_gb=0.1, data_disk_gb=6.0), [])
+
+    def test_another_card_is_a_warning(self):
+        other = {"gpu_name": "NVIDIA GeForce RTX 4070"}
+        self.assertEqual(self.stops(self.LLM, **other), [])
+        self.assertIn("RTX 4070", self.warnings(self.LLM, **other)[0])
+        self.assertEqual(self.warnings(self.EXPORT, **other), [])
+
+    def test_the_gpu_use_of_every_stage(self):
+        ONE = StagePlanTests.ONE
+        for choice, state, expected in (
+                (StagePlanTests.CHOICE, None, {**dict.fromkeys(("script", "review", "compile"), ["llm"]), "design": ["design"], "render": ["drama3"]}),
+                (ONE, None, {"render": ["app models"]}),
+                ({**ONE, "voice_source": "designed_once"}, {**StagePlanTests.STATE, "lines": 0, "design_engine": "pytorch"},
+                 {"design": ["app models"], "render": ["drama3"]}),
+                (StagePlanTests.CHOICE, {**StagePlanTests.STATE, "to_render": ["a"], "routes": {
+                    "A": {"engine": "drama3"}, "B": {"engine": "qwen_custom"}}}, {"render": ["drama3", "app models"]})):
+            with self.subTest(expected):
+                used = {s["name"]: s["gpu"] for s in stage_plan.plan_stages(choice, state) if s["gpu"]}
+                self.assertEqual(used, expected)
+                self.assertLessEqual({part for parts in used.values() for part in parts}, set(stage_plan.PROFILE["per_stage"]))
+
+
+@unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
+class ServerProcessTests(unittest.TestCase):
+    """server_process with real processes of its own."""
+
+    def start(self, code="import time; print(1, flush=True); time.sleep(60)", *args):
+        process = subprocess.Popen([sys.executable, "-c", code, *args], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.said = process.stdout.readline().strip()
+        return process, server_process.identity(process.pid)
+
+    def test_reused_pid_is_not_stopped(self):
+        process, record = self.start()
+        self.assertEqual(record["pid"], process.pid)
+        self.assertEqual(os.path.basename(record["path"]).lower(), "python.exe")
+        for change in ({"created": record["created"] - 1}, {"path": r"C:\models\llama-server.exe"}):
+            with self.subTest(change):
+                self.assertFalse(server_process.stop({**record, **change}))
+                self.assertIsNone(process.poll())
+        self.assertTrue(server_process.stop(record))
+        self.assertIsNotNone(process.wait(5))
+        self.assertFalse(server_process.stop(record))
+        self.assertIsNone(server_process.identity(process.pid))
+
+    def test_what_a_process_started_ends_with_it(self):
+        child = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True); input()"
+        with mock.patch.object(subprocess, "Popen", functools.partial(subprocess.Popen, stdin=subprocess.PIPE)):
+            process, record = self.start(child)
+        self.addCleanup(process.stdin.close)
+        grandchild = server_process.identity(int(self.said))
+        other, _ = self.start()
+        self.assertTrue(server_process.stop(record))
+        self.assertNotEqual(server_process.identity(grandchild["pid"]), grandchild)
+        self.assertIsNone(other.poll())
+
+    def test_a_process_that_windows_protects(self):
+        _, record = self.start()
+        with mock.patch.object(server_process, "_TERMINATE", 0x01000000):      # a right that nobody gets
+            with self.assertRaisesRegex(PermissionError, "administrator"):
+                server_process.stop(record)
+
+    def test_who_listens(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            self.assertNotIn(port, server_process.listeners())
+            server.listen()
+            self.assertEqual(server_process.listeners()[port], os.getpid())
+        self.assertIn((os.getpid(), os.getppid()), [(pid, parent) for pid, parent, _ in server_process.processes()])
 
 
 class _NotebookApp:
@@ -21831,7 +21990,10 @@ class StageRunnerTests(unittest.TestCase):
             "http://app", os.path.join(self.folder, "run.json"),
             {"app": lambda: None, "llm": self.llm, "design": note("start design"), "drama3": note("start drama3")},
             {name: note(f"stop {name}") for name in stage_plan.GPU_SERVERS},
-            lambda name: self.app.events.append(f"download {name}"))
+            lambda name: self.app.events.append(f"download {name}"), self.room)
+
+    def room(self, stage):
+        self.app.events.append(f"room for {' + '.join(stage['gpu']) or 'nothing'}")
 
     def run_choice(self, choice, wanted=None, **changes):
         """(whether the run came to its end, what it printed)"""
@@ -21854,6 +22016,27 @@ class StageRunnerTests(unittest.TestCase):
 
     def requests(self):
         return [path.removeprefix("/api/") for path in self.did("/") if path != "/api/unload"]
+
+    def test_a_stage_without_room_does_not_start(self):
+        self.assertTrue(self.run_choice(self.MULTI)[0])
+        events = [e for e in self.did("room", "stop", "start", "download", "/") if e != "/api/unload"]
+        for stage, ready in (("/api/generate_script", ["stop design", "stop drama3", "room for llm", "download llama.cpp", "download llm", "start llm"]),
+                             ("/api/generate_batch_fast", ["stop llm", "stop design", "room for drama3", "download audio.cpp", "download drama3",
+                                                           "download whisper", "start drama3"])):
+            end = events.index(stage)
+            self.assertEqual(events[end - len(ready):end], ready)
+        os.remove(os.path.join(self.folder, "run.json"))
+        self.app = _NotebookApp()
+
+        def room(stage):
+            if stage["gpu"] == ["drama3"]:
+                raise RuntimeError("The render stage needs 8.8 GB")
+        with mock.patch.object(self, "room", room):
+            done, output = self.run_choice(self.MULTI)
+        self.assertFalse(done)
+        self.assertIn("STOPPED: The render stage needs 8.8 GB", output)
+        self.assertEqual(self.did("start drama3", "download drama3", "/api/generate_batch_fast"), [])
+        self.assertTrue(self.run_choice(self.MULTI)[0])
 
     def test_every_kind_of_run_starts_only_its_servers(self):
         one = ["upload", "generate_script"]
@@ -22003,9 +22186,9 @@ class StageRunnerTests(unittest.TestCase):
         self.app.stages.update(edited=True, to_render=["b"])
         self.app.final = False
         self.assertTrue(self.run_choice(self.MULTI)[0])
-        self.assertEqual(self.did(""), ["stop llm", "stop design", "/api/unload", "download audio.cpp", "download drama3",
-                                        "download whisper", "start drama3", "/api/generate_batch_fast", "download whisper",
-                                        "/api/check_clips", "/api/merge"])
+        self.assertEqual(self.did(""), ["stop llm", "stop design", "/api/unload", "room for drama3", "download audio.cpp",
+                                        "download drama3", "download whisper", "start drama3", "/api/generate_batch_fast",
+                                        "room for nothing", "download whisper", "/api/check_clips", "room for nothing", "/api/merge"])
         self.assertEqual(self.app.latest["audio"]["kind"], "export")
         self.assertEqual(next(j["body"] for j in reversed(self.app.jobs.values()) if j["kind"] == "render"),
                          {"uids": ["b"], "chunks_version": "v", "voice_revision": "r"})
@@ -22530,7 +22713,9 @@ class NotebookTests(unittest.TestCase):
         self.helpers, _, self.system_check = source.partition(self.CHECK)
         exec(compile(self.helpers, "notebook", "exec"), self.nb)
         self.alive, self.started, self.stopped, self.posted, self.running = set(), [], [], [], None
+        self.real = {name: self.nb[name] for name in ("start_process", "stop_process", "process_running", "port_open")}
         self.nb.update(
+            disk_free_gb=lambda path: 500.0, ram_gb=lambda: (47.9, 40.0), other_servers=lambda: [],
             start_process=self.start_process, stop_process=self.stop_process, port_open=lambda port: False,
             process_running=lambda name: 7 if name in self.alive else None, server_health=lambda url: True,
             gpu_memory=lambda: None, http_json=self.http_json, webbrowser=mock.Mock(), print_gpu_memory=lambda: None)
@@ -22602,7 +22787,7 @@ class NotebookTests(unittest.TestCase):
             exec(choice, self.nb)
         self.assertEqual(output.getvalue(), "NEXT: the cell below.\n")
         text = self.call("show_plan", self.nb["CHOICE"])
-        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 67 GB of downloads"):
+        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 70 GB for the downloads and up to 5 GB of audio"):
             self.assertIn(words, text)
         for wrong, words in ((None, "Step 3"), ({**self.nb["CHOICE"], "review": "all"}, "review is 'all'")):
             self.assertRegex(self.call("show_plan", wrong), "^This choice cannot run now: .*" + words)
@@ -22719,9 +22904,183 @@ class NotebookTests(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.nb["find_llama_server"]().parent, "cuda.dll")))
         self.assertEqual(len(asked), 2 + 2 + 2 + 3 + 1)
 
+    # --- What runs, and whose it is
+
+    def use_real_processes(self):
+        """The servers are programs that only wait, at the places of the real ones."""
+        del self.nb["other_servers"]
+        self.nb.update(self.real)
+        exec(compile(self.helpers, "notebook", "exec"), self.nb)
+        self.nb.update(server_health=lambda url: True, gpu_memory=lambda: None, http_json=self.http_json, webbrowser=mock.Mock(),
+                       print_gpu_memory=lambda: None, disk_free_gb=lambda path: 500.0, ram_gb=lambda: (47.9, 40.0), CHOICE=self.CHOICE)
+        for name in ("LLM_PORT", "APP_PORT"):
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0))
+                self.nb[name] = free.getsockname()[1]
+        self.nb["APP_URL"] = f"http://127.0.0.1:{self.nb['APP_PORT']}"
+        self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe",
+                   f"audio.cpp/{self.nb['AUDIOCPP_VERSION']}/bin/audiocpp_server.exe")
+        self.llm, self.audio, self.python = self.nb["find_llama_server"](), self.nb["find_audiocpp_server"](), self.nb["VENV_PY"]
+        for path in (self.llm, self.audio, self.python):
+            shutil.copy(os.environ["COMSPEC"], path)
+
+    WAITS = ["/c", "ping -n 60 127.0.0.1 >nul", "&", "rem"]
+
+    def by_hand(self, path, *args):
+        """A server that something else than this notebook started."""
+        process = subprocess.Popen([str(path), *self.WAITS, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        record = server_process.identity(process.pid)
+        self.addCleanup(process.wait)
+        self.addCleanup(server_process.stop, record)
+        return process
+
+    def test_a_server_is_stopped_only_by_its_own_record(self):
+        self.use_real_processes()
+        self.nb["start_process"]("llm", [self.llm, *self.WAITS], self.root, os.environ.copy(), self.nb["LLM_LOG"])
+        record_path = self.nb["RUN_DIR"] / "llm.pid"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        self.addCleanup(server_process.stop, record)
+        self.assertEqual({**server_process.identity(record["pid"]), "port": self.nb["LLM_PORT"]}, record)
+        self.assertEqual(os.path.normcase(record["path"]), os.path.normcase(os.path.realpath(self.llm)))
+        self.assertEqual(self.nb["process_running"]("llm"), record["pid"])
+        # The PID of a record can be another process by now, and a file of an older notebook has nothing but a PID.
+        for other in ({**record, "created": record["created"] - 1}, {**record, "path": r"C:\other.exe"}, record["pid"], "x", {}):
+            with self.subTest(other):
+                record_path.write_text(json.dumps(other), encoding="utf-8")
+                self.assertIsNone(self.nb["process_running"]("llm"))
+                self.assertFalse(self.nb["stop_process"]("llm"))
+                self.assertFalse(record_path.exists())
+                self.assertIsNotNone(server_process.identity(record["pid"]))
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertTrue(self.nb["stop_process"]("llm"))
+        self.assertIsNone(server_process.identity(record["pid"]))
+        self.assertFalse(self.nb["stop_process"]("llm"))
+
+    def test_the_servers_of_others_are_a_conflict_and_stay(self):
+        self.use_real_processes()
+        llm, tts = self.by_hand(self.llm), self.by_hand(self.audio, self.nb["TTS_CONFIG"].name)
+        app = self.by_hand(self.python, "app.py")
+        for name, process, label in (("stop_llm", llm, "The LLM server"), ("start_llm", llm, "The LLM server"),
+                                     ("stop_tts", tts, "The Drama 3 server")):
+            with self.subTest(name), self.assertRaises(RuntimeError) as raised:
+                self.call(name)
+            for words in (label, f"PID {process.pid}", "stop_everything(others=True)", ".exe"):
+                self.assertIn(words, str(raised.exception))
+        self.call("stop_designer")
+        self.nb["start_process"]("design", [self.audio, *self.WAITS, self.nb["DESIGN_CONFIG"].name], self.root,
+                                 os.environ.copy(), self.nb["DESIGN_LOG"])
+        own = self.nb["process_running"]("design")
+        text = self.call("stop_everything")
+        self.assertIn(f"The voice design server stopped (PID {own}).", text)
+        for process in (llm, tts, app):
+            self.assertRegex(text, rf"PID {process.pid}.*\.exe")
+            self.assertIsNone(process.poll())
+        self.assertIn("stop_everything(others=True)", text)
+        text = self.call("stop_everything", True)
+        for process in (llm, tts, app):
+            self.assertIn(f"stopped (PID {process.pid})", text)
+            self.assertIsNotNone(process.wait(5))
+
+    def test_an_occupied_port_is_a_conflict(self):
+        self.use_real_processes()
+        with socket.socket() as other, mock.patch.object(server_process, "stop") as stop:
+            other.bind(("127.0.0.1", self.nb["LLM_PORT"]))
+            other.listen()
+            with self.assertRaisesRegex(RuntimeError, rf"Port {self.nb['LLM_PORT']} .*PID {os.getpid()}.*python") as raised:
+                self.call("start_llm")
+        self.assertNotIn("stop_everything", str(raised.exception))
+        stop.assert_not_called()
+        self.assertFalse((self.nb["RUN_DIR"] / "llm.pid").exists())
+
+    def test_an_alexandria_that_the_notebook_did_not_start(self):
+        self.use_real_processes()
+        instance = {"data_dir": self.root, "config_path": self.config_path}
+        real = self.nb["http_json"]
+        self.nb["http_json"] = lambda url, *args, **kwargs: instance if url.endswith("/api/instance") else real(url, *args, **kwargs)
+        config_store.save(self.config_path, {})
+        with socket.socket() as other, mock.patch.object(server_process, "stop") as stop:
+            other.bind(("127.0.0.1", self.nb["APP_PORT"]))
+            other.listen(50)
+            self.assertFalse(self.nb["ensure_app"]())
+            self.assertIn("Alexandria is running", self.call("start_app"))
+            for change in ({"data_dir": r"C:\other"}, {"config_path": r"C:\other\config.json"}):
+                instance.update({"data_dir": self.root, "config_path": self.config_path, **change})
+                with self.subTest(change), self.assertRaisesRegex(
+                        RuntimeError, rf"Port {self.nb['APP_PORT']} .*PID {os.getpid()}"):
+                    self.nb["ensure_app"]()
+                self.assertRegex(self.call("show_plan", {**self.CHOICE, "book": ""}), "^This choice cannot run now: Port")
+        stop.assert_not_called()
+
+    # --- Room for a stage
+
+    LLM_STAGE = {"name": "script", "gpu": ["llm"], "downloads": []}
+
+    def card(self, *held):
+        """The GPU memory in use, at each look at it; the last one stays."""
+        held, self.now = list(held), 1000.0
+        self.nb.update(gpu_memory=lambda: ("NVIDIA GeForce RTX 3060", held.pop(0) if len(held) > 1 else held[0], 12.0),
+                       gpu_programs=lambda: ["game.exe"])
+        for name, value in (("sleep", lambda seconds: setattr(self, "now", self.now + seconds)), ("time", lambda: self.now)):
+            patcher = mock.patch.object(self.nb["time"], name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_memory_of_the_server_before_comes_back(self):
+        self.card(11.8, 11.8, 6.0, 2.1)
+        self.assertEqual(self.call("require_room", self.LLM_STAGE).count("Waiting"), 1)
+        self.assertEqual(self.now, 1006)
+        self.card(11.8)
+        with self.assertRaisesRegex(RuntimeError, r"0\.2 of 12\.0 GB are free.*game\.exe"):
+            self.call("require_room", self.LLM_STAGE)
+        self.assertTrue(1060 <= self.now <= 1063, self.now)
+        # Only time can help: not on a full disk.
+        self.card(2.1)
+        self.nb["disk_free_gb"] = lambda path: 3.0
+        with self.assertRaisesRegex(RuntimeError, "disk space"):
+            self.call("require_room", {**self.LLM_STAGE, "downloads": ["llm"]})
+        self.assertEqual(self.now, 1000)
+        with self.assertRaisesRegex(RuntimeError, "disk space"):
+            self.call("get_download", "drama3")
+
+    def test_a_server_starts_only_with_room(self):
+        self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
+        self.nb.update(CHOICE=self.CHOICE, ram_gb=lambda: (47.9, 20.0))
+        self.card(9.0)
+        with self.assertRaisesRegex(RuntimeError, "N_CPU_MOE"):
+            self.call("start_llm")
+        self.assertEqual(self.started, [])
+        self.card(2.1)
+        self.assertEqual(self.call("start_llm").count("WARNING"), 1)        # the RAM
+        self.card(11.8)     # its own memory
+        self.assertIn("runs already", self.call("start_llm"))
+        self.call("require_room", self.LLM_STAGE)
+        self.card(5.0)      # raised as the message says
+        self.call("stop_llm")
+        self.nb["N_CPU_MOE"] = 34
+        self.call("start_llm")
+        self.nb["LLM_NAME"] = "a-small-one"      # nobody measured it
+        self.card(9.0)
+        self.call("start_llm")
+        self.assertEqual(len(self.started), 3)
+
+    def test_the_model_that_alexandria_has_loaded_needs_no_more_room(self):
+        self.card(10.0)
+        self.nb["port_open"] = lambda port: True
+        self.alive.add("app")
+        stage = {"name": "render", "gpu": ["app models"], "downloads": []}
+        for precision in ("bfloat16", None):
+            self.nb["http_json"] = lambda url, **kwargs: {"stages": {"tts": {"precision": precision}}}
+            with self.subTest(precision):
+                if precision:
+                    self.call("require_room", stage)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "2.0 of 12.0 GB are free"):
+                        self.call("require_room", stage)
+
     def test_a_run_uses_the_servers_of_the_notebook(self):
         runner = self.nb["runner"]()
         self.assertEqual({"app", *runner.stop} - {"app models"}, set(runner.start))
+        self.assertIs(runner.room, self.nb["require_room"])
         self.assertEqual(set(runner.start), {"app", *stage_plan.GPU_SERVERS})
         with mock.patch.object(self.nb["stage_runner"].Runner, "run", autospec=True, return_value=True) as run:
             self.call("run_choice", self.CHOICE)
@@ -22743,13 +23102,13 @@ class NotebookTests(unittest.TestCase):
 
     def test_a_pc_with_little_memory_gets_one_warning(self):
         for ram, warnings in ((31.8, 1), (47.9, 0)):
-            self.nb.update(ram_gb=lambda: ram, app_ready=lambda: (True, ""), gpu_memory=lambda: ("RTX", 1.0, 12.0))
+            self.nb.update(ram_gb=lambda: (ram, 9.0), app_ready=lambda: (True, ""), gpu_memory=lambda: ("RTX", 1.0, 12.0))
             out = io.StringIO()
             with self.subTest(ram), contextlib.redirect_stdout(out):
                 exec(compile(self.CHECK + self.system_check, "notebook", "exec"), self.nb)
             text = out.getvalue()
             self.assertEqual(text.count("WARNING"), warnings, text)
-            self.assertEqual("took up to 38.6 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
+            self.assertEqual("took up to 37.7 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
             self.assertTrue(text.endswith("NEXT: Step 3.\n"))
 
 

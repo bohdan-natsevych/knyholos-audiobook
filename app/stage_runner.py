@@ -111,11 +111,11 @@ def _file_sha256(path, what):
 class Runner:
     """`url` of the app, `record`: the file that the runner keeps, `start` and `stop`: {service: function} for the
     services of stage_plan (all but "app models", which the app unloads itself), `download(name)`: get a download of the
-    plan if it is missing."""
+    plan if it is missing, `room(stage)`: raises RuntimeError when this PC has no room for the stage."""
 
-    def __init__(self, url, record, start=None, stop=None, download=lambda name: None):
+    def __init__(self, url, record, start=None, stop=None, download=lambda name: None, room=lambda stage: None):
         self.url, self.record_path = url, Path(record)
-        self.start, self.download = start or {}, download
+        self.start, self.download, self.room = start or {}, download, room
         self.stop = {"app models": self._unload_app_models, **(stop or {})}
 
     # --- The app -------------------------------------------------------------
@@ -406,10 +406,11 @@ class Runner:
               "5. Result in the browser downloads it and makes an M4B.")
 
     def make_ready(self, stage):
-        """Free the GPU of what the stage does not use, get what is missing, and start its services: the one place that
-        does it."""
+        """Free the GPU of what the stage does not use, make sure that there is room for it, get what is missing, and
+        start its services: the one place that does it."""
         for name in stage["stops"]:
             self._start_or_stop(self.stop[name])
+        self._start_or_stop(self.room, stage)
         for name in stage["downloads"]:
             self._start_or_stop(self.download, name)
         for name in stage["services"]:

@@ -134,7 +134,7 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 ### Option D: Local Notebook (Windows, single GPU)
 
-`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38.6 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
+`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. Before it starts one, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
 
 ## First Launch — What to Expect
 
@@ -1059,7 +1059,8 @@ Alexandria/
 │   ├── project.py             # Chunk management & batch generation
 │   ├── parse_voices.py        # Voice extraction
 │   ├── script_stages.py       # What a script and its review were made from
-│   ├── stage_plan.py          # Local notebook: the stages that a choice needs
+│   ├── server_process.py      # Local notebook: which process a server is, and how to stop only that one
+│   ├── stage_plan.py          # Local notebook: the stages that a choice needs, and the memory and disk of each
 │   ├── stage_runner.py        # Local notebook: runs them through the API
 │   ├── config.json            # Runtime configuration (gitignored)
 │   ├── static/index.html      # Web UI

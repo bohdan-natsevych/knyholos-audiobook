@@ -29,6 +29,25 @@ _SERVER_DOWNLOADS = {"llm": ("llama.cpp", "llm"), "design": ("audio.cpp", "desig
 _ENGINE_DOWNLOADS = {"drama3": _SERVER_DOWNLOADS["drama3"], "qwen_base": ("qwen base",), "qwen_custom": ("qwen custom",)}
 SIZES_GB = {"llama.cpp": 0.8, "llm": 35.2, "audio.cpp": 0.9, "drama3": 24.6, "design": 4.2,
             "qwen base": 4.3, "qwen custom": 4.3, "qwen design": 4.3, "whisper": 1.6}
+_UNPACKED_GB = {"llama.cpp": 1.4, "audio.cpp": 1.1}     # beside the zip files, which stay
+
+# The PC that the numbers were measured on: names, not limits. `per_stage`: the most that was in use on it, by what a
+# stage puts on the GPU (its "gpu") and, for the files that it writes, by its name. `vram_gb` is that of the whole card, the
+# desktop included, `ram_gb` that of the server. None or missing: nobody measured it.
+# LLM and Drama 3: production/evidence/n05_llm_selection/runs/ (q4_*.csv, n06_32_*.csv). Voice design: 12.0 GB beside the
+# LLM that had 6.9 GB, and the desktop. Files of a render: a book of 15 hours.
+PROFILE = {
+    "gpu_name_pattern": "RTX 3060", "vram_gb": 12, "ram_gb": 48, "llm_name": "qwen4-35b-a3b",
+    "per_stage": {"llm": {"vram_gb": 11.8, "ram_gb": 37.7}, "drama3": {"vram_gb": 11.8, "ram_gb": 36.5},
+                  "design": {"vram_gb": 5.6, "ram_gb": None}, "app models": {"vram_gb": None, "ram_gb": None},
+                  "render": {"disk_gb": 5}}}
+# How many layers of the model had their experts in RAM then, and what each further one frees on the GPU.
+_LAYERS_IN_RAM = {"llm": 26, "drama3": 32}
+_LAYER_GB = 0.43
+# How much of a measured peak need not be free. The desktop of that PC holds 0.4 to 2.4 GB and the peaks fill the card, but the
+# stages run beside it: Windows moves its memory out of their way. So 3.7 GB held by others stop the LLM and Drama 3, less than
+# the desktop with the server of another stage.
+_DESKTOP_GB = 3.5
 
 ORDER = ("import", "script", "review", "compile", "design", "voice", "render", "checks", "export")
 # What a run that starts over does once, whatever the project has. The voice of one narrator is none of it: voice_state
@@ -99,6 +118,7 @@ def _stage(name, path, body=None, *, server=None, models=False, unloads=None, do
     stops = [other for other in GPU_SERVERS if other != server] if server or models else []
     unloads = bool(server) and not models if unloads is None else unloads
     return {"name": name, "services": ["app", *([server] if server else [])],
+            "gpu": [*([server] if server else []), *(["app models"] if models else [])],
             "stops": stops + (["app models"] if unloads else []),
             "downloads": list(dict.fromkeys([*_SERVER_DOWNLOADS.get(server, ()), *downloads])),
             "api": {"method": "POST", "path": path, "body": body or {}}}
@@ -240,8 +260,8 @@ def lacking_stages(choice: dict, state: dict) -> set[str]:
 
 
 def plan_stages(choice: dict, state: dict | None = None, done=(), skip=()) -> list[dict]:
-    """The stages to run for the choice, in order: {"name", "services": what must run, "stops": what must not (GPU),
-    "downloads": keys of SIZES_GB, "api": {"method", "path", "body"}}.
+    """The stages to run for the choice, in order: {"name", "services": what must run, "gpu": what it puts on the GPU,
+    "stops": what must not run (GPU), "downloads": keys of SIZES_GB, "api": {"method", "path", "body"}}.
 
     Without `state` (project_state) all of them. With it those that the project lacks and those after them, which work
     on their result; a run that starts over (not choice["resume"]) also does what _ANEW names and `done`, the stages
@@ -279,6 +299,73 @@ def one_stage(choice: dict, state: dict, name: str) -> dict:
     return stages[name]
 
 
+def _least_free_gpu_gb(part, layers) -> float:
+    """How much of the card must be free before `part` of a stage goes there. `layers`: how many of its layers have their
+    experts in RAM, None: as many as in the measurement. Fewer count as these: what they take was not measured."""
+    peak = PROFILE["per_stage"][part]["vram_gb"]
+    if peak is None:        # at the least the weights
+        return SIZES_GB["qwen base"]
+    more = max(0, layers - _LAYERS_IN_RAM[part]) if layers else 0
+    return max(0.0, peak - _DESKTOP_GB - more * _LAYER_GB)
+
+
+_NAMES = {"app": "Alexandria", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Alexandria"}
+_LAYER_SETTINGS = {"llm": "N_CPU_MOE", "drama3": "DRAMA3_CPU_EXPERT_LAYERS"}
+
+
+def preflight(stage: dict, available: dict) -> list[dict]:
+    """What a stage (its "name", "gpu" and "downloads") lacks on this PC before it starts: [{"stops": whether it must not
+    start, "waits": whether that can pass by itself when a server has just ended, "text"}].
+
+    `available`: "gpu_name", "gpu_free_gb", "gpu_total_gb" (None: nobody knows) and "gpu_programs", those that use the card;
+    "ram_free_gb", "ram_total_gb"; "models_disk_gb", free where the downloads go, and "data_disk_gb", where the audio goes,
+    None for the same drive; "there_gb" {download: how much of it is there}. Optional: "loaded", the parts of the stage's
+    "gpu" that are there already, "layers" {part: its layers with experts in RAM} and "unknown", parts and downloads other
+    than those that were measured."""
+    unknown, findings = available.get("unknown", ()), []
+    who = f"The {stage['name']} stage" if stage["name"] in ORDER else f"The {stage['name']}"
+
+    def found(text, stops=True, waits=False):
+        findings.append({"stops": stops, "waits": waits, "text": text})
+    parts = [part for part in stage["gpu"] if part not in available.get("loaded", ()) and part not in unknown]
+    free, total = available["gpu_free_gb"], available["gpu_total_gb"]
+    needed = {part: _least_free_gpu_gb(part, available.get("layers", {}).get(part)) for part in parts}
+    if parts and total is not None and PROFILE["gpu_name_pattern"] not in available["gpu_name"]:
+        found(f"the memory that a stage needs was measured on an {PROFILE['gpu_name_pattern']}, and this GPU is "
+              f"{available['gpu_name']}", stops=False)
+    if parts and total is not None and free < sum(needed.values()):
+        text = (f"{who} needs {sum(needed.values()):.1f} GB of free GPU memory, and {free:.1f} of {total:.1f} GB "
+                f"are free. Programs that use the GPU: {', '.join(available['gpu_programs']) or 'none that Windows names'}. ")
+        if len(stage["gpu"]) > 1:
+            text += ("Its lines have voices of Drama 3 and of Qwen, whose models are then on the GPU together. Use one engine for "
+                     'all voices: CLONE_ENGINE = "qwen" in Step 3 (then Step 4), or clone voices in place of the preset voices in 3. Voices.')
+        else:
+            text += "Close those that you do not need" + "".join(
+                f", or raise {_LAYER_SETTINGS[part]} in Step 1 by 4 and run Step 1" for part in parts if part in _LAYER_SETTINGS
+            ) + ". Then run this cell again."
+        found(text, waits=sum(needed.values()) <= total)
+    for part in parts:
+        ram = PROFILE["per_stage"][part]["ram_gb"]
+        if ram and available["ram_free_gb"] < ram:
+            found(f"the {_NAMES[part]} server took up to {ram:.1f} GB of RAM while it was measured; {available['ram_free_gb']:.1f} of "
+                  f"{available['ram_total_gb']:.1f} GB are free. It may swap and be very slow", stops=False)
+    left = {name: gb for name in stage["downloads"] if name not in unknown and (gb := _still_to_get(name, available["there_gb"]))}
+    writes = PROFILE["per_stage"].get(stage["name"], {}).get("disk_gb") or 0
+    drives = [(left, writes, available["models_disk_gb"])] if available["data_disk_gb"] is None else [
+        (left, 0, available["models_disk_gb"]), ({}, writes, available["data_disk_gb"])]
+    for downloads, files, disk in drives:
+        if disk < (need := sum(downloads.values()) + files):
+            what = " and ".join([*([f"downloads ({', '.join(downloads)})"] if downloads else []), *(["its audio"] if files else [])])
+            found(f"{who} needs up to {need:.1f} GB of free disk space for {what}, and {disk:.1f} GB are free. "
+                  "Make room, then run this cell again.")
+    return findings
+
+
+def _still_to_get(name, there_gb) -> float:
+    """How much disk the rest of a download takes, unpacked files included."""
+    return max(0.0, SIZES_GB[name] + _UNPACKED_GB.get(name, 0) - there_gb.get(name, 0))
+
+
 def required_settings(choice: dict, servers: dict) -> dict:
     """The settings that the app must have for a run of the choice. `servers` {service: the settings that lead the app to
     this one}."""
@@ -295,9 +382,8 @@ def required_settings(choice: dict, servers: dict) -> dict:
 def describe(stages: list[dict], present=()) -> list[str]:
     """The plan as text: the stages with their servers, then what is downloaded and how much disk that takes.
     `present`: the downloads that are there."""
-    names = {"app": "Alexandria", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Alexandria"}
-    lines = [f"  {n}. {stage['name']:<7} runs {' + '.join(names[s] for s in stage['services'])}"
-             + (f"; stops {', '.join(names[s] for s in stage['stops'])}" if stage["stops"] else "")
+    lines = [f"  {n}. {stage['name']:<7} runs {' + '.join(_NAMES[s] for s in stage['services'])}"
+             + (f"; stops {', '.join(_NAMES[s] for s in stage['stops'])}" if stage["stops"] else "")
              for n, stage in enumerate(stages, 1)]
     needed = list(dict.fromkeys(name for stage in stages for name in stage["downloads"]))
     missing = [name for name in needed if name not in present]
@@ -305,9 +391,9 @@ def describe(stages: list[dict], present=()) -> list[str]:
     return lines
 
 
-def download_gb(stages: list[dict], present=()) -> float:
-    """How much disk the missing downloads of the plan take."""
-    return sum(SIZES_GB[name] for name in {name for stage in stages for name in stage["downloads"]} - set(present))
+def download_gb(stages: list[dict], there_gb: dict) -> float:
+    """How much disk the rest of the plan's downloads takes, unpacked files included. `there_gb`: see preflight."""
+    return sum(_still_to_get(name, there_gb) for name in {name for stage in stages for name in stage["downloads"]})
 
 
 def settings_changes(current: dict, wanted: dict, prefix="") -> list[tuple]:
