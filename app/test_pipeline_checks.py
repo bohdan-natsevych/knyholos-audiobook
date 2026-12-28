@@ -7089,7 +7089,8 @@ class ClipCheckTests(unittest.TestCase):
             release.wait(5)
             return False, "heard", clip_check.check_result("failed", "misses words", 1)
         checker = clip_check.ClipChecker(lambda job, *result: results.append(result), check_fn=check)
-        job = clip_check.CheckJob("u", "a.wav", "t", "drama3", "English", "whole_line", None, "A line of words.")
+        job = clip_check.CheckJob("u", "a.wav", "t", "drama3", "English", "whole_line", None, "A line of words.",
+                                  second_hearing=True)
         for drop in (False, True):
             with self.subTest(drop=drop):
                 results.clear()
@@ -15663,8 +15664,8 @@ class RenderByUidTests(ProjectAppCase):
         self.assert_clips_belong_to_their_rows()
 
     def whisper(self, check):
-        """Clips are checked by check(text); the second hearing of a clip hears what its first did."""
-        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1}}, self.config)
+        """Clips are checked by check(text), with second hearings; the second one of a clip hears what its first did."""
+        utils.atomic_json_write({"tts": {"check_clips": True, "check_second_hearing": True, "parallel_workers": 1}}, self.config)
         self.new_lines([f"This is line number {n}." for n in range(3)])
         self.pm.clip_checker = clip_check.ClipChecker(
             self.pm._apply_check_result, check_fn=_heard_alike(lambda path, text, language, whole: check(text)))
@@ -19724,9 +19725,10 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(list(result["check_failed"]), uids_at(self.pm, [1]))
         self.assertTrue(any("failed the same way twice" in line and "#2" in line for line in logs))
 
-    def _hearings_of_line_two(self, *answers):
+    def _hearings_of_line_two(self, *answers, second=True):
         """Line 2's hearings answer `answers` in order ((ok, heard, CheckResult) each; then they pass), every other line
-        passes. Returns the decodings that line 2 was heard with, in order."""
+        passes; `second`: tts.check_second_hearing. Returns the decodings that line 2 was heard with, in order."""
+        self._config(check_clips=True, check_second_hearing=second)
         left, decodings = list(answers), []
 
         def check(path, text, language, whole, decoding="default", **kwargs):
@@ -19743,6 +19745,20 @@ class ClipCheckRenderTests(unittest.TestCase):
             result = self.pm.render_with_checks(uids_at(self.pm, [0, 1, 2]),
                                                 lambda idx: self.pm.generate_chunks_batch(idx, 3), 3, log=logs.append)
         return result, logs
+
+    def test_one_hearing_decides_unless_the_setting_asks_for_a_second(self):
+        self.assertIs(config_store.AppConfig().tts.check_second_hearing, False)
+        for state, kind, renders in (("failed", "misses words", 2), ("uncertain", "identifier", 1)):
+            with self.subTest(state=state):
+                change_lines(self.pm, {c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
+                self.pm.engine = _RecordingEngine()
+                decodings = self._hearings_of_line_two(
+                    (False, "Second line ends early.", clip_check.check_result(state, kind, 4)), second=False)
+                result, _ = self._render_logged()
+                self.assertEqual((decodings, len(self.pm.engine.calls)), (["default"] * renders, renders))
+                self.assertEqual((result["check_failed"], len(result["uncertain"])), ({}, renders % 2))
+                self.assertEqual(result["checks"].heard_twice, set())
+                self.assertEqual(project.take_check(self.pm.load_chunks()[1])["hearings"], 1)
 
     def test_unconfirmed_miss_passes_without_rerender(self):
         # M08: a failed hearing is heard again with the second settings; the second hearing passes the take.
@@ -19876,6 +19892,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(len(self.pm.engine.calls), 2)
 
     def test_totals_count_second_hearings_and_uncertain(self):
+        self._config(check_clips=True, check_second_hearing=True)
         unsure = clip_check.check_result("uncertain", "identifier", 1)
 
         def check(path, text, language, whole, decoding="default", **kwargs):

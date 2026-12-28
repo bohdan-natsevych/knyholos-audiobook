@@ -1221,8 +1221,8 @@ def compare_words(expected, heard, language=None, whole=True, confirmed=None):
 
 
 def hears_again(result):
-    """Whether a take whose first hearing found `result` (a CheckResult) is heard a second time: every failed or
-    uncertain one whose kind comes from the words heard."""
+    """Whether a second hearing could change `result` (a CheckResult), what the first one of a take found: every failed
+    or uncertain one whose kind comes from the words heard."""
     return result is not None and result["kind"] not in _NOT_HEARD
 
 
@@ -1271,6 +1271,7 @@ class CheckJob:
     `render_sig`, the `language` it is heard in and the `policy` of that route (routing.Route.check: "ending" or
     "whole_line"). Its result, failure or cancel applies only to a line that still has this take, path and render_sig.
     `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads (0 leaves PyTorch's setting);
+    `second_hearing`: tts.check_second_hearing;
     `rank`: its place in the queue (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
     uid: str
     path: str
@@ -1282,6 +1283,7 @@ class CheckJob:
     text: str
     file: str = ""
     threads: int = 0
+    second_hearing: bool = False
     rank: int = 1
     batch: object = field(default=None, compare=False, repr=False)
 
@@ -1298,10 +1300,10 @@ class ClipChecker:
     receives each result (result: the CheckResult of a clip that is not ok), with error set (and ok None) when the
     check itself could not run. on_busy(True) is called when the first clip is submitted, on_busy(False)
     when none is left without a result.
-    CLAUDE CODE: A take that its first hearing finds wrong (hears_again) is heard a second time with the second
-    decoding settings right away, as part of the same check (second_verdict; `hearings` 2): Whisper mishears, and
-    only a defect heard twice is rendered again. A drop of its job before the second hearing leaves it unheard (ok
-    None), since one hearing is no verdict.
+    CLAUDE CODE: The first hearing decides, unless its job has `second_hearing`: then a take that it finds wrong
+    (hears_again) is heard a second time with the second decoding settings right away, as part of the same check
+    (second_verdict; `hearings` 2), and only a defect heard twice is rendered again. A drop of such a job before the
+    second hearing leaves the take unheard (ok None), since its first hearing alone is no verdict.
     confirmed_fn() gives the hearings of identifiers confirmed for the book: a take that passes with them (settled_check)
     is not heard a second time. Its result stays the one without them.
     """
@@ -1362,7 +1364,7 @@ class ClipChecker:
         """(ok, heard, CheckResult, hearings) of the take of `job`: one hearing, or two (second_verdict)."""
         whole = job.policy == "whole_line"
         ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default")
-        if ok or not hears_again(result):
+        if ok or not job.second_hearing or not hears_again(result):
             return ok, heard, result, 1
         if result["kind"] == "identifier" and judge(job.text, heard, job.language, whole, self._confirmed_fn()) is None:
             return ok, heard, result, 1

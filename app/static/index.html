@@ -250,6 +250,14 @@
                                 <div class="form-text">Times (0-3) lines that fail the check are re-rendered after the others; the last time in halves.</div>
                             </div>
                             <div class="col-md-2">
+                                <label class="form-label">Second Hearing</label>
+                                <div class="form-check mt-1">
+                                    <input class="form-check-input" type="checkbox" id="check-second-hearing">
+                                    <label class="form-check-label" for="check-second-hearing">Hear failed clips twice</label>
+                                </div>
+                                <div class="form-text">Off by default. A clip that failed the check, or that it is uncertain about, is heard once more with other settings (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered.</div>
+                            </div>
+                            <div class="col-md-2">
                                 <label class="form-label">Check CPU Threads</label>
                                 <input type="number" class="form-control" id="check-threads" min="0" max="64" step="1">
                                 <div class="form-text">0 = one per CPU core. Fewer leave the CPU to a TTS server that keeps part of its model in RAM (Drama 3 with CPU expert layers). Applies to the whole app, including local TTS on the CPU.</div>
@@ -1516,7 +1524,7 @@
                 sub_batch_min_size: 'sub-batch-min-size', sub_batch_ratio: 'sub-batch-ratio',
                 sub_batch_max_items: 'sub-batch-max-items', clone_instruct_mode: 'clone-instruct-mode',
                 max_chunk_chars: 'max-chunk-chars', max_new_tokens: 'max-new-tokens', check_clips: 'check-clips',
-                check_retry_passes: 'check-retry-passes', check_threads: 'check-threads',
+                check_retry_passes: 'check-retry-passes', check_second_hearing: 'check-second-hearing', check_threads: 'check-threads',
                 pause_between_speakers_ms: 'pause-between-speakers', pause_same_speaker_ms: 'pause-same-speaker',
                 pause_scene_break_ms: 'pause-scene-break'
             },

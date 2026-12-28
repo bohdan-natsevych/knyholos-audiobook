@@ -679,6 +679,7 @@ class ProjectManager:
             if batch:
                 batch.submitted.add(job.path)
             self.clip_checker.submit(replace(job, batch=batch, threads=config["tts"]["check_threads"],
+                                              second_hearing=config["tts"]["check_second_hearing"],
                                               file=os.path.join(self.root_dir, job.path)), rank)
 
     def _checks_busy(self, busy):
@@ -2944,8 +2945,8 @@ class ProjectManager:
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
-        """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (both hearings
-        found the same kind: clip_check.ClipChecker), after every other line, up to tts.check_retry_passes times. Each
+        """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (with
+        tts.check_second_hearing: both hearings found the same kind, clip_check.ClipChecker), after every other line, up to tts.check_retry_passes times. Each
         retry uses a new random seed; the last one renders the lines in shorter parts joined into one clip
         (_LineRoutes.requests). Lines whose check is uncertain are never rendered again.
 
