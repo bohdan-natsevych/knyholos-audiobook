@@ -20,9 +20,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from typing import Annotated, Any, List, Literal, Optional, Dict
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote
 import re
-import socket
 import time
 import unicodedata
 import queue
@@ -49,6 +48,7 @@ import tts
 import voice_assets
 from character_guide import load_for
 from ref_check import reference_problems
+from runtime_stages import runtime_stage, server_stages
 from speaker_names import similar_speakers
 
 # Import ProjectManager
@@ -397,68 +397,6 @@ async def get_system_stats():
 
 RUNTIME_WAIT_SECONDS = 3     # for PyTorch, whose first import takes longer
 
-def _runtime_stage(process=None, device=None, precision=None, detail=None) -> dict:
-    return {"process": process, "device": device and dataclasses.asdict(device), "precision": precision, "detail": detail}
-
-def _is_this_pc(host: str) -> bool:
-    """Whether `host` of a server's address is this PC, as far as that can be told without a name server."""
-    import psutil
-    addresses = (address.address.split("%")[0] for of_card in psutil.net_if_addrs().values() for address in of_card)
-    return host.startswith("127.") or host in {"localhost", "::1", socket.gethostname().lower(), *addresses}
-
-def _listening_process(url: str) -> tuple[dict | None, str | None]:
-    """The process {"pid", "name"} on this PC that serves `url`, or None and why it is not known. Sends it nothing."""
-    try:
-        import psutil
-    except ImportError:
-        return None, "psutil, which names the processes, is not installed."
-    try:
-        parts = urlsplit(url)
-        host, port = parts.hostname, parts.port or {"http": 80, "https": 443}[parts.scheme]
-    except (ValueError, KeyError):
-        host = None
-    if not host:
-        return None, "Its address in the settings is no URL."
-    if not _is_this_pc(host):
-        return None, f"It is on another machine ({host}), which does not say."
-    try:
-        found = [c for c in psutil.net_connections("tcp") if c.status == psutil.CONN_LISTEN and c.laddr.port == port
-                 and (c.laddr.ip in (host, "0.0.0.0", "::") or host == "localhost" and c.laddr.ip in ("127.0.0.1", "::1"))]
-    except psutil.Error:
-        return None, "The system does not say which process serves its address."
-    if not found:
-        return None, f"It is not running: nothing listens on port {port}."
-    # A server of this address goes before one of every address, as the system does it.
-    pid = min(found, key=lambda c: c.laddr.ip in ("0.0.0.0", "::")).pid
-    if not pid:
-        return None, "The system does not say which process serves its address."
-    try:
-        name = psutil.Process(pid).name()
-    except psutil.Error:
-        name = None
-    return {"pid": pid, "name": name}, None
-
-def _server_stages(urls: Dict[str, str]) -> Dict[str, dict]:
-    """The stages of GET /api/runtime for these servers {stage: URL}."""
-    processes = {stage: _listening_process(url) for stage, url in urls.items()}
-    serving = any(process for process, _ in processes.values())
-    of_process, cards = (devices.cards_of_processes(), devices.cards()) if serving else (None, None)
-
-    def described(process, problem):
-        if not process:
-            return _runtime_stage(detail=problem)
-        uuids = sorted((of_process or {}).get(process["pid"], ()))
-        if of_process is None or cards is None:
-            return _runtime_stage(process, detail="nvidia-smi does not answer, and the server does not say its device and precision.")
-        if len(uuids) != 1 or uuids[0] not in cards:
-            return _runtime_stage(process, detail=(
-                f"It uses {len(uuids)} GPUs: {', '.join(uuids)}." if len(uuids) > 1 else
-                "nvidia-smi names no GPU for this process, and the server does not say its device and precision."))
-        card = cards[uuids[0]]
-        return _runtime_stage(process, devices.Device(None, "cuda", card["name"], uuids[0], card["total_bytes"]), detail=(
-            "The server does not say its precision, nor which part of its model is in RAM."))
-    return {stage: described(*found) for stage, found in processes.items()}
-
 @app.get("/api/runtime")
 async def get_runtime():
     """Where each stage computes: {stage: {"process": {"pid", "name"}, "device", "precision", "detail"}} for the TTS models
@@ -487,12 +425,12 @@ async def get_runtime():
         except devices.DeviceError as e:
             detail = f"No model is loaded, and none can be: {e}"
 
-    stages, _ = await asyncio.gather(asyncio.to_thread(_server_stages, servers), next_device())
+    stages, _ = await asyncio.gather(asyncio.to_thread(server_stages, servers), next_device())
     for stage, design in local.items():
         placement = loaded.get(design)
-        stages[stage] = (_runtime_stage(here, placement.device, placement.precision) if placement else
-                         _runtime_stage(here, device, detail=detail))
-    stages["whisper"] = _runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
+        stages[stage] = (runtime_stage(here, placement.device, placement.precision) if placement else
+                         runtime_stage(here, device, detail=detail))
+    stages["whisper"] = runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
                                        ref_check.is_loaded() else "Not loaded yet: the first clip check loads it.")
     return {"stages": {stage: stages[stage] for stage in ("tts", "whisper", "llm", "drama3", "design")}}
 
