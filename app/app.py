@@ -2357,7 +2357,7 @@ def _start_batch(background_tasks: BackgroundTasks, start: str, request: BatchGe
                  skipped: List[str], empty: List[str], batch_size: int, first_pass) -> jobs.Job:
     """Start a batch render of the lines `uids` of the request, whose other lines are `skipped` and `empty`:
     first_pass(uids, progress_callback=, cancel_check=, results=) renders them, then those that fail their clip check
-    are rendered again (ProjectManager.render_with_checks)."""
+    are rendered again, batch_size lines at a time (ProjectManager.render_with_checks)."""
     def render(job, results):
         def progress(results, total):
             done, failed, left_out = (len(results[key]) for key in ("completed", "failed", "invalidated"))
@@ -2387,7 +2387,8 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     _require_current_voices(request.voice_revision)
     _require_text_integrity()
 
-    workers = config_store.load(CONFIG_PATH).tts.parallel_workers
+    settings = config_store.load(CONFIG_PATH).tts
+    workers = settings.parallel_workers
 
     uids, skipped = _without_fallback_rows(request.uids)
     uids, empty = _without_empty_lines(uids)
@@ -2396,13 +2397,14 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
 
     job = _start_batch(
         background_tasks, f"Starting parallel generation of {total} chunks with {workers} workers...", request, uids,
-        skipped, empty, workers, functools.partial(project_manager.generate_chunks_parallel, max_workers=workers))
+        skipped, empty, settings.batch_lines,
+        functools.partial(project_manager.generate_chunks_parallel, max_workers=workers))
     return {"status": "started", "job_id": job.id, "workers": workers, "total_chunks": total,
             "skipped_fallback": skipped, "skipped_empty": empty}
 
 @app.post("/api/generate_batch_fast")
 async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
-    """Generate multiple chunks using batch TTS API: a Qwen model renders tts.parallel_workers lines in one call.
+    """Generate multiple chunks using batch TTS API: a Qwen model renders several lines in one call.
     `batch_seed` in the reply is the seed of the lines whose voice has none of its own, -1 for a random one.
     `skipped_fallback` and `skipped_empty` in the reply: the uids of the lines left out (_without_fallback_rows,
     _without_empty_lines)."""
@@ -2414,9 +2416,9 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     _require_current_voices(request.voice_revision)
     _require_text_integrity()
 
-    tts = config_store.load(CONFIG_PATH).tts
-    batch_seed = -1 if tts.batch_seed is None else tts.batch_seed  # not set: random
-    batch_size = tts.parallel_workers
+    settings = config_store.load(CONFIG_PATH).tts
+    batch_seed = -1 if settings.batch_seed is None else settings.batch_seed  # not set: random
+    batch_size = settings.batch_lines
 
     uids, skipped = _without_fallback_rows(request.uids)
     uids, empty = _without_empty_lines(uids)
@@ -2722,7 +2724,9 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
 
     language = request.language or config_store.load(CONFIG_PATH).language
     try:
-        wav_path, sr = engine.generate_voice_design(
+        # CLAUDE CODE: In a thread: the model in this process waits for the calls of a render.
+        wav_path, sr = await run_in_threadpool(
+            engine.generate_voice_design,
             description=request.description,
             sample_text=request.sample_text,
             language=language,

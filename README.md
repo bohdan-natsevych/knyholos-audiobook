@@ -181,7 +181,7 @@ The very first batch generation in a session takes longer than subsequent ones:
 | 16 GB | Comfortable for most use cases, batches of 10-20 chunks |
 | 24 GB+ | Full speed, batches of 40-60 chunks with codec compilation |
 
-- If you run out of VRAM, reduce **Parallel Workers** or **Max Chars/Batch** in the Setup tab
+- If you run out of VRAM, reduce **Max Items/Batch** in the Setup tab
 - Close other GPU applications (games, other AI tools) before generating
 - Switching between voice types (Custom → Clone → Design) unloads and reloads models, which temporarily frees VRAM
 
@@ -251,16 +251,16 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 **TTS Settings:**
 - **Device** - The NVIDIA GPU of the Qwen models that run in Alexandria: `auto` (recommended, the first one that PyTorch can use) or `cuda:<index>`. This release renders on no other device; an index that is not there is refused before a render, with the GPUs that are
 - **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
-- **Parallel Workers** - Batch size for fast batch rendering (higher = more VRAM usage)
+- **Max Items/Batch** - The most lines that a Qwen model in Alexandria gets in one call (default: 12; higher = more VRAM usage). It gets fewer when fewer fit the free VRAM; 0 = as many as fit, 16 at most
 - **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
 - **Compile Codec** - Enable `torch.compile` for 3-4x faster batch decoding (adds ~30-60s warmup on first generation)
-- **Sub-batching** - Split batches by text length to reduce wasted GPU compute on padding (enabled by default)
+- **Sub-batching** - Also split batches by text length to reduce wasted GPU compute on padding (enabled by default)
 - **Min Sub-batch Size** - Minimum chunks per sub-batch before allowing a split (default: 4)
 - **Length Ratio** - Maximum longest/shortest text length ratio before forcing a sub-batch split (default: 5)
 - **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
 - **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
-- **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
+- **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Max Items/Batch, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
 - **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
@@ -377,11 +377,11 @@ The default rendering mode. Sends individual TTS calls in parallel using the con
 #### Batch (Fast)
 High-speed rendering that sends multiple lines to the TTS engine in a single batched call. Chunks are sorted by text length and processed in optimized sub-batches to minimize padding waste.
 
-- **3-6x real-time throughput** - With codec compilation enabled, batches of 20-60 chunks process at 3-6x real-time speed
+- **3-6x real-time throughput** - With codec compilation enabled, large batches process at 3-6x real-time speed
 - **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
 - **Random seeds** - The lines of one batched call share one random seed; Drama 3 lines get one each
 - **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones are sequential
-- **Parallel Workers** setting controls batch size (higher values use more VRAM)
+- **Max Items/Batch** setting limits the batch size (higher values use more VRAM). A call that runs out of VRAM fails only its own lines: lower the setting and render them again
 
 ### Result Tab
 Lists every export with its date and length: finals and partial previews, and whether each is of the book as it is now ("current") or of an earlier state ("outdated", with the reason). Every MP3 and M4B can be heard, also an outdated one; only a current final can be downloaded.
@@ -399,7 +399,7 @@ Lists every export with its date and length: finals and partial previews, and wh
 | Setting | Recommended | Notes |
 |---------|-------------|-------|
 | Compile Codec | `true` | 3-4x faster decoding after one-time warmup |
-| Parallel Workers | 20-60 | Higher = more throughput, more VRAM |
+| Max Items/Batch | 12 for 12 GB VRAM | Higher = more throughput, more VRAM |
 | Render Mode | Batch (Fast) | Uses batched TTS calls |
 
 ### Benchmarks
@@ -536,7 +536,7 @@ curl -X POST http://127.0.0.1:4200/api/config \
     "llm": {"base_url": "...", "api_key": "...", "model_name": "..."},
     "tts": {
       "device": "auto",
-      "parallel_workers": 25,
+      "sub_batch_max_items": 12,
       "batch_seed": 12345,
       "compile_codec": true,
       "sub_batch_enabled": true,
@@ -978,12 +978,12 @@ For script generation, non-thinking models work best:
 
 ### Slow batch generation
 - Enable **Compile Codec** in Setup (adds warmup time but 3-4x faster after)
-- Increase **Parallel Workers** (batch size) if VRAM allows
+- Increase **Max Items/Batch** if VRAM allows
 - Use **Batch (Fast)** render mode instead of Standard
 - If you see MIOpen warnings on AMD, these are handled automatically
 
 ### Out of memory errors
-- Reduce **Parallel Workers** (batch size)
+- Reduce **Max Items/Batch**; a line that runs out of memory alone needs a shorter text or a lower **Max New Tokens**
 - Close other GPU-intensive applications
 
 ### Broken or tiny MP3 files (428 bytes)

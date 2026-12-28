@@ -2785,7 +2785,7 @@ class ProjectManager:
 
         Args:
             uids: The lines to generate, by uid
-            batch_size: Number of chunks per batch request
+            batch_size: How many lines the engine gets at a time (TTSConfig.batch_lines); it splits them into calls
             progress_callback: Optional callback(results so far, total) for progress updates
             cancel_check: Optional callable returning True when cancellation is requested
             attempt: 0, or the number of the retry (render_request: a retry has a random seed)
@@ -2898,9 +2898,8 @@ class ProjectManager:
             results["audio_seconds"] += self._clip_seconds(end.fields["audio_path"])
             return check
 
-        # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
-        # line when it is done: its clip is stored and its check starts at once, while
-        # the batch renders on. Its end waits in _unsaved_clips (where a check result
+        # CLAUDE CODE: The engine reports each line when its clip is written: the clip is
+        # stored and its check starts at once, while the batch renders on. Its end waits in _unsaved_clips (where a check result
         # that comes first is applied) and is recorded with the batch.
         def on_item(part):
             uid = line_of[part]

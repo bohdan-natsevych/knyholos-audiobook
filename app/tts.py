@@ -1,3 +1,4 @@
+import functools
 import os
 import re
 import json
@@ -59,6 +60,52 @@ def placements() -> list[Placement]:
         return [placement for engine in _engines if (placement := engine.placement)]
 
 
+def effective_batch_cap(device, lengths, configured, bytes_per_token=None) -> int:
+    """The most lines that one call of a model on `device` may get: `configured` (0: no limit of the user), and not more
+    than fit its free memory. `lengths` are the tokens that each line can take, `bytes_per_token` what one of them takes
+    in the KV cache, None when that is not known. 1 when neither limit is known."""
+    limits = [configured] if configured else []
+    if device.kind == "cuda" and bytes_per_token:
+        memory = devices.memory(device)
+        free = memory["free"] + memory["reserved"] - memory["allocated"]
+        # Every line of a call is padded to the longest. Prefill, codec and fragmentation take as much as the KV cache.
+        limits.append(int(0.8 * free // (max(lengths) * bytes_per_token * 2)))
+    return max(1, min(limits, default=1))
+
+
+class _NoRoom(RuntimeError):
+    """A model does not fit the GPU memory that is free."""
+
+
+def _out_of_memory(error):
+    return "out of memory" in str(error).lower()
+
+
+def _failure(error, lines):
+    """Why a call of a model in this process with this many lines failed, as its lines say it."""
+    if not _out_of_memory(error):
+        return str(error)
+    if lines > 1:
+        return (f"the GPU ran out of memory with {lines} lines in one call: lower Max Items/Batch in Setup and render "
+                f"these lines again")
+    return ("the GPU ran out of memory with one line in the call: stop other programs that use the GPU, split the line or "
+            "lower Max New Tokens in Setup, and render it again")
+
+
+# CLAUDE CODE: Held for each use of a model in this process, whichever engine it belongs to: two calls at the same time
+# would need the memory of both, and torch has one seed for all.
+_model_calls = threading.Lock()
+
+
+def _one_at_a_time(method):
+    """A method that uses a model in this process, under _model_calls."""
+    @functools.wraps(method)
+    def alone(*args, **kwargs):
+        with _model_calls:
+            return method(*args, **kwargs)
+    return alone
+
+
 class TTSEngine:
     """Renders lines and designs voices with the settings `config` (config_store.effective).
 
@@ -89,7 +136,7 @@ class TTSEngine:
         self._sub_batch_enabled = tts_config["sub_batch_enabled"]
         self._sub_batch_min_size = tts_config["sub_batch_min_size"]
         self._sub_batch_ratio = tts_config["sub_batch_ratio"]
-        self._sub_batch_max_items = tts_config["sub_batch_max_items"]  # 0 = auto; 12 fits a 12 GB GPU
+        self._sub_batch_max_items = tts_config["sub_batch_max_items"]  # 0 = as many as fit
 
         # Lazy-loaded backends (guarded by _model_lock to prevent concurrent loads)
         self._model_lock = threading.Lock()
@@ -201,96 +248,37 @@ class TTSEngine:
             return  # skip on NVIDIA/CPU — recompilation cost outweighs benefit
         torch._dynamo.reset()
 
-    def _estimate_max_batch_size(self, model, clone_prompt_tokens=0,
-                                ref_text_chars=0, max_text_chars=0,
-                                max_new_tokens=None):
-        """Estimate how many sequences fit in the free VRAM of the loaded model's device, based on KV cache math.
-
-        Uses the talker's architecture (num_layers, num_kv_heads, head_dim) to
-        calculate KV cache bytes per token, then estimates total tokens per
-        sequence from clone prompt size + text length + max generation length.
-
-        Returns max batch size (>= 1).  Falls back to a large default on CPU
-        or if the model config is inaccessible.
-        """
-        if self.placement.device.kind == "cpu":
-            return 9999
-        max_new_tokens = max_new_tokens or self._max_new_tokens
-
+    def _batch_cap(self, model, text_chars, clone_prompt_tokens=0, ref_text_chars=0):
+        """The most lines that one call of the loaded `model` may get (effective_batch_cap), for lines whose text and
+        instruct have these lengths."""
         try:
             config = model.model.talker.config
-            num_layers = config.num_hidden_layers
-            num_kv_heads = config.num_key_value_heads
             head_dim = config.hidden_size // config.num_attention_heads
+            bytes_per_token = (config.num_hidden_layers * 2 * config.num_key_value_heads * head_dim
+                               * devices.NUMBER_BYTES[self.placement.precision])
         except AttributeError:
-            return 9999  # can't read config, skip estimation
-
-        kv_per_token = num_layers * 2 * num_kv_heads * head_dim * devices.NUMBER_BYTES[self.placement.precision]
-
-        # Total tokens per sequence (worst case: padded to longest + full generation)
+            bytes_per_token = None
         overhead = 10  # role tokens + prefix + special tokens
-        ref_text_tokens = ref_text_chars // 3 if ref_text_chars else 0
-        text_tokens = max_text_chars // 3 if max_text_chars else 0
-        total_tokens = overhead + clone_prompt_tokens + ref_text_tokens + text_tokens + max_new_tokens
+        lengths = [overhead + clone_prompt_tokens + ref_text_chars // 3 + chars // 3 + self._max_new_tokens
+                   for chars in text_chars]
+        cap = effective_batch_cap(self.placement.device, lengths, self._sub_batch_max_items, bytes_per_token)
+        print(f"At most {cap} line(s) in one call on {self.placement.device.torch_name} "
+              f"({max(lengths)} tokens in the longest, Max Items/Batch {self._sub_batch_max_items or 'auto'})")
+        return cap
 
-        # Overhead factor covers prefill activations, codec, allocator fragmentation
-        OVERHEAD_FACTOR = 2.0
-        mem_per_seq = total_tokens * kv_per_token * OVERHEAD_FACTOR
-
-        # Available = driver-level free + PyTorch reserved-but-unallocated
-        memory = devices.memory(self.placement.device)
-        free_total = memory["free"] + memory["reserved"] - memory["allocated"]
-
-        budget = int(free_total * 0.8)
-        max_batch = max(1, int(budget // mem_per_seq))
-
-        print(f"VRAM estimate on {self.placement.device.torch_name}: {free_total / 1e9:.1f}GB free, "
-              f"{total_tokens} tok/seq ({clone_prompt_tokens} prompt + "
-              f"{ref_text_tokens + text_tokens} text + {max_new_tokens} gen), "
-              f"{mem_per_seq / 1e6:.0f}MB/seq -> max_batch={max_batch}")
-
-        return max_batch
-
-    def _build_sub_batches(self, texts, max_items=None):
-        """Split sorted-by-length texts into sub-batches.
-
-        Splits on three criteria (checked in order):
-        1. VRAM item limit: when max_items is set (from _estimate_max_batch_size)
-        2. Length ratio: when longest/shortest > sub_batch_ratio
-        3. Minimum size: ratio splits only happen after sub_batch_min_size items
-
-        Returns list of (start, end) index tuples.
-        """
-        if not self._sub_batch_enabled or len(texts) <= 1:
-            return [(0, len(texts))]
-
-        # Manual cap overrides VRAM estimate when set (take the stricter of the two)
-        if self._sub_batch_max_items > 0:
-            max_items = min(max_items, self._sub_batch_max_items) if max_items else self._sub_batch_max_items
-
+    def _build_sub_batches(self, texts, cap):
+        """Split texts, sorted by length, into the calls of the model: [(start, end)]. No call gets more than `cap`
+        lines. With tts.sub_batch_enabled, a call of at least sub_batch_min_size lines also ends before a line that is
+        more than sub_batch_ratio times as long as its shortest, since every line is padded to the longest."""
         sub_batches = []
-        batch_start = 0
-
+        start = 0
         for i in range(1, len(texts)):
-            shortest = max(len(texts[batch_start]), 1)
-            should_split = False
-
-            # VRAM-estimated item limit (highest priority — based on actual
-            # free GPU memory and per-sequence KV cache cost)
-            if max_items is not None and (i - batch_start) >= max_items:
-                should_split = True
-            # Ratio split: large length disparity wastes padding —
-            # only split after min_size items to preserve parallelism
-            elif (i - batch_start) >= self._sub_batch_min_size:
-                if len(texts[i]) > self._sub_batch_ratio * shortest:
-                    should_split = True
-
-            if should_split:
-                sub_batches.append((batch_start, i))
-                batch_start = i
-
-        sub_batches.append((batch_start, len(texts)))
-        return sub_batches
+            lines, shortest = i - start, max(len(texts[start]), 1)
+            if lines >= cap or (self._sub_batch_enabled and lines >= self._sub_batch_min_size
+                                and len(texts[i]) > self._sub_batch_ratio * shortest):
+                sub_batches.append((start, i))
+                start = i
+        return [*sub_batches, (start, len(texts))]
 
     # ── Lazy initialization ──────────────────────────────────────
 
@@ -516,22 +504,34 @@ class TTSEngine:
         the local directory path directly, bypassing all HF Hub network calls.
         Falls back to normal download on first install when cache is empty.
         If loading from local cache fails (e.g. incomplete snapshot), retries
-        with the model ID so HF Hub can download any missing files.
+        with the model ID so HF Hub can download any missing files. A GPU without
+        room for the model raises _NoRoom at once.
         """
+        def load(source):
+            try:
+                return model_cls.from_pretrained(source, **load_kwargs)
+            except Exception as e:
+                if not _out_of_memory(e):
+                    raise
+                raise _NoRoom(f"the GPU has no room for the model {model_id}: stop other programs that use the GPU, "
+                              f"such as the LLM server, and try again") from e
+
         local_path = TTSEngine._resolve_local_model_path(model_id)
         if local_path:
             print(f"  Loading from local cache: {local_path}")
             try:
-                return model_cls.from_pretrained(local_path, **load_kwargs)
+                return load(local_path)
+            except _NoRoom:
+                raise
             except Exception as e:
                 import traceback
                 print(f"  Warning: Failed to load from local cache: {e}")
                 traceback.print_exc()
                 print(f"  Retrying with model ID (may download missing files)...")
-                return model_cls.from_pretrained(model_id, **load_kwargs)
+                return load(model_id)
         else:
             print(f"  Model not cached locally, downloading {model_id}...")
-            return model_cls.from_pretrained(model_id, **load_kwargs)
+            return load(model_id)
 
     def _unload_other_qwen_models(self, keep):
         """Drop every loaded Qwen3-TTS variant except `keep` and free GPU memory.
@@ -837,7 +837,11 @@ class TTSEngine:
             self._voice_design_client().design(description, sample_text, lang, seed, wav_path)
             info = sf.info(wav_path)
             return info.samplerate, info.duration
+        return self._local_design_to(wav_path, description, sample_text, lang, seed)
 
+    @_one_at_a_time
+    def _local_design_to(self, wav_path, description, sample_text, lang, seed):
+        """_design_to with the model in this process."""
         import torch
 
         model = self._init_local_design()
@@ -858,6 +862,7 @@ class TTSEngine:
 
     # ── LoRA voice generation ────────────────────────────────────
 
+    @_one_at_a_time
     def generate_lora_voice(self, text, instruct_text, voice_data, output_path):
         """Generate audio using a LoRA-finetuned Base model.
 
@@ -982,9 +987,8 @@ class TTSEngine:
             chunks: List of dicts with 'uid', 'speaker' (not an alias) and 'request' (a RenderRequest) keys
             voice_config: Voice configuration dict
             output_dir: Directory to save output files
-            on_item: Optional callback(uid) as soon as one chunk's file is written, for
-                engines that render one chunk at a time (Drama 3); the others report only
-                through the returned lists
+            on_item: Optional callback(uid) as soon as one chunk's file is written. Those files are good
+                also when the call raises, e.g. since the model of the next voices cannot be loaded
 
         Returns:
             dict with 'completed' (list of uids) and 'failed' (list of (uid, error) tuples).
@@ -1010,10 +1014,10 @@ class TTSEngine:
 
         for engine, render in (
                 ("qwen_custom", self._local_batch_custom),
-                ("drama3", lambda *args: self._drama3_batch_clone(*args, on_item)),
+                ("drama3", self._drama3_batch_clone),
                 ("qwen_base", self._local_batch_clone)):
             if by_engine[engine]:
-                batch_results = render(by_engine[engine], voice_config, output_dir)
+                batch_results = render(by_engine[engine], voice_config, output_dir, on_item)
                 results["completed"].extend(batch_results["completed"])
                 results["failed"].extend(batch_results["failed"])
                 self._clear_gpu_cache()
@@ -1024,6 +1028,7 @@ class TTSEngine:
 
     # ── Local backend methods ────────────────────────────────────
 
+    @_one_at_a_time
     def _local_generate_custom(self, request, route, speaker, voice_config, output_path):
         """Generate custom voice audio using local Qwen3-TTS model."""
         try:
@@ -1066,8 +1071,11 @@ class TTSEngine:
             import traceback
             print(f"Error generating custom voice for '{speaker}': {e}")
             traceback.print_exc()
+            if _out_of_memory(e):
+                raise RuntimeError(_failure(e, 1)) from e
             raise
 
+    @_one_at_a_time
     def _local_generate_clone(self, request, route, speaker, voice_config, output_path):
         """Generate voice-cloned audio using local Qwen3-TTS Base model."""
         try:
@@ -1116,17 +1124,19 @@ class TTSEngine:
             import traceback
             print(f"Error generating clone voice for '{speaker}': {e}")
             traceback.print_exc()
+            if _out_of_memory(e):
+                raise RuntimeError(_failure(e, 1)) from e
             raise
 
-    def _local_batch_custom(self, chunks, voice_config, output_dir):
+    @_one_at_a_time
+    def _local_batch_custom(self, chunks, voice_config, output_dir, on_item=None):
         """Batch generate custom voice using native list API with sub-batching, the lines of each seed
         for themselves: one call has one seed.
 
         Autoregressive batch generation runs for as long as the longest sequence.
         Shorter sequences waste compute on padding. To minimize this, chunks are
         sorted by text length and split into sub-batches when the length ratio
-        exceeds the configured threshold. Sub-batching can be disabled entirely
-        via config, in which case everything runs as one batch.
+        exceeds the configured threshold (_build_sub_batches).
         """
         import torch
         import time
@@ -1154,11 +1164,9 @@ class TTSEngine:
         self._clear_gpu_cache()
 
 
-        max_items = self._estimate_max_batch_size(
-            model, max_text_chars=max(len(c["request"].text) for c in chunks),
-        )
+        cap = self._batch_cap(model, [sum(map(len, engine_input(c["request"], c["route"]))) for c in chunks])
         sub_batches = [group[start:end] for group in by_seed.values() for start, end in
-                       self._build_sub_batches([c["request"].text for c in group], max_items=max_items)]
+                       self._build_sub_batches([c["request"].text for c in group], cap)]
 
         print(f"Batch [local]: generating {len(chunks)} chunks "
               f"({sum(len(c['request'].text) for c in chunks)} chars) in {len(sub_batches)} sub-batch(es)...")
@@ -1190,7 +1198,7 @@ class TTSEngine:
                     )
 
                 t_start = time.time()
-                sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
+                sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results, on_item)
                 gen_time = time.time() - t_start
                 total_audio_duration += sb_audio_duration
                 sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1198,8 +1206,7 @@ class TTSEngine:
 
             except Exception as e:
                 print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                for uid in sb_uids:
-                    results["failed"].append((uid, f"Batch error: {e}"))
+                self._fail_call(sb_uids, e, results)
 
             # Free GPU memory between sub-batches to prevent VRAM exhaustion
             self._clear_gpu_cache()
@@ -1212,8 +1219,15 @@ class TTSEngine:
 
         return results
 
-    def _save_batch_wav(self, wav, sr, uid, output_dir, results):
-        """Save one batch result as temp_batch_{uid}.wav; returns its seconds (0 on failure)."""
+    @staticmethod
+    def _fail_call(uids, error, results):
+        """Put the lines of a call that failed into `results`, except those that are there already."""
+        there = {*results["completed"], *(uid for uid, _ in results["failed"])}
+        results["failed"] += [(uid, f"Batch error: {_failure(error, len(uids))}") for uid in uids if uid not in there]
+
+    def _save_batch_wav(self, wav, sr, uid, output_dir, results, on_item=None):
+        """Save one batch result as temp_batch_{uid}.wav and report it to on_item(uid); returns its seconds (0 on
+        failure)."""
         try:
             output_path = os.path.join(output_dir, f"temp_batch_{uid}.wav")
             audio = self._concat_audio(wav)
@@ -1223,15 +1237,17 @@ class TTSEngine:
                 results["failed"].append((uid, self._cut_off_message(seconds)))
                 return 0.0
             self._save_wav(audio, sr, output_path)
-            results["completed"].append(uid)
-            return seconds
         except Exception as e:
             print(f"    Error saving chunk {uid}: {e}")
             results["failed"].append((uid, str(e)))
             return 0.0
+        results["completed"].append(uid)
+        if on_item:
+            on_item(uid)
+        return seconds
 
-    def _run_sub_batch(self, generate, sb_uids, output_dir, results):
-        """Run one sub-batch and save one clip per request; returns seconds of audio.
+    def _run_sub_batch(self, generate, sb_uids, output_dir, results, on_item=None):
+        """Run one sub-batch and save one clip per request (_save_batch_wav); returns seconds of audio.
 
         generate(positions) renders the sub-batch items at those positions and
         returns (wavs, sample_rate). A model reply that does not hold exactly one
@@ -1240,7 +1256,7 @@ class TTSEngine:
         """
         wavs_list, sr = generate(list(range(len(sb_uids))))
         if wavs_list is not None and len(wavs_list) == len(sb_uids):
-            return sum(self._save_batch_wav(wav, sr, uid, output_dir, results)
+            return sum(self._save_batch_wav(wav, sr, uid, output_dir, results, on_item)
                        for wav, uid in zip(wavs_list, sb_uids))
         got = "no" if wavs_list is None else len(wavs_list)
         print(f"    Model returned {got} waveform(s) for {len(sb_uids)} requests; "
@@ -1250,15 +1266,16 @@ class TTSEngine:
             try:
                 wavs_one, sr_one = generate([pos])
             except Exception as e:
-                results["failed"].append((uid, f"Single retry error: {e}"))
+                results["failed"].append((uid, f"Single retry error: {_failure(e, 1)}"))
                 continue
             if wavs_one is None or len(wavs_one) != 1:
                 results["failed"].append((uid, "Model returned no waveform for this line"))
                 continue
-            seconds += self._save_batch_wav(wavs_one[0], sr_one, uid, output_dir, results)
+            seconds += self._save_batch_wav(wavs_one[0], sr_one, uid, output_dir, results, on_item)
         return seconds
 
-    def _local_batch_clone(self, chunks, voice_config, output_dir):
+    @_one_at_a_time
+    def _local_batch_clone(self, chunks, voice_config, output_dir, on_item=None):
         """Batch generate clone voices, grouped by speaker and seed.
 
         Chunks sharing the same speaker (same reference audio) and seed are batched
@@ -1287,7 +1304,7 @@ class TTSEngine:
             except Exception as e:
                 print(f"  Error building clone prompt for '{speaker}': {e}")
                 for chunk in group:
-                    results["failed"].append((chunk["uid"], str(e)))
+                    results["failed"].append((chunk["uid"], _failure(e, 1)))
                 continue
 
             if self._warmup_needed:
@@ -1300,13 +1317,11 @@ class TTSEngine:
             texts, instructs = zip(*(engine_input(c["request"], c["route"]) for c in group))
             uids = [c["uid"] for c in group]
 
-            # Estimate max batch size from VRAM + clone prompt overhead
             clone_tokens = prompt[0].ref_code.shape[0] if prompt[0].ref_code is not None else 0
             ref_text_chars = len(prompt[0].ref_text) if prompt[0].ref_text else 0
-            max_items = self._estimate_max_batch_size(
-                model, clone_tokens, ref_text_chars, len(texts[-1]),
-            )
-            sub_batches = self._build_sub_batches(texts, max_items=max_items)
+            cap = self._batch_cap(model, [len(text) + len(instruct) for text, instruct in zip(texts, instructs)],
+                                  clone_tokens, ref_text_chars)
+            sub_batches = self._build_sub_batches(texts, cap)
 
             print(f"Batch [clone] speaker='{speaker}', seed={seed}: {len(texts)} chunks "
                   f"in {len(sub_batches)} sub-batch(es)")
@@ -1336,7 +1351,7 @@ class TTSEngine:
                         )
 
                     t_start = time.time()
-                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
+                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results, on_item)
                     gen_time = time.time() - t_start
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1344,8 +1359,7 @@ class TTSEngine:
 
                 except Exception as e:
                     print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                    for uid in sb_uids:
-                        results["failed"].append((uid, f"Batch error: {e}"))
+                    self._fail_call(sb_uids, e, results)
 
                 self._clear_gpu_cache()
 
@@ -1357,7 +1371,8 @@ class TTSEngine:
 
         return results
 
-    def _local_batch_lora(self, chunks, voice_config, output_dir, batch_seed=-1):
+    @_one_at_a_time
+    def _local_batch_lora(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
         """Batch generate LoRA voices, grouped by adapter.
 
         Chunks sharing the same adapter are batched together through
@@ -1434,7 +1449,7 @@ class TTSEngine:
             except Exception as e:
                 print(f"  Error loading LoRA adapter {os.path.basename(adapter_path)}: {e}")
                 for chunk in group:
-                    results["failed"].append((chunk["uid"], str(e)))
+                    results["failed"].append((chunk["uid"], _failure(e, 1)))
                 continue
 
             if self._warmup_needed:
@@ -1457,13 +1472,11 @@ class TTSEngine:
             instructs_raw = [instructs_raw[i] for i in sort_order]
             uids = [uids[i] for i in sort_order]
 
-            # Estimate max batch size from VRAM + clone prompt overhead
             clone_tokens = prompt[0].ref_code.shape[0] if prompt[0].ref_code is not None else 0
             ref_text_chars = len(prompt[0].ref_text) if prompt[0].ref_text else 0
-            max_items = self._estimate_max_batch_size(
-                model, clone_tokens, ref_text_chars, len(texts[-1]),
-            )
-            sub_batches = self._build_sub_batches(texts, max_items=max_items)
+            cap = self._batch_cap(model, [len(text) + len(instruct) for text, instruct in zip(texts, instructs_raw)],
+                                  clone_tokens, ref_text_chars)
+            sub_batches = self._build_sub_batches(texts, cap)
 
             print(f"Batch [lora] adapter='{os.path.basename(adapter_path)}': {len(texts)} chunks "
                   f"in {len(sub_batches)} sub-batch(es)")
@@ -1495,7 +1508,7 @@ class TTSEngine:
                         )
 
                     t_start = time.time()
-                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results)
+                    sb_audio_duration = self._run_sub_batch(generate, sb_uids, output_dir, results, on_item)
                     gen_time = time.time() - t_start
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
@@ -1503,8 +1516,7 @@ class TTSEngine:
 
                 except Exception as e:
                     print(f"  Sub-batch {sb_idx+1} failed: {e}")
-                    for uid in sb_uids:
-                        results["failed"].append((uid, f"Batch error: {e}"))
+                    self._fail_call(sb_uids, e, results)
 
                 self._clear_gpu_cache()
 

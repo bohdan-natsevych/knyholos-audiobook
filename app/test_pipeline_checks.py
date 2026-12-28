@@ -6946,10 +6946,10 @@ class DeviceTests(unittest.TestCase):
 
     def estimate(self, setting, precision="bfloat16"):
         """How many lines the engine puts into one call of a model that is loaded on this device."""
-        engine = tts.TTSEngine(_settings(device=setting))
+        engine = tts.TTSEngine(_settings(device=setting, sub_batch_max_items=0))
         engine.placement = tts.Placement("model", devices.resolve(setting), precision)
         with contextlib.redirect_stdout(io.StringIO()):
-            return engine._estimate_max_batch_size(self.MODEL, max_text_chars=300)
+            return engine._batch_cap(self.MODEL, [300])
 
     def test_every_card_has_its_own_memory(self):
         cuda = self.torch(_card(0), _card(1, free=100 * 10 ** 6, reserved=80 * 10 ** 6, allocated=30 * 10 ** 6)).cuda
@@ -7191,13 +7191,13 @@ class TTSSettingsTests(unittest.TestCase):
         engine._lora_prompt_cache[adapter] = [types.SimpleNamespace(ref_code=None, ref_text="")]
         engine._warmup_needed = False
 
-        def run_sub_batch(generate, indices, output_dir, results):
+        def run_sub_batch(generate, indices, output_dir, results, on_item):
             generate(list(range(len(indices))))
             return 0.0
 
         import torch
         with (mock.patch.object(engine, "_init_local_lora", lambda path: model),
-              mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
+              mock.patch.object(engine, "placement", tts.Placement("model", devices.CPU, "float32")),
               mock.patch.object(engine, "_run_sub_batch", run_sub_batch),
               mock.patch.object(torch, "manual_seed", seeds.append),
               contextlib.redirect_stdout(io.StringIO())):
@@ -7229,7 +7229,7 @@ class TTSSettingsTests(unittest.TestCase):
         chunks = [{"uid": n, "speaker": "A", "request": _request(text)} for n, text in enumerate(lines)]
         with (mock.patch.object(engine, "_init_local_clone", lambda: types.SimpleNamespace(generate_voice_clone=generate)),
               mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
-              mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
+              mock.patch.object(engine, "placement", tts.Placement("model", devices.CPU, "float32")),
               contextlib.redirect_stdout(io.StringIO())):
             engine.generate_voice(_request(lines[0]), "A", voices, os.path.join(out, "a.wav"))
             result = engine.generate_batch(chunks, voices, out)
@@ -9973,12 +9973,15 @@ class _CapturedRequests:
     def __init__(self, engine):
         import torch
         self.sent, self.calls, self._seed = [], 0, None
+        self.sizes = []     # lines of each call of a model
+        self.before_call = lambda texts: None
         self.patches = [
+            mock.patch.object(engine, "placement", tts.Placement("model", devices.CPU, "float32")),
             mock.patch.object(engine, "_drama3", self),
             mock.patch.object(engine, "_init_local_custom", lambda: self),
             mock.patch.object(engine, "_init_local_clone", lambda: self),
             mock.patch.object(engine, "_get_clone_prompt", lambda *a: [types.SimpleNamespace(ref_code=None, ref_text="")]),
-            mock.patch.object(engine, "_estimate_max_batch_size", lambda *a, **k: 10),
+            mock.patch.object(engine, "_init_local_lora", lambda path: self),
             mock.patch.object(engine, "_warmup_needed", False),
             mock.patch.object(torch, "manual_seed", self._set_seed)]
 
@@ -10009,6 +10012,8 @@ class _CapturedRequests:
     def _generate(self, text, instructs):
         self.calls += 1
         texts = [text] if isinstance(text, str) else text
+        self.sizes.append(len(texts))
+        self.before_call(texts)
         self.sent += [(t, i or "", self._seed) for t, i in zip(texts, instructs or [""] * len(texts))]
         self._seed = None
         return [np.full(2400, 0.1, dtype=np.float32) for _ in texts], 24000
@@ -10018,6 +10023,117 @@ class _CapturedRequests:
 
     def generate_voice_clone(self, text, instruct_ids=None, **kwargs):
         return self._generate(text, instruct_ids)
+
+
+class BatchCapTests(unittest.TestCase):
+    """How many lines one call of a model in this process gets."""
+    ROOM, FULL = 10 ** 12, 10 ** 6      # free bytes: for any number of lines, for not even one
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        _write_tone(os.path.join(self.root, "ref_sample.wav"))
+        utils.atomic_json_write({"ref_sample_text": "Ref."}, os.path.join(self.root, "training_meta.json"))
+        self.voices = {"custom": {"type": "custom", "voice": "Ryan"}, "clone": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."},
+                       "lora": {"type": "lora", "adapter_path": self.root}}
+
+    @contextlib.contextmanager
+    def engine(self, free=ROOM, **cfg):
+        """(engine, its _CapturedRequests), its models loaded on a GPU with this much free memory."""
+        engine = tts.TTSEngine(_settings(clone_engine="qwen", **cfg))
+        with (contextlib.redirect_stdout(io.StringIO()), _CapturedRequests(engine) as captured,
+              mock.patch.object(engine, "placement", tts.Placement("model", GPU, "bfloat16")),
+              mock.patch.object(devices, "memory", lambda device: {"free": free, "reserved": 0, "allocated": 0})):
+            captured.model = DeviceTests.MODEL.model
+            engine._lora_prompt_cache[self.root] = [types.SimpleNamespace(ref_code=None, ref_text="")]
+            yield engine, captured
+
+    def sizes(self, voice, texts, **cfg):
+        """The lines of each call for a batch of these texts in the voice, all of which are rendered."""
+        with self.engine(**cfg) as (engine, captured):
+            chunks = [{"uid": n, "speaker": voice, "text": text, "request": _request(text)} for n, text in enumerate(texts)]
+            render = engine._local_batch_lora if voice == "lora" else engine.generate_batch
+            result = render(chunks, self.voices, self.root)
+            self.assertEqual((sorted(result["completed"]), result["failed"]), (list(range(len(texts))), []))
+            return captured.sizes
+
+    def test_the_cap_is_the_smaller_of_the_setting_and_what_fits(self):
+        def cap(lengths, configured, per_token=10 ** 6, device=GPU, free=900, reserved=300, allocated=200):
+            memory = {"free": free * 10 ** 6, "reserved": reserved * 10 ** 6, "allocated": allocated * 10 ** 6}
+            with mock.patch.object(devices, "memory", lambda asked: memory if asked is GPU else self.fail("asked the CPU")):
+                return tts.effective_batch_cap(device, lengths, configured, per_token)
+        # 80 % of 1000 MB, a line of 100 tokens takes 200 MB: 4 lines, as long as the longest.
+        self.assertEqual([cap([5, 100, 7], configured) for configured in (0, 2, 4, 12)], [4, 2, 4, 4])
+        self.assertEqual(cap([100], 12, free=0, reserved=0, allocated=0), 1)
+        self.assertEqual(cap([10 ** 6], 0), 1)
+        # What fits is not known.
+        self.assertEqual([cap([100], configured, per_token=None) for configured in (0, 3)], [1, 3])
+        self.assertEqual([cap([100], configured, device=devices.CPU) for configured in (0, 3)], [1, 3])
+
+    def test_no_call_of_a_model_gets_more_lines_than_the_cap(self):
+        lines = [f"Line {n}." for n in range(6)]
+        for voice in self.voices:
+            for grouping in (False, True):
+                for configured, free, sizes in ((2, self.ROOM, [2, 2, 2]), (2, self.FULL, [1] * 6), (4, self.ROOM, [4, 2]),
+                                                (0, self.FULL, [1] * 6), (0, self.ROOM, [6])):
+                    with self.subTest(voice=voice, grouping=grouping, configured=configured, free=free):
+                        self.assertEqual(self.sizes(voice, lines, free=free, sub_batch_enabled=grouping,
+                                                    sub_batch_max_items=configured, parallel_workers=6), sizes)
+
+    def test_lines_are_grouped_by_length_only_with_sub_batching(self):
+        texts = ["Yes."] * 4 + ["A much longer line that takes its time."] * 2
+        for voice in self.voices:
+            with self.subTest(voice):
+                self.assertEqual(self.sizes(voice, texts, sub_batch_enabled=True), [4, 2])
+                self.assertEqual(self.sizes(voice, texts, sub_batch_enabled=False), [6])
+
+    def test_calls_of_the_models_in_this_process_run_one_at_a_time(self):
+        """Each fits the GPU alone; together they do not, and the seed is torch's, one for all."""
+        active, most, guard = 0, 0, threading.Lock()
+
+        def slow(texts):
+            nonlocal active, most
+            with guard:
+                active += 1
+                most = max(most, active)
+            time.sleep(0.05)
+            with guard:
+                active -= 1
+
+        with self.engine() as (engine, captured):
+            captured.before_call = slow
+            jobs_ = [threading.Thread(target=engine.generate_voice, args=(_request("Yes."), voice, self.voices,
+                                                                         os.path.join(self.root, f"{voice}{n}.wav")))
+                     for voice in ("custom", "clone") for n in range(2)]
+            jobs_.append(threading.Thread(target=engine.generate_batch, args=(
+                [{"uid": n, "speaker": "custom", "request": _request("No.")} for n in range(2)], self.voices, self.root)))
+            for job in jobs_:
+                job.start()
+            for job in jobs_:
+                job.join()
+            self.assertEqual((len(captured.sizes), most), (5, 1))
+
+    def test_drama3_gets_one_line_at_a_time(self):
+        server = _FakeDrama3Server()
+        self.addCleanup(server.close)
+        engine = tts.TTSEngine(_settings(drama3_url=server.url, sub_batch_max_items=6, parallel_workers=6))
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = engine.generate_batch([{"uid": n, "speaker": "clone", "request": _request("Yes.")} for n in range(3)],
+                                           self.voices, self.root)
+        self.assertEqual((result["completed"], len(server.bodies), server.max_active), ([0, 1, 2], 3, 1))
+
+    def test_a_model_that_has_no_room_is_not_loaded_twice(self):
+        """The second try is for files that are missing in the cache."""
+        import torch
+        loads = []
+
+        def full(path, **kwargs):
+            loads.append(path)
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+        with (mock.patch.object(tts.TTSEngine, "_resolve_local_model_path", lambda model_id: "cached"),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "no room for the model")):
+            tts.TTSEngine._load_model(types.SimpleNamespace(from_pretrained=full), "model", {})
+        self.assertEqual(loads, ["cached"])
 
 
 class RenderRequestTests(unittest.TestCase):
@@ -10104,13 +10220,90 @@ class RenderRequestTests(unittest.TestCase):
         rows = [(s, f"Строка {n}.", "") for n, s in enumerate("AABBC")]
         custom = {"type": "custom", "voice": "Ryan"}
         voices = {"A": custom, "B": {**custom, "voice": "Serena"}, "C": {**custom, "seed": 7}}
-        sent, lines, calls = self.rendered(voices, rows, "batch", sub_batch_enabled=False, parallel_workers=5)
+        sent, lines, calls = self.rendered(voices, rows, "batch", sub_batch_enabled=False)
         by_text = {s[0]: s[2] for s in sent}
         self.assertEqual([by_text[c["text"]] for c in lines], [c["clip_seed"] for c in lines])
         # batch_size 4 of `rendered`: the lines 0-3 share a drawn seed, the last one has its own call.
         self.assertEqual((len({c["clip_seed"] for c in lines[:4]}), lines[4]["clip_seed"], calls), (1, 7, 2))
         sent, lines, _ = self.rendered({s: self.clone for s in "ABC"}, rows, "batch")
         self.assertEqual(len({c["clip_seed"] for c in lines}), 5)      # Drama 3 renders line by line
+
+    def assert_kept(self, pm, lines):
+        """The clips of these lines are where the lines say, and nothing else is left of the render."""
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "voicelines"))),
+                         sorted(os.path.basename(c["audio_path"]) for c in lines))
+        self.assertEqual([name for name in os.listdir(self.root) if name.startswith("temp_")], [])
+
+    def test_a_call_that_runs_out_of_gpu_memory_costs_only_its_own_lines(self):
+        import torch
+        oom = "CUDA out of memory. Tried to allocate 2.00 GiB."
+        voices = {"A": {"type": "custom", "voice": "Ryan", "seed": 3}, "B": self.clone}
+        for most, advice in ((2, "lower Max Items/Batch in Setup and render these lines again"), (1, "lower Max New Tokens")):
+            with self.subTest(most):
+                shutil.rmtree(os.path.join(self.root, "voicelines"), ignore_errors=True)
+                self.rendered(voices, [("A", f"Line {n}.", "") for n in range(6)], "line")
+                shutil.rmtree(os.path.join(self.root, "voicelines"))
+                utils.atomic_json_write({"tts": {"check_clips": False, "sub_batch_max_items": most, "sub_batch_enabled": False}},
+                                        self.config)
+                pm = project.ProjectManager(self.root)
+                write_lines(pm, [{**c, "status": "pending", "audio_path": None} for c in pm.load_chunks()])
+
+                def full(texts):
+                    if "Line 2." in texts:
+                        raise torch.cuda.OutOfMemoryError(oom)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    engine, _ = pm.engine_and_settings()
+                    with _CapturedRequests(engine) as captured:
+                        captured.before_call, placement = full, engine.placement
+                        results = pm.generate_chunks_batch([f"u{n}" for n in range(6)], 6)
+                        # The same engine and model, nothing smaller tried behind the user's back.
+                        self.assertEqual((captured.sizes, engine.placement, pm.engine), ([most] * (6 // most), placement, engine))
+                        lines = pm.load_chunks()
+                        lost = ["u2", "u3"][:most]
+                        self.assertEqual([uid for uid, _ in results["failed"]], lost)
+                        self.assertEqual([c["uid"] for c in lines if c["status"] == "error"], lost)
+                        for uid in lost:
+                            error = lines[int(uid[1])]["error"]
+                            self.assertIn("ran out of memory", error)
+                            self.assertIn(advice, error)
+                        done = [c for c in lines if c["status"] == "done"]
+                        self.assert_kept(pm, done)
+                        captured.before_call = lambda texts: None
+                        pm.generate_chunks_batch(lost, 6)
+                lines = pm.load_chunks()
+                self.assertEqual([(c["status"], c.get("error")) for c in lines], [("done", None)] * 6)
+                self.assertEqual([c["audio_path"] for c in lines if c["uid"] not in lost], [c["audio_path"] for c in done])
+                self.assert_kept(pm, lines)
+
+    def test_a_line_alone_that_runs_out_of_gpu_memory_says_what_to_do(self):
+        import torch
+        for voice, engine_name in (({"type": "custom", "voice": "Ryan"}, "drama3"), (self.clone, "qwen")):
+            with self.subTest(voice["type"]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.rendered({"A": voice}, [("A", "Line.", "")], "line", clone_engine=engine_name)
+                pm = project.ProjectManager(self.root)
+                engine, _ = pm.engine_and_settings()
+                with _CapturedRequests(engine) as captured:
+                    captured.before_call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory."))
+                    pm.generate_chunk_audio("u0")
+                self.assertIn("lower Max New Tokens", pm.load_chunks()[0]["error"])
+
+    def test_clips_are_kept_when_the_next_model_cannot_be_loaded(self):
+        """One call of the engine renders with two models; the second one breaks it off."""
+        voices = {"A": {"type": "custom", "voice": "Ryan"}, "B": self.clone}
+        rows = [("A", "One.", ""), ("A", "Two.", ""), ("B", "Three.", "")]
+        self.rendered(voices, rows, "line", clone_engine="qwen")
+        shutil.rmtree(os.path.join(self.root, "voicelines"))
+        pm = project.ProjectManager(self.root)
+        write_lines(pm, [{**c, "status": "pending", "audio_path": None} for c in pm.load_chunks()])
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine, _ = pm.engine_and_settings()
+            with (_CapturedRequests(engine),
+                  mock.patch.object(engine, "_init_local_clone", side_effect=RuntimeError("CUDA out of memory."))):
+                with self.assertRaises(RuntimeError):
+                    pm.generate_chunks_batch(["u0", "u1", "u2"], 6)
+        lines = pm.load_chunks()
+        self.assertEqual([c["status"] for c in lines], ["done", "done", "error"])
+        self.assert_kept(pm, lines[:2])
 
     ENGLISH = ("The road went on along the river, and nobody said a word for a long time. " * 7)[:488].strip() + "!"
     RUSSIAN = ("Дорога шла вдоль реки, и до́лго никто не говорил ни слова [так было всегда]. " * 7).strip()
@@ -12133,7 +12326,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_a_failed_write_or_batch_leaves_no_line_generating(self):
         app, real = self.app, project.atomic_json_write
-        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
 
         def locked_from(first, last):
             """Writes number first..last of chunks.json fail."""
@@ -12386,6 +12579,17 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(r.status_code, 409, r.text)
         self.assertIn("cuda:0 (Card 0)", r.json()["detail"])
 
+    def test_requests_are_answered_while_a_voice_design_preview_waits_for_the_model(self):
+        """The model in this process renders one call at a time, and a batch can take minutes."""
+        def on_a_thread(**kwargs):
+            with self.assertRaises(RuntimeError, msg="it blocks the event loop"):
+                asyncio.get_running_loop()
+            raise ValueError("rendered on a thread")
+        self.pm.engine.generate_voice_design = on_a_thread
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = self.request("POST", "/api/voice_design/preview", {"description": "Low.", "sample_text": "Hello."})
+        self.assertEqual(r.json()["detail"], "rendered on a thread")
+
     def runtime(self, listening=(), cards=("GPU-00000000-aaaa, 100, 12288, Card 0",), apps=(), **tts_cfg):
         """The stages of GET /api/runtime while the processes `listening` [(port, pid)] serve, by what nvidia-smi says."""
         utils.atomic_json_write({"llm": {"base_url": tts_cfg.pop("llm", "http://localhost:8080/v1")}, "tts": tts_cfg}, self.config)
@@ -12473,7 +12677,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_a_cancelled_batch_keeps_what_is_rendered_and_the_line_of_another_render(self):
         """The first line of the batch is rendering when it is cancelled, the second in a render of its own."""
-        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         for name in ("generate_batch_endpoint", "generate_batch_fast_endpoint"):
             started, finish, real = threading.Event(), threading.Event(), _Engine.generate_voice
             change_lines(self.pm, {c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
@@ -12507,7 +12711,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def slow_whisper(self):
         """Five lines whose clips are checked, by a Whisper that hears nothing before the returned event is set."""
-        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": True, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"mode": "local", "check_clips": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         texts = [f"This is line number {n}." for n in range(5)]
         write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": "A", "text": text, "instruct": "", "status": "pending"}
                              for n, text in enumerate(texts)])
@@ -16000,7 +16204,7 @@ class RenderByUidTests(ProjectAppCase):
 
     def whisper(self, check):
         """Clips are checked by check(text), with second hearings; the second one of a clip hears what its first did."""
-        utils.atomic_json_write({"tts": {"check_clips": True, "check_second_hearing": True, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"check_clips": True, "check_second_hearing": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         self.new_lines([f"This is line number {n}." for n in range(3)])
         self.pm.clip_checker = clip_check.ClipChecker(
             self.pm._apply_check_result, check_fn=_heard_alike(lambda path, text, language, whole: check(text)))
@@ -16154,7 +16358,7 @@ class RenderByUidTests(ProjectAppCase):
         for name, start in {"batch": self.app.generate_batch_endpoint, "fast": self.app.generate_batch_fast_endpoint}.items():
             with self.subTest(name):
                 self.new_lines()
-                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
 
                 def change():
                     self.pm.delete_chunk("u1")
@@ -16198,6 +16402,24 @@ class RenderByUidTests(ProjectAppCase):
                                                           "invalidated")), job.outputs["requested"])
 
     BATCHES = ("/api/generate_batch", "/api/generate_batch_fast")
+
+    def test_how_many_lines_a_batch_render_gives_the_engine(self):
+        """Max Items/Batch says it, for the retries of both buttons too; Parallel Workers is the number of parallel requests."""
+        for configured, lines in ((3, 3), (0, 16)):
+            utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 2, "sub_batch_max_items": configured}},
+                                    self.config)
+            for url in self.BATCHES:
+                with self.subTest(url=url, configured=configured):
+                    self.new_lines()
+                    with (mock.patch.object(self.pm, "render_with_checks", wraps=self.pm.render_with_checks) as render,
+                          mock.patch.object(self.pm, "generate_chunks_batch", wraps=self.pm.generate_chunks_batch) as batch,
+                          mock.patch.object(self.pm, "generate_chunks_parallel", wraps=self.pm.generate_chunks_parallel) as parallel):
+                        self.render_job(url, ["u0", "u1"])
+                    self.assertEqual(render.call_args.args[2], lines)
+                    if url == "/api/generate_batch":
+                        self.assertEqual(parallel.call_args.kwargs["max_workers"], 2)
+                    else:
+                        self.assertEqual(batch.call_args.kwargs["batch_size"], lines)
 
     def test_every_line_of_a_render_is_counted_once_as_what_became_of_it(self):
         for url in self.BATCHES:
@@ -16282,7 +16504,7 @@ class RenderByUidTests(ProjectAppCase):
                                   cancelled=2, skipped=1, reasons={empty: "it has no text"})
                 self.assertEqual(self.engine.texts, [])
             with self.subTest(url, when="while the second line renders"):
-                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
                 self.new_lines()
                 self.engine.during["Two."] = lambda: self.pm.jobs.cancel(self.pm.jobs.latest("audio").id)
                 job = self.render_job(url, ["u0", "u1", "u2"])
@@ -16321,7 +16543,7 @@ class RenderByUidTests(ProjectAppCase):
                     ("break off", no_memory, ["done", "error", "done", "done"]),
                     ("voice changed, then cancel", voice_changed_and_cancel, ["pending"] * 4)):
                 with self.subTest(url, event=name):
-                    utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+                    utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
                     self.new_lines(texts)
                     self.render_job(url, uids)
                     self.engine.during[texts[1]] = during
@@ -16350,7 +16572,7 @@ class RenderByUidTests(ProjectAppCase):
             raise MemoryError("no memory")
         for name in ("fast", "line by line"):
             with self.subTest(name):
-                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 2}}, self.config)
+                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 2, "sub_batch_max_items": 2}}, self.config)
                 self.new_lines([*self.TEXTS, "Four."])
                 self.engine.line_by_line = name != "fast"
                 self.engine.during["Four."] = no_memory
@@ -16650,7 +16872,7 @@ class RenderByUidTests(ProjectAppCase):
         for url in ("/api/generate_batch", "/api/generate_batch_fast"):
             with self.subTest(url):
                 self.new_lines()
-                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+                utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(self.request("POST", url, self.body(["u2", "u0"])).status_code, 200)
                 self.assertEqual(self.engine.texts, ["Three.", "One."])
@@ -16834,7 +17056,7 @@ class RenderByUidTests(ProjectAppCase):
     def test_policy_off_then_on_requeues(self):
         heard = []
         self.whisper(lambda text: (heard.append(text), (True, text, None))[1])
-        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         why = f"its clip was not checked: {project.CHECKS_OFF}"
         self.assert_ended(job, "succeeded", requested=3, done=3, unverified=3, attempts=3,
@@ -16997,10 +17219,10 @@ class RenderByUidTests(ProjectAppCase):
 
     def test_an_acceptance_without_a_hearing_does_not_cover_a_later_failure(self):
         self.whisper(lambda text: (False, "This is", _failed("ends early")) if "0" in text else (True, text, None))
-        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         self.assertEqual(self.accept(["u0", "u1", "u2"]).json()["accepted"], ["u0", "u1", "u2"])
-        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips()["failed"], {"u0": "ends early"})
         self.assertEqual(self.state("u0"), ("done", "failed", False))       # listed again
@@ -17144,7 +17366,7 @@ class ConfirmedHearingTests(ProjectAppCase):
     def setUp(self):
         super().setUp()
         self.engine = self.pm.engine = _TakeEngine()
-        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1}}, self.config)
+        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         utils.atomic_json_write({"A": {"type": "custom", "voice": "Ryan"}, "B": {"type": "custom", "voice": "Serena"}},
                                 self.app.VOICE_CONFIG_PATH)
         write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": speaker, "text": text, "instruct": "",

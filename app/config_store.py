@@ -103,13 +103,15 @@ class TTSConfig(_Settings):
     voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
     voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
     voice_design_model: str = Field(default="qwen3-tts-voicedesign", min_length=1)
-    parallel_workers: int = Field(default=16, ge=1)  # concurrent TTS workers
+    # Requests of /api/generate_batch at the same time. Drama 3 and the models in this process still render one by one.
+    parallel_workers: int = Field(default=16, ge=1)
     batch_seed: Optional[int] = Field(default=None, strict=True, ge=-1, le=MAX_SEED)  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
-    sub_batch_enabled: bool = True  # split batch by text length to reduce padding waste
+    sub_batch_enabled: bool = True  # also split the calls by text length, to reduce padding waste
     sub_batch_min_size: int = Field(default=4, ge=1)  # minimum chunks per sub-batch before allowing a split
     sub_batch_ratio: float = Field(default=5.0, ge=1)  # max longest/shortest length ratio before splitting
-    # Hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
+    # The most lines in one call of a Qwen model in this process, 0 for as many as fit the GPU memory (batch_lines at
+    # most). Fewer when fewer fit (tts.effective_batch_cap). 12 fits a 12 GB GPU.
     sub_batch_max_items: int = Field(default=12, ge=0)
     # CLAUDE CODE: How local Qwen and Drama 3 clone voices use instructs: the line's instruct plus the voice's
     # stable traits, the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
@@ -129,13 +131,17 @@ class TTSConfig(_Settings):
     # other decoding settings before that counts (clip_check.ClipChecker). It takes about as long as rendering a line.
     check_second_hearing: bool = False
     # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
-    # the CPU to a TTS server that keeps part of its model in RAM. PyTorch also applies it to threads
-    # started later, so it limits local TTS running on the CPU too.
+    # the CPU to a TTS server that keeps part of its model in RAM.
     check_threads: int = Field(default=0, ge=0, le=64)
     batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = Field(default=500, ge=0)  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = Field(default=250, ge=0)  # silence (ms) when same speaker continues during merge
     pause_scene_break_ms: int = Field(default=1500, ge=0)  # silence (ms) at a scene break ("***" in the book) during merge
+
+    @property
+    def batch_lines(self) -> int:
+        """How many lines a batch render gives the engine at a time, and so the most that one call can get."""
+        return self.sub_batch_max_items or 16
 
 
 class GenerationConfig(_Settings):
