@@ -1567,12 +1567,6 @@ class ProjectManager:
         return {"checked": len(clips) - len(unchecked) - len(gone), **found, "unchecked": unchecked,
                 "invalidated": gone, "stopped": stopped, "waiting": queued}
 
-    def unverified_rows(self):
-        """The uids of the "done" lines with text whose current take has a check that is not satisfied
-        (check_satisfied): failed, uncertain, unverified, and those whose check has not ended. A final needs none."""
-        return [c["uid"] for c in self.refresh_stale()
-                if c.get("status") == "done" and (c.get("text") or "").strip() and not check_satisfied(c)]
-
     def voices_revision(self):
         """voice_assets.voices_revision of the saved voices."""
         return voice_assets.voices_revision(self._load_voice_config())

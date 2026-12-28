@@ -18,7 +18,6 @@ import re
 import threading
 import unicodedata
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
 from fractions import Fraction
 
 import config_store
@@ -647,9 +646,11 @@ def _letter_options(unit, lang):
     if unit.kind == "num":
         num = unit.num
         parts = num.parts if num.kind in ("pair", "groups", "time") else (num,)
-        if any(part.value is None or part.value.denominator != 1 for part in parts):
+        # CLAUDE CODE: A date or version written with dots or slashes is said by its digits; "2½" is not.
+        if any(part.value is None or part.value.denominator != 1 and not re.fullmatch(r"\d+(?:[.,/]\d+)*", part.digits)
+               for part in parts):
             return [""]
-        digits = "".join(part.digits if part.digits.isdigit() else str(part.value) for part in parts)
+        digits = "".join(map(_digits_of, parts))
         if num.ending:
             return [digits + num.ending]
         return list(dict.fromkeys([digits + ("s" if num.mark == "s" else ""), "".join(unit.surface)]))
@@ -817,28 +818,6 @@ def needs_check(text, policy):
 def has_code(text):
     """Whether the line has an identifier (find_identifiers): it is heard with digits allowed."""
     return bool(find_identifiers(text))
-
-
-def number_values(text, language):
-    """The numbers of `text` in order, outside identifiers and codes: ("num", Decimal), ("range", Decimal, Decimal) or
-    ("time", hour, minutes). Digits mean what the book writes («1,5» is 1.5 in Russian, «40,000» one number, «10-12» a
-    range), number words are read in any case form («сорока двух», «полутора», "one point five", "ten to twelve")."""
-    def decimal(num):
-        value = Decimal(num.value.numerator) / Decimal(num.value.denominator)
-        return -value if num.sign else value
-
-    out = []
-    for unit in _units(text, language, True)[0]:
-        num = unit.num
-        if unit.kind != "num" or unit.maybe or num.code or num.kind == "groups":
-            continue
-        if num.kind == "pair":
-            out.append(("range", decimal(num.parts[0]), decimal(num.parts[1])))
-        elif num.kind == "time":
-            out.append(("time", decimal(num.parts[0]), decimal(num.parts[1])))
-        else:
-            out.append(("num", decimal(num)))
-    return out
 
 
 def _ends_early(compared):
@@ -1183,14 +1162,6 @@ def _problems(compared, start=0):
                                                if _negations([w], [o], c.raw_heard, c.lang, c.exp[i1:i2])))
             found.append((min(line_tokens) if line_tokens else at, "protected word", line_tokens, heard_tokens))
     return sorted(found, key=lambda problem: problem[0] if problem[0] is not None else -1)
-
-
-def protected_problem(expected, heard, language):
-    """The line token (CheckResult "at") of the first protected word of `expected` whose meaning the transcript `heard`
-    loses, None when it keeps them all: a line negation not heard alike in its place, a heard negation that the line
-    does not have, or a number not said, or said by the transcript and not by the line (spoken_forms.says_number)."""
-    found = [p for p in _problems(_compared(expected, heard, language)) if p[1] == "protected word"]
-    return found[0][0] if found else None
 
 
 _STATE_ORDER = ("uncertain", "missing", "extra", "similar", "same", "before")

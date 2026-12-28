@@ -7795,11 +7795,9 @@ class ProtectedWordTests(unittest.TestCase):
     def assert_protected(self, line, heard, language, at):
         self.assertEqual(self.result(line, heard, language),
                          {"outcome": "uncertain", "kind": "protected word", "at": at}, heard)
-        self.assertEqual(clip_check.protected_problem(line, heard, language), at, heard)
 
     def assert_passes(self, line, heard, language):
         self.assertIsNone(self.result(line, heard, language), heard)
-        self.assertIsNone(clip_check.protected_problem(line, heard, language), heard)
 
     def test_lost_negation_is_uncertain(self):
         ru = "Он не знал, что ответить ей тогда, в тот холодный вечер."
@@ -7938,25 +7936,37 @@ class ProtectedWordTests(unittest.TestCase):
         self.assert_protected("В городе жили 5 тысяч человек, и все они вышли встречать армию.",
                               "В городе жили пятьдесят тысяч человек, и все они вышли встречать армию.", "Russian", 3)
         # "I" is an English word, and acronyms without I, V or X ("CD") are no numerals.
-        self.assertEqual(clip_check.number_values("I put the CD on the shelf.", "English"), [])
+        line = "I put the CD on the shelf."
+        self.assert_passes(line, line, "English")
+        self.assert_protected(line, "I put the 400 CD on the shelf.", "English", 3)
 
-    def test_number_values_read_digits_and_words_by_their_meaning(self):
-        D = decimal.Decimal
-        for language, text, values in (
-                ("Russian", "1,5 и 1.5", [("num", D("1.5"))] * 2),
-                ("English", "1.5 and one point five", [("num", D("1.5"))] * 2),
-                ("English", "1,5", [("num", D(1)), ("num", D(5))]),
-                ("Russian", "40,000 и 200 000", [("num", D(40000)), ("num", D(200000))]),
-                ("Russian", "10-12 и 10–12", [("range", D(10), D(12))] * 2),
-                ("Russian", "12-10 и 10 – 12", [("range", D(10), D(12))]),     # "12-10" is an identifier
-                ("Russian", "сорок два, сорока двух, полтора и полутора",
-                 [("num", D(42)), ("num", D(42)), ("num", D("1.5")), ("num", D("1.5"))]),
-                ("English", "ten to twelve, forty-second", [("range", D(10), D(12)), ("num", D(42))]),
-                ("English", "KRRJ-1211 and 5 or 12-12", [("num", D(5))]),
-                ("Russian", "в 426-й раз, не больше 5-ти", [("num", D(426)), ("num", D(5))]),
-                ("English", "a hundred and five", [("num", D(105))])):
-            with self.subTest(text=text):
-                self.assertEqual(clip_check.number_values(text, language), values)
+    def test_numbers_in_digits_and_words_say_the_same_by_their_meaning(self):
+        for language, line, same, changed, kind in (
+                ("Russian", "1,5 и 1.5", "полтора и 1,5", "1 и 5 и 1.5", "protected word"),
+                ("English", "1.5 and one point five", "one point five and one point five", "1.5 and one point six",
+                 "protected word"),
+                ("English", "1,5", "one, five", "one point five", "protected word"),
+                ("Russian", "40,000 и 200 000", "сорок тысяч и двести тысяч", "сорок и двести тысяч",
+                 "protected word"),
+                ("Russian", "10-12 и 10–12", "десять-двенадцать и десять двенадцать", "10-12 и 10-13",
+                 "protected word"),
+                # "12-10" is an identifier, "10 – 12" a range.
+                ("Russian", "12-10 и 10 – 12", "двенадцать десять и 10-12", "12-11 и 10 – 12", "identifier"),
+                ("Russian", "сорок два, сорока двух, полтора и полутора", "42, 42, 1,5 и 1.5",
+                 "42, 43, 1,5 и 1.5", "protected word"),
+                ("English", "ten to twelve, forty-second", "10-12, 42nd", "10-12, 43rd", "protected word"),
+                ("English", "KRRJ-1211 and 5 or 12-12", "KRRJ-1211 and five or 12-12", "KRRJ-1211 and 6 or 12-12",
+                 "protected word"),
+                ("English", "KRRJ-1211 and 5 or 12-12", "KRRJ 1211 and 5 or 12 12", "KRRJ-1211 and 5 or 12-13",
+                 "identifier"),
+                ("Russian", "в 426-й раз, не больше 5-ти", "в четыреста двадцать шестой раз, не больше пяти",
+                 "в 426-й раз, не больше 6-ти", "protected word"),
+                ("English", "a hundred and five", "105", "100 and five", "protected word")):
+            tail = " stood there." if language == "English" else " стояли там."
+            with self.subTest(line=line, changed=changed):
+                self.assert_passes(line + tail, same + tail, language)
+                result = self.result(line + tail, changed + tail, language)
+                self.assertEqual((result["outcome"], result["kind"]) if result else None, ("uncertain", kind))
 
     def test_identifier_digits_follow_m07(self):
         line = "Она назвала AL-141-0-CVI-55-(0023) и молча ушла к воротам старой крепости."
@@ -8840,6 +8850,44 @@ class GeneratedCheckTests(unittest.TestCase):
                             missed.append((language, kind, line, heard))
         self.assertEqual(wrong, [], "lines heard as themselves that do not pass")
         self.assertEqual(missed, [], "changed lines that pass")
+
+    def test_dotted_and_slashed_identifiers_heard_as_themselves_and_changed(self):
+        """Dates, versions and codes joined by a dot or a slash, on both kinds of routes, also as a hearing confirmed
+        for the book, which counts only with every digit of it."""
+        rng = random.Random(self.SEED)
+
+        def digits_and_letters(form):
+            return re.sub(r"[\W_]", "", form)
+
+        def date():
+            return f"{rng.randint(1, 28):02d}", f"{rng.randint(1, 12):02d}", rng.randint(1900, 2030)
+
+        def code(language):
+            head = "".join(rng.choice(self.LETTERS[language]) for _ in range(2))
+            return f"{head}-{rng.randint(10, 99)}{rng.choice('./')}{rng.randint(1, 9)}"
+
+        wrong, missed = [], []
+        for language in ("English", "Russian"):
+            forms = [".".join(map(str, date())) for _ in range(self.COUNT)]
+            forms += ["{1}/{0}/{2}".format(*date()) for _ in range(self.COUNT)]
+            forms += [f"{rng.randint(1, 9)}.{rng.randint(0, 20)}.{rng.randint(0, 20)}" for _ in range(self.COUNT)]
+            forms += [code(language) for _ in range(self.COUNT)]
+            for written in forms:
+                frame = rng.choice(self.FRAMES[language])
+                line = frame.format(written)
+                k = rng.choice([k for k, ch in enumerate(written) if ch.isdigit()])
+                misheard = written[:k] + rng.choice([d for d in "0123456789" if d != written[k]]) + written[k + 1:]
+                for heard, confirmed in ((written, None), (misheard, {written: [misheard]})):
+                    changed = [v for v in self.mutations(rng, heard)
+                               if digits_and_letters(v) != digits_and_letters(written)]
+                    for whole in (True, False):
+                        if clip_check.judge(line, frame.format(heard), language, whole, confirmed) is not None:
+                            wrong.append((language, whole, line, heard, confirmed))
+                        for variant in rng.sample(changed, min(6, len(changed))):
+                            if clip_check.judge(line, frame.format(variant), language, whole, confirmed) is None:
+                                missed.append((language, whole, line, variant, confirmed))
+        self.assertEqual(wrong, [], "identifiers heard as themselves or as confirmed that do not pass")
+        self.assertEqual(missed, [], "changed identifiers that pass")
 
     def test_lost_or_added_negation_never_passes(self):
         rng = random.Random(self.SEED)
@@ -10128,6 +10176,7 @@ class CurrentClipTests(unittest.TestCase):
                 self.assertEqual(self.saved_statuses(), ["generating"] * 4)
                 self.save()
                 self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done"] * 4)
+                self.assertEqual(self.saved_statuses(), ["done"] * 4)
         with self.subTest("a reference in use"):
             self.render()
             self.stopped()
@@ -16364,7 +16413,7 @@ class RenderByUidTests(ProjectAppCase):
         row = self.pm.line("u1")[1]
         change_lines(self.pm, {"u1": {"check": {**row["check"], "state": "uncertain", "reason": "a name may be misheard"}}})
         self.assertEqual(self.state("u1"), ("done", "uncertain", False))
-        self.assertEqual(self.pm.unverified_rows(), ["u1"])
+        self.assertEqual(unchecked_uids(self.pm), ["u1"])
         self.assertIn("#2 (a name may be misheard)", self.final_export())
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u2"])
         texts = list(self.engine.texts)
@@ -16407,7 +16456,7 @@ class RenderByUidTests(ProjectAppCase):
                           reasons={"u0": why, "u1": why, "u2": why})
         self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], [("done", "unverified", False)] * 3)
         self.assertEqual(self.pm.line("u0")[1]["check"]["error"], "no Whisper")
-        self.assertEqual(self.pm.unverified_rows(), ["u0", "u1", "u2"])
+        self.assertEqual(unchecked_uids(self.pm), ["u0", "u1", "u2"])
         refusal = self.final_export()
         self.assertIn("#1 (not checked: no Whisper)", refusal)
         self.assertIn("Check Clips", refusal)
@@ -16597,7 +16646,7 @@ class RenderByUidTests(ProjectAppCase):
             self.assertEqual(self.pm.check_existing_clips()["failed"], {"u0": "ends early"})
         self.assertEqual(self.state("u0"), ("done", "failed", False))       # listed again
         self.assertTrue(project.check_failed(self.pm.line("u0")[1]))
-        self.assertEqual(self.pm.unverified_rows(), ["u0"])
+        self.assertEqual(unchecked_uids(self.pm), ["u0"])
         self.assertIn("#1 (ends early)", self.final_export())
         self.assertEqual(self.state("u1"), ("done", "passed", True))
         # Given to a failed or an uncertain clip, it stays through later results of that take.
@@ -16715,6 +16764,11 @@ class RenderByUidTests(ProjectAppCase):
             self.assertEqual(pm.resume_interrupted_checks(), 3)
             self.assertEqual({key: pm.check_existing_clips()[key] for key in ("checked", "waiting")},
                              {"checked": 0, "waiting": 3})
+
+
+def unchecked_uids(pm):
+    """The uids of the lines whose clip keeps a final away because no check of its take is satisfied."""
+    return [chunk["uid"] for chunk, _ in pm.export_plan().unchecked]
 
 
 class ConfirmedHearingTests(ProjectAppCase):
@@ -16836,14 +16890,13 @@ class ConfirmedHearingTests(ProjectAppCase):
                 self.confirm("u0")
                 come_back()
                 self.assertEqual(self.states()["u1"], ("passed", None))
-                self.assertNotIn("u1", self.pm.unverified_rows())
+                self.assertNotIn("u1", unchecked_uids(self.pm))
                 self.assertEqual(utils.read_json(self.pm.chunks_path)[1]["check"]["state"], "passed")
                 come_back = leave()
                 self.take_back("u0")
                 come_back()
                 self.assertEqual(self.states()["u1"], ("uncertain", "identifier"))
-                self.assertIn("u1", self.pm.unverified_rows())
-                self.assertIn("u1", [chunk["uid"] for chunk, _ in self.pm.export_plan()[3]])
+                self.assertIn("u1", unchecked_uids(self.pm))
 
     def test_confirming_changes_only_the_file_of_the_hearings(self):
         """The rows follow from it at every read, so nothing is half done when chunks.json cannot be written, and a
@@ -16859,6 +16912,19 @@ class ConfirmedHearingTests(ProjectAppCase):
             self.assertEqual(self.states()["u4"], ("passed", None))
         os.remove(self.pm.confirmed_path)
         self.assertEqual(self.states()["u4"], ("uncertain", "identifier"))
+
+    def test_a_confirmed_hearing_never_makes_a_take_fail(self):
+        """A take that loops on a confirmed hearing stays uncertain: without the hearing the looped words are in the
+        place of an identifier not heard, so they do not count."""
+        code, form = "KRRJ-1211", "KRRJ-1212"
+        line = f"He met {code} at the gate that night."
+        heard = f"He met {' '.join([form] * 4)} at the gate that night."
+        self.assertEqual(clip_check.judge(line, heard, "English", True, {code: [form]})["outcome"], "failed")
+        check = project.new_check("uncertain", "take", "identifier", heard=heard, language="English",
+                                  policy="whole_line")
+        settled = clip_check.settled_check(line, check, {code: [form]})
+        self.assertEqual((settled["state"], settled["reason"]), ("uncertain", "identifier"))
+        self.assertNotIn("confirmed", settled)
 
     def test_only_what_the_user_reviewed_is_changed(self):
         """Batch C, I3 and M3: another take, identifier or heard form than those of the review is refused."""
