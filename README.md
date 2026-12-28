@@ -70,7 +70,7 @@ Other languages (Auto included), an external Gradio TTS server, LoRA voices and 
 ### Export Options
 - **Combined Audiobook** - Single MP3 with all voices and natural pauses
 - **Individual Voicelines** - Separate WAV per line for DAW editing (Audacity, etc.)
-- **Audacity Export** - One-click zip with per-speaker WAV tracks, LOF project file, and labels for automatic multi-track import into Audacity
+- **Audacity Export** - One-click zip with per-speaker FLAC tracks, LOF project file, and labels for automatic multi-track import into Audacity
 - **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
 
 ## Requirements
@@ -237,7 +237,7 @@ Each character detected in the script gets a voice card. For each speaker:
 
 **Step 5 — Result**
 - Listen to the finished audiobook in the browser and download it as MP3
-- Export an M4B with chapters, or click **Export to Audacity** for per-speaker WAV tracks
+- Export an M4B with chapters, or click **Export to Audacity** for per-speaker FLAC tracks
 
 ### Advanced Tool (Optional)
 
@@ -386,7 +386,7 @@ Lists every export with its date and length: finals and partial previews, and wh
 
 - **MP3** - Standard merged audiobook, made by **Merge All** in the Editor
 - **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
-- **Export to Audacity** - Zip with per-speaker WAV tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
+- **Export to Audacity** - Zip with per-speaker FLAC tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
 > **Note:** Some Linux audiobook players (e.g. Cozy) have limited M4B support and may not detect the file. The M4B output has been tested with VLC, Haruna, and Audiobookshelf.
 
@@ -490,13 +490,13 @@ exports/audacity/<name>.zip
 ├── project.lof       # Open this in Audacity to import all tracks
 ├── labels.txt        # Import via File > Import > Labels for chunk annotations
 ├── tracks.json       # Which speaker each track is
-├── NARRATOR.wav      # Full-length track with only NARRATOR audio
-├── ELENA.wav         # Full-length track with only ELENA audio
-├── MARCUS.wav        # Full-length track with only MARCUS audio
+├── NARRATOR.flac     # Full-length track with only NARRATOR audio
+├── ELENA.flac        # Full-length track with only ELENA audio
+├── MARCUS.flac       # Full-length track with only MARCUS audio
 └── ...
 ```
 
-Characters that a file name cannot have become `_`, and speakers whose names would be the same then get `_2`, `_3` and so on (`Sue?` and `Sue!`: `Sue.wav` and `Sue_2.wav`). Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
+Characters that a file name cannot have become `_`, and speakers whose names would be the same then get `_2`, `_3` and so on (`Sue?` and `Sue!`: `Sue.flac` and `Sue_2.flac`). Each FLAC track (lossless) is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
 
 **M4B Audiobook (chaptered):**
 - `exports/m4b/<name>.m4b` - AAC audiobook with embedded chapter markers

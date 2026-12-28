@@ -12,7 +12,6 @@ import time
 import uuid
 import hashlib
 import logging
-import wave
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import NamedTuple
@@ -444,10 +443,13 @@ class ExportPlan(NamedTuple):
         return [c for c in self.spoken if id(c) not in missing]
 
     def timeline(self, allow_partial):
-        """The exports.timeline_digest of `lines`, None without any."""
-        lines = self.lines(allow_partial)
-        return exports.timeline_digest(lines, [
-            _pause_between(*pair, self.pauses) for pair in itertools.pairwise(lines)]) if lines else None
+        return _timeline_of(self.lines(allow_partial), self.pauses)
+
+
+def _timeline_of(lines, pauses):
+    """The exports.timeline_digest of these lines, None without any."""
+    return exports.timeline_digest(lines, [
+        _pause_between(*pair, pauses) for pair in itertools.pairwise(lines)]) if lines else None
 
 
 def _pause_between(chunk, following, pauses):
@@ -463,6 +465,9 @@ def _pause_between(chunk, following, pauses):
 # CLAUDE CODE: How much longer or shorter than its timeline an export may be, in seconds: half a second and what the
 # encoder adds, measured with ffmpeg at 16 to 48 kHz (libmp3lame up to 33 ms, aac nothing).
 _LENGTH_TOLERANCE = {"mp3": 0.535, "m4b": 0.5}
+# CLAUDE CODE: Of the files that an export works on: without loss, small where a track is silent, and as long as a book
+# can be (36 bits of frames, 432 hours at 44.1 kHz; a WAV ends at 4 GB, 13.5 hours).
+_LOSSLESS = {"channels": 1, "format": "FLAC", "subtype": "PCM_16"}
 _CHANGED_MEANWHILE = "The book changed during the export, so its result is outdated: export again."
 
 
@@ -2274,26 +2279,26 @@ class ProjectManager:
                          "takes the clips that can be heard.")
         return " ".join(parts) or None
 
-    def _write_timeline(self, chunks, pauses, wav_path, allow_partial, track_dir=None, cancel_check=None):
+    def _write_timeline(self, chunks, pauses, book_path, allow_partial, track_dir=None, cancel_check=None):
         """Decode the clips of `chunks` one at a time and write them, with the pauses of
-        _pause_between, to wav_path (and, with track_dir, to one track per speaker).
+        _pause_between, to book_path (and, with track_dir, to one track per speaker).
 
-        Returns (timeline, problems, track_files): timeline is a list of (chunk,
+        Returns (timeline, problems, track_files, frames, rate): timeline is a list of (chunk,
         start_ms, end_ms); problems lists chunks whose clip could not be decoded;
         track_files maps each speaker to its track file, in order of first
-        appearance. Raises ExportBlocked on an undecodable clip unless allow_partial, and
-        JobCancelled when cancel_check() is true.
+        appearance; frames, at `rate` in a second, is the length of the book and of each track.
+        Raises ExportBlocked on an undecodable clip unless allow_partial, and JobCancelled when
+        cancel_check() is true.
         """
         timeline, problems = [], []
         out = None
         tracks = {}
         rate = None
-        cursor = 0  # samples written to wav_path
+        cursor = 0  # frames written to book_path
         prev = None
         try:
             for chunk in chunks:
-                if cancel_check and cancel_check():
-                    raise JobCancelled
+                _stop_if_cancelled(cancel_check)
                 full = os.path.join(self.root_dir, chunk["audio_path"])
                 try:
                     segment = AudioSegment.from_file(full)
@@ -2307,7 +2312,7 @@ class ProjectManager:
                     continue
                 if rate is None:
                     rate = segment.frame_rate
-                    out = sf.SoundFile(wav_path, "w", samplerate=rate, channels=1, subtype="PCM_16")
+                    out = sf.SoundFile(book_path, "w", samplerate=rate, **_LOSSLESS)
                 samples = np.frombuffer(
                     segment.set_frame_rate(rate).set_channels(1).set_sample_width(2).raw_data, dtype=np.int16)
 
@@ -2324,9 +2329,8 @@ class ProjectManager:
                 if track_dir is not None:
                     speaker = chunk["speaker"]
                     if speaker not in tracks:
-                        path = os.path.join(track_dir, f"{len(tracks):03d}.wav")
-                        tracks[speaker] = [sf.SoundFile(path, "w", samplerate=rate, channels=1,
-                                                        subtype="PCM_16"), 0, path]
+                        path = os.path.join(track_dir, f"{len(tracks):03d}.flac")
+                        tracks[speaker] = [sf.SoundFile(path, "w", samplerate=rate, **_LOSSLESS), 0, path]
                     track = tracks[speaker]
                     _write_silence(track[0], start - track[1])
                     track[0].write(samples)
@@ -2341,7 +2345,7 @@ class ProjectManager:
                 track[0].close()
         if not timeline:
             raise ExportBlocked("No decodable audio clips found")
-        return timeline, problems, {speaker: t[2] for speaker, t in tracks.items()}
+        return timeline, problems, {speaker: t[2] for speaker, t in tracks.items()}, cursor, rate
 
     def _prepare_export(self, lines_digest, allow_partial):
         """The ExportPlan of an export; raises ExportBlocked when it has no line to export: always when a final is
@@ -2365,28 +2369,27 @@ class ProjectManager:
 
     def merge_audio(self, lines_digest, allow_partial=False, cancel_check=None):
         """Export the book as one MP3 (_export)."""
-        def encode(tmp, wav_path, timeline, tracks):
+        def encode(tmp, book_path, timeline, tracks):
             mp3_path = os.path.join(tmp, "book.mp3")
-            _run_ffmpeg(["-i", wav_path, "-c:a", "libmp3lame", "-b:a", "128k", mp3_path], cancel_check)
+            _run_ffmpeg(["-i", book_path, "-c:a", "libmp3lame", "-b:a", "128k", mp3_path], cancel_check)
             return mp3_path
         return self._export("mp3", lines_digest, allow_partial, cancel_check, encode)
 
     def export_audacity(self, lines_digest, allow_partial=False, cancel_check=None):
-        """Export the book as a zip for Audacity with one WAV track per speaker, a LOF file that opens them all, a
+        """Export the book as a zip for Audacity with one FLAC track per speaker, a LOF file that opens them all, a
         label for each line and in tracks.json the speaker of each track (_export)."""
-        def encode(tmp, wav_path, timeline, tracks):
+        def encode(tmp, book_path, timeline, tracks):
             labels = "".join(f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{chunk['speaker']}] {chunk.get('text', '')[:80]}\n"
                              for chunk, start, end in timeline)
-            files = {speaker: f"{name}.wav" for speaker, name in exports.track_names(tracks).items()}
+            files = {speaker: f"{name}.flac" for speaker, name in exports.track_names(tracks).items()}
             zip_path = os.path.join(tmp, "book.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(zip_path, "w") as zf:
                 zf.writestr("project.lof", "".join(f'file "{name}"\n' for name in files.values()))
                 zf.writestr("labels.txt", labels)
                 zf.writestr("tracks.json", json.dumps({name: speaker for speaker, name in files.items()},
                                                       ensure_ascii=False, indent=2))
                 for speaker, path in tracks.items():
-                    if cancel_check and cancel_check():
-                        raise JobCancelled
+                    _stop_if_cancelled(cancel_check)
                     zf.write(path, files[speaker])
             return zip_path
         return self._export("audacity", lines_digest, allow_partial, cancel_check, encode)
@@ -2402,7 +2405,7 @@ class ProjectManager:
             description, cover_path (absolute path to cover image)."""
         metadata = metadata or {}
 
-        def encode(tmp, wav_path, timeline, tracks):
+        def encode(tmp, book_path, timeline, tracks):
             chapters = self._build_m4b_chapters(timeline, per_chunk_chapters, metadata.get("title"))
             print(f"  M4B: {len(chapters)} chapters")
 
@@ -2425,10 +2428,10 @@ class ProjectManager:
             with open(meta_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(meta_lines))
 
-            # FFmpeg: WAV + chapters -> M4B (AAC)
+            # FFmpeg: book + chapters -> M4B (AAC)
             cover_path = metadata.get("cover_path") or ""
             has_cover = cover_path and os.path.exists(cover_path)
-            args = ["-i", wav_path]
+            args = ["-i", book_path]
             if has_cover:
                 args += ["-i", cover_path]
             args += ["-i", meta_path, "-map_metadata", "2" if has_cover else "1", "-map", "0:a"]
@@ -2442,8 +2445,8 @@ class ProjectManager:
 
     def _export(self, kind, lines_digest, allow_partial, cancel_check, encode):
         """Make the final of a kind (exports.KINDS) or, with allow_partial, its preview, which takes every clip that can
-        be heard; encode(folder, path of the whole book as WAV, timeline, {speaker: path of the track}) returns the path
-        of the file. Returns (success, message). Raises JobCancelled when cancel_check() is true before the end.
+        be heard; encode(folder, path of the whole book, timeline, {speaker: path of the track}) returns the path of the
+        file. Returns (success, message). Raises JobCancelled when cancel_check() is true before the end.
 
         Nothing changes for the export of before until the new file is made, was decoded and has its place
         (exports.Exports.publish). Lines that change meanwhile fail the export; its result is kept as outdated."""
@@ -2451,25 +2454,26 @@ class ProjectManager:
             plan = self._prepare_export(lines_digest, allow_partial)
             lines, problems = plan.lines(allow_partial), list(plan.problems)
             with self.exports.temp_folder() as tmp:
-                wav_path = os.path.join(tmp, "book.wav")
-                timeline, undecoded, tracks = self._write_timeline(
-                    lines, plan.pauses, wav_path, allow_partial, tmp if kind == "audacity" else None, cancel_check)
+                book_path = os.path.join(tmp, "book.flac")
+                timeline, undecoded, tracks, frames, rate = self._write_timeline(
+                    lines, plan.pauses, book_path, allow_partial, tmp if kind == "audacity" else None, cancel_check)
                 problems += undecoded
-                made = encode(tmp, wav_path, timeline, tracks)
-                frames = sf.info(wav_path).frames
-                seconds = frames / sf.info(wav_path).samplerate
+                made = encode(tmp, book_path, timeline, tracks)
+                seconds = frames / rate
                 if kind == "audacity":
                     _check_tracks(made, len(tracks), frames, cancel_check)
                 else:
                     _check_length(made, seconds, _LENGTH_TOLERANCE[kind], tmp, cancel_check)
-                if cancel_check and cancel_check():
-                    raise JobCancelled
-                used = plan._replace(spoken=[chunk for chunk, _, _ in timeline], problems=[]).timeline(True)
+                _stop_if_cancelled(cancel_check)
                 entry, now = self.exports.publish(
-                    made, "preview" if allow_partial else "final", kind, used, len(timeline) == len(plan.spoken), seconds,
-                    lambda: self.export_plan().timeline(allow_partial))
+                    made, "preview" if allow_partial else "final", kind,
+                    _timeline_of([chunk for chunk, _, _ in timeline], plan.pauses), len(timeline) == len(plan.spoken),
+                    seconds, lambda: self.export_plan().timeline(allow_partial))
             if now != plan.timeline(allow_partial):
                 raise ExportBlocked(_CHANGED_MEANWHILE)
+            if entry is None:
+                raise ExportBlocked("The preview of before stays, since clips of this one could not be read. "
+                                    + self._problem_summary(problems, len(plan.spoken)))
         except ExportBlocked as e:
             return False, str(e)
         left_out = {id(c) for c, _ in problems}
@@ -3082,21 +3086,26 @@ def _check_length(path, seconds, tolerance, folder, cancel_check=None):
         raise ExportBlocked(f"The new file is damaged: it plays for {decoded:.1f} s, the book for {seconds:.1f} s")
 
 
+def _stop_if_cancelled(cancel_check):
+    if cancel_check and cancel_check():
+        raise JobCancelled
+
+
 def _check_tracks(path, count, frames, cancel_check=None):
-    """Read a finished Audacity zip to its end; raises ExportBlocked unless it has `count` tracks of `frames`."""
+    """Decode a finished Audacity zip to its end; raises ExportBlocked unless it has `count` tracks of `frames`.
+    CLAUDE CODE: Each part of a FLAC file has a checksum, so a changed byte is an error too."""
     try:
         with zipfile.ZipFile(path) as zf:
-            tracks = [name for name in zf.namelist() if name.endswith(".wav")]
+            tracks = [name for name in zf.namelist() if name.endswith(".flac")]
             for name in tracks:
-                with zf.open(name) as f, wave.open(f) as track:
-                    read = 0
-                    while data := track.readframes(1 << 20):    # the zip compares its checksum at the end
-                        if cancel_check and cancel_check():
-                            raise JobCancelled
-                        read += len(data) // track.getsampwidth()
+                read = 0
+                with zf.open(name) as f, sf.SoundFile(f) as track:
+                    while decoded := len(track.read(1 << 20, dtype="int16")):
+                        _stop_if_cancelled(cancel_check)
+                        read += decoded
                 if read != frames:
                     raise ExportBlocked(f"The new file is damaged: its track {name} is not as long as the book")
-    except (zipfile.BadZipFile, wave.Error, EOFError) as e:
+    except (zipfile.BadZipFile, sf.LibsndfileError, EOFError) as e:
         raise ExportBlocked(f"The new file is damaged: {e}") from e
     if len(tracks) != count:
         raise ExportBlocked(f"The new file is damaged: it has {len(tracks)} tracks for {count} speakers")

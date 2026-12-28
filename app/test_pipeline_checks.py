@@ -14473,7 +14473,7 @@ class ExportTests(ProjectAppCase):
         """The decoded length of each audio file in an export."""
         if kind == "audacity":
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                return [sf.info(io.BytesIO(z.read(name))).duration for name in z.namelist() if name.endswith(".wav")]
+                return [sf.info(io.BytesIO(z.read(name))).duration for name in z.namelist() if name.endswith(".flac")]
         return [AudioSegment.from_file(io.BytesIO(data), format="mp4" if kind == "m4b" else "mp3").duration_seconds]
 
     def test_every_kind_is_as_long_as_the_timeline(self):
@@ -14491,6 +14491,30 @@ class ExportTests(ProjectAppCase):
                 self.assertEqual(self.download(kind, preview=True)[0], 404)
         self.assertEqual(self.files(), self.named())
 
+    def test_no_length_is_taken_from_a_header(self):
+        """The header of a WAV over 4 GB, 13.5 hours at 44.1 kHz, has a wrong length. FLAC has room for 432 hours."""
+        real = sf.info
+
+        def wrong(file, *args, **kwargs):
+            found = real(file, *args, **kwargs)
+            if ".tmp-" in str(file):
+                found.frames //= 2
+                found.duration /= 2
+            return found
+        in_work = {}
+
+        def write(*args, **kwargs):
+            result = self.pm.__class__._write_timeline(self.pm, *args, **kwargs)
+            for folder, _, names in os.walk(self.pm.exports.folder):
+                for name in names if ".tmp-" in folder else []:
+                    with open(os.path.join(folder, name), "rb") as f:
+                        in_work[name] = f.read(4)
+            return result
+        for kind in self.POST:
+            with self.subTest(kind), mock.patch.object(sf, "info", wrong), mock.patch.object(self.pm, "_write_timeline", write):
+                self.assertEqual(self.exported(kind)["duration_s"], 2.5)
+                self.assertEqual(set(in_work.values()), {b"fLaC"})
+
     def test_the_timeline_digest_names_the_audio_the_order_and_the_pauses(self):
         def row(uid, take="t", sig="s", speaker="A", **more):
             return {"uid": uid, "clip_version": take, "render_sig": sig, "speaker": speaker, **more}
@@ -14504,7 +14528,7 @@ class ExportTests(ProjectAppCase):
     def test_failed_encoding_keeps_the_previous_final(self):
         old = {kind: self.exported(kind) for kind in self.POST}
         data = {kind: self.download(kind) for kind in self.POST}
-        run, real_write = project._run_ffmpeg, sf.SoundFile.write
+        run, check_tracks = project._run_ffmpeg, project._check_tracks
 
         def fails(args, cancel_check=None):
             raise project.ExportBlocked("FFmpeg failed (exit 1)")
@@ -14524,8 +14548,25 @@ class ExportTests(ProjectAppCase):
             raise OSError(28, "No space left on device")
 
         def short_track(zf, path, name):
+            samples, rate = sf.read(path, dtype="int16")
+            short = io.BytesIO()
+            sf.write(short, samples[:-1], rate, format="FLAC")
+            zf.writestr(name, short.getvalue())
+
+        def half_track(zf, path, name):
             with open(path, "rb") as f:
-                zf.writestr(name, f.read()[:-4800])
+                data = f.read()
+            zf.writestr(name, data[:len(data) // 2])
+
+        def changed_byte(path, *args):
+            with zipfile.ZipFile(path) as z:
+                track = z.infolist()[-1]
+            with open(path, "r+b") as f:
+                f.seek(track.header_offset + len(track.filename) + 30 + track.file_size - 9)
+                byte = f.read(1)[0]
+                f.seek(-1, 1)
+                f.write(bytes([byte ^ 255]))
+            check_tracks(path, *args)
 
         def full_zip(zf, path, name):
             raise OSError(28, "No space left on device")
@@ -14535,7 +14576,9 @@ class ExportTests(ProjectAppCase):
                 ("cut", ffmpeg(cut), ("mp3", "m4b")), ("half", ffmpeg(half), ("mp3", "m4b")),
                 ("disk full", mock.patch.object(sf.SoundFile, "write", full), tuple(self.POST)),
                 ("disk full at the zip", mock.patch.object(zipfile.ZipFile, "write", full_zip), ("audacity",)),
-                ("short track", mock.patch.object(zipfile.ZipFile, "write", short_track), ("audacity",))):
+                ("short track", mock.patch.object(zipfile.ZipFile, "write", short_track), ("audacity",)),
+                ("changed byte", mock.patch.object(project, "_check_tracks", changed_byte), ("audacity",)),
+                ("half a track", mock.patch.object(zipfile.ZipFile, "write", half_track), ("audacity",))):
             for kind in kinds:
                 with self.subTest(what, kind=kind), broken:
                     logging.disable(logging.ERROR)
@@ -14571,8 +14614,8 @@ class ExportTests(ProjectAppCase):
         self.exported("audacity")
         data = self.content("audacity")
         with zipfile.ZipFile(io.BytesIO(data)) as z, tempfile.TemporaryDirectory() as folder:
-            names = [name for name in z.namelist() if name.endswith(".wav")]
-            self.assertEqual(names, ["Sue.wav", "Sue_2.wav", "Sue_3.wav", "ВАЛЬДОР.wav"])
+            names = [name for name in z.namelist() if name.endswith(".flac")]
+            self.assertEqual(names, ["Sue.flac", "Sue_2.flac", "Sue_3.flac", "ВАЛЬДОР.flac"])
             self.assertEqual(json.loads(z.read("tracks.json")), dict(zip(names, speakers)))
             self.assertEqual(z.read("project.lof").decode(), "".join(f'file "{name}"\n' for name in names))
             z.extractall(folder)
@@ -14759,7 +14802,7 @@ class ExportTests(ProjectAppCase):
         self.assertEqual(self.files(), self.named())
 
     def test_an_outdated_result_never_replaces_the_current_final(self):
-        """An edit was undone while the edited lines were exported."""
+        """An edit was undone while the edited lines were exported, or a clip could not be read."""
         uid = uid_at(self.pm, 0)
         old = self.exported()
         data = self.download()
@@ -14768,6 +14811,18 @@ class ExportTests(ProjectAppCase):
         self.assertEqual(job.state, "failed")
         self.assertEqual(self.listed()["final"]["mp3"], old)
         self.assertEqual((self.download(), self.files()), (data, [old["path"]]))
+        preview, real = self.exported("mp3", "preview"), AudioSegment.from_file
+
+        def in_use(path, *args, **kwargs):
+            if path.endswith(os.path.basename(self.pm.load_chunks()[1]["audio_path"])):
+                raise PermissionError(13, "in use")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(project.AudioSegment, "from_file", in_use):
+            job = self.export("mp3", True)
+        self.assertEqual((job.state, job.error), (
+            "failed", "The preview of before stays, since clips of this one could not be read. 1 of 2 lines have no "
+                      "up-to-date audio: #2 (audio cannot be decoded)"))
+        self.assertEqual((self.listed()["preview"]["mp3"], self.files()), (preview, self.named()))
 
     def test_a_list_that_cannot_be_written_keeps_the_old_export(self):
         old = self.exported()
