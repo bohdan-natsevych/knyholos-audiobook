@@ -2496,6 +2496,72 @@ def test_a_designed_narrator_is_rendered_from_one_saved_clip():
             remove_data_root(root)
 
 
+def test_waiting_renders_leave_the_server_free():
+    """On a server of its own, with a Drama 3 server that does not answer yet: 60 renders of a line wait for it."""
+    global BASE_URL
+    shared_url, spoken, go = BASE_URL, [], threading.Event()
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = os.path.join(tmp, "voice.wav")
+        write_wav(wav)
+
+        def speak(request):
+            if "Chapter" in json.loads(request)["input"]:       # a line, not the test of the reference clip
+                spoken.append(request)
+                go.wait(60)
+            return read(wav)
+
+        with mock.patch.dict(os.environ, {"HF_HOME": tmp, "HF_HUB_OFFLINE": "1"}):
+            process, BASE_URL, root = start_test_server(None)
+        try:
+            with answering_server(200, "audio/wav", speak) as (drama3_url, _):
+                ok(post("/api/config", json={"language": "English", "tts": {
+                    "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False}}))
+                ok(upload_text(f"{TEST_PREFIX}waiting.txt", "\n\n".join(f"Chapter {n}" for n in range(1, 62)).encode()))
+                generate_with_one_narrator("Olga")
+                with open(wav, "rb") as f:
+                    reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
+                ok(post_voices({"Olga": {
+                    "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
+                if len(ok(get("/api/chunks"))) != 61:
+                    raise TestFailure("Expected 61 lines")
+                render_without_tts(root, [0], checked=False)
+                lines = ok(get("/api/chunks"))
+                voices = with_voices()
+                started = [ok(post(f"/api/chunks/{line['uid']}/generate", json=voices))["job_id"] for line in lines[1:]]
+                deadline = time.time() + 30
+                while not spoken and time.time() < deadline:
+                    time.sleep(0.05)
+                time.sleep(1)       # the others have come to where they wait
+                try:
+                    for path in (f"/{lines[0]['audio_path']}", "/"):
+                        begun = time.time()
+                        assert_status(requests.get(f"{BASE_URL}{path}", timeout=5), 200, path)
+                        if time.time() - begun > 2:
+                            raise TestFailure(f"{path} took {time.time() - begun:.1f} s")
+                except requests.Timeout as e:
+                    raise TestFailure(f"A request waits for the renders: {e}")
+                waiting = [ok(get(f"/api/jobs/{job_id}")) for job_id in started]
+                if len(spoken) != 1 or any(job["state"] not in ("queued", "running") for job in waiting):
+                    raise TestFailure(f"{len(spoken)} requests to Drama 3, {[job['state'] for job in waiting]}")
+                ok(post(f"/api/jobs/{started[-1]}/cancel"))
+                go.set()
+                states = [wait_for_job(job_id, 120)["state"] for job_id in started]
+                if states != ["succeeded"] * 59 + ["cancelled"]:
+                    raise TestFailure(f"Unexpected ends: {states}")
+                if [line["status"] for line in ok(get("/api/chunks"))] != ["done"] * 60 + ["pending"]:
+                    raise TestFailure("Not every line that was asked for has its clip")
+        finally:
+            go.set()
+            BASE_URL = shared_url
+            stop_server(process)
+            remove_data_root(root)
+
+
 def test_generate_script_again_asks_only_for_the_failed_lines():
     """On a server of its own, with an LLM that cannot script one paragraph at first."""
     global BASE_URL
@@ -3766,6 +3832,7 @@ def run_all_tests():
     run_test("a_direction_that_is_too_long_is_refused", test_a_direction_that_is_too_long_is_refused)
     run_test("render_with_a_stale_voice_revision_is_refused", test_render_with_a_stale_voice_revision_is_refused)
     run_test("one_narrator_renders_without_llm_and_designer", test_one_narrator_renders_without_llm_and_designer)
+    run_test("waiting_renders_leave_the_server_free", test_waiting_renders_leave_the_server_free)
     run_test("a_designed_narrator_is_rendered_from_one_saved_clip", test_a_designed_narrator_is_rendered_from_one_saved_clip)
     run_test("generate_script_again_asks_only_for_the_failed_lines",
              test_generate_script_again_asks_only_for_the_failed_lines)

@@ -12103,7 +12103,7 @@ def project_files_of(root):
 
 def command_of(task):
     """The command of a stage process that waits to be started (app._start_stage)."""
-    return task.args[1].args[0]
+    return task.args[2].args[0]
 
 
 def _export_path(kind, name):
@@ -12675,6 +12675,45 @@ class ProjectApiTests(ProjectAppCase):
             self.assertEqual(self.read("chunks.json"), before)
         self.assertIsNone(self.app._project_busy())
 
+    def test_waiting_jobs_hold_no_thread_that_answers_requests(self):
+        """60 renders that wait, as for the Drama 3 server: they begin in the order of their acceptance."""
+        begun, go = [], threading.Semaphore(0)
+
+        def work(n):
+            begun.append(n)
+            go.acquire(timeout=20)
+
+        async def until(done):
+            deadline = time.time() + 20
+            while not done() and time.time() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue(done(), begun)
+
+        async def renders():
+            accepted, running = [], []
+            for n in range(60):
+                tasks = self.app.BackgroundTasks()
+                accepted.append(self.app._start_job(tasks, "line", lambda job, n=n: work(n), "u0", {"cancelled": 1}))
+                running.append(asyncio.create_task(tasks()))
+                await asyncio.sleep(0)
+            try:
+                await until(lambda: len(begun) == 40)
+                self.assertEqual(await asyncio.wait_for(self.app.run_in_threadpool(lambda: "a clip"), 5), "a clip")
+                self.assertEqual([job.state for job in accepted], ["running"] * 40 + ["queued"] * 20)
+                self.pm.jobs.cancel(accepted[50].id)
+                for n in range(41, 60):
+                    go.release()
+                    await until(lambda: len(begun) == n)
+            finally:
+                go.release(60)
+                await asyncio.gather(*running, return_exceptions=True)
+            return accepted
+
+        accepted = asyncio.run(renders())
+        self.assertEqual((sorted(begun[:40]), begun[40:]), (list(range(40)), [n for n in range(40, 60) if n != 50]))
+        self.assertEqual([n for n, job in enumerate(accepted) if job.state != "succeeded"], [50])
+        self.assertEqual((accepted[50].state, accepted[50].outputs), ("cancelled", {"cancelled": 1}))
+
     def test_a_cancelled_batch_keeps_what_is_rendered_and_the_line_of_another_render(self):
         """The first line of the batch is rendering when it is cancelled, the second in a render of its own."""
         utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
@@ -12697,7 +12736,7 @@ class ProjectApiTests(ProjectAppCase):
                 asyncio.run(self.app.generate_chunk_endpoint(uid_at(self.pm, 1), self.render_request(), self.tasks))
                 line = self.tasks.tasks.pop()
                 job_ids.append(asyncio.run(getattr(self.app, name)(self.batch([0, 1]), tasks))["job_id"])
-                single = threading.Thread(target=line.func, args=line.args)
+                single = threading.Thread(target=lambda: asyncio.run(line()))
                 single.start()
                 self.assertTrue(started.wait(10))
                 asyncio.run(tasks())

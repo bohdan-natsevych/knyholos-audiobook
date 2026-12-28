@@ -30,6 +30,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
+import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, get_speaker, load_speaker_lines,
                    project_book, read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
 from html.parser import HTMLParser
@@ -670,13 +671,23 @@ _DEFERRED_TASKS = {"lora_training": "LoRA training", "dataset_gen": "LoRA traini
                    "batch_preparer": "The dataset preparer"}
 
 
+# CLAUDE CODE: The jobs have threads of their own. The others of the server answer requests, also those for clips, and
+# renders that wait for each other would hold them all.
+_JOB_THREADS = anyio.CapacityLimiter(40)
+
+
+async def _on_a_job_thread(run, *args):
+    """run(*args) in one of the _JOB_THREADS; the jobs that wait for one get it in the order of their acceptance."""
+    await anyio.to_thread.run_sync(run, *args, limiter=_JOB_THREADS)
+
+
 def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = "project",
                not_started: dict | None = None) -> jobs.Job:
     """Do work(job) after the response, as a new job (jobs.JobRegistry.run, also for `not_started`).
     CLAUDE CODE: Call it right after the checks of the request, without an await in between: the job excludes other
     work from now on. A check that comes before a backup or other changes needs require_free or _require_project_idle."""
     job = project_manager.jobs.reserve(kind, scope)
-    background_tasks.add_task(project_manager.jobs.run, job, work, not_started)
+    background_tasks.add_task(_on_a_job_thread, project_manager.jobs.run, job, work, not_started)
     return job
 
 
