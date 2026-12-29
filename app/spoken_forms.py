@@ -126,9 +126,10 @@ PROFILES = {
         marks=(("%", ("percent",)), ("%", ("per", "cent")), ("°C", ("degree", "celsius")),
                ("°F", ("degree", "fahrenheit")), ("°", ("degree",)), ("$", ("dollar",)), ("€", ("euro",)),
                ("£", ("pound",)), ("₽", ("ruble",)), ("₽", ("rouble",)), ("am", ("a", "m")), ("am", ("am",)),
-               ("pm", ("p", "m")), ("pm", ("pm",)), ("¢", ("cent",)), ("p", ("penny",)), ("p", ("pence",))),
+               ("pm", ("p", "m")), ("pm", ("pm",)), ("¢", ("cent",)), ("p", ("penny",)), ("p", ("pence",)),
+               ("kop", ("kopeck",)), ("kop", ("kopek",)), ("kop", ("copeck",))),
         number_sign=("number", "numbers"), sign_words=("minus",), mark_abbreviations={},
-        minor_units={"$": "¢", "€": "¢", "£": "p"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
+        minor_units={"$": "¢", "€": "¢", "£": "p", "₽": "kop"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
         time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
         decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters="", foreign_sounds=(),
@@ -150,10 +151,10 @@ PROFILES = {
         letters={"latin": _RU_LATIN_LETTERS, "cyrillic": _RU_LETTERS}, weak_zero=(),
         marks=(("%", ("процент",)), ("°C", ("градус", "цельси")), ("°F", ("градус", "фаренгейт")), ("°", ("градус",)),
                ("$", ("доллар",)), ("€", ("евро",)), ("£", ("фунт",)), ("₽", ("рубл",)), ("коп", ("копе",)),
-               ("¢", ("цент",))),
+               ("¢", ("цент",)), ("p", ("пенс",)), ("p", ("пенни",))),
         number_sign=("номер",), sign_words=("минус",),
         mark_abbreviations={"руб.": "₽", "р.": "₽", "проц.": "%", "коп.": "коп"},
-        minor_units={"₽": "коп", "$": "¢", "€": "¢"}, count_words=("раз", "раза"), range_words=("до",), pair_words=("или",),
+        minor_units={"₽": "коп", "$": "¢", "€": "¢", "£": "p"}, count_words=("раз", "раза"), range_words=("до",), pair_words=("или",),
         time_words=("час", "часа", "часов"), point_words=("запятая", "точка", "целых", "целая"),
         fraction_joiners=("и",), article=(),
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
@@ -408,7 +409,7 @@ def _digits_pattern(prof):
         r"(?P<pre>[$€£₽]|№\s?|#(?=\d)|Nos?\.\s?)?"
         rf"(?<![^\W_])(?P<body>{number}(?:{_DASH}{number})*)"
         r"(?P<suffix>-?[^\W\d_]+|['\u2019]s(?![^\W\d_]))?"
-        r"(?P<post>\s?(?:%|°\s?[CF](?![^\W\d_])|°|€|₽|\$|£" + (r"|(?i:[ap]\.?m\.?)(?![^\W_])" if prof.code == "en" else "")
+        r"(?P<post>\s?(?:%|°\s?[CF](?![^\W\d_])|°|€|₽|\$|£|¢" + (r"|(?i:[ap]\.?m\.?)(?![^\W_])" if prof.code == "en" else "")
         + r"))?")
 
 

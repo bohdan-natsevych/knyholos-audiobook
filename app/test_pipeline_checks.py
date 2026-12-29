@@ -9161,6 +9161,73 @@ class GeneratedCheckTests(unittest.TestCase):
         self.assertEqual(wrong, [], "lines heard as themselves that do not pass")
         self.assertEqual(missed, [], "changed lines that pass")
 
+    # What each language calls a sign of money and its hundredth part, after 1, after 2 and after 5.
+    MONEY = {"English": {"$": ("dollar dollars dollars", "cent cents cents"),
+                         "€": ("euro euros euros", "cent cents cents"),
+                         "£": ("pound pounds pounds", "penny pence pence"),
+                         "₽": ("ruble rubles rubles", "kopeck kopecks kopecks")},
+             "Russian": {"$": ("доллар доллара долларов", "цент цента центов"),
+                         "€": ("евро евро евро", "цент цента центов"),
+                         "£": ("фунт фунта фунтов", "пенс пенса пенсов"),
+                         "₽": ("рубль рубля рублей", "копейка копейки копеек")}}
+
+    def test_money_heard_in_words_and_changed(self):
+        """An amount with each sign of money that the check knows, heard in words: as itself it passes; another amount,
+        another currency, the currency or the amount left out never does. On both kinds of routes."""
+        rng = random.Random(self.SEED)
+        frames = {"English": ("She paid {} for the coat at the old market.", "He offered her {} for the watch and left."),
+                  "Russian": ("Она отдала {} за пальто на старом рынке.", "Он предложил ей {} за часы и ушёл.")}
+        joiners = {"English": (" and ", " ", ", "), "Russian": (" и ", " ", ", ")}
+        wrong, missed = [], []
+
+        def said(language, n, names):
+            one, two, five = names.split()
+            form = five if n % 100 in range(11, 15) else one if n % 10 == 1 else two if n % 10 in (2, 3, 4) else five
+            if language == "English":
+                form = one if n == 1 else two
+            words = num2words(n, lang=config_store.LANGUAGE_CODES[language])
+            if form.startswith("копе"):
+                words = re.sub("один$", "одна", re.sub("два$", "две", words))
+            return f"{words} {form}"
+
+        for language, signs in self.MONEY.items():
+            self.assertEqual(set(signs), set("$€£₽"))
+            for sign, (whole_names, part_names) in signs.items():
+                for _ in range(self.COUNT):
+                    n, cents = rng.randint(1, 999), rng.randint(10, 99)
+                    m = rng.choice([v for v in (n - 1, n + 1, n + 10, n * 10) if v > 0])
+                    other_cents = rng.choice([v for v in (cents - 1, cents + 1) if 10 <= v <= 99])
+                    other = signs[rng.choice([s for s in signs if s != sign])]
+                    other_part = rng.choice([names for _, names in signs.values() if names != part_names])
+                    frame, joiner = rng.choice(frames[language]), rng.choice(joiners[language])
+                    point = "." if language == "English" else ","
+                    amount, part = said(language, n, whole_names), said(language, cents, part_names)
+                    bare = amount.rsplit(" ", 1)[0]
+                    changed = (said(language, m, whole_names), said(language, n, other[0]), bare,
+                               amount.rsplit(" ", 1)[1], "")
+                    cases = (
+                        (f"{sign}{n}", (amount,), changed), (f"{n}{sign}", (amount,), changed),
+                        (f"{cents}¢", (said(language, cents, signs["$"][1]),),
+                         (said(language, other_cents, signs["$"][1]), said(language, cents, whole_names),
+                          said(language, cents, signs["£"][1]), str(cents), "")),
+                        (f"{sign}{n}{point}{cents}", (amount + joiner + part,),
+                         (said(language, m, whole_names) + joiner + part, amount, part, bare + joiner + part,
+                          amount + joiner + said(language, other_cents, part_names),
+                          amount + joiner + said(language, cents, other_part),
+                          said(language, n, other[0]) + joiner + part, bare, "")))
+                    for written, right, changed in cases:
+                        line = frame.format(written)
+                        for whole in (True, False):
+                            for heard in right:
+                                if clip_check.judge(line, frame.format(heard), language, whole) is not None:
+                                    wrong.append((language, whole, written, heard))
+                            for heard in changed:
+                                if clip_check.judge(line, re.sub(r"\s+", " ", frame.format(heard)), language,
+                                                    whole) is None:
+                                    missed.append((language, whole, written, heard))
+        self.assertEqual(wrong, [], "amounts heard as themselves that do not pass")
+        self.assertEqual(missed, [], "changed amounts that pass")
+
     def test_dotted_and_slashed_identifiers_heard_as_themselves_and_changed(self):
         """Dates, versions and codes joined by a dot or a slash, on both kinds of routes, also as a hearing confirmed
         for the book, which counts only with every digit of it."""
