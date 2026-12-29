@@ -280,6 +280,16 @@ def multi_voice_or_exit(root_dir):
     return narration
 
 
+_WRITE_TEMP = re.compile(r"\.tmp_[a-z0-9_]{8}(\.\w+)?")      # of atomic_json_write and atomic_copy
+
+
+def remove_write_leftovers(folder):
+    """Delete the temporary files in `folder` that killed processes left. Call it while nothing writes there."""
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        if _WRITE_TEMP.fullmatch(name):
+            _remove_quietly(os.path.join(folder, name))
+
+
 def atomic_json_write(data, target_path, max_retries=5):
     """Atomically write JSON data using a temp file and os.replace.
 

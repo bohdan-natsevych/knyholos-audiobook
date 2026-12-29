@@ -286,6 +286,7 @@ def _put_right_at_startup():
     for restored in project_store.recover_interrupted_saves(DATA_DIR):
         print(f"Startup: brought back the saved project {restored}, which an interrupted save or deletion had moved aside")
     if not _adopt_earlier_stage():
+        project_store.remove_write_leftovers(DATA_DIR, CONFIG_PATH)
         _resume_lines("Startup")
 
 # CORS for development

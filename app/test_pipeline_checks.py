@@ -15250,6 +15250,22 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(result["available"], True)
         self.assertEqual(readers, [threading.get_ident()] * 2)
 
+    def test_startup_deletes_what_a_killed_write_left(self):
+        """Not while the process of an earlier run works: its own writes have such names."""
+        folders = ("", "exports", "designed_voices", "clone_voices", "persona_refs", "uploads/0123456789abcdef")
+        left = [os.path.join(self.root, folder, name) for folder in folders for name in (".tmp_ab12_x9z.json", ".tmp_ab12_x9z.wav")]
+        kept = [os.path.join(self.root, name) for name in (".tmp_mine", "x.tmp_ab12_x9z.json")]
+        for path in left + kept:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[")
+        with mock.patch.object(self.app, "_adopt_earlier_stage", return_value=True):
+            self.app._put_right_at_startup()
+        self.assertEqual([path for path in left if not os.path.exists(path)], [])
+        self.app._put_right_at_startup()
+        self.assertEqual([path for path in left if os.path.exists(path)], [])
+        self.assertEqual([path for path in kept if not os.path.exists(path)], [])
+
     def test_startup_brings_back_a_project_moved_aside(self):
         self.save()
         projects = os.path.join(self.root, "projects")
