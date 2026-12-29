@@ -19,7 +19,7 @@ import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, file_lock, get_speaker,
-                   multi_voice_or_exit, read_json_object, read_narration, read_or_exit)
+                   multi_voice_or_exit, read_narration, read_or_exit, read_voices)
 from script_check import words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from jobs import stage_run
@@ -511,7 +511,7 @@ class VoiceConfigSaver:
         would drop every speaker this run did not change."""
         for delay in self.READ_RETRY_DELAYS + (None,):
             try:
-                return read_json_object(self.path)
+                return read_voices(self.path)
             except (OSError, ProjectFileError) as e:
                 if delay is None:
                     raise RuntimeError(f"{self.path} cannot be read ({e}); not saving over it") from e
@@ -1209,7 +1209,7 @@ def main():
     root = data_dir()
     voice_config_path = os.path.join(root, "voice_config.json")
     config = read_or_exit(config_store.effective, config_path())
-    read_or_exit(read_json_object, voice_config_path)
+    read_or_exit(read_voices, voice_config_path)
     read_or_exit(voice_assets.read_library, root, voice_assets.DESIGNED)
     multi_voice_or_exit(root)
 

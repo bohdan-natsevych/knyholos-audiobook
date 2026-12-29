@@ -31,7 +31,8 @@ import subprocess
 import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
-                   load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration, save_narration, source_id)
+                   load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
+                   read_voices, save_narration, source_id)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -681,7 +682,7 @@ def _voices_made(speakers):
         return bool(persona_stages.speakers_to_voice([owner], voices, config, new_only=True)[0])
 
     def check():
-        voices = read_json_object(VOICE_CONFIG_PATH)
+        voices = read_voices(VOICE_CONFIG_PATH)
         without = [speaker for speaker in sorted(speakers) if lacks_voice(speaker, voices)]
         return {"without_voice": without}, (
             f"{len(without)} speaker(s) have no voice that can be used: {', '.join(without)}." if without else None)
@@ -734,7 +735,7 @@ def _require_settings():
     """409 (ProjectFileError) while config.json or voice_config.json cannot be used. Call it before
     work that reads them starts, and before its backup: one with damaged voices cannot be opened."""
     config_store.load(CONFIG_PATH)
-    read_json_object(VOICE_CONFIG_PATH)
+    read_voices(VOICE_CONFIG_PATH)
 
 
 def _require_current_voices(voice_revision: str):
@@ -852,7 +853,7 @@ async def _know_devices():
     """Let a thread import PyTorch, which can take a minute, when a voice is rendered in this process: _require_routes
     asks it for the device and must not wait. Call it before the first check of a render."""
     try:
-        needed = _rendered_here(read_json_object(VOICE_CONFIG_PATH))
+        needed = _rendered_here(read_voices(VOICE_CONFIG_PATH))
     except (ProjectFileError, OSError):
         return      # the checks say it
     if needed:
@@ -1481,7 +1482,7 @@ def _clear_voices():
     """Another book: none of its speakers has a voice before the user, or persona generation, gives it one, also
     when its name is that of a speaker of the book before. The clips and their library entries stay. Call it only
     after the backup."""
-    if read_json_object(VOICE_CONFIG_PATH):
+    if read_voices(VOICE_CONFIG_PATH):
         atomic_json_write({}, VOICE_CONFIG_PATH)
 
 
@@ -1519,7 +1520,7 @@ async def upload_file(file: UploadFile = File(...)):
         another_book = book_id not in (os.path.basename(os.path.dirname(state.get("input_file_path") or "")),
                                        current and current[1])
         if another_book:    # what _clear_voices reads: 409 before anything changes
-            read_json_object(VOICE_CONFIG_PATH)
+            read_voices(VOICE_CONFIG_PATH)
         if current is None or current[1] != book_id:
             backup = _backup_before(f"before uploading {name}")
         # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
@@ -1693,7 +1694,7 @@ async def cancel_job(job_id: str):
 async def get_voices(response: Response):
     """The speakers of the lines with their voices. The header X-Voices-Revision names these voices: a save and a
     render send it back."""
-    voice_config = read_json_object(VOICE_CONFIG_PATH)
+    voice_config = read_voices(VOICE_CONFIG_PATH)
     response.headers["X-Voices-Revision"] = voice_assets.voices_revision(voice_config)
 
     # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
@@ -1847,7 +1848,7 @@ async def save_voice_config(request: SaveVoicesRequest):
     # write here would be lost, and its old clip is deleted.
     try:
         with file_lock(VOICE_CONFIG_PATH, timeout=2):
-            voices = read_json_object(VOICE_CONFIG_PATH)
+            voices = read_voices(VOICE_CONFIG_PATH)
             if request.revision != voice_assets.voices_revision(voices):
                 raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
             saved = _change_voices(voices, request.voices)
@@ -1905,7 +1906,7 @@ async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
 
     _require_project_ready()
     _require_project_idle()     # a batch render uses the clips that the voices had at its start
-    voice_config = read_json_object(VOICE_CONFIG_PATH)
+    voice_config = read_voices(VOICE_CONFIG_PATH)
     if speaker not in voice_config:
         raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
     check = (voice_config[speaker] or {}).get("ref_check")
@@ -2621,7 +2622,7 @@ async def get_project_status():
         """As its readers do: only while it is switched on."""
         source = _current_source()
         load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
-    for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_json_object(VOICE_CONFIG_PATH), read_guide,
+    for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_voices(VOICE_CONFIG_PATH), read_guide,
                  lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings,
                  project_manager.exports.read):
         try:
@@ -2648,7 +2649,7 @@ async def set_narration(request: NarrationRequest):
     if narration["mode"] != request.mode:
         _require_settings()
         backup = _backup_before("before converting to a multi-voice book")
-        voices = read_json_object(VOICE_CONFIG_PATH)
+        voices = read_voices(VOICE_CONFIG_PATH)
         voice = routing.chosen_voice(narration.get("relabelled", narration["narrator"]), voices)
         if voice and not routing.chosen_voice("NARRATOR", voices):
             atomic_json_write({**voices, "NARRATOR": voice}, VOICE_CONFIG_PATH)
@@ -2687,7 +2688,7 @@ def _delete_library_voice(folder: str, voice_id: str):
     CLAUDE CODE: A batch render uses the clips that the voices had at its start, so not while one works."""
     _require_project_ready()
     _require_project_idle()
-    read_json_object(VOICE_CONFIG_PATH)     # 409: without it nobody knows whether the clip is in use
+    read_voices(VOICE_CONFIG_PATH)     # 409: without it nobody knows whether the clip is in use
     with voice_assets.changed_library(DATA_DIR, folder) as library:
         entry = _library_voice(library, voice_id)
         library.remove(entry)
@@ -2786,7 +2787,7 @@ async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
         changes["language"] = request.language or config_store.load(CONFIG_PATH).language
         old_clip = voice_assets.library_clip(voice_assets.DESIGNED, entry)
         released = [old_clip]
-        voices = read_json_object(VOICE_CONFIG_PATH)
+        voices = read_voices(VOICE_CONFIG_PATH)
         # CLAUDE CODE: Only clone voices. A voice of another type can have the clip from before, and its rendered
         # lines are signed with that file, so it keeps it.
         moved = [speaker for speaker, voice in voices.items()

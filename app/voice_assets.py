@@ -15,7 +15,7 @@ import uuid
 import routing
 from paths import data_path
 from ref_check import reference_problems
-from utils import ProjectFileError, atomic_copy, atomic_json_write, project_book, read_json_list, read_json_object
+from utils import ProjectFileError, atomic_copy, atomic_json_write, project_book, read_json_list, read_voices
 
 DESIGNED = "designed_voices"
 UPLOADED = "clone_voices"
@@ -72,8 +72,8 @@ def read_library(data_dir: str, folder: str) -> list[dict]:
     except FileNotFoundError:
         return []
     except ProjectFileError as e:
-        raise LibraryError(path, str(e.__cause__ or "not a list")) from e
-    if not all(isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("filename"), str)
+        raise LibraryError(path, e.reason) from e
+    if not all(isinstance(entry.get("id"), str) and isinstance(entry.get("filename"), str)
                for entry in entries):
         raise LibraryError(path, "an entry has no id or no file name")
     return entries
@@ -174,7 +174,7 @@ def references(data_dir: str) -> dict[str, list[str]]:
     entries). Saved projects have copies and are no users. Raises ProjectFileError or OSError when one of the
     lists cannot be used: the users are unknown then."""
     voices_path = os.path.join(data_dir, "voice_config.json")
-    voices = read_json_object(voices_path)
+    voices = read_voices(voices_path)
     used = {}
 
     def use(path, user):

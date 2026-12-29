@@ -30,7 +30,7 @@ import text_integrity
 import voice_assets
 from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_sha256, get_speaker, load_speaker_lines,
                    lines_lock, project_book, read_book, read_json_list, read_json_object, read_lines, read_narration,
-                   replace_with_retries, save_narration, source_id, wait_while_in_use)
+                   read_voices, replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry, dropped_when
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
@@ -431,7 +431,7 @@ def editor_lines(root_dir, config):
     except FileNotFoundError:
         pass
     entries = read_json_list(os.path.join(root_dir, "annotated_script.json"))
-    voice_config = read_json_object(os.path.join(root_dir, "voice_config.json"))
+    voice_config = read_voices(os.path.join(root_dir, "voice_config.json"))
     return [{"speaker": row["speaker"], "text": row["text"]} for row in _grouped(entries, voice_config, config)]
 
 
@@ -1670,7 +1670,7 @@ class ProjectManager:
 
     def _load_voice_config(self):
         """The voice settings; {} when there are none. Raises ProjectFileError for a damaged file."""
-        return read_json_object(self.voice_config_path)
+        return read_voices(self.voice_config_path)
 
     def _read_chunks(self):
         chunks = read_lines(self.chunks_path)

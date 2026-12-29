@@ -107,7 +107,7 @@ class ProjectFileError(Exception):
         super().__init__(f"{name} is unreadable ({reason}). It was left as it is: "
                          f"open a saved project, or fix {'or delete ' if can_delete or lost else ''}the file"
                          f"{f' (deleting it loses only {lost})' if lost else ''}.")
-        self.path = path
+        self.path, self.reason = path, reason
 
 
 class MissingBookError(ProjectFileError):
@@ -147,7 +147,7 @@ def read_json(path):
 
 
 def read_json_list(path):
-    """The list a project file holds. Raises ProjectFileError when the file does not parse
+    """The list of objects a project file holds. Raises ProjectFileError when the file does not parse
     or holds something else, and OSError (missing, locked) as read_json does."""
     try:
         data = read_json(path)
@@ -155,14 +155,29 @@ def read_json_list(path):
         raise ProjectFileError(path, str(e)) from e
     if not isinstance(data, list):
         raise ProjectFileError(path, "not a list")
-    return data
+    return usable_entries(path, data)
+
+
+def usable_entries(path, entries):
+    """`entries`, the list that the project file at `path` holds. Raises ProjectFileError when one is no object."""
+    for n, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise ProjectFileError(path, f"entry {n} is not an object")
+    return entries
+
+
+def _of_the_wrong_kind(settings, names):
+    """The first of these settings that has a value and no text, else None."""
+    return next((name for name in names if not isinstance(settings.get(name), (str, type(None)))), None)
 
 
 def usable_lines(path, lines):
-    """`lines`, the list that chunks.json at `path` holds. Raises ProjectFileError when the clip check of one is none
-    that project.new_check makes: nobody can tell then whether its clip was verified."""
+    """`lines`, the objects that chunks.json at `path` holds. Raises ProjectFileError when a text of one is none, or
+    its clip check is none that project.new_check makes: nobody can tell then whether its clip was verified."""
     for n, line in enumerate(lines, 1):
-        check = line.get("check") if isinstance(line, dict) else None
+        if wrong := _of_the_wrong_kind(line, ("text", "instruct", "audio_path")):
+            raise ProjectFileError(path, f'"{wrong}" of line {n} is not a text')
+        check = line.get("check")
         if check and not (isinstance(check, dict) and {"take", "state"} <= check.keys()):
             raise ProjectFileError(path, f"unknown clip check data in line {n}")
     return lines
@@ -189,6 +204,22 @@ def read_json_object(path):
     if not isinstance(data, dict):
         raise ProjectFileError(path, "not an object", can_delete=False)
     return data
+
+
+def usable_voices(path, voices):
+    """`voices`, the object that voice_config.json at `path` holds. Raises ProjectFileError when a voice is no object, or
+    a setting of it that has to be a text is none."""
+    for speaker, voice in voices.items():
+        if not isinstance(voice, (dict, type(None))):
+            raise ProjectFileError(path, f"the voice of {speaker} is not an object", can_delete=False)
+        if wrong := _of_the_wrong_kind(voice or {}, ("type", "voice", "ref_audio", "ref_text", "character_style", "alias_of")):
+            raise ProjectFileError(path, f'"{wrong}" of the voice of {speaker} is not a text', can_delete=False)
+    return voices
+
+
+def read_voices(path):
+    """The voices of voice_config.json at `path`, raising as read_json_object and usable_voices do."""
+    return usable_voices(path, read_json_object(path))
 
 
 def read_config(path):

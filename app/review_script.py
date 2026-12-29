@@ -18,7 +18,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_differences, word_spans, words, words_beyond)
 from utils import (atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker, is_gemini_model,
-                   lines_lock, multi_voice_or_exit, read_json_object, read_or_exit, save_narration)
+                   lines_lock, multi_voice_or_exit, read_or_exit, read_voices, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
 from script_stages import REVIEW_RESULT, SCRIPT_SOURCES, digest, script_digest
@@ -521,7 +521,7 @@ def main():
     app_config_path = config_path()
     config = read_or_exit(config_store.effective, app_config_path)
     # CLAUDE CODE: The speaker checks read the aliases in it.
-    read_or_exit(read_json_object, data_path("voice_config.json"))
+    read_or_exit(read_voices, data_path("voice_config.json"))
     narration = multi_voice_or_exit(data_dir())
 
     # Locate annotated_script.json

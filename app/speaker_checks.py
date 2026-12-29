@@ -18,7 +18,7 @@ import re
 from book_structure import heading_text, is_scene_break
 from character_guide import ABBREVIATED_TITLES, guide_label_for, load_for
 from script_check import _DASHES, _in_open_quotations, _paragraphs, _plain_chars, word_spans, words
-from utils import project_book, read_book, read_json_object
+from utils import project_book, read_book, read_voices
 
 NARRATOR = "NARRATOR"
 # STORY: narration, or a story that a character tells aloud (_mark_stories).
@@ -837,7 +837,7 @@ def load_inputs(root_dir, guide_enabled):
     except (OSError, TypeError, ValueError):
         book_text = ""
     guide = load_for(root_dir, book_id, guide_enabled)
-    voices = read_json_object(os.path.join(root_dir, "voice_config.json"))
+    voices = read_voices(os.path.join(root_dir, "voice_config.json"))
     aliases = {name: cfg["alias_of"] for name, cfg in voices.items()
                if isinstance(cfg, dict) and cfg.get("alias_of")}
     return book_text, guide, aliases

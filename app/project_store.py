@@ -173,6 +173,10 @@ def _parse(rel, data):
         raise utils.ProjectFileError(rel, "not a list" if _PARSED[rel] is list else "not an object", can_delete)
     if rel == exports.LIST_FILE and not exports.usable(value):
         raise utils.ProjectFileError(rel, "not a list of exports", can_delete)
+    if isinstance(value, list):
+        utils.usable_entries(rel, value)
+    if rel == "voice_config.json":
+        utils.usable_voices(rel, value)
     return utils.usable_lines(rel, value) if rel == "chunks.json" else value
 
 

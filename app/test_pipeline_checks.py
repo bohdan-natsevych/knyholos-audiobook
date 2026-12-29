@@ -13863,6 +13863,31 @@ class ProjectApiTests(ProjectAppCase):
         os.remove(self.app.CHUNKS_PATH)     # as the message says: the lines are made from the script again
         self.assertEqual(len(self.pm.load_chunks()), 2)
 
+    def test_entries_of_the_wrong_kind_are_a_file_that_cannot_be_used(self):
+        """Valid JSON whose lines or voices are none: the app starts, names the file and leaves it as it is."""
+        self.partial_script()
+        for name, contents in {"chunks.json": ([1, 2], [None], [{"text": 5}], [{"text": "One.", "audio_path": 5}]),
+                               "voice_config.json": ({"NARRATOR": 5}, {"NARRATOR": []}, {"NARRATOR": {"type": "clone", "ref_audio": 7}})}.items():
+            good = self.read(name) if os.path.exists(os.path.join(self.root, name)) else None
+            for content in contents:
+                with self.subTest(name, content=content):
+                    utils.atomic_json_write(content, os.path.join(self.root, name))
+                    damaged = self.read(name)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.app._resume_lines("Startup")
+                    self.assertRegex(self.status()["error"], rf"{name} is unreadable \(")
+                    for path in ("/api/chunks", "/api/voices"):
+                        reply = self.request("GET", path)
+                        self.assertEqual((reply.status_code, reply.json().get("file")), (409, name), reply.text)
+                    with self.assertRaisesRegex(project_store.RevisionError, name):
+                        project_store.save_revision(self.root, self.config, "damaged")
+                    self.assertEqual(self.read(name), damaged)
+            if good is None:
+                os.remove(os.path.join(self.root, name))
+            else:
+                with open(os.path.join(self.root, name), "wb") as f:
+                    f.write(good if isinstance(good, bytes) else good.encode("utf-8"))
+
     def test_the_request_says_whether_it_is_a_retry(self):
         for body in ({}, {"single_speaker": True}, {"single_speaker": True, "only_failed": True}):
             with self.subTest(body), self.assertRaisesRegex(ValueError, "only_failed"):

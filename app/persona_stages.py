@@ -17,7 +17,7 @@ from paths import data_path
 from character_guide import guide_label_for, load_for
 from script_check import words
 from speaker_names import NARRATOR_LABELS, similar_speakers, spelling_key
-from utils import ProjectFileError, project_book, read_json_object, read_narration
+from utils import ProjectFileError, project_book, read_json_object, read_narration, read_voices
 
 LINES_FILE = "persona_lines.json"
 PROGRESS_FILE = "persona_progress.json"
@@ -362,7 +362,7 @@ def status(root: str, config: dict, new_only: bool = False) -> dict:
     run (advanced) that starts now, with `new_only` or without, needs no LLM}. Writes nothing."""
     progress = read_progress(root)
     lines, lines_current = run_lines(root, config)
-    voices = read_json_object(os.path.join(root, "voice_config.json"))
+    voices = read_voices(os.path.join(root, "voice_config.json"))
     guide, narration = guide_of(root, config), read_narration(root)
     fingerprint = compile_fingerprint(lines["digest"], guide, config, advanced=True)
     names = list(dict.fromkeys(line["speaker"] for line in lines["lines"] if line["speaker"]))
