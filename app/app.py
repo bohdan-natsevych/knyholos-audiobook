@@ -1781,7 +1781,6 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     backup = None if partial else _backup_before("before generating personas")
 
     # Unload TTS engine to free GPU for the subprocess
-    engine = project_manager.engine
     if project_manager.reset_engine():
         logger.info("Unloading TTS engine for persona generation...")
         gc.collect()
@@ -1797,7 +1796,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     check = None if partial else _voices_made(request.speakers or known - {""})
     # CLAUDE CODE: Dropping the engine leaves the GPU memory of its models reserved. The job unloads them, since that
     # waits for a call of a model that runs (the Designer's preview).
-    job = _start_stage(background_tasks, "persona", command, check=check, before=engine.unload_models if engine else None)
+    job = _start_stage(background_tasks, "persona", command, check=check, before=tts.unload_models)
     return {"status": "started", "job_id": job.id,
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
@@ -2167,12 +2166,10 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
                 lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
         finally:
             # Full conversion is done — free TTS models from VRAM
-            engine = project_manager.engine
-            if engine is not None:
-                try:
-                    engine.unload_models()
-                except Exception as e:
-                    job.log(f"Model unload warning: {e}")
+            try:
+                tts.unload_models()
+            except Exception as e:
+                job.log(f"Model unload warning: {e}")
 
     job = _start_job(background_tasks, "merge", work)
     return {"status": "started", "job_id": job.id}
@@ -2183,11 +2180,8 @@ async def unload_models_endpoint():
     rendering = project_manager.jobs.active("render", "line")
     if rendering:
         raise jobs.JobConflict(rendering)
-    engine = project_manager.engine
-    if engine is None:
-        return {"status": "noop", "unloaded": []}
     # CLAUDE CODE: In a thread: it waits for the call of a model that runs, as the Designer's preview does.
-    unloaded = await run_in_threadpool(engine.unload_models)
+    unloaded = await run_in_threadpool(tts.unload_models)
     return {"status": "ok", "unloaded": unloaded}
 
 @app.post("/api/export_audacity")

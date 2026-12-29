@@ -2,6 +2,7 @@ import functools
 import os
 import re
 import json
+import sys
 import threading
 import shutil
 import uuid
@@ -58,8 +59,12 @@ _engines_lock = threading.Lock()
 
 def placements() -> list[Placement]:
     """The Placement of each TTS model that is loaded in this process."""
+    return [placement for engine in _all_engines() if (placement := engine.placement)]
+
+
+def _all_engines():
     with _engines_lock:
-        return [placement for engine in _engines if (placement := engine.placement)]
+        return list(_engines)
 
 
 def effective_batch_cap(device, lengths, configured, bytes_per_token=None) -> int:
@@ -109,6 +114,23 @@ def _one_at_a_time(method):
     return alone
 
 
+@_one_at_a_time
+def unload_models() -> list[str]:
+    """Free the GPU memory of all TTS models of this process, also of engines that a save of the settings replaced, and
+    return what was loaded. The next call of an engine loads its model again."""
+    unloaded = []
+    for engine in _all_engines():
+        unloaded += engine._drop_models()
+        engine._clone_prompt_cache.clear()
+        engine._warmup_needed = True
+    if unloaded:
+        print(f"Unloaded TTS models: {', '.join(unloaded)}")
+    # CLAUDE CODE: PyTorch keeps the memory of dropped models for itself, also when their engine is gone.
+    if "torch" in sys.modules:
+        TTSEngine._clear_gpu_cache()
+    return unloaded
+
+
 class TTSEngine:
     """Renders lines and designs voices with the settings `config` (config_store.effective).
 
@@ -149,7 +171,7 @@ class TTSEngine:
         self._local_lora_model = None
         self._warmup_needed = True  # cleared after first batch warmup
         self._lora_adapter_path = None  # track which adapter is currently loaded
-        self.placement = None  # Placement of the loaded model; only one stays loaded (_unload_other_qwen_models)
+        self.placement = None  # Placement of the loaded model; only one stays loaded (_unload_qwen_models)
         self._gradio_client = None
 
         # Clone prompt cache: speaker_name ->
@@ -320,18 +342,17 @@ class TTSEngine:
         except Exception as e:
             print(f"Warmup failed (non-fatal): {e}")
 
-    def _load_local(self, attr, model_id, title):
-        """Load a Qwen3-TTS model, which becomes that of `attr`, in place of the others. The only place that decides on
-        which device and in which precision a model of this process runs. Raises DeviceError before anything is
-        loaded or unloaded. The caller holds _model_lock."""
+    def _load_local(self, model_id, title):
+        """Load a Qwen3-TTS model in place of any other. The only place that decides on which device and in which
+        precision a model of this process runs. Raises DeviceError before anything is loaded or unloaded. The caller
+        holds _model_lock."""
         device = devices.resolve(self._device)
         self._enable_rocm_optimizations()
 
         import torch
         from qwen_tts import Qwen3TTSModel
 
-        self._unload_other_qwen_models(keep=attr)
-        self.placement = None
+        self._unload_qwen_models()
         precision = devices.precision(device)
         print(f"Loading {title} on {device.torch_name} ({device.name}, {precision})...")
         model = self._load_model(Qwen3TTSModel, model_id,
@@ -537,25 +558,30 @@ class TTSEngine:
             print(f"  Model not cached locally, downloading {model_id}...")
             return load(model_id)
 
-    def _unload_other_qwen_models(self, keep):
-        """Drop every loaded Qwen3-TTS variant except `keep` and free GPU memory.
+    def _unload_qwen_models(self):
+        """Drop every loaded Qwen3-TTS model of this process, also of other engines, and free GPU memory.
 
         Each variant is a separate ~4 GB checkpoint, so only one stays loaded.
-        The caller must hold _model_lock. Clone prompts stay cached: they are
+        The caller holds _model_calls. Clone prompts stay cached: they are
         plain tensors and remain valid when the Base model is loaded again.
         """
-        unloaded = []
-        for attr in ("_local_custom_model", "_local_clone_model",
-                     "_local_design_model", "_local_lora_model"):
-            if attr != keep and getattr(self, attr) is not None:
-                setattr(self, attr, None)
-                unloaded.append(attr)
-        if "_local_lora_model" in unloaded:
-            self._lora_adapter_path = None
-            self._lora_prompt_cache.clear()
+        unloaded = [model for engine in _all_engines() for model in engine._drop_models()]
         if unloaded:
             print(f"Unloading TTS models to free GPU memory: {', '.join(unloaded)}")
-            self._clear_gpu_cache()
+        self._clear_gpu_cache()
+
+    def _drop_models(self):
+        """Forget the loaded models of this engine; returns their names."""
+        dropped = []
+        for attr in ("_local_custom_model", "_local_clone_model",
+                     "_local_design_model", "_local_lora_model"):
+            if getattr(self, attr) is not None:
+                setattr(self, attr, None)
+                dropped.append(attr)
+        self._lora_adapter_path = None
+        self._lora_prompt_cache.clear()
+        self.placement = None
+        return dropped
 
     def _init_local_custom(self):
         """Load Qwen3-TTS CustomVoice model on demand."""
@@ -566,8 +592,7 @@ class TTSEngine:
             if self._local_custom_model is not None:
                 return self._local_custom_model
 
-            self._local_custom_model = self._load_local("_local_custom_model", routing.QWEN_CUSTOM_MODEL,
-                                                        "Qwen3-TTS CustomVoice model")
+            self._local_custom_model = self._load_local(routing.QWEN_CUSTOM_MODEL, "Qwen3-TTS CustomVoice model")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_custom_model)
             print("CustomVoice model loaded.")
@@ -582,8 +607,7 @@ class TTSEngine:
             if self._local_clone_model is not None:
                 return self._local_clone_model
 
-            self._local_clone_model = self._load_local("_local_clone_model", routing.QWEN_BASE_MODEL,
-                                                       f"{routing.QWEN_BASE_MODEL} (voice cloning)")
+            self._local_clone_model = self._load_local(routing.QWEN_BASE_MODEL, f"{routing.QWEN_BASE_MODEL} (voice cloning)")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_clone_model)
             print("Voice cloning model loaded.")
@@ -598,8 +622,7 @@ class TTSEngine:
             if self._local_design_model is not None:
                 return self._local_design_model
 
-            self._local_design_model = self._load_local("_local_design_model", routing.QWEN_DESIGN_MODEL,
-                                                        "Qwen3-TTS VoiceDesign model")
+            self._local_design_model = self._load_local(routing.QWEN_DESIGN_MODEL, "Qwen3-TTS VoiceDesign model")
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_design_model)
             print("VoiceDesign model loaded.")
@@ -629,7 +652,7 @@ class TTSEngine:
                 self._lora_prompt_cache.clear()
                 self._clear_gpu_cache()
 
-            model = self._load_local("_local_lora_model", routing.QWEN_BASE_MODEL, "Qwen3-TTS Base model + LoRA adapter")
+            model = self._load_local(routing.QWEN_BASE_MODEL, "Qwen3-TTS Base model + LoRA adapter")
 
             # Wrap the talker with the LoRA adapter
             model.model.talker = PeftModel.from_pretrained(
@@ -645,31 +668,6 @@ class TTSEngine:
             self._lora_adapter_path = adapter_path
             print(f"LoRA adapter loaded from {adapter_path}")
             return model
-
-    @_one_at_a_time
-    def unload_models(self):
-        """Free all cached local TTS models and clear GPU cache.
-
-        Called after a full conversion finishes (or via /api/unload) so
-        Qwen3-TTS base/clone/design/LoRA weights don't sit in VRAM
-        indefinitely. Next TTS call re-loads on demand.
-        """
-        with self._model_lock:
-            unloaded = []
-            for attr in ("_local_custom_model", "_local_clone_model",
-                         "_local_design_model", "_local_lora_model"):
-                if getattr(self, attr) is not None:
-                    setattr(self, attr, None)
-                    unloaded.append(attr)
-            self._lora_adapter_path = None
-            self._lora_prompt_cache.clear()
-            self._clone_prompt_cache.clear()
-            self._warmup_needed = True
-            self.placement = None
-            if unloaded:
-                print(f"Unloaded TTS models: {', '.join(unloaded)}")
-                self._clear_gpu_cache()
-            return unloaded
 
     def _init_external(self):
         """Create Gradio client on demand."""

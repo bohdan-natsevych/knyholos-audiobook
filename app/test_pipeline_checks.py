@@ -38,6 +38,7 @@ import types
 import unicodedata
 import unittest
 import urllib.parse
+import weakref
 import zipfile
 from datetime import datetime
 from unittest import mock
@@ -7096,8 +7097,22 @@ class DeviceTests(unittest.TestCase):
                     self.assertEqual((engine.placement.model_id, engine.placement.device.uuid, engine.placement.precision),
                                      (model_id, "GPU-00000001-aaaa", precision))
                 self.assertIn(engine.placement, tts.placements())
-                engine.unload_models()
+                tts.unload_models()
             self.assertIsNone(engine.placement)
+
+    def test_only_one_model_of_all_engines_stays_loaded(self):
+        """A save of the settings makes a new engine, while a render goes on with the one before."""
+        torch, dropped = self.torch(_card(0)), []
+        with (mock.patch.object(tts, "_engines", weakref.WeakSet()), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(tts.TTSEngine, "_load_model", staticmethod(lambda *args: mock.Mock())),
+              mock.patch.dict(sys.modules, {"qwen_tts": mock.Mock()})):
+            before, now = tts.TTSEngine(_settings()), tts.TTSEngine(_settings(device="cuda:0"))
+            before._init_local_custom()
+            with mock.patch.object(torch.cuda, "empty_cache", lambda: dropped.append(tts.placements())):
+                now._init_local_custom()
+            self.assertEqual((dropped, before._local_custom_model, tts.placements()), ([[]], None, [now.placement]))
+            before._init_local_custom()
+            self.assertEqual((now._local_custom_model, tts.placements()), (None, [before.placement]))
 
     def test_only_a_device_of_this_release_can_be_saved(self):
         for setting in ("auto", "cuda:0", "cuda:1"):
@@ -9597,9 +9612,6 @@ class _Engine:
     def reference_error(self, speaker, voice_config):
         return None
 
-    def unload_models(self):
-        return []
-
     def generate_voice(self, request, speaker, voice_config, output_path):
         sf.write(output_path, np.full(2400, 1000, dtype=np.int16), 24000)
         return True
@@ -10131,8 +10143,8 @@ class BatchCapTests(unittest.TestCase):
     def test_unloading_waits_for_the_call_of_a_model(self):
         with self.engine() as (engine, _):
             engine._local_custom_model = object()
-            unload = threading.Thread(target=engine.unload_models)
-            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(engine, "_clear_gpu_cache"):
+            unload = threading.Thread(target=tts.unload_models)
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(tts.TTSEngine, "_clear_gpu_cache"):
                 with tts._model_calls:
                     unload.start()
                     unload.join(0.2)
@@ -12621,14 +12633,60 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_unload_and_open_refused_during_writes(self):
         self.save()
-        self.pm.engine.unload_models = mock.Mock(return_value=["qwen"])
-        for kind in ("render", "line"):
-            with self.subTest(kind), self.running(kind):
-                self.refused(409, lambda: asyncio.run(self.app.unload_models_endpoint()))
-                self.refused(409, self.open)
-                self.pm.engine.unload_models.assert_not_called()
-        self.assertEqual(asyncio.run(self.app.unload_models_endpoint())["unloaded"], ["qwen"])
+        with mock.patch.object(tts, "unload_models", return_value=["qwen"]) as unload:
+            for kind in ("render", "line"):
+                with self.subTest(kind), self.running(kind):
+                    self.refused(409, lambda: asyncio.run(self.app.unload_models_endpoint()))
+                    self.refused(409, self.open)
+                    unload.assert_not_called()
+            self.assertEqual(asyncio.run(self.app.unload_models_endpoint())["unloaded"], ["qwen"])
         self.assertEqual(self.open()["status"], "opened")
+
+    @contextlib.contextmanager
+    def model_loaded(self):
+        """The engine of the project has loaded a model. Yields a list that gets how many models are loaded each time that
+        PyTorch gives the GPU memory back that it keeps."""
+        torch, given_back = _fake_torch(_card(0)), []
+        torch.cuda.empty_cache = lambda: given_back.append(len(tts.placements()))
+        with (mock.patch.dict(sys.modules, {"torch": torch, "qwen_tts": mock.Mock()}), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(tts, "_engines", weakref.WeakSet()),
+              mock.patch.object(tts.TTSEngine, "_load_model", staticmethod(lambda *args: mock.Mock()))):
+            self.pm.reset_engine()
+            self.pm.get_engine()._init_local_custom()
+            given_back.clear()
+            yield given_back
+
+    def save_a_setting(self):
+        retries = config_store.effective(self.config)["tts"]["check_retry_passes"]
+        r = self.request("POST", "/api/config", {"tts": {"check_retry_passes": (retries + 1) % 4}})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_unloading_gives_back_the_memory_of_every_engine(self):
+        self.save()
+        for name, change in (
+                ("the engine of now", lambda: None),
+                ("dropped by a save", self.save_a_setting),
+                ("a new one since", lambda: (self.save_a_setting(), self.pm.get_engine())),
+                ("dropped by an open", lambda: self.assertEqual(self.open()["status"], "opened"))):
+            for held in (False, True):      # by a render that began before
+                with self.subTest(name, held=held), self.model_loaded() as given_back:
+                    engine = self.pm.engine if held else None
+                    change()
+                    r = self.request("POST", "/api/unload")
+                    self.assertEqual((r.status_code, r.json()["status"], given_back[-1:], tts.placements()), (200, "ok", [0], []))
+                    del engine
+
+    def test_unloading_does_not_load_pytorch(self):
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop("torch", None)
+            self.assertEqual(self.request("POST", "/api/unload").json(), {"status": "ok", "unloaded": []})
+            self.assertNotIn("torch", sys.modules)
+
+    def test_a_merge_gives_back_the_memory_of_a_dropped_engine(self):
+        with self.model_loaded() as given_back:
+            self.save_a_setting()
+            self.assertEqual(self.request("POST", "/api/merge", {"allow_partial": True}).status_code, 200)
+            self.assertEqual((self.pm.jobs.latest("audio").active, given_back[-1:]), (False, [0]))
 
     def test_the_status_of_a_task_is_that_of_its_latest_job(self):
         none = {"running": False, "logs": [], "cancel": False, "job_id": None, "state": None, "error": None,
@@ -12786,8 +12844,8 @@ class ProjectApiTests(ProjectAppCase):
             with self.assertRaises(RuntimeError, msg="it blocks the event loop"):
                 asyncio.get_running_loop()
             return ["qwen"]
-        self.pm.engine.unload_models = on_a_thread
-        self.assertEqual(self.request("POST", "/api/unload").json(), {"status": "ok", "unloaded": ["qwen"]})
+        with mock.patch.object(tts, "unload_models", on_a_thread):
+            self.assertEqual(self.request("POST", "/api/unload").json(), {"status": "ok", "unloaded": ["qwen"]})
 
     def test_a_job_cancelled_before_its_first_line_changes_nothing(self):
         before = self.read("chunks.json")
@@ -13025,11 +13083,13 @@ class ProjectApiTests(ProjectAppCase):
         return self.pm.jobs.get(reply.json()["job_id"])
 
     def test_a_persona_run_gets_the_gpu_memory_of_the_app(self):
-        done = []
-        engine = self.pm.engine = _Engine()
-        engine.unload_models = lambda: done.append("unload") or []
-        self.stage_job("/api/generate_personas", {"advanced": True, "compile_only": True}, 0, lambda: done.append("process"))
-        self.assertEqual((done, self.pm.engine), (["unload", "process"], None))
+        for name, change in (("the engine of now", lambda: None), ("dropped by a save", self.save_a_setting)):
+            at_start = []
+            with self.subTest(name), self.model_loaded() as given_back:
+                change()
+                self.stage_job("/api/generate_personas", {"advanced": True, "compile_only": True}, 0,
+                               lambda: at_start.append(given_back[-1:]))
+                self.assertEqual((at_start, self.pm.engine), ([[0]], None))
 
     def test_a_script_or_review_run_succeeds_only_with_a_new_script(self):
         script = self.app.SCRIPT_PATH
@@ -22280,7 +22340,7 @@ class _NotebookApp:
                 self.stages["to_render"], self.final = ["a", "b", "c"], False
             return {"status": "saved", "voices": {name: self.voices[name] for name in body["voices"]}}
         if path == "/api/unload":
-            return {"status": "noop"}
+            return {"status": "ok", "unloaded": []}
         kind, task = {"/api/generate_script": ("script", "script"), "/api/review_script": ("review", "review"),
                       "/api/review_script_contextual": ("review", "review"), "/api/generate_batch_fast": ("render", "audio"),
                       "/api/check_clips": ("checks", "audio"), "/api/merge": ("export", "audio"),
@@ -23503,13 +23563,56 @@ class NotebookTests(unittest.TestCase):
         self.alive.add("app")
         stage = {"name": "render", "gpu": ["app models"], "downloads": []}
         for precision in ("bfloat16", None):
-            self.nb["http_json"] = lambda url, **kwargs: {"stages": {"tts": {"precision": precision}}}
+            self.nb["http_json"] = lambda url, payload=None, **kwargs: {"stages": {"tts": {"precision": precision}}}
             with self.subTest(precision):
                 if precision:
                     self.call("require_room", stage)
                 else:
                     with self.assertRaisesRegex(RuntimeError, "2.0 of 12.0 GB are free"):
                         self.call("require_room", stage)
+
+    def test_the_memory_of_a_model_that_alexandria_dropped_is_no_reason_to_stop(self):
+        """After a save of the settings it holds memory without a loaded model. While it renders a line it refuses to
+        give any back: what is free counts then."""
+        self.nb["port_open"] = lambda port: True
+        self.alive.add("app")
+        desktop, models = 2.4, 6.0
+        asked = []
+
+        def alexandria(url, payload=None, timeout=10):
+            asked.append(url.rpartition("/api/")[2])
+            if url.endswith("/api/runtime"):
+                return {"stages": {"tts": {"precision": self.precision}}}
+            if self.busy:
+                raise stage_runner.Refused("a line is being rendered or checked", 409, {})
+            self.held = desktop
+            return {"status": "ok", "unloaded": []}
+        self.nb["http_json"] = alexandria
+        for gpu, precision, busy, asks, stops in (
+                (["app models"], None, False, ["runtime", "unload"], False),
+                (["app models"], None, True, ["runtime", "unload"], True),
+                (["app models"], "bfloat16", False, ["runtime"], False),        # the stage uses this model
+                (["drama3"], None, False, ["runtime", "unload"], False),        # Step 11
+                (["drama3"], "bfloat16", False, ["runtime"], True),             # the lines can have voices of both
+                ([], None, False, [], False)):
+            with self.subTest(gpu=gpu, precision=precision, busy=busy):
+                self.card(0)
+                self.held, self.precision, self.busy = desktop + models, precision, busy
+                self.nb["gpu_memory"] = lambda: ("NVIDIA GeForce RTX 3060", self.held, 12.0)
+                asked.clear()
+                stage = {"name": "render", "gpu": gpu, "downloads": []}
+                with self.assertRaisesRegex(RuntimeError, "3.6 of 12.0 GB are free") if stops else contextlib.nullcontext():
+                    self.call("require_room", stage)
+                self.assertEqual(asked, asks)
+
+    def test_a_server_starts_whatever_alexandria_answers(self):
+        self.card(2.1)
+        self.nb["port_open"] = lambda port: True
+        for error in (ConnectionResetError("reset"), stage_runner.Refused("config.json is unreadable", 409, {})):
+            for ours in (True, False):      # else another program has its port
+                with self.subTest(error, ours=ours), mock.patch.dict(self.nb, {"http_json": mock.Mock(side_effect=error)}):
+                    self.alive = {"app"} if ours else set()
+                    self.call("require_room", self.LLM_STAGE)
 
     def test_the_readiness_of_the_choice(self):
         with mock.patch.object(self.nb["stage_runner"].Runner, "ready", autospec=True, return_value=False) as ready:
