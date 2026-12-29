@@ -9597,6 +9597,9 @@ class _Engine:
     def reference_error(self, speaker, voice_config):
         return None
 
+    def unload_models(self):
+        return []
+
     def generate_voice(self, request, speaker, voice_config, output_path):
         sf.write(output_path, np.full(2400, 1000, dtype=np.int16), 24000)
         return True
@@ -13020,6 +13023,13 @@ class ProjectApiTests(ProjectAppCase):
             reply = self.request("POST", url, body)
         self.assertEqual(reply.status_code, 200, reply.text)
         return self.pm.jobs.get(reply.json()["job_id"])
+
+    def test_a_persona_run_gets_the_gpu_memory_of_the_app(self):
+        done = []
+        engine = self.pm.engine = _Engine()
+        engine.unload_models = lambda: done.append("unload") or []
+        self.stage_job("/api/generate_personas", {"advanced": True, "compile_only": True}, 0, lambda: done.append("process"))
+        self.assertEqual((done, self.pm.engine), (["unload", "process"], None))
 
     def test_a_script_or_review_run_succeeds_only_with_a_new_script(self):
         script = self.app.SCRIPT_PATH
@@ -21699,7 +21709,7 @@ class PreflightTests(unittest.TestCase):
                             (self.DRAMA3, 11.8), (self.DRAMA3, 3.9), (self.QWEN, 11.8), (self.QWEN, 10.1)):
             with self.subTest(stage["gpu"], held=held):
                 [text] = self.stops(stage, held=held)
-                self.assertRegex(text, rf"needs \d+\.\d GB of free GPU memory, and {12 - held:.1f} of 12\.0 GB are free")
+                self.assertRegex(text, rf"needs at least \d+\.\d GB of free GPU memory, and {12 - held:.1f} of 12\.0 GB are free")
                 self.assertIn("game.exe", text)
                 self.assertTrue(stage_plan.preflight(stage, self.room(held))[0]["waits"])
         self.assertIn("N_CPU_MOE", self.stops(self.LLM, held=5)[0])
@@ -21720,18 +21730,20 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(changes):
                 [text] = self.stops(self.MIXED, **changes)
                 self.assertIn("one engine", text)
+                self.assertIn("raise DRAMA3_CPU_EXPERT_LAYERS in Step 1", text)
         self.assertEqual(self.stops(self.MIXED, held=2, total=24.0), [])
         self.assertEqual(self.stops(self.MIXED, held=11.9, loaded=["drama3", "app models"]), [])
 
     def test_ram_only_warns(self):
-        for changes in ({"ram_free_gb": 20.0}, {"ram_free_gb": 12.0, "ram_total_gb": 15.8}):
-            for stage in (self.LLM, self.DRAMA3):
-                with self.subTest(stage["gpu"], **changes):
-                    self.assertEqual(self.stops(stage, **changes), [])
-                    [text] = self.warnings(stage, **changes)
-                    self.assertRegex(text, rf"\d+\.\d GB of RAM.* {changes['ram_free_gb']:.1f} of "
-                                           rf"{changes.get('ram_total_gb', 47.9):.1f} GB are free")
-        for stage in (self.DESIGN, self.QWEN):      # nobody measured theirs
+        """About free RAM only below what a measured good run began with: 28.8 GB for the LLM, unknown for the others."""
+        for changes in ({"ram_free_gb": 28.0}, {"ram_free_gb": 12.0, "ram_total_gb": 15.8}):
+            with self.subTest(**changes):
+                self.assertEqual(self.stops(self.LLM, **changes), [])
+                [text] = self.warnings(self.LLM, **changes)
+                self.assertRegex(text, rf"28\.8 GB of free RAM.* {changes['ram_free_gb']:.1f} of "
+                                       rf"{changes.get('ram_total_gb', 47.9):.1f} GB are free")
+        self.assertEqual(self.warnings(self.LLM, ram_free_gb=28.8), [])
+        for stage in (self.DESIGN, self.DRAMA3, self.QWEN):      # no good run of theirs says how much is enough
             self.assertEqual(stage_plan.preflight(stage, self.room(ram_free_gb=1.0)), [])
         self.assertEqual(self.warnings(self.LLM, ram_free_gb=1.0, loaded=["llm"]), [])
 
@@ -21743,10 +21755,24 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(self.stops(self.LLM, there_gb={**missing, "llama.cpp": 9, "llm": 30.0}, models_disk_gb=6.0), [])   # a part is there
         self.assertEqual(len(self.stops(self.LLM, there_gb={**missing, "llama.cpp": 9, "llm": 30.0}, models_disk_gb=5.0)), 1)
         self.assertEqual(self.stops(self.EXPORT, models_disk_gb=0.1), [])
-        # The clips of a render, on the drive of the models or on another one.
-        for changes in ({"models_disk_gb": 3.0}, {"data_disk_gb": 3.0}):
-            self.assertEqual(len(self.stops(self.QWEN, **changes)), 1)
-        self.assertEqual(self.stops(self.QWEN, models_disk_gb=0.1, data_disk_gb=6.0), [])
+
+    def test_the_disk_of_a_render(self):
+        """Its clips, on the drive of the models or on another one: it stops below 1 GB and warns below 5 GB."""
+        for drive in ("models_disk_gb", "data_disk_gb"):
+            with self.subTest(drive):
+                [text] = self.stops(self.QWEN, **{drive: 0.9})
+                self.assertRegex(text, r"at least 1\.0 GB of free disk space for its audio, and 0\.9 GB are free")
+                self.assertEqual(self.stops(self.QWEN, **{drive: 1.0}), [])
+                [text] = self.warnings(self.QWEN, **{drive: 4.9})
+                self.assertRegex(text, r"5 GB.* 4\.9 GB are free")
+                self.assertEqual(self.warnings(self.QWEN, **{drive: 5.0}), [])
+        self.assertEqual(stage_plan.preflight(self.QWEN, self.room(models_disk_gb=0.1, data_disk_gb=6.0)), [])
+        # What it downloads to the same drive comes on top.
+        missing = {**dict.fromkeys(stage_plan.SIZES_GB, 1000.0), "qwen custom": 0}
+        self.assertEqual(len(self.stops(self.QWEN, there_gb=missing, models_disk_gb=5.2)), 1)
+        self.assertEqual(self.stops(self.QWEN, there_gb=missing, models_disk_gb=5.4), [])
+        self.assertEqual(len(self.warnings(self.QWEN, there_gb=missing, models_disk_gb=9.2)), 1)
+        self.assertEqual(self.warnings(self.QWEN, there_gb=missing, models_disk_gb=9.4), [])
 
     def test_another_card_is_a_warning(self):
         other = {"gpu_name": "NVIDIA GeForce RTX 4070"}
@@ -21786,6 +21812,7 @@ class ReadinessTests(ProjectAppCase):
             self.speech = f.read()
         os.remove(tone)
         self.models, self.health = ["drama-3", "qwen3-tts-voicedesign", "qwen4"], 200
+        self.refused = set()    # the names of the reference clips that the server cannot read
         self.url = self.serve()
 
     def import_module(self, name):
@@ -21812,8 +21839,12 @@ class ReadinessTests(ProjectAppCase):
                     self.answer(200, json.dumps({"object": "list", "data": [{"id": name} for name in test.models]}).encode())
 
             def do_POST(self):
-                test.asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.answer(200, test.speech, "audio/wav")
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.asked.append((self.path, body))
+                if os.path.basename(body.get("voice_ref", "")) in test.refused:
+                    self.answer(400, b'{"error": "bad clip"}')
+                else:
+                    self.answer(200, test.speech, "audio/wav")
 
             def log_message(self, *args):
                 pass
@@ -21877,7 +21908,7 @@ class ReadinessTests(ProjectAppCase):
         self.assertEqual((ready, failed), (True, {}))
         self.assertEqual(list(passed), ["drama3: server", "drama3: test clip"])
         self.assertIn("1.0 s", passed["drama3: test clip"])
-        [body] = self.spoken()
+        _, body = self.spoken()     # the server is asked about the clip first, as before a render
         self.assertEqual((body["model"], body["voice_ref"], body["reference_text"]),
                          ("drama-3", os.path.join(self.root, "ref.wav"), "Ref."))
         self.assertEqual(self.files_there(), files)
@@ -21885,6 +21916,56 @@ class ReadinessTests(ProjectAppCase):
         self.asked.clear()
         self.assertEqual(self.ready("drama3", "llm", "qwen_design", "export", installed_only="true")[0], True)
         self.assertEqual(self.asked, [])
+        for feature in ("drama3", "qwen_design", "llm"):
+            with self.subTest(feature):
+                passed = self.ready(feature, installed_only="true")[2]
+                self.assertIn("Not asked", passed[f"{feature}: server"])
+
+    def two_voices(self, **first):
+        for name in ("a.wav", "b.wav"):
+            _write_tone(os.path.join(self.root, name), seconds=1)
+        voice = {"type": "clone", "ref_text": "Ref."}
+        return {"A": {**voice, "ref_audio": "a.wav", **first}, "B": {**voice, "ref_audio": "b.wav"}}
+
+    def test_a_voice_that_cannot_be_used_leaves_the_test_clip_to_the_next(self):
+        for why, first, tts_cfg, refused in (
+                ("the server refuses its clip", {}, {}, {"a.wav"}),
+                ("its traits are too long", {"character_style": "calm " * 100}, {"clone_instruct_mode": "line_and_traits"}, set())):
+            with self.subTest(why):
+                self.pm.engine, self.refused = None, refused
+                self.configure(voices=self.two_voices(**first), **tts_cfg)
+                self.asked.clear()
+                ready, failed, _ = self.ready("drama3")
+                self.assertEqual((ready, failed), (True, {}))
+                self.assertEqual(os.path.basename(self.spoken()[-1]["voice_ref"]), "b.wav")
+
+    def test_no_voice_that_can_be_used(self):
+        voices = self.two_voices()
+        voices["B"]["character_style"] = "calm " * 100
+        self.refused = {"a.wav"}
+        self.configure(voices=voices, clone_instruct_mode="line_and_traits")
+        ready, failed, _ = self.ready("drama3")
+        self.assertFalse(ready)
+        self.assertRegex(failed["drama3: test clip"], "A.*HTTP 400.*B")
+
+    def test_what_speaks_no_http(self):
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+
+            def answer():
+                connection = other.accept()[0]
+                with connection:
+                    connection.recv(65536)
+                    connection.sendall(b"SSH-2.0-OpenSSH\r\n")
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{other.getsockname()[1]}"
+            self.configure(drama3_url=url)
+            ready, failed, _ = self.ready("drama3")
+            thread.join(5)
+        self.assertEqual((ready, list(failed)), (False, ["drama3: server"]))
+        self.assertIn("speaks no HTTP", failed["drama3: server"])
 
     def files_there(self):
         return sorted(os.path.join(folder, name) for folder, _, names in os.walk(self.root) for name in names)
@@ -21966,15 +22047,37 @@ class ReadinessTests(ProjectAppCase):
 
     def test_a_test_clip_that_takes_too_long(self):
         self.configure()
-        over = threading.Event()
+        over, made = threading.Event(), []
         self.addCleanup(over.set)
-        with (mock.patch.object(self.pm, "test_clip", lambda engine, path: over.wait(20)),
+        with (mock.patch.object(self.pm, "test_clip", lambda engine, path: made.append(engine) or over.wait(20)),
               mock.patch.dict(readiness.CLIP_SECONDS, {"server": 0.2, "local": 0.2})):
             self.assertIn("0.2 seconds", self.ready("drama3")[1]["drama3: test clip"])
-            self.assertIn("still", self.ready("drama3")[1]["drama3: test clip"])
+            self.assertIn("0.2 seconds", self.ready("drama3")[1]["drama3: test clip"])
+            self.assertIn("still", self.ready("qwen_design")[1]["qwen_design: test clip"])   # another engine
+            self.assertEqual(made, ["drama3"])
             over.set()
-            readiness._clip_thread.join(5)
+            readiness._clip[1].join(5)
         self.assertTrue(self.ready("drama3")[0])
+
+    def test_asking_again_waits_for_the_clip_that_is_being_made(self):
+        self.configure()
+        started, over, made, replies = threading.Event(), threading.Event(), [], []
+        self.addCleanup(over.set)
+
+        def test_clip(engine, path):
+            made.append(engine)
+            started.set()
+            over.wait(20)
+            _write_tone(path, seconds=1)
+        with mock.patch.object(self.pm, "test_clip", test_clip):
+            first = threading.Thread(target=lambda: replies.append(readiness._test_clip(self.pm, "drama3", 20)))
+            first.start()
+            self.assertTrue(started.wait(5))
+            threading.Timer(0.3, over.set).start()
+            replies.append(readiness._test_clip(self.pm, "drama3", 20))
+            first.join(5)
+        self.assertEqual(made, ["drama3"])
+        self.assertEqual([(problem, round(seconds)) for problem, seconds in replies], [(None, 1)] * 2)
 
     def test_what_is_not_installed(self):
         self.configure(clone_engine="qwen")
@@ -22054,6 +22157,33 @@ class ServerProcessTests(unittest.TestCase):
         with mock.patch.object(server_process, "_TERMINATE", 0x01000000):      # a right that nobody gets
             with self.assertRaisesRegex(PermissionError, "administrator"):
                 server_process.stop(record)
+
+    def test_a_process_that_takes_long_to_end(self):
+        self.assertEqual(server_process.STOP_WAIT, 30)
+        process, record = self.start()
+        with (mock.patch.object(server_process, "STOP_WAIT", 0),
+              mock.patch.object(server_process._windows(), "TerminateProcess", lambda handle, code: True)):
+            with self.assertRaisesRegex(PermissionError, rf"PID \d+ did not end.*Run this cell again"):
+                server_process.stop(record)
+        self.assertTrue(server_process.stop(record))
+
+    def test_a_child_that_cannot_be_ended_is_named(self):
+        child = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True); input()"
+        with mock.patch.object(subprocess, "Popen", functools.partial(subprocess.Popen, stdin=subprocess.PIPE)):
+            process, record = self.start(child)
+        self.addCleanup(process.stdin.close)
+        grandchild = server_process.identity(int(self.said))
+        self.addCleanup(server_process.stop, grandchild)
+        real = server_process._opened
+
+        def refuses(pid, rights):     # as for a process that runs as administrator
+            refused = pid == grandchild["pid"] and rights & server_process._TERMINATE
+            return contextlib.nullcontext() if refused else real(pid, rights)
+        with mock.patch.object(server_process, "_opened", refuses):
+            with self.assertRaisesRegex(PermissionError, rf"PID {grandchild['pid']} \(python"):
+                server_process.stop(record)
+        self.assertIsNotNone(process.wait(5))       # the rest ended
+        self.assertEqual(server_process.identity(grandchild["pid"]), grandchild)
 
     def test_who_listens(self):
         with socket.socket() as server:
@@ -23333,6 +23463,18 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(self.now, 1000)
         with self.assertRaisesRegex(RuntimeError, "disk space"):
             self.call("get_download", "drama3")
+
+    def test_the_disk_is_counted_as_the_downloads_are(self):
+        real = {}
+        exec(compile(self.helpers, "notebook", "exec"), real)
+        with mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=35_200_000_000)):
+            self.assertAlmostEqual(real["disk_free_gb"](self.root), stage_plan.SIZES_GB["llm"])
+
+    def test_a_render_with_little_disk_warns(self):
+        self.card(2.1)
+        self.nb["disk_free_gb"] = lambda path: 3.0
+        stage = {"name": "render", "gpu": [], "downloads": []}
+        self.assertIn("WARNING", self.call("require_room", stage))
 
     def test_a_server_starts_only_with_room(self):
         self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")

@@ -881,13 +881,15 @@ def test_readiness():
             installed = get("/api/readiness?features=drama3&features=export&installed_only=true")
         finally:
             assert_status(post("/api/config", json={"tts": {name: before[name] for name in ("clone_engine", "drama3_url")}}), 200)
-    for r, names in ((all_checks, ["drama3: server", "export: ffmpeg"]), (installed, ["export: ffmpeg"])):
+    for r, names in ((all_checks, ["drama3: server", "export: ffmpeg"]), (installed, ["drama3: server", "export: ffmpeg"])):
         assert_status(r, 200)
         reply = r.json()
         if [check["name"] for check in reply["checks"]] != names or any(not check["detail"] for check in reply["checks"]):
             raise TestFailure(f"Unexpected checks: {reply}")
         if reply["ready"] != all(check["ok"] for check in reply["checks"]):
             raise TestFailure(f"ready is not that of the checks: {reply}")
+    if "Not asked" not in installed.json()["checks"][0]["detail"]:
+        raise TestFailure(f"Nothing says that the server was not asked: {installed.json()}")
     if all_checks.json()["checks"][0]["ok"]:
         raise TestFailure(f"A server that does not run is ready: {all_checks.json()}")
 

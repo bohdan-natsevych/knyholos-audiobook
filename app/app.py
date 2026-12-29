@@ -646,9 +646,10 @@ def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = 
 
 
 def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None,
-                 check=None) -> jobs.Job:
+                 check=None, before=None) -> jobs.Job:
     """_start_job for a script, review or persona process (run_process)."""
-    return _start_job(background_tasks, kind, functools.partial(run_process, command, after=after, check=check))
+    return _start_job(background_tasks, kind,
+                      functools.partial(run_process, command, after=after, check=check, before=before))
 
 
 def _script_written():
@@ -955,8 +956,9 @@ def _log_line(text):
     return f"{time.strftime('%H:%M:%S')} {text}\n"
 
 
-def run_process(command: List[str], job: jobs.Job, after=None, check=None):
-    """The work of a job that is a process of its own: its output goes to the job's log. `after`(log) runs when the
+def run_process(command: List[str], job: jobs.Job, after=None, check=None, before=None):
+    """The work of a job that is a process of its own: its output goes to the job's log. `before`() runs first; what
+    it raises ends the job, and no process starts. `after`(log) runs when the
     process has ended, however it did and also when it could not start or its log cannot be written, and
     before the job ends; the job fails with what it raises. `check`() then returns the job's outputs and what of the
     promised output is missing (None when all is there): exit code 0 alone is no success. Raises JobFailed or
@@ -965,6 +967,8 @@ def run_process(command: List[str], job: jobs.Job, after=None, check=None):
     CLAUDE CODE: The output is also saved to logs/<kind>_<start time>.log, with the
     time of each line: the in-memory logs keep only the last lines and are gone after
     a restart."""
+    if before:
+        before()
     logger.info(f"Starting {job.kind}: {' '.join(command)}")
     log_file, errors, log_errors = None, [], []
 
@@ -1777,6 +1781,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     backup = None if partial else _backup_before("before generating personas")
 
     # Unload TTS engine to free GPU for the subprocess
+    engine = project_manager.engine
     if project_manager.reset_engine():
         logger.info("Unloading TTS engine for persona generation...")
         gc.collect()
@@ -1790,7 +1795,9 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if request.new_only:
         command.append("--new-only")
     check = None if partial else _voices_made(request.speakers or known - {""})
-    job = _start_stage(background_tasks, "persona", command, check=check)
+    # CLAUDE CODE: Dropping the engine leaves the GPU memory of its models reserved. The job unloads them, since that
+    # waits for a call of a model that runs (the Designer's preview).
+    job = _start_stage(background_tasks, "persona", command, check=check, before=engine.unload_models if engine else None)
     return {"status": "started", "job_id": job.id,
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,

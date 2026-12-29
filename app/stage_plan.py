@@ -33,12 +33,13 @@ _UNPACKED_GB = {"llama.cpp": 1.4, "audio.cpp": 1.1}     # beside the zip files, 
 
 # The PC that the numbers were measured on: names, not limits. `per_stage`: the most that was in use on it, by what a
 # stage puts on the GPU (its "gpu") and, for the files that it writes, by its name. `vram_gb` is that of the whole card, the
-# desktop included, `ram_gb` that of the server. None or missing: nobody measured it.
+# desktop included, `ram_gb` that of the server, `ram_free_gb` the least RAM that was free when a run began that went
+# well. None or missing: nobody measured it.
 # LLM and Drama 3: production/evidence/n05_llm_selection/runs/ (q4_*.csv, n06_32_*.csv). Voice design: 12.0 GB beside the
 # LLM that had 6.9 GB, and the desktop. Files of a render: a book of 15 hours.
 PROFILE = {
-    "gpu_name_pattern": "RTX 3060", "vram_gb": 12, "ram_gb": 48, "llm_name": "qwen4-35b-a3b",
-    "per_stage": {"llm": {"vram_gb": 11.8, "ram_gb": 37.7}, "drama3": {"vram_gb": 11.8, "ram_gb": 36.5},
+    "gpu_name_pattern": "RTX 3060", "ram_gb": 48, "llm_name": "qwen4-35b-a3b",
+    "per_stage": {"llm": {"vram_gb": 11.8, "ram_gb": 37.7, "ram_free_gb": 28.8}, "drama3": {"vram_gb": 11.8, "ram_gb": 36.5},
                   "design": {"vram_gb": 5.6, "ram_gb": None}, "app models": {"vram_gb": None, "ram_gb": None},
                   "render": {"disk_gb": 5}}}
 # How many layers of the model had their experts in RAM then, and what each further one frees on the GPU.
@@ -48,6 +49,7 @@ _LAYER_GB = 0.43
 # stages run beside it: Windows moves its memory out of their way. So 3.7 GB held by others stop the LLM and Drama 3, less than
 # the desktop with the server of another stage.
 _DESKTOP_GB = 3.5
+_LEAST_DISK_GB = 1      # a stage that writes files stops with less free; with less than its "disk_gb" it warns
 
 ORDER = ("import", "script", "review", "compile", "design", "voice", "render", "checks", "export")
 # What a run that starts over does once, whatever the project has. The voice of one narrator is none of it: voice_state
@@ -339,30 +341,36 @@ def preflight(stage: dict, available: dict) -> list[dict]:
         found(f"the memory that a stage needs was measured on an {PROFILE['gpu_name_pattern']}, and this GPU is "
               f"{available['gpu_name']}", stops=False)
     if parts and total is not None and free < sum(needed.values()):
-        text = (f"{who} needs {sum(needed.values()):.1f} GB of free GPU memory, and {free:.1f} of {total:.1f} GB "
+        text = (f"{who} needs at least {sum(needed.values()):.1f} GB of free GPU memory, and {free:.1f} of {total:.1f} GB "
                 f"are free. Programs that use the GPU: {', '.join(available['gpu_programs']) or 'none that Windows names'}. ")
         if len(stage["gpu"]) > 1:
             text += ("Its lines have voices of Drama 3 and of Qwen, whose models are then on the GPU together. Use one engine for "
-                     'all voices: CLONE_ENGINE = "qwen" in Step 3 (then Step 4), or clone voices in place of the preset voices in 3. Voices.')
+                     'all voices: CLONE_ENGINE = "qwen" in Step 3 (then Step 4), or clone voices in place of the preset voices in 3. Voices. '
+                     f"Or raise {_LAYER_SETTINGS['drama3']} in Step 1 and run Step 1.")
         else:
             text += "Close those that you do not need" + "".join(
                 f", or raise {_LAYER_SETTINGS[part]} in Step 1 by 4 and run Step 1" for part in parts if part in _LAYER_SETTINGS
             ) + ". Then run this cell again."
         found(text, waits=sum(needed.values()) <= total)
     for part in parts:
-        ram = PROFILE["per_stage"][part]["ram_gb"]
-        if ram and available["ram_free_gb"] < ram:
-            found(f"the {_NAMES[part]} server took up to {ram:.1f} GB of RAM while it was measured; {available['ram_free_gb']:.1f} of "
-                  f"{available['ram_total_gb']:.1f} GB are free. It may swap and be very slow", stops=False)
+        least = PROFILE["per_stage"][part].get("ram_free_gb")
+        if least and available["ram_free_gb"] < least:
+            found(f"a run of the {_NAMES[part]} server that went well began with {least:.1f} GB of free RAM; "
+                  f"{available['ram_free_gb']:.1f} of {available['ram_total_gb']:.1f} GB are free. It may swap and be very slow",
+                  stops=False)
     left = {name: gb for name in stage["downloads"] if name not in unknown and (gb := _still_to_get(name, available["there_gb"]))}
     writes = PROFILE["per_stage"].get(stage["name"], {}).get("disk_gb") or 0
     drives = [(left, writes, available["models_disk_gb"])] if available["data_disk_gb"] is None else [
         (left, 0, available["models_disk_gb"]), ({}, writes, available["data_disk_gb"])]
     for downloads, files, disk in drives:
-        if disk < (need := sum(downloads.values()) + files):
+        fetched = sum(downloads.values())
+        if disk < (need := fetched + (_LEAST_DISK_GB if files else 0)):
             what = " and ".join([*([f"downloads ({', '.join(downloads)})"] if downloads else []), *(["its audio"] if files else [])])
-            found(f"{who} needs up to {need:.1f} GB of free disk space for {what}, and {disk:.1f} GB are free. "
+            found(f"{who} needs at least {need:.1f} GB of free disk space for {what}, and {disk:.1f} GB are free. "
                   "Make room, then run this cell again.")
+        elif files and disk < fetched + files:
+            found(f"the audio of a book of 15 hours takes about {files} GB of disk"
+                  + (f", beside {fetched:.1f} GB of downloads" if fetched else "") + f", and {disk:.1f} GB are free", stops=False)
     return findings
 
 

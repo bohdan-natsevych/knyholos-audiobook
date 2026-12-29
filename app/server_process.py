@@ -8,7 +8,7 @@ import functools
 import subprocess
 from ctypes import wintypes
 
-STOP_WAIT = 10      # seconds that a process gets to end after it was stopped
+STOP_WAIT = 30      # seconds that a process gets to end after it was stopped
 
 _QUERY, _SYNCHRONIZE, _TERMINATE = 0x1000, 0x00100000, 0x0001     # access rights
 _STILL_RUNS = 0x102     # WAIT_TIMEOUT
@@ -86,7 +86,8 @@ def _process_of(record):
 
 def stop(record: dict) -> bool:
     """Stop the process of `record` (identity) with all that it started. False, and nothing is stopped, when it does not
-    run any more, whatever has its PID now. Raises PermissionError when Windows does not allow it."""
+    run any more, whatever has its PID now. Raises PermissionError when Windows does not allow it or one of them does not
+    end."""
     pid = record["pid"]
     with _opened(pid, _QUERY | _SYNCHRONIZE | _TERMINATE) as handle:
         if handle:
@@ -103,29 +104,39 @@ def stop(record: dict) -> bool:
 def _end(pid, handle):
     """Stop the process of this handle and all below it. All handles stay open until the end: with one process others can
     end (the python.exe of a venv takes the one that it started with it), and only its PID tells whose children are left."""
-    tree = {pid: handle}
+    tree, refused = {pid: handle}, {}
     with contextlib.ExitStack() as opened:
         while True:
-            while new := _children(tree, opened):
+            while new := _children(tree, opened, refused):
                 tree.update(new)
             for of_process in tree.values():
                 _windows().TerminateProcess(of_process, 1)
             for each, of_process in tree.items():
                 if _windows().WaitForSingleObject(of_process, STOP_WAIT * 1000) == _STILL_RUNS:
-                    raise PermissionError(f"PID {each} does not end.")
-            if not _children(tree, opened):     # one that was started meanwhile
-                return
+                    raise PermissionError(f"PID {each} did not end in {STOP_WAIT} seconds. Run this cell again.")
+            if not _children(tree, opened, refused):     # one that was started meanwhile
+                break
+    running = {each for each, _, _ in processes()}
+    if left := [f"PID {child} ({name})" for child, name in refused.items() if child in running]:
+        raise PermissionError(f"Windows does not allow it to end {', '.join(left)}, which PID {pid} started: it was "
+                              "probably started as administrator. End it in Task Manager.")
 
 
-def _children(tree, opened):
-    """{PID: handle} of the processes that those of `tree` started and that are not in it."""
+def _children(tree, opened, refused):
+    """{PID: handle} of the processes that those of `tree` started and that are not in it. Those that Windows does not
+    allow to end go into `refused` as {PID: name of its program}."""
     found = {}
-    for child, parent, _ in processes():
+    for child, parent, name in processes():
         if parent in tree and child not in tree:
             handle = opened.enter_context(_opened(child, _QUERY | _SYNCHRONIZE | _TERMINATE))
             # One that is older belongs to a process that had this PID before.
-            if handle and _created(handle) >= _created(tree[parent]):
-                found[child] = handle
+            if handle:
+                if _created(handle) >= _created(tree[parent]):
+                    found[child] = handle
+                continue
+            with _opened(child, _QUERY) as seen:
+                if not seen or _created(seen) >= _created(tree[parent]):
+                    refused[child] = name
     return found
 
 

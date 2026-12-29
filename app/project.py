@@ -33,7 +33,6 @@ from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_s
                    replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry, dropped_when
-from ref_check import reference_problems
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
                             segments_for, split_in_two, split_long_text, text_budget)
 from tts import TTSEngine, sanitize_filename
@@ -624,8 +623,8 @@ class ProjectManager:
 
     def test_clip(self, engine_name, path):
         """Write a short WAV to `path` as this engine (routing.Route.engine) makes one for the project: a line in a voice
-        that it renders, or for "qwen_design" a new voice. The project keeps nothing of it. Raises what the render raises,
-        and RuntimeError without such a voice."""
+        that it renders, or for "qwen_design" a new voice. A voice whose lines a render would refuse is passed over. The
+        project keeps nothing of it. Raises what the render raises, and RuntimeError without a voice that can be used."""
         engine, config = self.engine_and_settings()
         if engine is None:
             raise RuntimeError("the TTS engine cannot be made with these settings: see the log of Alexandria")
@@ -636,18 +635,27 @@ class ProjectManager:
         voices = self._load_voice_config()
         if engine_name == "qwen_custom":    # a preset voice needs nothing of the project
             voices = {**voices, "(test)": {"type": "custom", "voice": "Ryan"}}
-        lines = _LineRoutes(voices, config)
-        for speaker, voice in voices.items():
+        lines, refused = _LineRoutes(voices, config), []
+        for speaker in voices:
             line = {"speaker": speaker, "text": text, "instruct": ""}
             try:
                 canonical, route = lines.voice(line)
             except routing.RouteError:
                 continue
-            if canonical != speaker or route.engine != engine_name or (
-                    voice["type"] == "clone" and reference_problems(paths.data_path(voice["ref_audio"]), voice["ref_text"], route)):
+            if canonical != speaker or route.engine != engine_name:
                 continue
-            engine.generate_voice(lines.requests(line)[0], speaker, voices, path)
+            if reason := engine.reference_error(speaker, voices):
+                refused.append(str(routing.RouteError(speaker, reason)))
+                continue
+            try:
+                requests = lines.requests(line)
+            except DirectionTooLong as e:
+                refused.append(str(e))
+                continue
+            engine.generate_voice(requests[0], speaker, voices, path)
             return
+        if refused:
+            raise RuntimeError(f"no voice of the project can be rendered by {engine_name}: {'; '.join(refused)}")
         raise RuntimeError(f"the project has no voice yet that {engine_name} can render: give a speaker one in 3. Voices")
 
     def get_engine(self):

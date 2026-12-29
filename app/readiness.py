@@ -2,6 +2,7 @@
 
 Only the features that are asked for are looked at. Everything here can take long, so nothing of it belongs on the event loop.
 """
+import http.client
 import importlib
 import json
 import re
@@ -26,7 +27,7 @@ CLIP_SECONDS = {"server": 300, "local": 3600}
 _IMPORTS = {"llm": ("openai",), "local": ("torch", "qwen_tts", "soundfile"), "whisper": ("torch", "transformers")}
 
 _clip_lock = threading.Lock()
-_clip_thread = None     # what makes the last test clip, also after nobody waits for it any more
+_clip = None    # (engine, thread, result) of the last test clip, which goes on also after nobody waits for it any more
 
 
 def checks(project_manager, features, installed_only=False) -> list[dict]:
@@ -47,7 +48,11 @@ def checks(project_manager, features, installed_only=False) -> list[dict]:
             _check_imports(check, feature, _IMPORTS["whisper"])
         elif feature == "llm":
             llm = config["llm"]
-            if _check_imports(check, feature, _IMPORTS["llm"]) and not installed_only:
+            if not _check_imports(check, feature, _IMPORTS["llm"]):
+                continue
+            if installed_only:
+                _not_asked(check, feature)
+            else:
                 _check_server(check, feature, llm["base_url"], llm["model_name"], llm["api_key"])
         else:
             _check_engine(check, project_manager, config, feature, installed_only)
@@ -66,6 +71,8 @@ def _check_engine(check, project_manager, config, engine, installed_only):
         if not _check_imports(check, engine, _IMPORTS["local"]) or not _check_device(check, engine, config["tts"]["device"]):
             return
     if installed_only:
+        if not local:
+            _not_asked(check, engine)
         return
     if not local and not _check_server(check, engine, route.provider.partition(":")[2], route.model_id):
         return
@@ -75,6 +82,10 @@ def _check_engine(check, project_manager, config, engine, installed_only):
         return
     problem, seconds = _test_clip(project_manager, engine, CLIP_SECONDS["local" if local else "server"])
     check(f"{engine}: test clip", problem, f"It made {seconds:.1f} s of audio.")
+
+
+def _not_asked(check, feature):
+    check(f"{feature}: server", None, "Not asked: it is checked when its stage starts.")
 
 
 def _check_imports(check, feature, modules):
@@ -123,6 +134,8 @@ def _check_server(check, feature, url, model, api_key=None):
         problem = f"The server at {url} is not ready (HTTP {e.code} for {e.url})."
     except OSError as e:
         problem = f"No server answers at {url} ({getattr(e, 'reason', e)}): start it."
+    except http.client.HTTPException:
+        problem = f"What answers at {url} speaks no HTTP: another program has that port."
     except (ValueError, KeyError, TypeError):
         problem = f"What answers at {models} is no server of models."
     return check(f"{feature}: server", problem, f"{model} at {url}")
@@ -146,10 +159,9 @@ def _ffmpeg_problem():
 
 def _test_clip(project_manager, engine, limit):
     """(why the engine makes no usable clip or None, the seconds of the clip)."""
-    global _clip_thread
-    result = {}
+    global _clip
 
-    def work():
+    def work(result):
         try:
             # A folder of its own, outside of the project.
             with tempfile.TemporaryDirectory(prefix="alexandria-ready-", ignore_cleanup_errors=True) as folder:
@@ -160,10 +172,13 @@ def _test_clip(project_manager, engine, limit):
             result["problem"] = f"The test clip failed: {e}"
 
     with _clip_lock:
-        if _clip_thread and _clip_thread.is_alive():
+        if not (_clip and _clip[1].is_alive()):
+            result = {}
+            _clip = engine, threading.Thread(target=work, args=(result,), daemon=True), result
+            _clip[1].start()
+        elif _clip[0] != engine:
             return "The test clip of an earlier check is still being made: ask again.", 0
-        _clip_thread = thread = threading.Thread(target=work, daemon=True)
-        thread.start()
+        _, thread, result = _clip
     thread.join(limit)
     if thread.is_alive():
         return f"The test clip was not ready after {limit} seconds. Look at the log of the engine.", 0
