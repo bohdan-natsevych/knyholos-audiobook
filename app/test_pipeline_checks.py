@@ -1749,6 +1749,44 @@ class BookStructureTests(unittest.TestCase):
                                      [(HEADING, numeral), ("text", "Text.")])
 
 
+class ChapterNumeralTests(unittest.TestCase):
+    """Which headings that are only a Roman numeral are chapter numbers of the book (book_structure.chapter_numerals)."""
+
+    def chapters(self, *parts):
+        """The headings that are chapter numbers in an English book of these parts, "-" for a paragraph of text."""
+        items = split_book("\n\n".join("Nobody came." if part == "-" else part for part in parts), "English")
+        found = book_structure.chapter_numerals(items)
+        return [value for n, (_, value) in enumerate(items) if n in found]
+
+    def test_the_numerals_that_go_on_with_the_count(self):
+        for parts, chapters in (
+                (("-", "I", "-", "II.", "-", "III", "-"), ["I", "II.", "III"]),
+                # A count that begins again in a second part; other headings do not break it.
+                (("I", "-", "II", "-", "Part Two", "I", "-", "Epilogue", "-", "II"), ["I", "II", "I", "II"]),
+                (("-", "I", "-"), ["I"]),
+                # The first of an excerpt is one less than the next.
+                (("-", "VII", "-", "VIII", "-"), ["VII", "VIII"]),
+                (("-", "V", "-", "VII", "-", "VIII"), ["VII", "VIII"]),
+                (("-", "XLIX", "-", "L", "-"), ["XLIX", "L"]),
+                (("-", "XCIX", "-", "C", "-"), ["XCIX", "C"])):
+            with self.subTest(parts):
+                self.assertEqual(self.chapters(*parts), chapters)
+
+    def test_a_book_that_begins_with_a_numeral(self):
+        self.assertEqual(self.chapters("III", "-"), ["III"])
+        self.assertEqual(self.chapters("Part Two", "III", "-"), ["III"])
+        self.assertEqual(self.chapters("-", "III", "-"), [])
+
+    def test_signatures_and_lettered_sections_are_no_chapters(self):
+        for parts, chapters in ((("-", "M.", "-"), []), (("-", "X.", "-"), []), (("-", "C", "-", "D", "-"), []),
+                                (("-", "L", "-"), []), (("-", "MIX", "-", "CIV", "-"), []),
+                                # "II" goes on from no numeral heading beside it here: "M." and "D." are beside it.
+                                (("I", "-", "M.", "-", "II", "-", "D.", "-"), ["I"]),
+                                (("I", "-", "II", "-", "M.", "-"), ["I", "II"])):
+            with self.subTest(parts):
+                self.assertEqual(self.chapters(*parts), chapters)
+
+
 class ScriptGenerationTests(unittest.TestCase):
     def setUp(self):
         self.progress_path = os.path.join(_fresh_data_dir(self), "script_progress.json")
@@ -2155,6 +2193,33 @@ class ScriptGenerationTests(unittest.TestCase):
                 code = e.code
         with open(os.path.join(root, "annotated_script.json"), encoding="utf-8") as f:
             return code, out.getvalue().splitlines(), json.load(f)
+
+    def test_a_numeral_of_the_books_count_is_marked_as_a_chapter(self):
+        """By both ways to a script, also in one that is resumed and after a retry of its failed parts."""
+        book = "I\n\nHe wrote to her.\n\nII\n\nShe read it.\n\nIII\n\nNobody came.\n\nM."
+        marks = [("I", True), ("II", True), ("III", True), ("M.", None)]
+
+        def headings(lines):
+            return [(e["text"], e.get("chapter_numeral")) for e in lines if e["text"] in dict(marks)]
+
+        def reply(stop=None, wrong=None):
+            def answer(messages):
+                source = _source(messages)
+                if stop and stop in source:
+                    raise RuntimeError("the server is gone")
+                return json.dumps(_entries("Wrong text entirely." if wrong and wrong in source else source)), "stop"
+            return answer
+        code, _, script = self.main_run(None, book, "--single-speaker", language="English")
+        self.assertEqual((code, headings(script)), (0, marks))
+        with mock.patch("time.sleep"):
+            self.assertEqual(self.main_run(reply(stop="She read"), book)[0], 1)      # a checkpoint up to "II"
+        code, output, script = self.main_run(reply(wrong="Nobody"), book)
+        self.assertIn("Resuming from checkpoint", "\n".join(output))
+        self.assertEqual((code, headings(script)), (1, marks))
+        self.assertEqual(self.main_run(reply(), book, "--only-failed")[0], 0)
+        pm = project.ProjectManager(os.path.dirname(self.progress_path))
+        pm.put_retried_parts()
+        self.assertEqual((headings(self.read("annotated_script.json")), headings(pm.load_chunks())), (marks, marks))
 
     def test_script_keeps_the_fallback_mark(self):
         book = "Alpha one goes here.\n\n***\n\nBeta two goes here.\n\nGamma line three.\n\n***\n\nDelta four."
@@ -4750,7 +4815,7 @@ class ReviewRunTests(unittest.TestCase):
 
     def test_the_review_of_a_converted_book_gives_its_headings_to_the_narration(self):
         """Ольга is the narrator's name, and in the second book also a character's."""
-        book = "Глава 1\n\n– Где ключ?\n\nСтало темно.\n\n***\n\nГлава 2\n\n– Я ушёл.\n\nДверь закрылась."
+        book = "I\n\n– Где ключ?\n\nСтало темно.\n\n***\n\nII\n\n– Я ушёл.\n\nДверь закрылась."
         path = os.path.join(self.root, "book.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(book)
@@ -4768,7 +4833,7 @@ class ReviewRunTests(unittest.TestCase):
                         SCRIPT_PROGRESS_PATH=os.path.join(self.root, "script_progress.json")):
                     generate_script.run_single_speaker(book, "Ольга", "n", "Russian", 3000, "book")
                 utils.save_narration(self.root, "multi", "Ольга", unreviewed=True)
-                headings = [("Глава 1", "NARRATOR"), ("Глава 2", "NARRATOR")]
+                headings = [("I", "NARRATOR"), ("II", "NARRATOR")]
 
                 def labels():
                     return [(e["text"], e["speaker"]) for e in self.script() if e.get("structure") == HEADING]
@@ -4779,6 +4844,8 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertEqual({e["speaker"] for e in self.script() if "ушёл" in e["text"]}, {unreviewed})
                 code, output = self.review(lambda batch: reply(prompts), prompts=prompts)
                 self.assertEqual((code, labels()), (0, headings), output)
+                self.assertEqual([e.get("chapter_numeral") for e in self.script() if e.get("structure") == HEADING],
+                                 [True, True])
                 self.assertEqual([(e["speaker"], e["text"]) for e in self.script() if not e.get("structure")],
                                  [("ОЛЬГА", "– Где ключ?"), ("NARRATOR", "Стало темно."),
                                   ("ОЛЬГА", "– Я ушёл."), ("NARRATOR", "Дверь закрылась.")])
@@ -7346,6 +7413,12 @@ class GroupingTests(unittest.TestCase):
         chunks = project.group_into_chunks(entries)
         self.assertEqual([(c["text"], c.get("heading"), c.get("scene_break_after")) for c in chunks],
                          [("Chapter 1", True, None), ("End of scene.", None, True), ("Start of scene.", None, None)])
+
+    def test_a_heading_keeps_that_it_is_a_chapter_number(self):
+        chunks = project.group_into_chunks([structure_entry(HEADING, "III", chapter_numeral=True),
+                                            structure_entry(HEADING, "M."), *_entries("Text.")])
+        self.assertEqual([(c.get("heading"), c.get("chapter_numeral")) for c in chunks],
+                         [(True, True), (True, None), (None, None)])
 
     def test_fallback_mark_is_on_every_chunk_with_text_of_a_marked_entry(self):
         entries = _entries("One sentence.", "Another one.", "Long text goes on. " * 40, "Last one.")
@@ -10495,14 +10568,15 @@ class RenderRequestTests(unittest.TestCase):
         self.clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "character_style": "Male, low."}
 
     def rendered(self, voices, rows, how, **tts_cfg):
-        """Render `rows` [(speaker, text, instruct)], with a fourth value True for a heading, by the button `how`:
+        """Render `rows` [(speaker, text, instruct)], with a fourth value True for a heading that is a chapter
+        number, by the button `how`:
         (what was sent, the lines, calls of the engine)."""
         utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, **tts_cfg}}, self.config)
         utils.atomic_json_write(voices, os.path.join(self.root, "voice_config.json"))
         pm = project.ProjectManager(self.root)
         write_lines(pm, [{"id": n, "uid": f"u{n}", "speaker": s, "text": t, "instruct": i, "status": "pending", "audio_path": None,
-                          **({"heading": True} if heading else {})}
-                        for n, (s, t, i, *heading) in enumerate(rows)])
+                          **({"heading": True, "chapter_numeral": True} if chapter else {})}
+                        for n, (s, t, i, *chapter) in enumerate(rows)])
         uids = [f"u{n}" for n in range(len(rows))]
         with contextlib.redirect_stdout(io.StringIO()):
             engine, _ = pm.engine_and_settings()
@@ -10811,8 +10885,8 @@ class RenderRequestTests(unittest.TestCase):
 class HeadingNumeralTests(unittest.TestCase):
     """A heading that is only a Roman numeral is spoken as chapter and number, and its clip is checked as that."""
 
-    def spoken(self, text, language="Russian", heading=True):
-        return spoken_forms.spoken_text({"text": text, "heading": heading}, language)
+    def spoken(self, text, language="Russian", chapter=True):
+        return spoken_forms.spoken_text({"text": text, "heading": True, "chapter_numeral": chapter}, language)
 
     def test_the_heading_is_spoken_in_the_language_of_the_route(self):
         for text, russian, english in (("I", "Глава первая", "Chapter One"), ("III.", "Глава третья", "Chapter Three"),
@@ -10827,7 +10901,9 @@ class HeadingNumeralTests(unittest.TestCase):
         for text in ("Глава II", "Part IV", "12", "12.", "IIII", "iv", "I..", "I!", "MIX tape", "", "Пролог"):
             with self.subTest(text):
                 self.assertEqual(self.spoken(text), text)
-        self.assertEqual(self.spoken("I", "English", heading=False), "I")
+        self.assertEqual(self.spoken("I", "English", chapter=False), "I")
+        # A signature "M." that is a heading, and the lines of a project from before the mark.
+        self.assertEqual(spoken_forms.spoken_text({"text": "M.", "heading": True}, "English"), "M.")
         self.assertEqual(spoken_forms.spoken_text({"text": "I"}, "English"), "I")
         self.assertEqual(self.spoken("I", None), "I")
 
@@ -10871,7 +10947,7 @@ class HeadingCheckTests(unittest.TestCase):
         pm = project.ProjectManager(self.root)
         pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=self.check)
         write_lines(pm, [{"id": 0, "uid": "u0", "speaker": "A", "text": text, "instruct": "", "status": "pending",
-                          "audio_path": None, "heading": True}])
+                          "audio_path": None, "heading": True, "chapter_numeral": True}])
         return pm
 
     def check(self, path, text, language, whole, decoding="default"):
@@ -16542,13 +16618,14 @@ class ExportTests(ProjectAppCase):
 
 
 class HeadingNumeralEditorTests(ProjectAppCase):
+    CHAPTER = {"text": "III", "heading": True, "chapter_numeral": True}
+
     def lines(self):
         response = asyncio.run(self.app.get_chunks(types.SimpleNamespace(headers={})))
         return json.loads(response.body)
 
     def test_the_lines_say_how_a_numeral_heading_is_spoken(self):
-        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True},
-                               uid_at(self.pm, 1): {"text": "III"}})
+        change_lines(self.pm, {uid_at(self.pm, 0): self.CHAPTER, uid_at(self.pm, 1): {"text": "III", "heading": True}})
         self.assertEqual([(c["text"], c.get("spoken")) for c in self.lines()], [("III", "Глава третья"), ("III", None)])
         # An edit answers with it too: the page does not load the lines again for one.
         for text, spoken in (("IV", "Глава четвёртая"), ("Part IV", None)):
@@ -16557,7 +16634,7 @@ class HeadingNumeralEditorTests(ProjectAppCase):
         self.assertNotIn("spoken", self.pm.load_chunks()[0])      # it is not stored
 
     def test_an_edit_is_answered_while_the_settings_cannot_be_read(self):
-        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True}})
+        change_lines(self.pm, {uid_at(self.pm, 0): self.CHAPTER})
         uid = uid_at(self.pm, 0)
         with open(self.config, "w", encoding="utf-8") as f:
             f.write("{")
@@ -16566,8 +16643,18 @@ class HeadingNumeralEditorTests(ProjectAppCase):
 
     def test_a_line_without_a_voice_says_nothing(self):
         utils.atomic_json_write({}, os.path.join(self.root, "voice_config.json"))
-        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True}})
+        change_lines(self.pm, {uid_at(self.pm, 0): self.CHAPTER})
         self.assertNotIn("spoken", self.lines()[0])
+
+    def test_an_undone_delete_brings_the_chapter_back_and_a_new_line_below_is_none(self):
+        uid = uid_at(self.pm, 0)
+        change_lines(self.pm, {uid: self.CHAPTER})
+        deleted, after_uid, chunks = self.pm.delete_chunk(uid)
+        self.pm.restore_chunk(after_uid, deleted, chunks[0]["uid"])
+        self.pm.insert_chunk(uid)
+        below = uid_at(self.pm, 1)
+        asyncio.run(self.app.update_chunk(below, self.app.ChunkUpdate(text="IV")))
+        self.assertEqual([(c["text"], c.get("spoken")) for c in self.lines()[:2]], [("III", "Глава третья"), ("IV", None)])
 
 
 class RenderByUidTests(ProjectAppCase):

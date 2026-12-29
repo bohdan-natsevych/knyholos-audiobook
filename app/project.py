@@ -178,6 +178,8 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None
             flush()
             heading = _make_chunk(get_speaker(entry), entry.get("text", ""), entry.get("instruct", ""))
             heading["heading"] = True
+            if entry.get("chapter_numeral"):
+                heading["chapter_numeral"] = True
             chunks.append(heading)
             continue
 
@@ -283,7 +285,7 @@ class _LineRoutes:
     def snapshot(self, chunk, order):
         """The line as a render takes it now (RowSnapshot)."""
         row = RowSnapshot(chunk["uid"], chunk.get("text", ""), chunk.get("instruct", ""), chunk["speaker"], self, order,
-                          heading=bool(chunk.get("heading")))
+                          chapter_numeral=bool(chunk.get("chapter_numeral")))
         try:
             row.canonical, row.route = self.voice(chunk)
             row.render_sig = self.signature(chunk)
@@ -361,10 +363,11 @@ class RowSnapshot:
     route: routing.Route | None = None
     render_sig: str | None = None   # None: nothing renders its voice, `error` says why
     error: str | None = None
-    heading: bool = False
+    chapter_numeral: bool = False
 
     def content(self):
-        return {"text": self.text, "instruct": self.instruct, "speaker": self.speaker, "heading": self.heading}
+        return {"text": self.text, "instruct": self.instruct, "speaker": self.speaker,
+                "chapter_numeral": self.chapter_numeral}
 
     def same_content(self, chunk):
         return (self.text, self.instruct, self.speaker) == (
@@ -1934,14 +1937,14 @@ class ProjectManager:
         """{uid: what is said for it} of the lines of `chunks` that are spoken otherwise than written (spoken_text)
         by the voices and settings of now; a line that nothing renders has none, and none has one while these cannot
         be read."""
-        headings, notes = [chunk for chunk in chunks if chunk.get("heading")], {}
-        if not headings:
+        numerals, notes = [chunk for chunk in chunks if chunk.get("chapter_numeral")], {}
+        if not numerals:
             return notes
         try:
             lines = _LineRoutes(self._load_voice_config(), self._load_config())
         except (ProjectFileError, OSError):    # an edit is saved by now and must not fail for this
             return notes
-        for chunk in headings:
+        for chunk in numerals:
             with contextlib.suppress(routing.RouteError):
                 said = spoken_text(chunk, lines.voice(chunk)[1].language)
                 if said != chunk.get("text", ""):

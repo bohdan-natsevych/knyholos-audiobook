@@ -54,7 +54,7 @@ def draw_seed() -> int:
 
 def render_request(row: dict, voice: dict, route: routing.Route, batch_seed: int | None, attempt: int = 0,
                    drawn_seed: int | None = None) -> RenderRequest:
-    """The request for the whole text of a line (`row`: its text, instruct and heading) in `voice`, which `route`
+    """The request for the whole text of a line (`row`: its text, instruct and chapter_numeral) in `voice`, which `route`
     renders: the text as it is spoken (spoken_forms.spoken_text). Attempts after the first get a random seed,
     whatever the settings say. `drawn_seed` is the seed to use instead of a new random one."""
     seed, source = configured_seed(voice, batch_seed) if attempt == 0 else (-1, "retry")

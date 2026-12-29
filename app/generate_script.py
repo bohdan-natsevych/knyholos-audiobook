@@ -11,7 +11,8 @@ import default_prompts
 import failed_parts
 import text_integrity
 from openai import OpenAI
-from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry, structure_lines
+from book_structure import (HEADING, SCENE_BREAK, chapter_numerals, is_structure, split_book, structure_entry,
+                            structure_lines)
 from character_guide import guide_label_fixes, load_for
 from jobs import stage_run
 from paths import config_path, data_dir, data_path
@@ -796,14 +797,15 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
             save_progress()
 
         chunk_num = sum(1 for kind, _ in items[:completed_items] if kind == "text")
-        for kind, value in items[completed_items:]:
+        numerals = chapter_numerals(items)
+        for n, (kind, value) in enumerate(items[completed_items:], completed_items):
             if kind == "text":
                 chunk_num += 1
                 print(f"Processing chunk {chunk_num}/{len(chunks)} ({len(value)} chars)...")
                 all_entries += scripter.script(chunk_num - 1, all_entries)
                 may_save = True
             else:
-                all_entries.append(structure_entry(kind, value))
+                all_entries.append(structure_entry(kind, value, chapter_numeral=n in numerals))
             completed_items += 1
             save_progress()
     except LLMCallError as e:
@@ -931,7 +933,9 @@ def run_single_speaker(book_content, speaker_name, instruct, language, chunk_siz
     where character detection is unnecessary."""
     speaker_name = get_speaker({"speaker": speaker_name}) or "Narrator"
     entries, source_chunks = [], []
-    for kind, value in book_items(book_content, chunk_size, language):
+    items = book_items(book_content, chunk_size, language)
+    numerals = chapter_numerals(items)
+    for n, (kind, value) in enumerate(items):
         if kind == "text":
             # CLAUDE CODE: The lines go to the TTS as they are: no line breaks or indents of the file inside a block.
             spoken = "\n\n".join(" ".join(block.split()) for block in _BLANK_LINES.split(value))
@@ -939,7 +943,7 @@ def run_single_speaker(book_content, speaker_name, instruct, language, chunk_siz
                            for segment in split_into_chunks(spoken, max_size=SINGLE_SPEAKER_MAX_CHARS))
             source_chunks.append(value)
         else:
-            entries.append(structure_entry(kind, value, speaker=speaker_name))
+            entries.append(structure_entry(kind, value, speaker=speaker_name, chapter_numeral=n in numerals))
     print(f"Split into {sum(1 for e in entries if not is_structure(e))} narration segments "
           f"at paragraph/sentence boundaries")
 

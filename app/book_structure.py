@@ -9,9 +9,12 @@ they are entries with a "structure" key:
 
 A scene break is not spoken; the chunk before it gets "scene_break_after" and
 a longer pause. A heading is spoken as its own chunk with "heading": true and
-starts an M4B chapter.
+starts an M4B chapter. A heading that is only a Roman numeral and a chapter number
+of the book (chapter_numerals) has "chapter_numeral": true and is spoken in words.
 """
 import re
+
+from spoken_forms import numeral_value
 
 SCENE_BREAK = "scene_break"
 HEADING = "heading"
@@ -118,11 +121,25 @@ def split_book(text, language):
     return parts
 
 
-def structure_entry(kind, text=None, speaker="NARRATOR"):
-    """Script entry for a structure record; `speaker` reads the heading."""
+def chapter_numerals(parts):
+    """The positions in `parts` ((kind, value) of split_book, its "text" parts whole or cut) of the headings that are
+    only a Roman numeral and are chapter numbers of the book: a signature "M.", sections lettered C and D or a "MIX"
+    are none. Such a numeral is 1, or one more than the numeral heading before it, or one less than the one after it,
+    or only headings stand before it (a text can begin with its chapter III)."""
+    numerals = [(n, value) for n, (kind, heading) in enumerate(parts)
+                if kind == HEADING and (value := numeral_value(heading)) is not None]
+    values = [value for _, value in numerals]
+    start = next((n for n, (kind, _) in enumerate(parts) if kind != HEADING), len(parts))
+    return {n for k, (n, value) in enumerate(numerals)
+            if n < start or value == 1 or values[k - 1:k] == [value - 1] or values[k + 1:k + 2] == [value + 1]}
+
+
+def structure_entry(kind, text=None, speaker="NARRATOR", chapter_numeral=False):
+    """Script entry for a structure record; `speaker` reads the heading, `chapter_numeral` as chapter_numerals says."""
     if kind == SCENE_BREAK:
         return {"speaker": "", "text": "", "instruct": "", "structure": SCENE_BREAK}
-    return {"speaker": speaker, "text": text, "instruct": HEADING_INSTRUCT, "structure": HEADING}
+    return {"speaker": speaker, "text": text, "instruct": HEADING_INSTRUCT, "structure": HEADING,
+            **({"chapter_numeral": True} if chapter_numeral else {})}
 
 
 def is_structure(entry):

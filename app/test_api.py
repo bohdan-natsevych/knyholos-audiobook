@@ -2216,8 +2216,8 @@ def test_heading_numeral_is_shown_as_spoken():
     speaker = f"{TEST_PREFIX}heading"
     assert_status(post_voices({speaker: RYAN}), 200)
     first = get("/api/chunks").json()[0]["uid"]
-    line = {"uid": "test_heading", "speaker": speaker, "text": "III", "instruct": "", "heading": True, "status": "pending",
-            "audio_path": None}
+    line = {"uid": "test_heading", "speaker": speaker, "text": "III", "instruct": "", "heading": True,
+            "chapter_numeral": True, "status": "pending", "audio_path": None}
     assert_status(post("/api/chunks/restore", json={"chunk": line, "after_uid": first}), 200)
     try:
         spoken = {"Russian": "Глава третья", "English": "Chapter Three"}[get("/api/config").json()["language"]]

@@ -235,17 +235,24 @@ def _roman_sum(numeral):
     return sum(-v if n + 1 < len(values) and values[n + 1] > v else v for n, v in enumerate(values))
 
 
+def numeral_value(text):
+    """The value of a `text` that is only a Roman numeral, as a heading can be (_NUMERAL_HEADING), else None."""
+    found = _NUMERAL_HEADING.fullmatch(text.strip())
+    return _roman_sum(found[1]) if found else None
+
+
 def spoken_text(row, language):
-    """What is said for the line `row` (its "text" and "heading") in `language` (a setting's name), which an engine
-    gets and a clip is compared with: a heading that is only a Roman numeral as chapter and number («Глава первая»,
-    "Chapter One"), every other line as written."""
+    """What is said for the line `row` (its "text" and "chapter_numeral") in `language` (a setting's name), which an
+    engine gets and a clip is compared with: a chapter number that is only a Roman numeral (the mark
+    "chapter_numeral", see book_structure.chapter_numerals) as chapter and number («Глава первая», "Chapter One"),
+    every other line as written."""
     text, prof = row.get("text") or "", profile(language)
-    found = _NUMERAL_HEADING.fullmatch(text.strip()) if row.get("heading") and prof else None
-    if not found:
+    value = numeral_value(text) if row.get("chapter_numeral") and prof else None
+    if value is None:
         return text
     from num2words import num2words
 
-    number = num2words(_roman_sum(found[1]), lang=prof.code, **prof.chapter_number)
+    number = num2words(value, lang=prof.code, **prof.chapter_number)
     if prof.titled_number:
         number = re.sub(r"\w+", lambda word: word[0] if word[0] == "and" else word[0].capitalize(), number)
     return f"{prof.chapter} {number}"
