@@ -1135,11 +1135,31 @@ def _negations(words, owners, raw, lang, others=()):
     return found
 
 
+def _begins_at(compared, i1, i2, j2, start):
+    """Where the first words of a transcript, got[:j2], heard as other words than the line's exp[i1:i2], begin in the
+    line: at `start` (_heard_from) or before it, since they may be fewer words than the line has there ("haircut" for
+    "hair cut"): where exp[..:i2] has the most of their letters in order, so that no letter heard is left without its
+    word («абелыми» begins at «а» of «а не белыми»). `i1` when no stretch has most of them."""
+    heard = "".join(compared.got[:j2])
+    _, most, slack = FOREIGN_LETTERS
+    best, begins = LAST_WORD_MATCH * len(heard), i1
+    for k in range(start, i1 - 1, -1):
+        words = "".join(compared.exp[k:i2])
+        if k < start and len(words) > most * len(heard) + slack:
+            break
+        found = sum(block.size for block in difflib.SequenceMatcher(None, words, heard, autojunk=False)
+                    .get_matching_blocks())
+        if found > best:
+            best, begins = found, k
+    return begins
+
+
 def _problems(compared, start=0):
     """The identifiers and protected words of the line that the transcript does not say alike, from the line word
     `start` on, in line order: [(line token, "identifier" or "protected word", line tokens, heard tokens)]. A number
     or identifier of the line not said (a code pair not said is an identifier), a number of the transcript that the
-    line does not have, and a negation lost or added in its place (_negations)."""
+    line does not have, and a negation lost or added in its place (_negations); in a stretch that reaches back over
+    `start`, the line's negations count from where the transcript begins (_begins_at)."""
     c, found = compared, []
     for pl in c.placed:
         unit = pl.unit
@@ -1150,6 +1170,8 @@ def _problems(compared, start=0):
     for op, i1, i2, j1, j2 in _alignment(c.exp, c.got):
         if op == "equal" or (i2 if i2 > i1 else i1 + 1) <= start:
             continue
+        if j1 == 0 and i1 < start:
+            i1 = _begins_at(c, i1, i2, j2, start)
         at = c.at(min(i1, len(c.exp) - 1))
         found += [(at, "protected word", frozenset(), c.got_owners[j]) for j in range(j1, j2)
                   if c.got[j].startswith(_NUMBER)]

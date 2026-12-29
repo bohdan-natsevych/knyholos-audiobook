@@ -9058,6 +9058,35 @@ class NumberUnitTests(unittest.TestCase):
             long + tail, "he did speak to me at all, although I asked him 12 times about it. " + tail, "English")["kind"],
             "protected word")
 
+    def test_a_negation_before_the_heard_part_is_not_judged_when_its_first_words_are_heard_otherwise(self):
+        # The transcript of the last seconds begins with "haircut" for "hair cut": its difference from the line reaches
+        # back to the line's first word.
+        for language, line, heard in (
+                ("English", "Please don't wait for me tonight. She had her hair cut off and sold it at the market.",
+                 "haircut off and sold it at the market."),
+                ("English", "They never saw him again. We left the hand bag on the table by the door and ran.",
+                 "handbag on the table by the door and ran."),
+                ("Russian", "Он не хотел туда идти. Мы взяли пол литра молока и вернулись домой к ужину.",
+                 "поллитра молока и вернулись домой к ужину.")):
+            with self.subTest(line=line):
+                self.assertIsNone(clip_check.ending_problem(line, heard, language))
+        # What was heard is still judged: a negation lost inside the words heard otherwise, or one added there.
+        for language, line, heard in (
+                ("English", "They never saw him again. It was a foot not ball game on the old field by the river.",
+                 "football game on the old field by the river."),
+                ("English", "They came home at last. She had her hair cut off and sold it at the market.",
+                 "not haircut off and sold it at the market."),
+                ("English", "Please don't wait for me tonight. She had her hair cut off and sold it at the market.",
+                 "Please do wait for me tonight. She had her haircut off and sold it at the market."),
+                ("Russian", "Двери были высокими, и рыцарям ни разу не пришлось пригибаться или возвращаться назад.",
+                 "ниразу пришлось пригибаться или возвращаться назад."),
+                ("Russian", "Все двери были высокими. Доспехи были красными, а не белыми, как у всех его братьев.",
+                 "абелыми, как у всех его братьев."),
+                ("Russian", "Он хотел туда идти. Мы взяли пол не литра молока и вернулись домой к ужину.",
+                 "поллитра молока и вернулись домой к ужину.")):
+            with self.subTest(line=line, heard=heard):
+                self.assertEqual(_kind(clip_check.ending_problem(line, heard, language)), "protected word")
+
     def test_the_second_window_only_answers_an_early_end(self):
         # Finding 2: a result of the first window other than "ends early" is final.
         out = tempfile.mkdtemp()
