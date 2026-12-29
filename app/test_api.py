@@ -867,6 +867,31 @@ def test_runtime():
         raise TestFailure(f"The reply took {took:.1f} s")
 
 
+def test_readiness():
+    """Only the features that are asked for, while no server of the settings answers."""
+    for query in ("", "?features=", "?features=drama", "?features=export&features=tts"):
+        assert_status(get(f"/api/readiness{query}"), 422, query)
+    before = get("/api/config").json()["tts"]
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))       # bound, not listening
+        try:
+            assert_status(post("/api/config", json={"tts": {
+                "clone_engine": "drama3", "drama3_url": f"http://127.0.0.1:{closed.getsockname()[1]}"}}), 200)
+            all_checks = get("/api/readiness?features=drama3&features=export&features=drama3")
+            installed = get("/api/readiness?features=drama3&features=export&installed_only=true")
+        finally:
+            assert_status(post("/api/config", json={"tts": {name: before[name] for name in ("clone_engine", "drama3_url")}}), 200)
+    for r, names in ((all_checks, ["drama3: server", "export: ffmpeg"]), (installed, ["export: ffmpeg"])):
+        assert_status(r, 200)
+        reply = r.json()
+        if [check["name"] for check in reply["checks"]] != names or any(not check["detail"] for check in reply["checks"]):
+            raise TestFailure(f"Unexpected checks: {reply}")
+        if reply["ready"] != all(check["ok"] for check in reply["checks"]):
+            raise TestFailure(f"ready is not that of the checks: {reply}")
+    if all_checks.json()["checks"][0]["ok"]:
+        raise TestFailure(f"A server that does not run is ready: {all_checks.json()}")
+
+
 # ── Section: Fresh instance ─────────────────────────────────
 
 def skip_if_instance_has_book():
@@ -3751,6 +3776,7 @@ def run_all_tests():
     section("System Stats")
     run_test("system_stats", test_system_stats)
     run_test("runtime", test_runtime)
+    run_test("readiness", test_readiness)
 
     section("Fresh instance")
     run_test("fresh_config_has_no_current_file", test_fresh_config_has_no_current_file)

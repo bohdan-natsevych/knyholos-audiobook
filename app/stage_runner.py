@@ -11,6 +11,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
@@ -21,6 +22,7 @@ import stage_plan
 STARTUP_WAIT = 180      # seconds in which the app has to answer (again)
 QUIET_WAIT = 30 * 60    # seconds without a new line in the log of a job; the LLM can read a whole book for 15 minutes
 POLL = 2
+READY_WAIT = 3700       # for a test clip whose model Alexandria downloads first (readiness.CLIP_SECONDS)
 # How often a stage runs in one run. The second time asks the LLM only for the parts that failed.
 TRIES = {"script": 2, "review": 2}
 # Stages without whose result the next ones cannot work.
@@ -365,7 +367,39 @@ class Runner:
                           'SAVED_VOICE = "replace".')
         self._require_details(choice, [stage])
         self.make_ready(stage)
+        self._require_ready(stage["features"])
         self._do(stage, choice, state)
+
+    def ready(self, choice, name=None):
+        """Print what Alexandria finds out about the features of the choice, without servers and models, or with `name`
+        about those of this stage, whose servers must run. False when something does not work."""
+        return self._until_stopped(self._show_ready, choice, name)
+
+    def _show_ready(self, choice, name):
+        self._require_choice(choice)
+        self.record = self._read_record()
+        state = self.state(choice)
+        try:
+            stages = [stage_plan.one_stage(choice, state, name)] if name else stage_plan.plan_stages(choice, state)
+        except ValueError as e:
+            raise Stopped(str(e)) from None
+        self._require_ready([feature for stage in stages for feature in stage["features"]], installed_only=name is None)
+        print("Ready.")
+
+    def _require_ready(self, features, installed_only=False):
+        """Stop when one of the features does not work (GET /api/readiness). `installed_only`: nothing that needs a server
+        or loads a model."""
+        if not features:
+            return
+        query = [("features", name) for name in dict.fromkeys(features)] + [("installed_only", "true")] * installed_only
+        checks = self.get(f"/api/readiness?{urllib.parse.urlencode(query)}", timeout=READY_WAIT)["checks"]
+        failed = [check for check in checks if not check["ok"]]
+        for check in checks:
+            if check["ok"]:
+                print(f"  {check['name']}: {check['detail']}")
+        if failed:
+            raise Stopped("this does not work yet:\n" + "\n".join(f"  {check['name']}: {check['detail']}" for check in failed)
+                          + "\nThen run this cell again.")
 
     def _run(self, choice, wanted):
         self._take_part(choice)
@@ -388,14 +422,17 @@ class Runner:
                               + (self._voices_text(state["routes"]) or "look at the log above."))
             if first:
                 self._say_what_it_does(choice, state, plan)
-                first = False
             if not plan:
                 break
             stage = plan[0]
             self._require_details(choice, plan)
             self._require_person(choice, stage, state)
+            if first:
+                self._require_ready([name for stage in plan for name in stage["features"]], installed_only=True)
+                first = False
             print(f"\n=== {stage['name']} ({time.strftime('%H:%M')}) ===")
             self.make_ready(stage)
+            self._require_ready(stage["features"])
             if self._do(stage, choice, state):
                 runs[stage["name"]] += 1
         final = self.get("/api/exports")["final"].get("mp3")

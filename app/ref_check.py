@@ -285,6 +285,24 @@ def _clip_facts(path, size, mtime_ns):
     return len(audio) / sr, _loud_range(audio, sr) is not None
 
 
+def audible_seconds(path):
+    """The length of a WAV that an engine made. Raises ValueError when nobody can hear it."""
+    import soundfile as sf
+
+    try:
+        kind, stat = sf.info(path).format, os.stat(path)
+        seconds, has_sound = _clip_facts(path, stat.st_size, stat.st_mtime_ns)
+    except (OSError, RuntimeError) as e:    # soundfile's errors are RuntimeErrors
+        raise ValueError(f"its file cannot be read as audio ({getattr(e, 'error_string', e)})") from e
+    if not kind.startswith("WAV"):
+        raise ValueError(f"its file is {kind} and not WAV")
+    if not seconds:
+        raise ValueError("its file has no audio")
+    if not has_sound:
+        raise ValueError("its file is silent")
+    return seconds
+
+
 def reference_problems(path, transcript, route):
     """Why the audio file `path` cannot be the reference clip of a clone voice whose engine is `route`
     (routing.clone_route), [] when it can. `transcript` is what the clip says, None when that is not known yet.

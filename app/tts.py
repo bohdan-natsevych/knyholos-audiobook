@@ -827,7 +827,7 @@ class TTSEngine:
 
         t_start = time.time()
         try:
-            sr, duration = self._design_to(wav_path, description, sample_text, lang, seed)
+            sr, duration = self.design_to(wav_path, description, sample_text, lang, seed)
         except Exception:
             if os.path.exists(wav_path):
                 os.remove(wav_path)
@@ -836,7 +836,7 @@ class TTSEngine:
 
         return wav_path, sr
 
-    def _design_to(self, wav_path, description, sample_text, lang, seed):
+    def design_to(self, wav_path, description, sample_text, lang, seed):
         """generate_voice_design into this file; returns (sample_rate, seconds)."""
         if self._design_route.provider != "local":
             self._voice_design_client().design(description, sample_text, lang, seed, wav_path)
@@ -846,7 +846,7 @@ class TTSEngine:
 
     @_one_at_a_time
     def _local_design_to(self, wav_path, description, sample_text, lang, seed):
-        """_design_to with the model in this process."""
+        """design_to with the model in this process."""
         import torch
 
         try:

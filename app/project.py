@@ -33,6 +33,7 @@ from utils import (MissingBookError, ProjectFileError, atomic_json_write, file_s
                    replace_with_retries, save_narration, source_id, wait_while_in_use)
 from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry, dropped_when
+from ref_check import reference_problems
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
                             segments_for, split_in_two, split_long_text, text_budget)
 from tts import TTSEngine, sanitize_filename
@@ -480,6 +481,10 @@ _LOSSLESS = {"channels": 1, "format": "FLAC", "subtype": "PCM_16"}
 _CHANGED_MEANWHILE = "The book changed during the export, so its result is outdated: export again."
 
 
+# What an engine says to show that it works (ProjectManager.test_clip).
+TEST_LINE = {"Russian": "Это проверка голоса.", "English": "This is a test of the voice."}
+
+
 class LineGone(Exception):
     """No line has the uid that a request names: it was deleted, or its script was replaced."""
 
@@ -616,6 +621,34 @@ class ProjectManager:
             if self.engine is None or self.engine.config != config:
                 self.engine = self._create_engine(config)
             return self.engine, config
+
+    def test_clip(self, engine_name, path):
+        """Write a short WAV to `path` as this engine (routing.Route.engine) makes one for the project: a line in a voice
+        that it renders, or for "qwen_design" a new voice. The project keeps nothing of it. Raises what the render raises,
+        and RuntimeError without such a voice."""
+        engine, config = self.engine_and_settings()
+        if engine is None:
+            raise RuntimeError("the TTS engine cannot be made with these settings: see the log of Alexandria")
+        text = TEST_LINE[config["language"]]
+        if engine_name == "qwen_design":
+            engine.design_to(path, "A calm voice of middle age.", text, config["language"], -1)
+            return
+        voices = self._load_voice_config()
+        if engine_name == "qwen_custom":    # a preset voice needs nothing of the project
+            voices = {**voices, "(test)": {"type": "custom", "voice": "Ryan"}}
+        lines = _LineRoutes(voices, config)
+        for speaker, voice in voices.items():
+            line = {"speaker": speaker, "text": text, "instruct": ""}
+            try:
+                canonical, route = lines.voice(line)
+            except routing.RouteError:
+                continue
+            if canonical != speaker or route.engine != engine_name or (
+                    voice["type"] == "clone" and reference_problems(paths.data_path(voice["ref_audio"]), voice["ref_text"], route)):
+                continue
+            engine.generate_voice(lines.requests(line)[0], speaker, voices, path)
+            return
+        raise RuntimeError(f"the project has no voice yet that {engine_name} can render: give a speaker one in 3. Voices")
 
     def get_engine(self):
         """The engine of engine_and_settings."""

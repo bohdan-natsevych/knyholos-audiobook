@@ -158,7 +158,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
-- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio or Docker set **Clone Voice Engine** to Qwen3-TTS, which the Colab notebook does). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch
+- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU). **Alexandria neither installs nor starts these servers, nor the LLM server.** The local notebook does; with Pinokio or Docker run them yourself, or set **Clone Voice Engine** to Qwen3-TTS (which the Colab notebook does) and **Voice Design Engine** to PyTorch. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -562,6 +562,19 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 # (tts), Whisper of the clip checks (whisper), and the servers of the LLM, Drama 3 and voice design. What
 # Alexandria cannot know is null, and "detail" says why. Loads no model
 curl http://127.0.0.1:4200/api/runtime
+```
+
+### Readiness
+```bash
+# Whether what a run needs works: {"ready": false, "checks": [{"name": "drama3: server", "ok": false, "detail": "..."}]}.
+# features (one or more; nothing is said about the others): llm, qwen_design, drama3, qwen_base, qwen_custom, whisper,
+# export. It imports the packages, resolves the GPU, asks each server for the model of the settings, renders a short test
+# clip with each engine (the first one can download its model) and looks for the encoders of ffmpeg. The project keeps no
+# clip, and while a render or persona generation runs none is made
+curl "http://127.0.0.1:4200/api/readiness?features=drama3&features=export"
+
+# Only the packages, the GPU and ffmpeg: asks no server and loads no model
+curl "http://127.0.0.1:4200/api/readiness?features=drama3&features=export&installed_only=true"
 ```
 
 ### Script Generation
@@ -1049,6 +1062,7 @@ Alexandria/
 │   ├── character_guide.py     # Whole-book character guide
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
 │   ├── persona_stages.py      # The lines, checkpoint and status of persona generation
+│   ├── readiness.py           # Whether the features that a run needs work, up to a test clip
 │   ├── ref_check.py           # Reference clip trimming + Whisper check
 │   ├── review_script.py       # LLM script review (second pass)
 │   ├── config_store.py        # What this release offers; every setting with its default; reads, checks and writes config.json

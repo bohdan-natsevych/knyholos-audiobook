@@ -37,6 +37,7 @@ import tracemalloc
 import types
 import unicodedata
 import unittest
+import urllib.parse
 import zipfile
 from datetime import datetime
 from unittest import mock
@@ -66,6 +67,7 @@ import persona_prompts
 import persona_stages
 import project
 import project_store
+import readiness
 import ref_check
 import render_request
 import review_prompts
@@ -21767,6 +21769,250 @@ class PreflightTests(unittest.TestCase):
                 self.assertLessEqual({part for parts in used.values() for part in parts}, set(stage_plan.PROFILE["per_stage"]))
 
 
+class ReadinessTests(ProjectAppCase):
+    """GET /api/readiness with servers of its own, the real clients and a real ffmpeg."""
+
+    def setUp(self):
+        super().setUp()
+        self.pm.engine = None       # the real one is made
+        _write_tone(os.path.join(self.root, "ref.wav"), seconds=1)
+        self.imported, self.asked = [], []
+        patcher = mock.patch.object(readiness.importlib, "import_module", self.import_module)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tone = os.path.join(self.root, "answer.wav")
+        _write_tone(tone, seconds=1)
+        with open(tone, "rb") as f:
+            self.speech = f.read()
+        os.remove(tone)
+        self.models, self.health = ["drama-3", "qwen3-tts-voicedesign", "qwen4"], 200
+        self.url = self.serve()
+
+    def import_module(self, name):
+        with self.assertRaises(RuntimeError, msg="it blocks the event loop"):
+            asyncio.get_running_loop()
+        self.imported.append(name)
+
+    def serve(self):
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self, status, body, kind="application/json"):
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                test.asked.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/health":
+                    self.answer(test.health, b"{}")
+                else:
+                    self.answer(200, json.dumps({"object": "list", "data": [{"id": name} for name in test.models]}).encode())
+
+            def do_POST(self):
+                test.asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.answer(200, test.speech, "audio/wav")
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def configure(self, voices=None, **tts_cfg):
+        utils.atomic_json_write({"language": "English", "llm": {"base_url": f"{self.url}/v1", "api_key": "secret", "model_name": "qwen4"},
+                                 "tts": {"drama3_url": self.url, "voice_design_url": self.url, **tts_cfg}}, self.config)
+        clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
+        utils.atomic_json_write({"A": clone, "B": {"alias_of": "A"}} if voices is None else voices,
+                                os.path.join(self.root, "voice_config.json"))
+
+    def ready(self, *features, **more):
+        """(ready, {name of a check: its detail} of the failed ones, and of the others)"""
+        query = "&".join([*(f"features={name}" for name in features), *(f"{key}={value}" for key, value in more.items())])
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = self.request("GET", f"/api/readiness?{query}")
+        self.assertEqual(r.status_code, 200, r.text)
+        reply = r.json()
+        for check in reply["checks"]:
+            self.assertEqual(list(check), ["name", "ok", "detail"])
+        self.assertEqual(reply["ready"], all(check["ok"] for check in reply["checks"]))
+        failed, passed = ({c["name"]: c["detail"] for c in reply["checks"] if c["ok"] is ok} for ok in (False, True))
+        return reply["ready"], failed, passed
+
+    def spoken(self):
+        return [body for path, body in self.asked if path == "/v1/audio/speech"]
+
+    def test_only_the_selected_features_are_checked(self):
+        """A narrator with a recording and Qwen: no LLM, no designer and no Drama 3."""
+        self.configure(clone_engine="qwen", voice_design_url="http://127.0.0.1:1", drama3_url="http://127.0.0.1:1")
+        self.pm.engine = _Engine()
+        with mock.patch.object(self.pm, "engine_and_settings", lambda: (self.pm.engine, self.pm.engine.config)):
+            ready, failed, passed = self.ready("qwen_base", "export")
+        self.assertEqual((ready, failed), (True, {}))
+        self.assertEqual(list(passed), ["qwen_base: imports", "qwen_base: device", "qwen_base: test clip", "export: ffmpeg"])
+        self.assertIn("Card 0", passed["qwen_base: device"])
+        self.assertEqual((self.asked, self.imported), ([], ["torch", "qwen_tts", "soundfile"]))
+
+    def test_ffmpeg(self):
+        self.configure()
+        self.assertEqual(self.ready("export")[0], True)
+        reply = types.SimpleNamespace(returncode=0, stderr="", stdout=(
+            "Encoders:\n V..... = Video\n ------\n V....D libx264  H.264\n A....D aac   AAC\n A....D mp2  libmp3lame is not here\n"))
+        with mock.patch.object(readiness.subprocess, "run", return_value=reply):
+            ready, failed, _ = self.ready("export")
+        self.assertFalse(ready)
+        self.assertRegex(failed["export: ffmpeg"], "no encoder libmp3lame")
+        self.assertNotIn("aac", failed["export: ffmpeg"])
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertIn("not found on PATH", self.ready("export")[1]["export: ffmpeg"])
+
+    def test_a_line_of_drama3(self):
+        self.configure(clone_instruct_mode="line_only")
+        files = self.files_there()
+        ready, failed, passed = self.ready("drama3")
+        self.assertEqual((ready, failed), (True, {}))
+        self.assertEqual(list(passed), ["drama3: server", "drama3: test clip"])
+        self.assertIn("1.0 s", passed["drama3: test clip"])
+        [body] = self.spoken()
+        self.assertEqual((body["model"], body["voice_ref"], body["reference_text"]),
+                         ("drama-3", os.path.join(self.root, "ref.wav"), "Ref."))
+        self.assertEqual(self.files_there(), files)
+        # Only what can be told before the server runs.
+        self.asked.clear()
+        self.assertEqual(self.ready("drama3", "llm", "qwen_design", "export", installed_only="true")[0], True)
+        self.assertEqual(self.asked, [])
+
+    def files_there(self):
+        return sorted(os.path.join(folder, name) for folder, _, names in os.walk(self.root) for name in names)
+
+    def test_a_server_that_is_not_the_one_of_the_settings(self):
+        self.configure()
+        for feature, model in (("drama3", "drama-3"), ("qwen_design", "qwen3-tts-voicedesign"), ("llm", "qwen4")):
+            with self.subTest(feature):
+                self.models, self.health = ["another"], 200
+                ready, failed, _ = self.ready(feature)
+                self.assertFalse(ready)
+                self.assertEqual(list(failed), [f"{feature}: server"])
+                self.assertIn("another", failed[f"{feature}: server"])
+                self.assertIn(model, failed[f"{feature}: server"])
+                self.models, self.health = [model], 503
+                self.assertIn("HTTP 503", self.ready(feature)[1][f"{feature}: server"])
+        self.assertEqual(self.spoken(), [])
+        self.configure(drama3_url="http://127.0.0.1:1")
+        self.assertIn("http://127.0.0.1:1", self.ready("drama3")[1]["drama3: server"])
+
+    def test_the_llm(self):
+        self.configure()
+        self.health = 404       # Ollama and the online services have no /health
+        ready, failed, passed = self.ready("llm")
+        self.assertEqual((ready, failed, list(passed)), (True, {}, ["llm: imports", "llm: server"]))
+        self.assertIn(("/v1/models", "Bearer secret"), self.asked)
+        self.models = ["models/qwen4"]      # Gemini
+        self.assertTrue(self.ready("llm")[0])
+
+    def test_a_designed_voice(self):
+        self.configure(voices={})
+        files = self.files_there()
+        ready, failed, passed = self.ready("qwen_design")
+        self.assertEqual((ready, failed, list(passed)), (True, {}, ["qwen_design: server", "qwen_design: test clip"]))
+        [body] = self.spoken()
+        self.assertEqual((body["model"], body["options"]["language"]), ("qwen3-tts-voicedesign", "English"))
+        self.assertEqual(self.files_there(), files)
+
+    def test_audio_that_nobody_can_hear(self):
+        self.configure()
+        for samples, words in ((np.zeros(24000, np.int16), "silent"), (np.zeros(0, np.int16), "no audio"), (None, "not recognised")):
+            buffer = io.BytesIO()
+            if samples is not None:
+                sf.write(buffer, samples, 24000, format="WAV")
+            self.speech = buffer.getvalue() or b"RIFF of nothing"
+            with self.subTest(words):
+                ready, failed, _ = self.ready("drama3")
+                self.assertFalse(ready)
+                self.assertIn(words, failed["drama3: test clip"])
+        self.speech = b"no wav"
+        self.assertIn("did not return WAV audio", self.ready("drama3")[1]["drama3: test clip"])
+
+    def test_without_a_voice_of_the_engine(self):
+        self.configure(voices={"A": {"type": "clone", "ref_audio": "gone.wav", "ref_text": "Ref."}})
+        self.assertIn("no voice", self.ready("drama3")[1]["drama3: test clip"])
+        self.configure(clone_engine="qwen")
+        failed = self.ready("drama3")[1]
+        self.assertIn("Clone Voice Engine", failed["drama3: settings"])
+        self.assertEqual(self.spoken(), [])
+        # Preset voices need nothing of the project.
+        self.configure(voices={})
+        self.pm.engine, texts = _Engine(), []
+        real = self.pm.engine.generate_voice
+        self.pm.engine.generate_voice = lambda request, speaker, voices, path: texts.append(voices[speaker]) or real(
+            request, speaker, voices, path)
+        with mock.patch.object(self.pm, "engine_and_settings", lambda: (self.pm.engine, self.pm.engine.config)):
+            self.assertTrue(self.ready("qwen_custom")[0])
+        self.assertEqual([voice["type"] for voice in texts], ["custom"])
+
+    def test_a_render_is_not_disturbed(self):
+        self.configure()
+        for kind in ("render", "line", "persona"):
+            with self.subTest(kind), self.running(kind):
+                ready, _, passed = self.ready("drama3", "qwen_design")
+                self.assertTrue(ready)
+                for name in ("drama3: test clip", "qwen_design: test clip"):
+                    self.assertEqual(passed[name], f"Not tried, since {jobs.KINDS[kind].running}.")
+        self.assertEqual(self.spoken(), [])
+
+    def test_a_test_clip_that_takes_too_long(self):
+        self.configure()
+        over = threading.Event()
+        self.addCleanup(over.set)
+        with (mock.patch.object(self.pm, "test_clip", lambda engine, path: over.wait(20)),
+              mock.patch.dict(readiness.CLIP_SECONDS, {"server": 0.2, "local": 0.2})):
+            self.assertIn("0.2 seconds", self.ready("drama3")[1]["drama3: test clip"])
+            self.assertIn("still", self.ready("drama3")[1]["drama3: test clip"])
+            over.set()
+            readiness._clip_thread.join(5)
+        self.assertTrue(self.ready("drama3")[0])
+
+    def test_what_is_not_installed(self):
+        self.configure(clone_engine="qwen")
+
+        def broken(name):
+            if name in ("qwen_tts", "transformers"):
+                raise OSError("[WinError 126] a DLL is missing")
+        with mock.patch.object(readiness.importlib, "import_module", broken):
+            for feature, module in (("qwen_base", "qwen_tts"), ("whisper", "transformers")):
+                ready, failed, _ = self.ready(feature)
+                self.assertEqual((ready, list(failed)), (False, [f"{feature}: imports"]))
+                self.assertRegex(failed[f"{feature}: imports"], rf"{module}.*DLL is missing")
+        with mock.patch.object(devices, "_cards", lambda: [(GPU, "no kernels")]):
+            ready, failed, _ = self.ready("qwen_base")
+        self.assertEqual((ready, list(failed)), (False, ["qwen_base: device"]))
+
+    def test_requests_that_make_no_sense(self):
+        self.configure()
+        for query in ("", "?features=", "?features=lora", "?features=llm&features=lora"):
+            with self.subTest(query):
+                self.assertEqual(self.request("GET", f"/api/readiness{query}").status_code, 422)
+        with open(self.config, "w") as f:
+            f.write("{")
+        self.assertEqual(self.request("GET", "/api/readiness?features=drama3").status_code, 409)
+
+    def test_every_feature_of_a_plan_can_be_checked(self):
+        state, seen = {**StagePlanTests.STATE, "lines": 0}, set()
+        for choice in (StagePlanTests.CHOICE, StagePlanTests.ONE, {**StagePlanTests.CHOICE, "clone_engine": "qwen"},
+                       {**StagePlanTests.ONE, "voice_source": "designed_once"}):
+            features = {stage["name"]: stage["features"] for stage in stage_plan.plan_stages(choice, state)}
+            seen |= {name for names in features.values() for name in names}
+            if choice is StagePlanTests.CHOICE:
+                self.assertEqual(features, {
+                    "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "whisper"],
+                    "render": ["drama3", "whisper"], "checks": ["whisper"], "export": ["export"]})
+        self.assertEqual(seen, set(readiness.FEATURES))
+
+
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
 class ServerProcessTests(unittest.TestCase):
     """server_process with real processes of its own."""
@@ -21833,6 +22079,7 @@ class _NotebookApp:
         self.check = {"unresolved": 0, "fallback_lines": 0, "discrepancies": []}
         self.jobs, self.latest, self.polls, self.fails, self.events, self.error = {}, {}, {}, {}, [], None
         self.answers = lambda method, path: None      # may raise before a request is seen
+        self.unready = {}       # {feature: why it does not work}, asked for with "installed_only" or in a stage
         self.after = lambda method, path: None        # may raise after a request was done, instead of the reply
 
     def open(self, request, timeout):
@@ -21864,6 +22111,13 @@ class _NotebookApp:
         if path.startswith("/api/status/"):
             job = self.latest.get(path.rpartition("/")[2])
             return {"running": bool(job) and job["state"] == "running", "job_id": job and job["id"]}
+        if path.startswith("/api/readiness?"):
+            query = urllib.parse.parse_qs(path.partition("?")[2])
+            only = "installed " if "installed_only" in query else ""
+            self.events.append(f"ready {only}{' '.join(query['features'])}")
+            checks = [{"name": f"{name}: server", "ok": (only + name) not in self.unready, "detail": self.unready.get(only + name, "fine")}
+                      for name in query["features"]]
+            return {"ready": all(check["ok"] for check in checks), "checks": checks}
         if method == "GET":
             return {"/api/config": self.config, "/api/routes": self.routes, "/api/text_check": self.check,
                     "/api/project/status": {
@@ -22016,6 +22270,36 @@ class StageRunnerTests(unittest.TestCase):
 
     def requests(self):
         return [path.removeprefix("/api/") for path in self.did("/") if path != "/api/unload"]
+
+    def test_a_stage_whose_features_do_not_work_does_not_start(self):
+        self.assertTrue(self.run_choice(self.MULTI)[0])
+        events = self.did("ready", "start", "/api/generate", "/api/review", "/api/check", "/api/merge")
+        self.assertEqual(events, [
+            "ready installed llm qwen_design whisper drama3 export", "start llm", "ready llm", "/api/generate_script",
+            "start llm", "ready llm", "/api/review_script_contextual", "start llm", "ready llm", "/api/generate_personas",
+            "start design", "ready qwen_design whisper", "/api/generate_personas",
+            "start drama3", "ready drama3 whisper", "/api/generate_batch_fast", "ready whisper", "/api/check_clips",
+            "ready export", "/api/merge"])
+        for broken, started in (("installed export", []), ("drama3", ["start llm"] * 3 + ["start design", "start drama3"])):
+            os.remove(os.path.join(self.folder, "run.json"))
+            self.app = _NotebookApp()
+            self.app.unready = {broken: "it has another model"}
+            with self.subTest(broken):
+                done, output = self.run_choice(self.MULTI)
+                self.assertFalse(done)
+                self.assertRegex(output, rf"STOPPED: .*\n  {broken.split()[-1]}: server: it has another model")
+                self.assertEqual(self.did("start"), started)
+                self.app.unready = {}
+                self.assertTrue(self.run_choice(self.MULTI)[0])
+        for unready, app, name in (("drama3", self.app, "render"), ("installed drama3", _NotebookApp(), None)):
+            self.app, app.unready = app, {unready: "no"}
+            app.events.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertFalse(self.runner().ready(self.MULTI, name))
+                self.assertIn("drama3: server: no", out.getvalue())
+                app.unready = {}
+                self.assertTrue(self.runner().ready(self.MULTI, name))
+            self.assertEqual(self.did("start", "stop"), [])
 
     def test_a_stage_without_room_does_not_start(self):
         self.assertTrue(self.run_choice(self.MULTI)[0])
@@ -22186,9 +22470,11 @@ class StageRunnerTests(unittest.TestCase):
         self.app.stages.update(edited=True, to_render=["b"])
         self.app.final = False
         self.assertTrue(self.run_choice(self.MULTI)[0])
-        self.assertEqual(self.did(""), ["stop llm", "stop design", "/api/unload", "room for drama3", "download audio.cpp",
-                                        "download drama3", "download whisper", "start drama3", "/api/generate_batch_fast",
-                                        "room for nothing", "download whisper", "/api/check_clips", "room for nothing", "/api/merge"])
+        self.assertEqual(self.did(""), ["ready installed drama3 whisper export", "stop llm", "stop design", "/api/unload",
+                                        "room for drama3", "download audio.cpp", "download drama3", "download whisper",
+                                        "start drama3", "ready drama3 whisper", "/api/generate_batch_fast",
+                                        "room for nothing", "download whisper", "ready whisper", "/api/check_clips",
+                                        "room for nothing", "ready export", "/api/merge"])
         self.assertEqual(self.app.latest["audio"]["kind"], "export")
         self.assertEqual(next(j["body"] for j in reversed(self.app.jobs.values()) if j["kind"] == "render"),
                          {"uids": ["b"], "chunks_version": "v", "voice_revision": "r"})
@@ -22525,6 +22811,12 @@ class RealAppStageTests(ProjectAppCase):
         for name in ("chunks.json", "annotated_script.json", "voice_config.json", "state.json"):
             os.remove(os.path.join(self.root, name))
         self.pm.engine = _TakeEngine()
+        renders = self.pm.engine.generate_voice
+        self.pm.engine.generate_voice = lambda request, speaker, voices, path: (
+            _write_tone(path) if request.text == project.TEST_LINE["English"] else renders(request, speaker, voices, path))
+        patcher = mock.patch.object(readiness.importlib, "import_module")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.pm.clip_checker = clip_check.ClipChecker(
             self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (True, text, None))
         utils.atomic_json_write({"language": "English", "generation": {"character_guide_section_chars": 0}}, self.config)
@@ -23077,6 +23369,16 @@ class NotebookTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "2.0 of 12.0 GB are free"):
                         self.call("require_room", stage)
 
+    def test_the_readiness_of_the_choice(self):
+        with mock.patch.object(self.nb["stage_runner"].Runner, "ready", autospec=True, return_value=False) as ready:
+            self.call("app_ready", self.CHOICE)
+            self.assertFalse(self.result)
+            self.call("app_ready", self.CHOICE, "render")
+        self.assertEqual([call.args[1:] for call in ready.call_args_list], [(self.CHOICE, None), (self.CHOICE, "render")])
+        self.assertEqual(self.nb["not_installed"](), "ffmpeg is missing" if not self.nb["find_ffmpeg_dir"]() else "")
+        self.nb["VENV_PY"].unlink()
+        self.assertIn("environment", self.nb["not_installed"]())
+
     def test_a_run_uses_the_servers_of_the_notebook(self):
         runner = self.nb["runner"]()
         self.assertEqual({"app", *runner.stop} - {"app models"}, set(runner.start))
@@ -23102,7 +23404,7 @@ class NotebookTests(unittest.TestCase):
 
     def test_a_pc_with_little_memory_gets_one_warning(self):
         for ram, warnings in ((31.8, 1), (47.9, 0)):
-            self.nb.update(ram_gb=lambda: (ram, 9.0), app_ready=lambda: (True, ""), gpu_memory=lambda: ("RTX", 1.0, 12.0))
+            self.nb.update(ram_gb=lambda: (ram, 9.0), not_installed=lambda: "", gpu_memory=lambda: ("RTX", 1.0, 12.0))
             out = io.StringIO()
             with self.subTest(ram), contextlib.redirect_stdout(out):
                 exec(compile(self.CHECK + self.system_check, "notebook", "exec"), self.nb)

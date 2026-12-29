@@ -12,7 +12,7 @@ import json
 import shutil
 import logging
 import uuid
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +41,7 @@ import jobs
 import paths
 import persona_stages
 import project_store
+import readiness
 import ref_check
 import routing
 import text_integrity
@@ -440,6 +441,14 @@ async def get_runtime():
     stages["whisper"] = runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
                                        ref_check.is_loaded() else "Not loaded yet: the first clip check loads it.")
     return {"stages": {stage: stages[stage] for stage in ("tts", "whisper", "llm", "drama3", "design")}}
+
+@app.get("/api/readiness")
+async def get_readiness(features: Annotated[List[Literal[readiness.FEATURES]], Query(min_length=1)], installed_only: bool = False):
+    """Whether these features work: {"ready", "checks": [{"name", "ok", "detail"}]}, and nothing about any other. It asks the
+    servers of the settings and makes a short clip with each engine, unless a render or persona generation runs.
+    `installed_only`: only the packages, the GPU and ffmpeg, for a time when no server runs."""
+    checks = await run_in_threadpool(readiness.checks, project_manager, list(dict.fromkeys(features)), installed_only)
+    return {"ready": all(check["ok"] for check in checks), "checks": checks}
 
 # Data Models
 class VoiceConfigItem(BaseModel):

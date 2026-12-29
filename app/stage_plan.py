@@ -111,23 +111,26 @@ def _gets_voice(choice, state) -> bool:
         state["voice"] in ("none", "given") or (state["voice"] == "other" and choice["saved_voice"] == "replace"))
 
 
-def _stage(name, path, body=None, *, server=None, models=False, unloads=None, downloads=()):
+def _stage(name, path, body=None, *, server=None, models=False, unloads=None, downloads=(), features=()):
     """`server`: the one of GPU_SERVERS that the stage needs, `models`: whether the app loads a model on the GPU for it,
     `unloads`: whether the app drops those it has loaded before (default: when it needs none itself). Everything else
-    leaves the GPU before."""
+    leaves the GPU before. `features`: see plan_stages."""
     stops = [other for other in GPU_SERVERS if other != server] if server or models else []
     unloads = bool(server) and not models if unloads is None else unloads
     return {"name": name, "services": ["app", *([server] if server else [])],
             "gpu": [*([server] if server else []), *(["app models"] if models else [])],
             "stops": stops + (["app models"] if unloads else []),
             "downloads": list(dict.fromkeys([*_SERVER_DOWNLOADS.get(server, ()), *downloads])),
+            "features": ["llm"] if server == "llm" else [*features],
             "api": {"method": "POST", "path": path, "body": body or {}}}
 
 
-def _design_stage(state, path, body, downloads=()):
+def _design_stage(state, path, body, whisper=()):
+    """`whisper`: ("whisper",) when it hears the clips, which is the name of a download and of a feature."""
+    features = ("qwen_design", *whisper)
     if (state or {}).get("design_engine") == "pytorch":     # a model of the app designs
-        return _stage("design", path, body, models=True, unloads=True, downloads=("qwen design", *downloads))
-    return _stage("design", path, body, server="design", downloads=downloads)
+        return _stage("design", path, body, models=True, unloads=True, downloads=("qwen design", *whisper), features=features)
+    return _stage("design", path, body, server="design", downloads=whisper, features=features)
 
 
 def _render_engines(choice, state) -> set[str]:
@@ -176,9 +179,10 @@ def _stages(choice, state, anew, retry) -> dict:
     whisper = ("whisper",) if checks else ()
     stages += [_stage("render", "/api/generate_batch_fast", server="drama3" if "drama3" in engines else None,
                       models=bool(engines - {"drama3"}),
-                      downloads=[name for engine in sorted(engines) for name in _ENGINE_DOWNLOADS[engine]] + [*whisper]),
-               *([_stage("checks", "/api/check_clips", downloads=whisper)] if checks else []),
-               _stage("export", "/api/merge")]
+                      downloads=[name for engine in sorted(engines) for name in _ENGINE_DOWNLOADS[engine]] + [*whisper],
+                      features=(*sorted(engines), *whisper)),
+               *([_stage("checks", "/api/check_clips", downloads=whisper, features=whisper)] if checks else []),
+               _stage("export", "/api/merge", features=("export",))]
     return {stage["name"]: stage for stage in stages}
 
 
@@ -261,7 +265,8 @@ def lacking_stages(choice: dict, state: dict) -> set[str]:
 
 def plan_stages(choice: dict, state: dict | None = None, done=(), skip=()) -> list[dict]:
     """The stages to run for the choice, in order: {"name", "services": what must run, "gpu": what it puts on the GPU,
-    "stops": what must not run (GPU), "downloads": keys of SIZES_GB, "api": {"method", "path", "body"}}.
+    "stops": what must not run (GPU), "downloads": keys of SIZES_GB, "features": what GET /api/readiness is asked for,
+    "api": {"method", "path", "body"}}.
 
     Without `state` (project_state) all of them. With it those that the project lacks and those after them, which work
     on their result; a run that starts over (not choice["resume"]) also does what _ANEW names and `done`, the stages
