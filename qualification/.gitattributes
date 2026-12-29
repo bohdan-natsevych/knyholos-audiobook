@@ -1,0 +1,4 @@
+# Byte for byte: their sha256 is recorded.
+books/** -text
+expected/** -text
+voices/** -text
