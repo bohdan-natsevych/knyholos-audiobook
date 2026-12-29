@@ -30,7 +30,7 @@ Everything here was run on one PC (see [Requirements](#requirements)). **Tested*
 |------|---------|--------------|
 | Language of the book | Russian, English | Two short books in each ([one narrator](qualification/results/G3.md), [a voice per character](qualification/results/G4.md)) |
 | Narration | One narrator, or a voice for each character | Two books each ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
-| Engine for clone voices | Fish Audio Drama 3, Qwen3-TTS Base | Qwen in both languages. **Drama 3 with the real engine in Russian only**, and not with one narrator ([G2](qualification/results/G2.md), [G4](qualification/results/G4.md)) |
+| Engine for clone voices | Fish Audio Drama 3, Qwen3-TTS Base | Qwen in both languages. Drama 3 on Russian books with several voices, and with one narrator only on two short texts, one in each language; **no English book was made with it** ([G4](qualification/results/G4.md), [install](qualification/results/install.md)) |
 | Where a voice comes from | Personas, a clip you give, a voice designed once, a Qwen preset | Each at least once ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
 | Preset voices | Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian | One sentence each, in both languages ([G3](qualification/results/G3.md)); one book with Aiden |
 | Review of the script | None, ordinary, contextual | Ordinary on an English book, contextual on a Russian one ([G4](qualification/results/G4.md)); a book with one narrator has no review |

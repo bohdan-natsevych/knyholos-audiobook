@@ -1,7 +1,7 @@
 # Results of the qualification
 
 2026-12-28 and 2026-12-29, one PC. The details of each check are in [G1](G1.md), [G2](G2.md), [G3](G3.md), [G4](G4.md),
-[G5](G5.md) and [G6](G6.md); how to run them is in [../README.md](../README.md). "Passed" is what the automatic checks found.
+[G5](G5.md), [G6](G6.md) and [install](install.md); how to run them is in [../README.md](../README.md). "Passed" is what the automatic checks found.
 Of the books only the uncertain lines were heard by a person ([G3](G3.md), [G4](G4.md)).
 
 ## Options that passed
@@ -13,7 +13,7 @@ Books: 1 «Пиковая дама» chapter I (Russian, TXT), 2 "The Gift of th
 |---|---|---|
 | Russian; English | books 1, 3; books 2, 4 | G3, G4 |
 | One narrator; a voice for each character | books 3, 4; books 1, 2 | G3, G4 |
-| Drama 3 | book 1 and one Russian line; English only with a fake server | G2, G4, G5 |
+| Drama 3 | book 1, one more Russian story, a short Russian and a short English text with one narrator | G2, G4, G5, [install](install.md) |
 | Qwen3-TTS Base | books 2, 3 and one English line | G2, G3, G4, G5 |
 | Voices from personas | books 1, 2 | G4 |
 | A supplied reference clip | one speaker of book 2 (Qwen); a line in G2 with each engine | G2, G4 |
@@ -24,6 +24,7 @@ Books: 1 «Пиковая дама» chapter I (Russian, TXT), 2 "The Gift of th
 | TXT; Markdown; EPUB | books 1, 4; book 3; book 2 | G3, G4 |
 | MP3, M4B | all four books | G6 |
 | Audacity zip | all four books, compared with the lines; not opened in Audacity | G6 |
+| Fresh install from a clean folder | a Russian story with several voices, stopped and resumed | [install](install.md) |
 | State, settings, cancel, kill and resume | fake servers; kills during a render with the real engines | G1, G2, G5 |
 
 ## Removed
