@@ -10234,12 +10234,14 @@ class RenderRequestTests(unittest.TestCase):
         self.clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref.", "character_style": "Male, low."}
 
     def rendered(self, voices, rows, how, **tts_cfg):
-        """Render `rows` [(speaker, text, instruct)] by the button `how`: (what was sent, the lines, calls of the engine)."""
+        """Render `rows` [(speaker, text, instruct)], with a fourth value True for a heading, by the button `how`:
+        (what was sent, the lines, calls of the engine)."""
         utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, **tts_cfg}}, self.config)
         utils.atomic_json_write(voices, os.path.join(self.root, "voice_config.json"))
         pm = project.ProjectManager(self.root)
-        write_lines(pm, [{"id": n, "uid": f"u{n}", "speaker": s, "text": t, "instruct": i, "status": "pending", "audio_path": None}
-                        for n, (s, t, i) in enumerate(rows)])
+        write_lines(pm, [{"id": n, "uid": f"u{n}", "speaker": s, "text": t, "instruct": i, "status": "pending", "audio_path": None,
+                          **({"heading": True} if heading else {})}
+                        for n, (s, t, i, *heading) in enumerate(rows)])
         uids = [f"u{n}" for n in range(len(rows))]
         with contextlib.redirect_stdout(io.StringIO()):
             engine, _ = pm.engine_and_settings()
@@ -10278,6 +10280,29 @@ class RenderRequestTests(unittest.TestCase):
                                      sorted(expected(text) for text in (self.HALVES if how == "halves" else [self.LINE])))
                     if how in ("line", "parallel", "batch"):
                         self.assertEqual({s[2] for s in sent}, {3})
+
+    def test_a_heading_that_is_a_roman_numeral_is_sent_as_chapter_and_number(self):
+        for engine in ("drama3", "qwen"):
+            for how in ("line", "parallel", "batch", "retry"):
+                with self.subTest(engine=engine, how=how):
+                    sent, lines, _ = self.rendered({"A": {**self.clone, "seed": 3}},
+                                                   [("A", "III.", "", True), ("A", "III", "")], how,
+                                                   clone_engine=engine, clone_instruct_mode="line_only")
+                    self.assertEqual(sorted(s[:2] for s in sent), [("III", ""), ("Глава третья", "")])
+                    self.assertEqual([c["text"] for c in lines], ["III.", "III"])
+
+    def test_only_the_clip_of_the_written_numeral_becomes_pending(self):
+        """A clip made before the heading was spoken in words has the signature of its written text."""
+        rows = [("A", "III", "", True), ("A", "III", ""), ("A", "Глава III", "", True), ("A", "12", "", True)]
+        for engine in ("drama3", "qwen"):
+            with self.subTest(engine):
+                written = lambda row, language: row.get("text") or ""
+                with mock.patch.object(spoken_forms, "spoken_text", written):
+                    _, before, _ = self.rendered({"A": self.clone}, rows, "batch", clone_engine=engine)
+                pm = project.ProjectManager(self.root)
+                self.assertEqual([c["status"] for c in pm.refresh_stale()], ["pending", "done", "done", "done"])
+                lines = pm._lines_now()
+                self.assertEqual([c["render_sig"] == lines.signature(c) for c in before], [False, True, True, True])
 
     def test_a_line_that_waits_for_the_engine_is_not_rendered_after_a_cancel(self):
         """The engines render one line at a time, so the other workers only wait for their turn."""
@@ -10520,6 +10545,129 @@ class RenderRequestTests(unittest.TestCase):
                 self.assertEqual((route.sends_direction, route.sends_traits), used)
             route = routing.custom_route(_settings(clone_instruct_mode=mode))
             self.assertEqual((route.sends_direction, route.sends_traits), (True, True))
+
+
+class HeadingNumeralTests(unittest.TestCase):
+    """A heading that is only a Roman numeral is spoken as chapter and number, and its clip is checked as that."""
+
+    def spoken(self, text, language="Russian", heading=True):
+        return spoken_forms.spoken_text({"text": text, "heading": heading}, language)
+
+    def test_the_heading_is_spoken_in_the_language_of_the_route(self):
+        for text, russian, english in (("I", "Глава первая", "Chapter One"), ("III.", "Глава третья", "Chapter Three"),
+                                       ("XXI", "Глава двадцать первая", "Chapter Twenty-One"),
+                                       # L, C: no numeral in a running text (spoken_forms.roman_value), one here
+                                       ("L", "Глава пятидесятая", "Chapter Fifty"),
+                                       ("CI", "Глава сто первая", "Chapter One Hundred and One")):
+            with self.subTest(text):
+                self.assertEqual((self.spoken(text), self.spoken(text, "English")), (russian, english))
+
+    def test_every_other_line_is_spoken_as_written(self):
+        for text in ("Глава II", "Part IV", "12", "12.", "IIII", "iv", "I..", "I!", "MIX tape", "", "Пролог"):
+            with self.subTest(text):
+                self.assertEqual(self.spoken(text), text)
+        self.assertEqual(self.spoken("I", "English", heading=False), "I")
+        self.assertEqual(spoken_forms.spoken_text({"text": "I"}, "English"), "I")
+        self.assertEqual(self.spoken("I", None), "I")
+
+    def test_the_numbers_of_1_to_100(self):
+        """Read back with the number words of the clip checks, which num2words does not make."""
+        romans = [tens + units for tens in ("", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX", "XC", "C")
+                  for units in ("", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX")][1:101]
+        self.assertEqual((len(romans), romans[0], romans[-1]), (100, "I", "C"))
+        for language, code, chapter in (("Russian", "ru", "глава"), ("English", "en", "chapter")):
+            for value, roman in enumerate(romans, 1):
+                with self.subTest(language, value=value):
+                    words = self.spoken(roman, language).lower().replace("\u0451", "\u0435").replace("-", " ").split()
+                    self.assertEqual(words[0], chapter)
+                    found = [spoken_forms.number_word(word, code) for word in words[1:] if word != "and"]
+                    self.assertNotIn(None, found)
+                    self.assertEqual([n for _, _, n in spoken_forms.numbers(words[1:], [""] * len(words[1:]), code)]
+                                     [0].value, value)
+                    # Russian: ordinals in the feminine nominative; English: cardinals.
+                    self.assertEqual([w.ordinal for w in found], [False] * (len(found) - 1) + [language == "Russian"])
+                    if language == "Russian":
+                        self.assertRegex(words[-1], "(ая|тья)$")
+
+
+class HeadingCheckTests(unittest.TestCase):
+    """The clips of a heading "III" are compared with «Глава третья», not with what is written."""
+
+    def setUp(self):
+        self.root = _fresh_data_dir(self)
+        self.config = os.path.join(self.root, "config.json")
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env.start()
+        self.addCleanup(env.stop)
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        utils.atomic_json_write({"A": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
+                                os.path.join(self.root, "voice_config.json"))
+        self.hears, self.asked = "Глава третья.", []
+
+    def project(self, text="III", engine="drama3", language="Russian", check_clips=True):
+        utils.atomic_json_write({"language": language, "tts": {"clone_engine": engine, "check_clips": check_clips,
+                                                              "check_retry_passes": 0}}, self.config)
+        pm = project.ProjectManager(self.root)
+        pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=self.check)
+        write_lines(pm, [{"id": 0, "uid": "u0", "speaker": "A", "text": text, "instruct": "", "status": "pending",
+                          "audio_path": None, "heading": True}])
+        return pm
+
+    def check(self, path, text, language, whole, decoding="default"):
+        self.asked.append(text)
+        result = (clip_check.whole_line_problem(text, self.hears, 1.0, language) if whole
+                  else clip_check.ending_problem(text, self.hears, language))
+        return result is None, self.hears, result
+
+    def render(self, pm):
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine, _ = pm.engine_and_settings()
+            with _CapturedRequests(engine):
+                pm.generate_chunk_audio("u0")
+            self.assertTrue(pm.clip_checker.wait())
+        return pm.load_chunks()[0]
+
+    def test_a_clip_that_says_the_letter_or_another_number_does_not_pass(self):
+        for heard, state in (("Глава третья.", "passed"), ("Глава 3", "passed"), ("Глава III.", "passed"),
+                             ("Тритети", "failed"), ("Три", "failed"), ("Глава вторая.", "uncertain"),
+                             ("Глава 2", "uncertain")):
+            with self.subTest(heard):
+                self.hears, self.asked = heard, []
+                pm = self.project()
+                line = self.render(pm)
+                self.assertEqual((line["check"]["state"], line["text"], self.asked), (state, "III", ["Глава третья"]))
+        for heard, state in (("Chapter 1", "passed"), ("Chapter I.", "passed"), ("I", "failed")):
+            with self.subTest(heard):
+                self.hears = heard
+                self.assertEqual(self.render(self.project("I", language="English"))["check"]["state"], state)
+
+    def test_the_review_and_check_clips_compare_with_what_is_spoken(self):
+        self.hears = "Глава два."
+        pm = self.project(check_clips=False)
+        self.assertEqual(self.render(pm)["check"]["state"], "unverified")
+        utils.atomic_json_write({"language": "Russian", "tts": {}}, self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            outputs = pm.check_existing_clips(log=lambda text: None)
+        self.assertEqual((self.asked, list(outputs["uncertain"])), (["Глава третья"], ["u0"]))
+        review, error = pm.clip_review("u0")
+        self.assertIsNone(error)
+        self.assertEqual([word for word, _ in review["line"]], ["Глава", "третья"])
+        self.assertEqual(review["line"][1][1], "uncertain")
+
+    def test_an_interrupted_check_is_heard_as_what_is_spoken(self):
+        pm = self.project(check_clips=False)
+        self.render(pm)
+        utils.atomic_json_write({"language": "Russian", "tts": {}}, self.config)
+        self.assertEqual(pm.resume_interrupted_checks(), 1)
+        self.assertTrue(pm.clip_checker.wait())
+        self.assertEqual((self.asked, pm.load_chunks()[0]["check"]["state"]), (["Глава третья"], "passed"))
+
+    def test_the_ending_check_takes_lines_of_three_words_up(self):
+        """Qwen clones: a heading of two words is exempt as every line of two words."""
+        self.assertEqual(self.render(self.project(engine="qwen"))["check"]["state"], "exempt")
+        self.hears = "Глава двадцать."
+        line = self.render(self.project("XXI", engine="qwen"))
+        self.assertEqual((line["check"]["state"], self.asked), ("uncertain", ["Глава двадцать первая"]))
 
 
 class CurrentClipTests(unittest.TestCase):
@@ -16120,6 +16268,35 @@ class ExportTests(ProjectAppCase):
         with open(self.pm.exports.list_path, "w") as f:
             f.write("{broken")
         self.assertEqual(save("broken"), ["exports/exports.json"])
+
+
+class HeadingNumeralEditorTests(ProjectAppCase):
+    def lines(self):
+        response = asyncio.run(self.app.get_chunks(types.SimpleNamespace(headers={})))
+        return json.loads(response.body)
+
+    def test_the_lines_say_how_a_numeral_heading_is_spoken(self):
+        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True},
+                               uid_at(self.pm, 1): {"text": "III"}})
+        self.assertEqual([(c["text"], c.get("spoken")) for c in self.lines()], [("III", "Глава третья"), ("III", None)])
+        # An edit answers with it too: the page does not load the lines again for one.
+        for text, spoken in (("IV", "Глава четвёртая"), ("Part IV", None)):
+            line = asyncio.run(self.app.update_chunk(uid_at(self.pm, 0), self.app.ChunkUpdate(text=text)))
+            self.assertEqual(line.get("spoken"), spoken)
+        self.assertNotIn("spoken", self.pm.load_chunks()[0])      # it is not stored
+
+    def test_an_edit_is_answered_while_the_settings_cannot_be_read(self):
+        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True}})
+        uid = uid_at(self.pm, 0)
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write("{")
+        line = asyncio.run(self.app.update_chunk(uid, self.app.ChunkUpdate(text="IV")))
+        self.assertEqual((line["text"], line.get("spoken")), ("IV", None))
+
+    def test_a_line_without_a_voice_says_nothing(self):
+        utils.atomic_json_write({}, os.path.join(self.root, "voice_config.json"))
+        change_lines(self.pm, {uid_at(self.pm, 0): {"text": "III", "heading": True}})
+        self.assertNotIn("spoken", self.lines()[0])
 
 
 class RenderByUidTests(ProjectAppCase):

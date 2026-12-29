@@ -13,6 +13,7 @@ from typing import Literal
 import config_store
 import drama3_tts
 import routing
+import spoken_forms
 
 
 # CLAUDE CODE: The least that a direction must leave of one pass for the text: shorter pieces of a line sound cut up.
@@ -53,15 +54,15 @@ def draw_seed() -> int:
 
 def render_request(row: dict, voice: dict, route: routing.Route, batch_seed: int | None, attempt: int = 0,
                    drawn_seed: int | None = None) -> RenderRequest:
-    """The request for the whole text of a line (`row`: its text and instruct) in `voice`, which `route` renders.
-    Attempts after the first get a random seed, whatever the settings say. `drawn_seed` is the seed to use instead
-    of a new random one."""
+    """The request for the whole text of a line (`row`: its text, instruct and heading) in `voice`, which `route`
+    renders: the text as it is spoken (spoken_forms.spoken_text). Attempts after the first get a random seed,
+    whatever the settings say. `drawn_seed` is the seed to use instead of a new random one."""
     seed, source = configured_seed(voice, batch_seed) if attempt == 0 else (-1, "retry")
     if seed < 0:
         seed = draw_seed() if drawn_seed is None else drawn_seed
     direction = (row.get("instruct") or route.default_direction) if route.sends_direction else ""
     traits = (voice.get("character_style") or voice.get("default_style") or "") if route.sends_traits else ""
-    return RenderRequest(row.get("text") or "", direction, traits, seed, source)
+    return RenderRequest(spoken_forms.spoken_text(row, route.language), direction, traits, seed, source)
 
 
 def engine_input(request: RenderRequest, route: routing.Route) -> tuple[str, str]:

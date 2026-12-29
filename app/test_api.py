@@ -2209,6 +2209,29 @@ def test_restore_chunk():
     assert_status(delete(restored), 200)
 
 
+def test_heading_numeral_is_shown_as_spoken():
+    """A heading that is only a Roman numeral says in "spoken" how it is read; the text stays."""
+    if not shared.get("has_chunks"):
+        raise TestFailure("SKIP: no chunks available")
+    speaker = f"{TEST_PREFIX}heading"
+    assert_status(post_voices({speaker: RYAN}), 200)
+    first = get("/api/chunks").json()[0]["uid"]
+    line = {"uid": "test_heading", "speaker": speaker, "text": "III", "instruct": "", "heading": True, "status": "pending",
+            "audio_path": None}
+    assert_status(post("/api/chunks/restore", json={"chunk": line, "after_uid": first}), 200)
+    try:
+        spoken = {"Russian": "Глава третья", "English": "Chapter Three"}[get("/api/config").json()["language"]]
+        found = next(row for row in get("/api/chunks").json() if row["uid"] == line["uid"])
+        if (found["text"], found.get("spoken")) != ("III", spoken):
+            raise TestFailure(f"Expected the text III, spoken as {spoken}: {found}")
+        r = post(f"/api/chunks/{line['uid']}", json={"text": "Part III"})
+        assert_status(r, 200)
+        if "spoken" in r.json():
+            raise TestFailure(f"A heading with a word is spoken as written: {r.json()}")
+    finally:
+        assert_status(delete(f"/api/chunks/{line['uid']}"), 200)
+
+
 # ── Section: Text check ─────────────────────────────────────
 
 def text_check(**params):
@@ -3921,6 +3944,7 @@ def run_all_tests():
     run_test("insert_chunk", test_insert_chunk)
     run_test("delete_chunk", test_delete_chunk)
     run_test("restore_chunk", test_restore_chunk)
+    run_test("heading_numeral_is_shown_as_spoken", test_heading_numeral_is_shown_as_spoken)
 
     section("Text check")
     run_test("text_check_of_the_seeded_book", test_text_check_of_the_seeded_book)

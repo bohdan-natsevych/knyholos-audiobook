@@ -35,6 +35,7 @@ from book_structure import HEADING, SCENE_BREAK
 from jobs import JobCancelled, JobRegistry, dropped_when
 from render_request import (MIN_TEXT_CHARS, DirectionTooLong, configured_seed, draw_seed, engine_input, render_request,
                             segments_for, split_in_two, split_long_text, text_budget)
+from spoken_forms import spoken_text
 from tts import TTSEngine, sanitize_filename
 from pydub import AudioSegment
 
@@ -280,7 +281,8 @@ class _LineRoutes:
 
     def snapshot(self, chunk, order):
         """The line as a render takes it now (RowSnapshot)."""
-        row = RowSnapshot(chunk["uid"], chunk.get("text", ""), chunk.get("instruct", ""), chunk["speaker"], self, order)
+        row = RowSnapshot(chunk["uid"], chunk.get("text", ""), chunk.get("instruct", ""), chunk["speaker"], self, order,
+                          heading=bool(chunk.get("heading")))
         try:
             row.canonical, row.route = self.voice(chunk)
             row.render_sig = self.signature(chunk)
@@ -358,9 +360,10 @@ class RowSnapshot:
     route: routing.Route | None = None
     render_sig: str | None = None   # None: nothing renders its voice, `error` says why
     error: str | None = None
+    heading: bool = False
 
     def content(self):
-        return {"text": self.text, "instruct": self.instruct, "speaker": self.speaker}
+        return {"text": self.text, "instruct": self.instruct, "speaker": self.speaker, "heading": self.heading}
 
     def same_content(self, chunk):
         return (self.text, self.instruct, self.speaker) == (
@@ -719,8 +722,8 @@ class ProjectManager:
             return True
 
     def _clip_fields(self, text, audio_path, render_sig, request, route):
-        """Chunk fields for a freshly rendered clip and whether it must be checked; `request` is the
-        RenderRequest that made it, `route` the routing.Route of its voice.
+        """Chunk fields for a freshly rendered clip and whether it must be checked; `text` is what is spoken of the
+        line (spoken_text), `request` the RenderRequest that made it, `route` the routing.Route of its voice.
 
         CLAUDE CODE: clip_version is new for every rendered clip, and it is the take that its check belongs to; the
         Editor puts it in the audio URL so the browser fetches a clip again only after it was re-rendered."""
@@ -740,7 +743,7 @@ class ProjectManager:
         """The check of the current take of a line (its chunk), rendered by `route`, as _submit_checks takes it."""
         return clip_check.CheckJob(uid=chunk["uid"], path=chunk["audio_path"], take=chunk["clip_version"],
                                    route=route.engine, language=route.language, policy=route.check,
-                                   render_sig=chunk.get("render_sig"), text=chunk.get("text", ""))
+                                   render_sig=chunk.get("render_sig"), text=spoken_text(chunk, route.language))
 
     def _submit_checks(self, jobs, config, batch=None, rank=clip_check.BATCH_RANK):
         """Queue clips (_check_job) for the clip check. `batch` is the _Batch that they belong to; `rank`: see
@@ -1201,7 +1204,7 @@ class ProjectManager:
             if not lines.is_current(chunk) or not self._is_intact(chunk["audio_path"], chunk.get("clip_bytes")):
                 continue
             route, changed = lines.voice(chunk)[1], True
-            if not clip_check.needs_check(chunk.get("text", ""), route.check):
+            if not clip_check.needs_check(spoken_text(chunk, route.language), route.check):
                 chunk["check"] = new_check("exempt", chunk["clip_version"])
                 continue
             chunk["check"] = self._with_state(chunk, "checking")
@@ -1530,7 +1533,7 @@ class ProjectManager:
         # CLAUDE CODE: Compared as its check compared it, whatever the line's voice is now: the whole clip or its last
         # seconds, in the language it was heard in, with the hearings confirmed for the book.
         # A line without an identifier needs none, so a damaged file does not stop its review.
-        text = chunk.get("text", "")
+        text = spoken_text(chunk, check["language"])
         confirmed = self.confirmed_hearings() if clip_check.find_identifiers(text) else {}
         line, heard = clip_check.compare_words(text, check["heard"], check["language"],
                                                whole=check["policy"] == "whole_line", confirmed=confirmed)
@@ -1574,7 +1577,7 @@ class ProjectManager:
                 continue
             if confirmed is None and (confirmed := self._readable_hearings()) is None:
                 return
-            chunk["check"] = clip_check.settled_check(chunk.get("text", ""), check, confirmed)
+            chunk["check"] = clip_check.settled_check(spoken_text(chunk, check.get("language")), check, confirmed)
 
     def forget_confirmed_hearings(self):
         """Another book: none of its identifiers has a confirmed hearing. Call it only after the backup."""
@@ -1587,7 +1590,9 @@ class ProjectManager:
         no render). Returns the uids that pass now and did not. Raises LineGone, HearingRefused, with nothing changed,
         or ProjectFileError for a recognition_variants.json that cannot be used."""
         def confirm(chunk, confirmed):
-            if clip_check.hearing_to_confirm(chunk["text"], take_check(chunk), confirmed) != (identifier, heard):
+            check = take_check(chunk)
+            text = spoken_text(chunk, check.get("language"))
+            if clip_check.hearing_to_confirm(text, check, confirmed) != (identifier, heard):
                 raise HearingRefused("its check heard something else")
             confirmed.setdefault(identifier, []).append(heard)
         return self._change_hearings(uid, take, confirm, passed=True)
@@ -1658,7 +1663,7 @@ class ProjectManager:
                 except routing.RouteError:
                     continue   # its voice changed since refresh_stale
                 changed = True
-                if not clip_check.needs_check(chunk.get("text", ""), route.check):
+                if not clip_check.needs_check(spoken_text(chunk, route.language), route.check):
                     chunk["check"] = new_check("exempt", chunk["clip_version"])
                     continue
                 jobs.append(self._check_job(chunk, route))
@@ -1920,6 +1925,24 @@ class ProjectManager:
             self._write_lines(chunks)
             self._submit_checks(jobs, config)
         return chunks
+
+    def spoken_notes(self, chunks):
+        """{uid: what is said for it} of the lines of `chunks` that are spoken otherwise than written (spoken_text)
+        by the voices and settings of now; a line that nothing renders has none, and none has one while these cannot
+        be read."""
+        headings, notes = [chunk for chunk in chunks if chunk.get("heading")], {}
+        if not headings:
+            return notes
+        try:
+            lines = _LineRoutes(self._load_voice_config(), self._load_config())
+        except (ProjectFileError, OSError):    # an edit is saved by now and must not fail for this
+            return notes
+        for chunk in headings:
+            with contextlib.suppress(routing.RouteError):
+                said = spoken_text(chunk, lines.voice(chunk)[1].language)
+                if said != chunk.get("text", ""):
+                    notes[chunk["uid"]] = said
+        return notes
 
     def update_chunk(self, uid, data):
         """Change these fields of the line `uid`. Returns the line. Raises LineGone."""
@@ -2241,10 +2264,10 @@ class ProjectManager:
         """Move the WAV of a line that `request` made into voicelines/; returns (the line's chunk fields, the job of
         its clip check or None)."""
         size = os.path.getsize(temp_path)
-        fields, check = self._clip_fields(row.text, self._store_clip(temp_path, row), row.render_sig, request,
-                                          row.route)
+        fields, check = self._clip_fields(spoken_text(row.content(), row.route.language),
+                                          self._store_clip(temp_path, row), row.render_sig, request, row.route)
         fields["clip_bytes"] = size
-        return fields, self._check_job({"uid": row.uid, "text": row.text, **fields}, row.route) if check else None
+        return fields, self._check_job({"uid": row.uid, **row.content(), **fields}, row.route) if check else None
 
     def generate_chunk_audio(self, uid, expected=None, results=None, cancel_check=None):
         """Render the line `uid` as it is now. A batch render names the RowSnapshot that it took of the line when it

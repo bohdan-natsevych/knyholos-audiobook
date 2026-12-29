@@ -3218,7 +3218,7 @@
                                     <button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="Expand/collapse"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(rowUid(this))" title="Insert line below"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(rowUid(this))" title="Delete line"><i class="fas fa-trash" style="color:#dc3545;"></i></button>
                                 </td>
                                 <td>${buildSpeakerSelect(chunk)}<div class="speaker-check-cell">${speakerCheckHtml(chunk)}</div></td>
-                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(rowUid(this), 'text', this.value)">${escapeHtml(chunk.text)}</textarea><div class="text-check-cell">${textCheckRowHtml(chunk)}</div></td>
+                                <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(rowUid(this), 'text', this.value)">${escapeHtml(chunk.text)}</textarea><div class="spoken-cell small text-muted">${spokenHtml(chunk)}</div><div class="text-check-cell">${textCheckRowHtml(chunk)}</div></td>
                                 <td>
                                     <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(rowUid(this), 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
                                     <div class="chunk-pause-row d-none mt-1 align-items-center gap-1">
@@ -3499,9 +3499,16 @@
             }
         }
 
+        // CLAUDE CODE: chunk.spoken: what is said for a line that is not spoken as written (a heading "III").
+        const spokenHtml = chunk => chunk.spoken
+            ? `<span title="A chapter heading that is only a Roman numeral is spoken as chapter and number.">Spoken: ${escapeHtml(chunk.spoken)}</span>`
+            : '';
+        const showSpoken = (tr, chunk) => tr.querySelector('.spoken-cell').innerHTML = spokenHtml(chunk);
+
         function showSavedLine(tr, chunk) {
             if (!tr) return;
             for (const name in CHUNK_FIELDS) showSaved(tr, name, chunk[name]);
+            showSpoken(tr, chunk);
             showUsedDirections([tr]);
         }
 
@@ -3521,7 +3528,10 @@
                 savesDone++;
                 const chunk = cachedChunks.find(c => c.uid === uid);
                 for (const name in data) if (chunk) chunk[name] = line[name];
+                if (chunk) chunk.spoken = line.spoken;
                 show(name => line[name]);
+                const tr = lineRow(uid);
+                if (tr) showSpoken(tr, line);
             } catch (e) {
                 show((name, tr) => savedValue(tr.querySelector(CHUNK_FIELDS[name])));
                 throw e;

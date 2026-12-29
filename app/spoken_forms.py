@@ -1,5 +1,6 @@
 """CLAUDE CODE: How the written forms of a text can be spoken, by language: numbers and what they mean, acronyms, titles
-and abbreviations.
+and abbreviations; and what is said for a line (spoken_text), which is what is written except for a chapter heading
+that is only a Roman numeral.
 
 The clip checks (clip_check) compare a line with what Whisper heard. A number is one unit (Num), read from digits
 (digit_numbers) and from words (numbers) alike, with the signs that are spoken with it ("%", "$", "№", minus); one
@@ -38,7 +39,9 @@ class Profile:
     «треть»); `decimal_comma`: whether "1,5" is a decimal; `roman_letter`: whether a lone I, V or X is a Roman
     numeral (in a Cyrillic text it is no word of its own); `foreign_letters`: a pattern of the letters of words that
     the language's transcripts write in its own alphabet, in a way nobody can foretell (Latin words of a Russian
-    line), "" for none; `foreign_sounds`: the consonants of that alphabet in groups that such a spelling mixes up."""
+    line), "" for none; `foreign_sounds`: the consonants of that alphabet in groups that such a spelling mixes up;
+    `chapter`, `chapter_number`, `titled_number`: the word said before the number of a heading that is only a Roman
+    numeral, the num2words arguments of that number, and whether its words begin with capitals."""
     code: str
     abbreviations: tuple
     letters: dict
@@ -61,6 +64,9 @@ class Profile:
     stem_marks: bool
     foreign_letters: str
     foreign_sounds: tuple
+    chapter: str
+    chapter_number: dict
+    titled_number: bool
 
 
 _EN_LETTERS = {"a": "ay", "b": "bee", "c": "see", "d": "dee", "e": "ee", "f": "eff", "g": "gee", "h": "aitch",
@@ -125,7 +131,8 @@ PROFILES = {
         minor_units={"$": "¢", "€": "¢", "£": "p"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
         time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
-        decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters="", foreign_sounds=()),
+        decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters="", foreign_sounds=(),
+        chapter="Chapter", chapter_number={}, titled_number=True),
     "ru": Profile(
         code="ru",
         abbreviations=_abbreviations(_RU_ABBREVIATIONS := [
@@ -153,7 +160,8 @@ PROFILES = {
                       **dict.fromkeys(("треть", "трети", "третью", "третей"), 3),
                       **dict.fromkeys(("четверть", "четверти", "четвертью", "четвертей"), 4)},
         decimal_comma=True, roman_letter=True, stem_marks=True, foreign_letters="[A-Za-z]",
-        foreign_sounds=("бп", "в", "ф", "гкх", "дт", "жзсцчшщ", "л", "м", "н", "р")),
+        foreign_sounds=("бп", "в", "ф", "гкх", "дт", "жзсцчшщ", "л", "м", "н", "р"),
+        chapter="Глава", chapter_number={"to": "ordinal", "gender": "f"}, titled_number=False),
 }
 
 
@@ -205,8 +213,11 @@ class Form:
 
 # An acronym: 2-5 capital letters of one alphabet, a word of its own (not "DON'T"), with a possessive "'s" ("BBC's").
 _ACRONYM = re.compile(r"(?<![\w.'\u2019])(?:[A-Z]{2,5}(?:['\u2019]s)?|[А-ЯЁ]{2,5})(?![\w]|['\u2019]\w)")
+_ROMAN_FORM = r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
 # A Roman numeral ("IX", "XII", "MCMXLI"): one of I, V, X in it, so that acronyms such as "CD" or "MD" stay words.
-_ROMAN = re.compile(r"(?=.*[IVX])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+_ROMAN = re.compile(r"(?=.*[IVX])" + _ROMAN_FORM)
+# A heading that is only a Roman numeral, with or without a dot: there "L" (50) and "C" are numerals too.
+_NUMERAL_HEADING = re.compile(rf"(?=[IVXLCDM])({_ROMAN_FORM})\.?")
 _ROMAN_TOKEN = re.compile(r"(?<![\w.'\u2019])[IVXLCDM]+(?![\w]|['\u2019]\w)")
 _ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
@@ -215,8 +226,28 @@ def roman_value(token):
     """The value of a Roman numeral (_ROMAN), None for another token."""
     if not token or not _ROMAN.fullmatch(token):
         return None
-    values = [_ROMAN_VALUES[letter] for letter in token]
+    return _roman_sum(token)
+
+
+def _roman_sum(numeral):
+    values = [_ROMAN_VALUES[letter] for letter in numeral]
     return sum(-v if n + 1 < len(values) and values[n + 1] > v else v for n, v in enumerate(values))
+
+
+def spoken_text(row, language):
+    """What is said for the line `row` (its "text" and "heading") in `language` (a setting's name), which an engine
+    gets and a clip is compared with: a heading that is only a Roman numeral as chapter and number («Глава первая»,
+    "Chapter One"), every other line as written."""
+    text, prof = row.get("text") or "", profile(language)
+    found = _NUMERAL_HEADING.fullmatch(text.strip()) if row.get("heading") and prof else None
+    if not found:
+        return text
+    from num2words import num2words
+
+    number = num2words(_roman_sum(found[1]), lang=prof.code, **prof.chapter_number)
+    if prof.titled_number:
+        number = re.sub(r"\w+", lambda word: word[0] if word[0] == "and" else word[0].capitalize(), number)
+    return f"{prof.chapter} {number}"
 
 
 def forms(text, language):

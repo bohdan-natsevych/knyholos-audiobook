@@ -2027,6 +2027,11 @@ async def get_export_to_listen(kind: str, name: str):
 
 # --- Chunk Management Endpoints ---
 
+def _with_spoken(chunks):
+    """The lines as the Editor gets them: with "spoken" where one is spoken otherwise than written."""
+    notes = project_manager.spoken_notes(chunks)
+    return [{**chunk, "spoken": notes[chunk["uid"]]} if chunk.get("uid") in notes else chunk for chunk in chunks]
+
 @app.get("/api/chunks")
 async def get_chunks(request: Request, since: Optional[str] = None):
     # Lines whose clip no longer matches their text, voice or engine show as pending.
@@ -2037,12 +2042,13 @@ async def get_chunks(request: Request, since: Optional[str] = None):
     # or the whole list when that version is no longer known.
     # check_blocks: whether the check of the clip of a rendered line keeps it out of a final (project.check_blocks).
     # has_word: false for a line that is not rendered and is in no export (script_check.has_word).
+    # spoken: what is said for a line that is spoken otherwise than written (ProjectManager.spoken_notes).
     etag = f'"{project_manager.chunks_tag()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     checks_on = project_manager.checks_on()
     chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on), "has_word": has_word(chunk.get("text", ""))}
-              for chunk in project_manager.refresh_stale()]
+              for chunk in _with_spoken(project_manager.refresh_stale())]
     version, changes = project_manager.chunk_list_changes(chunks, since)
     headers = {"ETag": etag, "Cache-Control": "no-cache", "X-Chunks-Version": version}
     if changes is None:
@@ -2133,7 +2139,7 @@ async def update_chunk(uid: str, update: ChunkUpdate):
     logger.info(f"Updating line {uid} with data: {data}")
     chunk = project_manager.update_chunk(uid, data)
     logger.info(f"Line {uid} updated, instruct is now: '{chunk.get('instruct', '')}'")
-    return chunk
+    return _with_spoken([chunk])[0]
 
 @app.post("/api/chunks/{uid}/insert")
 async def insert_chunk(uid: str):
