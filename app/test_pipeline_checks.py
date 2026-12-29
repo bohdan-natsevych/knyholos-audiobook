@@ -529,6 +529,13 @@ class SourceIdTests(unittest.TestCase):
 
 
 class ScriptCheckTests(unittest.TestCase):
+    def test_a_line_has_a_word_when_it_has_a_letter_or_a_digit(self):
+        for text in ("—", "…", "* * *", "?!", "«»", "„“", "– — –", "", " ", None, "_", "\u00ad\u200b", "&mdash;",
+                     "&nbsp;&nbsp;", "[Картинка: _4.jpg]", "[Image: cover.png]", "\u0301"):
+            self.assertFalse(script_check.has_word(text), repr(text))
+        for text in ("Да.", "— Нет…", "я", "ё", "No.", "«A»", "1941", "* 2 *", "中", "δ", "½", "&lt;Дом&gt;"):
+            self.assertTrue(script_check.has_word(text), repr(text))
+
     SRC = "The first sentence is here. The second sentence is there."
 
     # CLAUDE CODE: Passages long enough that one changed word is under 5% of their words.
@@ -6121,10 +6128,11 @@ class PersonaTests(unittest.TestCase):
         script = [{"speaker": "NARRATOR", "text": f"Before {i}."} for i in range(4)] + [
             {"speaker": "ОФИЦЕР", "text": "«Местонахождение: мир-корабль!»"},
             {"speaker": "NARRATOR", "text": "произнесла в тревоге одна из младших офицеров."},
+            {"speaker": "NARRATOR", "text": "—"},      # a line without a word is no context
             {"speaker": "NARRATOR", "text": "У неё не было доступа к карте."}]
         context = generate_personas._collect_narrator_context(script, "ОФИЦЕР", 4)
-        self.assertEqual(context[:2], ["произнесла в тревоге одна из младших офицеров.", "Before 3."])
-        self.assertEqual(len(context), 4)
+        self.assertEqual(context, ["произнесла в тревоге одна из младших офицеров.", "Before 3.", "Before 2.",
+                                   "У неё не было доступа к карте."])
 
     def test_reference_passages_come_from_the_book_and_the_llm_chooses_by_number(self):
         third = generate_personas.REF_TEXT_MIN_CHARS // 3 + 1
@@ -12017,6 +12025,11 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
         pm.insert_chunk(uid_at(pm, 0))      # a row without text is no line
         self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]])
+        added = pm.insert_chunk(rows[1]["uid"])[3]["uid"]   # after a fallback row, so it is marked too
+        for text in ("—", "…", "* * *", "?!", "«»"):     # nor is a row without a word
+            pm.update_chunk(added, {"text": text})
+            self.assertEqual(pm.text_check()["fallback_rows"], [c["uid"] for c in rows[1:]], text)
+        pm.delete_chunk(added)
         pm.update_chunk(uid_at(pm, 2), {"speaker": "ВАЛЬДОР"})
         self.assertEqual(pm.text_check()["fallback_rows"], [rows[2]["uid"]])
         pm.update_chunk(uid_at(pm, 2), {"speaker": "NARRATOR"})
@@ -14185,8 +14198,16 @@ class ProjectApiTests(ProjectAppCase):
     def test_an_empty_line_needs_no_voice(self):
         self.pm.insert_chunk(uid_at(self.pm, 1))
         self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "NOBODY"})
-        batch = self.batch([0, 1, 2])
-        self.assertEqual(asyncio.run(self.app.generate_batch_endpoint(batch, self.tasks))["status"], "started")
+        for text in ("", "—", "* * *", "«…»"):      # nor a line without a word
+            with self.subTest(text):
+                self.pm.update_chunk(uid_at(self.pm, 2), {"text": text})
+                batch = self.batch([0, 1, 2])
+                self.assertEqual(asyncio.run(self.app.generate_batch_endpoint(batch, self.tasks))["status"], "started")
+                self.end_jobs()
+        self.pm.update_chunk(uid_at(self.pm, 2), {"speaker": "", "text": "?!"})
+        self.assertNotIn(routing.NO_SPEAKER, asyncio.run(self.app.get_routes()))
+        self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Да."})
+        self.assertIn(routing.NO_SPEAKER, asyncio.run(self.app.get_routes()))
 
     def test_routes_of_the_speakers(self):
         app = self.app
@@ -15499,6 +15520,55 @@ class ExportTests(ProjectAppCase):
                 self.assertEqual(self.download(kind), data[kind])
                 self.assertEqual(self.files(), self.named())
 
+    def test_a_line_without_a_word_is_in_no_export(self):
+        """Also not the clip that it has from before lines without a word were left out of renders."""
+        self.configure(check_clips=True, pause_scene_break_ms=2000)
+        utils.atomic_json_write(_custom_voices("A", "B", "C"), self.app.VOICE_CONFIG_PATH)
+        one, two = self.pm.load_chunks()
+        row = lambda uid, speaker, text, **more: {**two, "uid": uid, "speaker": speaker, "text": text,
+                                                  "status": "pending", "audio_path": None, **more}
+        write_lines(self.pm, [one, row("dash", "C", "—", pause_after=9000),
+                              row("stars", "C", "* * *", scene_break_after=True),
+                              row("quotes", "A", "«…»"), two])
+        with mock.patch.object(script_check, "has_word", lambda text: True), \
+                mock.patch.object(clip_check, "needs_check", lambda text, policy: False):
+            self.render(1, 2, 3, 4)
+            before = {kind: self.exported(kind) for kind in self.POST}
+        self.assertEqual([entry["duration_s"] > 4 for entry in before.values()], [True] * 3)
+
+        lines = {c["uid"]: c for c in self.request("GET", "/api/chunks").json()}
+        self.assertEqual([(c["status"], c["has_word"], bool(c["audio_path"])) for c in lines.values()],
+                         [("done", True, True), ("pending", False, True), ("pending", False, True),
+                          ("pending", False, True), ("done", True, True)])
+        self.assertEqual((self.pm.stages()["to_render"], self.pm.stages()["unheard"]), ([], 0))
+        self.assertEqual(self.pm.lines_made_stale(self.app.config_store.effective(self.config))["rendered_lines"], 2)
+        results = self.request("GET", "/api/exports").json()["final"]
+        self.assertEqual({entry["current"] for entry in results.values()}, {False})
+
+        # The scene break behind "* * *" stands between the two lines that are left; no pause of theirs does.
+        with mock.patch.object(clip_check, "needs_check", lambda text, policy: False):
+            self.render(0, 4)
+        for role in ("final", "preview"):
+            for kind in self.POST:
+                with self.subTest(kind, role=role):
+                    entry = self.exported(kind, role)
+                    self.assertEqual((entry["duration_s"], entry["complete"]), (1.25 + 2 + 0.75, True))
+                    data = self.content(kind, preview=role == "preview")
+                    for length in self.lengths(kind, data):
+                        self.assertAlmostEqual(length, 4.0, delta=0.05)
+                    if kind == "audacity":
+                        with zipfile.ZipFile(io.BytesIO(data)) as z:
+                            self.assertEqual(z.read("labels.txt").decode("utf-8").splitlines(),
+                                             ["0.000000\t1.250000\t[A] One.", "3.250000\t4.000000\t[B] Two."])
+                            self.assertEqual(sorted(json.loads(z.read("tracks.json")).values()), ["A", "B"])
+                    if kind == "m4b":
+                        found = subprocess.run(
+                            ["ffprobe", "-v", "error", "-show_chapters", "-of", "json",
+                             os.path.join(self.root, entry["path"])], capture_output=True, check=True)
+                        self.assertEqual([c["tags"]["title"] for c in json.loads(found.stdout)["chapters"]],
+                                         ["1. One.", "2. Two."])
+        self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["One.", "—", "* * *", "«…»", "Two."])
+
     def test_preview_never_replaces_the_final(self):
         for kind in self.POST:
             with self.subTest(kind):
@@ -16559,9 +16629,10 @@ class RenderByUidTests(ProjectAppCase):
 
     def test_a_line_that_is_emptied_after_the_request_counts_as_edited(self):
         text = "This is line number 1."
-        for name in ("batch", "fast", "line", "retry"):
-            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
-                empty = lambda: self.pm.update_chunk("u1", {"text": " "})
+        # Left with no text, or with none that has a word.
+        for name, left in itertools.product(("batch", "fast", "line", "retry"), (" ", "—", "«…»")):
+            with self.subTest(name, left=left), contextlib.redirect_stdout(io.StringIO()):
+                empty = lambda: self.pm.update_chunk("u1", {"text": left})
                 if name == "retry":
                     self.whisper(lambda spoken: (spoken != text, spoken, _failed("ends early")))
                     real, passes = self.pm.generate_chunks_batch, []
@@ -16588,7 +16659,7 @@ class RenderByUidTests(ProjectAppCase):
                     dict(requested=1, invalidated=1) if name == "line" else
                     dict(requested=3, done=2, invalidated=1, attempts=2)))
                 self.assertIn(project.LINE_EDITED, " ".join(job.logs))
-                self.assertEqual(self.engine.texts, [] if name == "line" else ["One.", "Three."])
+                self.assertEqual(sorted(self.engine.texts), [] if name == "line" else ["One.", "Three."])
                 self.assertEqual(self.rows()["u1"]["status"], "pending")
 
     def test_lines_without_text_are_named_in_the_reply(self):
@@ -16600,9 +16671,39 @@ class RenderByUidTests(ProjectAppCase):
                 self.assertEqual((reply["total_chunks"], reply["skipped_empty"], reply["skipped_fallback"]), (2, [empty], []))
                 job = self.pm.jobs.latest("audio")
                 self.assert_ended(job, "succeeded", requested=3, done=2, skipped=1, attempts=2,
-                                  reasons={empty: "it has no text"})
-                self.assertIn("1 line(s) are not rendered, because they have no text (#2)", " ".join(job.logs))
-                self.assertEqual(self.engine.texts, ["One.", "Three."])
+                                  reasons={empty: "it has no words"})
+                self.assertIn("1 line(s) are not rendered, because they have no words (#2)", " ".join(job.logs))
+                self.assertEqual(sorted(self.engine.texts), ["One.", "Three."])
+
+    def test_lines_without_a_word_are_not_rendered(self):
+        texts = ("One.", "—", "…", "Раз, два.", "* * *", "?!", "«»")
+        wordless = ["u1", "u2", "u4", "u5", "u6"]
+        for url in ("/api/generate_batch", "/api/generate_batch_fast"):
+            with self.subTest(url), contextlib.redirect_stdout(io.StringIO()):
+                self.new_lines(texts)
+                self.assertEqual(self.pm.stages()["to_render"], ["u0", "u3"])
+                reply = self.request("POST", url, self.body([f"u{n}" for n in range(7)])).json()
+                self.assertEqual((reply["total_chunks"], reply["skipped_empty"]), (2, wordless))
+                job = self.pm.jobs.latest("audio")
+                self.assert_ended(job, "succeeded", requested=7, done=2, skipped=5, attempts=2,
+                                  reasons=dict.fromkeys(wordless, "it has no words"))
+                self.assertIn("5 line(s) are not rendered, because they have no words (#2, #3, #5, #6, #7)",
+                              " ".join(job.logs))
+                self.assertEqual(sorted(self.engine.texts), ["One.", "Раз, два."])
+                self.assertEqual(self.pm.stages()["to_render"], [])     # a run ends
+        self.new_lines(texts)
+        for uid in wordless:
+            refused = self.request("POST", f"/api/chunks/{uid}/generate", {"voice_revision": self.revision()})
+            self.assertEqual((refused.status_code, refused.json()["detail"]),
+                             (400, "Cannot generate audio for a line without words"))
+        for path in self.PATHS:     # also a render that is asked for one all the same
+            with self.subTest(path):
+                self.new_lines(texts)
+                results = self.render(path, ("u1", "u3", "u4"))
+                self.assertEqual((results["completed"], results["failed"], results["invalidated"]),
+                                 (["u3"], [], dict.fromkeys(["u1", "u4"], project.LINE_EDITED)))
+                self.assertEqual(self.engine.texts, ["Раз, два."])
+        self.assertEqual([c["text"] for c in self.pm.load_chunks()], list(texts))    # the rows stay as they are
 
     def test_a_cancel_before_the_first_line_of_a_retry_cancels_the_render(self):
         self.whisper(lambda text: (False, "x", _failed("ends early")))
@@ -16743,7 +16844,7 @@ class RenderByUidTests(ProjectAppCase):
                     second_hearings=1 + 2 + 4,  # each failed take: line 1 once, line 2 twice, line 3 four times
                     attempts=6 + 3 + 2,     # the first pass; lines 1 to 3; line 3 again and in halves
                     reasons={"u2": "misses words", "u3": "repeats words", "u4": project.LINE_EDITED, "u5": "no sound",
-                             "u6": "it has no text", "u7": "it lost its speaker in a failed script chunk"})
+                             "u6": "it has no words", "u7": "it lost its speaker in a failed script chunk"})
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()],
                                  ["done", "done", "done", "done", "pending", "error", "pending", "pending"])
                 self.assertEqual([project.check_failed(c, True) for c in self.pm.load_chunks()[2:4]], [True, True])
@@ -16780,7 +16881,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.new_lines()
                 empty = self.pm.insert_chunk("u2")[3]["uid"]
                 self.assert_ended(self.render_job(url, ["u0", "u1", empty], cancel=True), "cancelled", requested=3,
-                                  cancelled=2, skipped=1, reasons={empty: "it has no text"})
+                                  cancelled=2, skipped=1, reasons={empty: "it has no words"})
                 self.assertEqual(self.engine.texts, [])
             with self.subTest(url, when="while the second line renders"):
                 utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
@@ -19039,6 +19140,18 @@ class PersonaStageTests(ProjectAppCase):
         run = self.run_personas(self.ADVANCED, "--design-only", "--new-only", llm=False)
         self.assertEqual((run.code, run.designs), (0, ["The voice of ANNA."]), run.output)
 
+    def test_a_line_without_a_word_is_no_sample_of_a_speaker(self):
+        lines = self.LINES + [("ANNA", "* * *"), ("ANNA", "«…»")]
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
+        samples, real = {}, generate_personas.compile_from_samples
+
+        def compile_from_samples(speaker, script, lines, *args, **kwargs):
+            samples[speaker] = [line for line in lines if line]
+            return real(speaker, script, lines, *args, **kwargs)
+        with mock.patch.object(generate_personas, "compile_from_samples", compile_from_samples):
+            self.assertEqual(self.run_personas().code, 0)
+        self.assertEqual(samples["ANNA"], ["Good evening, everyone."])
+
     def test_edited_line_makes_compilation_stale(self):
         for change, reason in (
                 (lambda: None, None),
@@ -19575,6 +19688,9 @@ class PersonaStageTests(ProjectAppCase):
             return persona_stages.lines_digest([{"speaker": s, "text": t} for s, t in lines])
         whole = digest(("A", "One two. Three."), ("B", "Four."))
         self.assertEqual(digest(("A", "One two."), ("", ""), ("A", "Three."), ("B", " Four. ")), whole)
+        # A line without a word says nothing.
+        self.assertEqual(digest(("NARRATOR", "—"), ("A", "One two."), ("C", "* * *"), ("A", "Three."), ("A", "«…»"),
+                                ("B", "Four.")), whole)
         for other in ([("A", "One two. Three."), ("B", "Five.")], [("A", "One two."), ("B", "Three. Four.")],
                       [("A", "One two. Three."), ("C", "Four.")], [("B", "Four."), ("A", "One two. Three.")]):
             self.assertNotEqual(digest(*other), whole)
@@ -21538,11 +21654,12 @@ class StageStateTests(ProjectAppCase):
             row["check"] = project.new_check(state, row["clip_version"], "x")
         write_lines(self.pm, rows)
         self.assertEqual((self.stages()["to_render"], self.stages()["unheard"]), ([uids[0]], 0))
-        # An edit makes the clip stale; a line without text has nothing to render.
+        # An edit makes the clip stale; a line without text, or without a word, has nothing to render.
         self.pm.update_chunk(uids[1], {"text": "Two and more."})
         self.assertEqual(self.stages()["to_render"], uids)
-        self.pm.update_chunk(uids[1], {"text": " "})
-        self.assertEqual(self.stages()["to_render"], uids[:1])
+        for text in (" ", "—", "…", "* * *", "?!", "«»"):
+            self.pm.update_chunk(uids[1], {"text": text})
+            self.assertEqual(self.stages()["to_render"], uids[:1], text)
 
     def test_edits_that_a_review_would_drop(self):
         for change in ({"text": "One!"}, {"speaker": "B"}, {"instruct": "Softly."}, {"pause_after": 900}):

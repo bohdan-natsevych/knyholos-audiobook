@@ -15,7 +15,7 @@ import routing
 import voice_assets
 from paths import data_path
 from character_guide import guide_label_for, load_for
-from script_check import words
+from script_check import has_word, words
 from speaker_names import NARRATOR_LABELS, similar_speakers, spelling_key
 from utils import ProjectFileError, project_book, read_json_object, read_narration, read_voices
 
@@ -34,9 +34,9 @@ def lines_digest(lines: list[dict]) -> str:
     into lines, since the Editor's grouping depends on settings and voices."""
     runs = []
     for line in lines:
-        text = "".join(line["text"].split())
-        if not text:
+        if not has_word(line["text"]):
             continue
+        text = "".join(line["text"].split())
         if not runs or runs[-1][0] != line["speaker"]:
             runs.append((line["speaker"], []))
         runs[-1][1].append(text)

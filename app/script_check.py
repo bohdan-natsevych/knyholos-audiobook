@@ -112,6 +112,12 @@ def located_words(text):
     return [(ranges[start][0], ranges[end - 1][1], word) for start, end, word in _tokens(plain)]
 
 
+def has_word(text):
+    """Whether `text` has a word (_WORD): a letter of any alphabet or a digit. A line without one ("—", "…", "* * *")
+    has nothing to say, like a line without text: it is not rendered and no export takes a clip of it."""
+    return _WORD.search(_MARKUP.sub(lambda m: _read_as(m.group()), _visible(str(text or "")))) is not None
+
+
 def entry_problems(entries, require_instruct=True):
     """Problems with the shape of script entries (empty list = valid)."""
     if not isinstance(entries, list) or not entries:

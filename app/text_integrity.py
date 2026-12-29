@@ -10,7 +10,7 @@ import json
 import re
 from collections import Counter
 
-from script_check import _CLOSING_PUNCTUATION, located_words, word_differences
+from script_check import _CLOSING_PUNCTUATION, has_word, located_words, word_differences
 
 # CLAUDE CODE: Version of the content of CHECK_FILE (ProjectManager._compare_with_book).
 FORMAT = 3
@@ -244,7 +244,7 @@ def lost_its_speaker(line: dict) -> bool:
     narrator and not marked fine. A line that got a character keeps the mark, so it is one again when
     it is given back to the narrator."""
     return bool(line.get("fallback") and line.get("speaker") == "NARRATOR" and not line.get("speaker_ok")
-                and not line.get("heading") and (line.get("text") or "").strip())
+                and not line.get("heading") and has_word(line.get("text")))
 
 
 def fallback_lines(lines: list[dict]) -> list[dict]:

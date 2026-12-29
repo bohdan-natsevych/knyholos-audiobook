@@ -2953,7 +2953,7 @@
         const lineOf = uid => cachedChunks.find(c => c.uid === uid);
 
         window.acceptUnchecked = () => {
-            const seen = cachedChunks.filter(c => (c.text || '').trim() && isUnchecked(c)).map(seenTake);
+            const seen = cachedChunks.filter(c => c.has_word && isUnchecked(c)).map(seenTake);
             if (!seen.length) return;
             acceptClips(seen, `${seen.length} clip(s) were never checked by anyone (the clip checks were off then, could not run `
                 + 'or did not end). Accept them all as they are? A final export takes accepted clips; one that fails a check '
@@ -2964,7 +2964,7 @@
         // number of clips that nobody heard, for Accept unchecked.
         function showCheckSummary(chunks) {
             const waiting = chunks.filter(isChecking).length;
-            const unchecked = chunks.filter(c => (c.text || '').trim() && isUnchecked(c)).length;
+            const unchecked = chunks.filter(c => c.has_word && isUnchecked(c)).length;
             document.getElementById('check-queue').classList.toggle('d-none', !waiting);
             document.getElementById('check-queue-text').textContent = `${waiting} clip(s) wait for their check`;
             const accept = document.getElementById('btn-accept-unchecked');
@@ -3161,8 +3161,9 @@
                 }
 
                 // Update Full Progress Bar
+                // CLAUDE CODE: Over the lines that are rendered: one without a word (has_word) never is.
                 const completed = chunks.filter(c => c.status === 'done').length;
-                const total = chunks.length;
+                const total = chunks.filter(c => c.has_word).length;
                 const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
                 const progressBar = document.getElementById('full-progress-bar');
                 if (progressBar) {
@@ -3548,12 +3549,11 @@
                 if (position >= 0 && isFinished(cachedChunks[position])
                     && !await showConfirm(`Regenerate line #${position + 1}? Its finished clip will be replaced.`)) return;
 
-                // Skip empty lines
+                // Skip lines without words
                 const tr = lineRow(uid);
                 if (tr) {
-                    const textArea = tr.querySelector('.chunk-text');
-                    if (textArea && !textArea.value.trim()) {
-                        showToast('Cannot generate audio for an empty line', 'error');
+                    if (position >= 0 && !cachedChunks[position].has_word) {
+                        showToast('Cannot generate audio for a line without words', 'error');
                         return;
                     }
                     requireSavedVoices([{ speaker: tr.querySelector(CHUNK_FIELDS.speaker).value }]);
@@ -3692,10 +3692,10 @@
                 const { lines: chunks, version } = await fetchLines();
                 const toProcess = (regenerate ? regenerate.pick(chunks)
                     : chunks.filter(c => !isFinished(c) && c.status !== 'generating'))
-                    .filter(c => c.text && c.text.trim());
+                    .filter(c => c.has_word);
 
                 if (toProcess.length === 0) {
-                    showToast("No non-empty chunks to render!", 'warning');
+                    showToast("No chunks with words to render!", 'warning');
                     return;
                 }
 
@@ -3761,7 +3761,7 @@
             const counts = new Map();
             for (const c of chunks) {
                 const speaker = (c.speaker || '').trim();
-                if (speaker && (c.text || '').trim()) counts.set(speaker, (counts.get(speaker) || 0) + 1);
+                if (speaker && c.has_word) counts.set(speaker, (counts.get(speaker) || 0) + 1);
             }
             const names = [...counts.keys()].sort((a, b) => a.localeCompare(b));
             const key = names.map(n => `${n}:${counts.get(n)}`).join('|');
@@ -3773,7 +3773,7 @@
             select.dataset.key = key;
         }
 
-        // CLAUDE CODE: Re-render every non-empty line whose label resolves to the chosen
+        // CLAUDE CODE: Re-render every line with words whose label resolves to the chosen
         // speaker's voice (aliases included), e.g. after that voice was redesigned.
         window.regenerateSpeaker = async () => {
             const chosen = document.getElementById('regen-speaker-select').value;
@@ -3793,7 +3793,7 @@
                 return;
             }
             const owner = resolveVoiceOwner(chosen, voiceConfig);
-            const lines = chunks.filter(c => (c.text || '').trim()
+            const lines = chunks.filter(c => c.has_word
                 && resolveVoiceOwner((c.speaker || '').trim(), voiceConfig) === owner);
             if (lines.length === 0) {
                 showToast(`No lines use the voice of ${owner}`, 'warning');
@@ -3860,7 +3860,7 @@
              // CLAUDE CODE: No check may block a final (check_blocks); a preview takes every clip that can be heard.
              let missing = 0, unchecked = 0;
              try {
-                 const current = (await API.get('/api/chunks')).filter(c => (c.text || '').trim());
+                 const current = (await API.get('/api/chunks')).filter(c => c.has_word);
                  missing = current.filter(c => c.status !== 'done' || heardWrong(c)).length;
                  unchecked = current.filter(c => c.status === 'done' && c.check_blocks && !heardWrong(c)).length;
              } catch (e) {

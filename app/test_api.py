@@ -2068,16 +2068,23 @@ def test_batches_name_the_lines_without_text():
     count = len(get("/api/chunks").json())
     assert_status(post(line_url(count - 1, "/insert")), 200)
     try:
-        for endpoint in ("/api/generate_batch", "/api/generate_batch_fast"):
-            body = with_lines([count])
-            r = post(endpoint, json=body)
-            job, reply = ended_job(r), r.json()
-            uid = body["uids"][0]
-            outputs = {"requested": 1, "done": 0, "failed": 0, "uncertain": 0, "cancelled": 0, "skipped": 1,
-                       "invalidated": 0, "unverified": 0, "second_hearings": 0, "attempts": 0,
-                       "reasons": {uid: "it has no text"}}
-            if (reply["total_chunks"], reply["skipped_empty"], job["outputs"]) != (0, [uid], outputs):
-                raise TestFailure(f"{endpoint} with a line without text: {reply}, {job}")
+        # An empty line, then lines without a word (English and Russian punctuation).
+        for text in ("", "* * *", "«…» —"):
+            if text:
+                assert_status(post(line_url(count), json={"text": text}), 200)
+            line = get("/api/chunks").json()[count]
+            if (line["text"], line["has_word"], line["status"]) != (text, False, "pending"):
+                raise TestFailure(f"A line without a word: {line}")
+            for endpoint in ("/api/generate_batch", "/api/generate_batch_fast"):
+                body = with_lines([count])
+                r = post(endpoint, json=body)
+                job, reply = ended_job(r), r.json()
+                uid = body["uids"][0]
+                outputs = {"requested": 1, "done": 0, "failed": 0, "uncertain": 0, "cancelled": 0, "skipped": 1,
+                           "invalidated": 0, "unverified": 0, "second_hearings": 0, "attempts": 0,
+                           "reasons": {uid: "it has no words"}}
+                if (reply["total_chunks"], reply["skipped_empty"], job["outputs"]) != (0, [uid], outputs):
+                    raise TestFailure(f"{endpoint} with a line without words ({text!r}): {reply}, {job}")
     finally:
         assert_status(delete(line_url(count)), 200)
 

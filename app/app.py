@@ -51,6 +51,7 @@ import voice_assets
 from character_guide import load_for
 from ref_check import reference_problems
 from runtime_stages import persona_stage, runtime_stage, server_stages
+from script_check import has_word
 from speaker_names import similar_speakers
 
 # Import ProjectManager
@@ -840,8 +841,8 @@ def _without_fallback_rows(uids: List[str]) -> tuple[List[str], List[str]]:
 
 
 def _without_empty_lines(uids: List[str]) -> tuple[List[str], List[str]]:
-    """(those of the lines `uids` to render, those without text)."""
-    empty = {chunk["uid"] for chunk in project_manager.load_chunks() if not chunk.get("text", "").strip()}
+    """(those of the lines `uids` to render, those without a word: script_check.has_word)."""
+    empty = {chunk["uid"] for chunk in project_manager.load_chunks() if not has_word(chunk.get("text", ""))}
     return [uid for uid in uids if uid not in empty], [uid for uid in uids if uid in empty]
 
 
@@ -868,7 +869,7 @@ def _require_routes(uids: List[str]):
     _without_fallback_rows, and without an await before the work starts; _know_devices comes before all checks."""
     asked = set(uids)
     speakers = {get_speaker(chunk) for chunk in project_manager.load_chunks()
-                if chunk["uid"] in asked and chunk.get("text", "").strip()}
+                if chunk["uid"] in asked and has_word(chunk.get("text", ""))}
     errors = project_manager.route_errors(speakers)
     if errors:
         named = "; ".join(str(routing.RouteError(speaker, reason)) for speaker, reason in list(errors.items())[:5])
@@ -887,7 +888,8 @@ def _require_routes(uids: List[str]):
 
 def _log_skipped_rows(job: jobs.Job, skipped: List[str], empty: List[str]):
     if empty:
-        job.log(f"{len(empty)} line(s) are not rendered, because they have no text{project_manager.row_numbers()(empty)}.")
+        rows = project_manager.row_numbers()(empty)
+        job.log(f"{len(empty)} line(s) are not rendered, because they have no words{rows}.")
     if skipped:
         job.log(
             f"{len(skipped)} line(s) are not rendered, because they lost their speakers in a failed script chunk: "
@@ -2018,11 +2020,13 @@ async def get_chunks(request: Request, since: Optional[str] = None):
     # {"since", "order", "rows"} with only the rows that changed (ProjectManager.chunk_list_changes),
     # or the whole list when that version is no longer known.
     # check_blocks: whether the check of the clip of a rendered line keeps it out of a final (project.check_blocks).
+    # has_word: false for a line that is not rendered and is in no export (script_check.has_word).
     etag = f'"{project_manager.chunks_tag()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     checks_on = project_manager.checks_on()
-    chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on)} for chunk in project_manager.refresh_stale()]
+    chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on), "has_word": has_word(chunk.get("text", ""))}
+              for chunk in project_manager.refresh_stale()]
     version, changes = project_manager.chunk_list_changes(chunks, since)
     headers = {"ETag": etag, "Cache-Control": "no-cache", "X-Chunks-Version": version}
     if changes is None:
@@ -2133,8 +2137,8 @@ async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_t
     await _know_devices()
     _require_lines_kept()
     _, line = project_manager.line(uid)
-    if not line.get("text", "").strip():
-        raise HTTPException(status_code=400, detail="Cannot generate audio for an empty line")
+    if not has_word(line.get("text", "")):
+        raise HTTPException(status_code=400, detail="Cannot generate audio for a line without words")
     _require_settings()
     _require_current_voices(request.voice_revision)
     _require_text_integrity()
@@ -2260,7 +2264,7 @@ async def delete_m4b_cover():
 def _skipped_lines(fallback: List[str], empty: List[str]) -> Dict[str, str]:
     """{uid: why} of the lines that _without_fallback_rows and _without_empty_lines left out of a render."""
     return {**dict.fromkeys(fallback, "it lost its speaker in a failed script chunk"),
-            **dict.fromkeys(empty, "it has no text")}
+            **dict.fromkeys(empty, "it has no words")}
 
 def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render) -> dict:
     """The work of a job that renders the lines `requested` (uids) but for `skipped` {uid: why}: render(job, results)

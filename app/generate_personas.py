@@ -20,7 +20,7 @@ import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, file_lock, get_speaker,
                    multi_voice_or_exit, read_narration, read_or_exit, read_voices)
-from script_check import words as _text_words
+from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from jobs import stage_run
 from paths import config_path, data_dir
@@ -401,7 +401,9 @@ def _unique_extend(existing, values, limit=80):
 
 
 def _entry_text(entry):
-    return (entry.get("text") or "").strip()
+    """The text of a script entry without outer spaces; "" for one without a word (script_check.has_word)."""
+    text = (entry.get("text") or "").strip()
+    return text if has_word(text) else ""
 
 
 def _batch_entries(script, batch_size):
@@ -1227,7 +1229,7 @@ def main():
         speaker = get_speaker(entry)
         if not speaker:
             continue
-        samples.setdefault(speaker, []).append(entry.get("text", "").strip())
+        samples.setdefault(speaker, []).append(_entry_text(entry))
         if speaker not in first_index:
             first_index[speaker] = i
 

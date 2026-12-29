@@ -257,7 +257,9 @@ class _LineRoutes:
 
     def is_current(self, chunk, while_in_use=True):
         """True when the line's clip is what a render would make now; `while_in_use` when nobody can tell
-        (ReferenceInUse)."""
+        (ReferenceInUse). Never for a line without a word, which nothing renders."""
+        if not script_check.has_word(chunk.get("text", "")):
+            return False
         try:
             return chunk.get("render_sig") == self.signature(chunk)
         except routing.RouteError:
@@ -441,7 +443,7 @@ class ExportBlocked(Exception):
 
 class ExportPlan(NamedTuple):
     """What an export of the lines as they are now would find (ProjectManager.export_plan)."""
-    spoken: list        # every line with text
+    spoken: list        # _spoken_lines
     problems: list      # (line, why): those that a preview leaves out too
     lines_digest: str   # text_integrity.lines_digest of all lines
     unchecked: list     # (line, why): the "done" lines whose check blocks (check_blocks)
@@ -456,6 +458,18 @@ class ExportPlan(NamedTuple):
 
     def timeline(self, allow_partial):
         return _timeline_of(self.lines(allow_partial), self.pauses)
+
+
+def _spoken_lines(chunks):
+    """The lines that an export reads: those with a word (script_check.has_word). A scene break behind a line without
+    one stands behind the line before it."""
+    spoken = []
+    for chunk in chunks:
+        if script_check.has_word(chunk.get("text", "")):
+            spoken.append(chunk)
+        elif chunk.get("scene_break_after") and spoken:
+            spoken[-1] = {**spoken[-1], "scene_break_after": True}
+    return spoken
 
 
 def _timeline_of(lines, pauses):
@@ -1965,10 +1979,10 @@ class ProjectManager:
 
     def routes(self, speakers=None, config=None):
         """{speaker: its routing.Route or the RouteError}, for the arguments of route_errors. Lines with
-        text but no speaker are those of routing.NO_SPEAKER."""
+        a word but no speaker are those of routing.NO_SPEAKER."""
         if speakers is None:
             speakers = {line["speaker"] for line in load_speaker_lines(self.root_dir)
-                        if line["speaker"] or line["text"].strip()}
+                        if line["speaker"] or script_check.has_word(line["text"])}
         voice_config = self._load_voice_config()
         config = config or self._load_config()
         found = {}
@@ -2101,8 +2115,8 @@ class ProjectManager:
             "review": script_stages.review_state(self.root_dir, script),
             "edited": bool(rows) and script_stages.edited(rows, _grouped(script, voice_config, config)),
             "other_book": bool((rows or script) and book and made_from and made_from != book[1]),
-            "to_render": [c["uid"] for c in rows if (c.get("text") or "").strip() and c.get("status") != "generating"
-                          and id(c) not in finished] if divided else None,
+            "to_render": [c["uid"] for c in rows if script_check.has_word(c.get("text", ""))
+                          and c.get("status") != "generating" and id(c) not in finished] if divided else None,
             "clips": sum(bool(c.get("audio_path")) for c in rows),
             "unheard": sum(check_blocks(c, checks_on) and check_state(c) in ("pending", "checking", "unverified")
                            for c in done)}
@@ -2260,8 +2274,9 @@ class ProjectManager:
             chunk = next((c for c in chunks if c["uid"] == uid), None)
             if expected:
                 why = self._outdated(chunk, expected, lines)
-            else:       # an empty line is not accepted for a render, so it was emptied since
-                why = LINE_DELETED if chunk is None else None if chunk.get("text", "").strip() else LINE_EDITED
+            else:       # a line without a word is not accepted for a render, so it was edited since
+                why = LINE_DELETED if chunk is None else None if script_check.has_word(chunk.get("text", "")) \
+                    else LINE_EDITED
             if why:
                 print(f"Line {uid} is not rendered: {why}")
                 return INVALIDATED, why, None
@@ -2356,14 +2371,14 @@ class ProjectManager:
     def export_plan(self):
         """The ExportPlan of the lines as they are now.
 
-        A problem is a line with text without an up-to-date, existing clip, whose last render failed, or whose clip
-        failed its check or is uncertain where that blocks (check_blocks); the last two are `unchecked` too. A final
-        needs a plan without both. A line whose clip is found missing or changed is "pending" from here on, so that
-        Render Pending renders it.
+        A problem is a line of _spoken_lines without an up-to-date, existing clip, whose last render failed, or whose
+        clip failed its check or is uncertain where that blocks (check_blocks); the last two are `unchecked` too. A
+        final needs a plan without both. A line whose clip is found missing or changed is "pending" from here on, so
+        that Render Pending renders it.
         """
         chunks, damaged, lines = self._refresh(every_clip=True)
         checks_on = self._load_config()["tts"]["check_clips"]
-        spoken = [c for c in chunks if (c.get("text") or "").strip()]
+        spoken = _spoken_lines(chunks)
         problems, unchecked = [], []
         for chunk in spoken:
             path, status = chunk.get("audio_path"), chunk.get("status")
@@ -2767,7 +2782,7 @@ class ProjectManager:
                 and all(other is row or other.uid != chunk["uid"] for other in list(self._rendering)))
 
     def _take_lines(self, uids, lines, results, mark=False, retry_of=None):
-        """The RowSnapshots of the lines `uids`, in this order. One that is gone, or has no text any more (such
+        """The RowSnapshots of the lines `uids`, in this order. One that is gone, or has no word any more (such
         lines are not accepted for a render), goes into `results`. With `mark` the lines are "generating" from here
         on, until _end_renders. `retry_of`: see generate_chunks_batch."""
         with self._chunks_lock:
@@ -2777,7 +2792,7 @@ class ProjectManager:
                 chunk = by_uid.get(uid)
                 if chunk is None:
                     results["invalidated"][uid] = LINE_DELETED
-                elif not chunk.get("text", "").strip():
+                elif not script_check.has_word(chunk.get("text", "")):
                     results["invalidated"][uid] = LINE_EDITED
                 elif retry_of and not (check_failed(chunk, checks_on) and self._shows_failed_clip(chunk, retry_of[uid])):
                     continue
