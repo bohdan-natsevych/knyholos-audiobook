@@ -15200,6 +15200,18 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.app._current_source()[1], self.source_id)
         self.assertEqual((self.revisions(), os.listdir(os.path.join(self.root, "uploads", ".incoming"))), ([], []))
 
+    def test_a_restored_line_that_no_delete_returns_is_refused(self):
+        """Such a line would make chunks.json unreadable for every request."""
+        before = self.read("chunks.json")
+        first = self.pm.load_chunks()[0]["uid"]
+        for line, why in (({"text": 5}, '"text" of line 1 is not a text'), ({"audio_path": ["a"]}, "audio_path"),
+                          ({"text": "x", "check": 5}, "unknown clip check data")):
+            with self.subTest(line):
+                reply = self.request("POST", "/api/chunks/restore", {"chunk": line, "after_uid": first})
+                self.assertEqual(reply.status_code, 422, reply.text)
+                self.assertIn(why, reply.json()["detail"])
+                self.assertEqual(self.read("chunks.json"), before)
+
     def test_refused_requests_save_no_backup(self):
         self.refused(409, self.generate, "0" * 16)
         self.refused(404, self.open, "unknown")

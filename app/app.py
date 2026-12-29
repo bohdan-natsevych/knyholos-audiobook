@@ -32,7 +32,7 @@ import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
                    load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
-                   read_voices, save_narration, source_id)
+                   read_voices, save_narration, source_id, usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -2061,6 +2061,10 @@ class ChunkRestoreRequest(BaseModel):
 @app.post("/api/chunks/restore")
 async def restore_chunk(request: ChunkRestoreRequest):
     """Put a deleted line back; `deleted`, `after_uid` and `before_uid` of the delete reply say what and where."""
+    try:    # CLAUDE CODE: Stored as it is, it would make chunks.json unreadable for every request.
+        usable_lines(CHUNKS_PATH, [request.chunk])
+    except ProjectFileError as e:
+        raise HTTPException(status_code=422, detail=f"The line was not put back: {e.reason}.")
     _require_lines_kept()
     return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk,
                                                                        request.before_uid))}

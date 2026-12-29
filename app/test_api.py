@@ -2177,6 +2177,12 @@ def test_restore_chunk():
     deleted = shared["deleted_chunk"]
     assert_status(post("/api/chunks/restore", json={"chunk": deleted["chunk"]}), 422, "a restore without a place")
 
+    lines = get("/api/chunks").json()
+    r = post("/api/chunks/restore", json={**deleted, "chunk": {**deleted["chunk"], "text": 5}})
+    assert_status(r, 422, "a line that no delete returns")
+    if "is not a text" not in r.json()["detail"] or get("/api/chunks").json() != lines:
+        raise TestFailure(f"Unexpected answer or changed lines: {r.text}")
+
     r = post("/api/chunks/restore", json=deleted)
     assert_status(r, 200)
     data = r.json()

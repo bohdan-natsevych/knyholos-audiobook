@@ -690,11 +690,12 @@ curl -X POST http://127.0.0.1:4200/api/chunks/<uid> \
 # Insert an empty chunk after this one
 curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/insert
 
-# Delete a chunk, and put it back with "deleted" and "after_uid" of the reply (null: before the first chunk)
+# Delete a chunk, and put it back with "deleted", "after_uid" and "before_uid" of the reply ("after_uid" null: it was
+# the first chunk, and "before_uid" names the one that stands there now)
 curl -X DELETE http://127.0.0.1:4200/api/chunks/<uid>
 curl -X POST http://127.0.0.1:4200/api/chunks/restore \
   -H "Content-Type: application/json" \
-  -d '{"chunk": <deleted>, "after_uid": "<after_uid>"}'
+  -d '{"chunk": <deleted>, "after_uid": "<after_uid>", "before_uid": "<before_uid>"}'
 
 # Generate audio for single chunk
 curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate \
