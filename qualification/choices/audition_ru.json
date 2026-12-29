@@ -1,0 +1,11 @@
+{
+ "RESUME": true,
+ "REVIEW": "none",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Aiden",
+ "BOOK": "qualification/books/audition_ru.txt",
+ "LANGUAGE": "Russian",
+ "NARRATION": "single",
+ "VOICE_SOURCE": "preset",
+ "CLONE_ENGINE": "qwen"
+}
