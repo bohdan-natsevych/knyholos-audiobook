@@ -118,7 +118,7 @@ def compare(root, expected):
         if previous == (key, i - 1):
             runs[-1]["words"].append(book[i])
         else:
-            runs.append({**place(number), "expected": truth[i], "found": label, "words": [book[i]]})
+            runs.append({**place(number), "at": i, "expected": truth[i], "found": label, "words": [book[i]]})
         previous = (key, i)
     for run in runs:
         run["count"] = len(run["words"])
