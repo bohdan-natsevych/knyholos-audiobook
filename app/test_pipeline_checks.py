@@ -15373,6 +15373,8 @@ class ProjectApiTests(ProjectAppCase):
         """Not while the process of an earlier run works: its own writes have such names."""
         folders = ("", "exports", "designed_voices", "clone_voices", "persona_refs", "uploads/0123456789abcdef")
         left = [os.path.join(self.root, folder, name) for folder in folders for name in (".tmp_ab12_x9z.json", ".tmp_ab12_x9z.wav")]
+        # What a killed upload received and converted.
+        left += [os.path.join(self.root, "uploads", ".incoming", "0123456789abcdef0123456789abcdef" + ext) for ext in (".epub", ".txt")]
         kept = [os.path.join(self.root, name) for name in (".tmp_mine", "x.tmp_ab12_x9z.json")]
         for path in left + kept:
             os.makedirs(os.path.dirname(path), exist_ok=True)

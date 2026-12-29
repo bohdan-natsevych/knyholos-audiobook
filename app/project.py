@@ -1502,10 +1502,11 @@ class ProjectManager:
             raise ValueError("The new label must differ from the old one and not be empty")
         with self._chunks_lock:
             chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
-            if set(uids or ()) - {c["uid"] for c in chunks}:
+            named = None if uids is None else set(uids)
+            if named is not None and named - {c["uid"] for c in chunks}:
                 raise LineGone
             narration = read_narration(self.root_dir)
-            changed = [c for c in chunks if c["speaker"] == old and (uids is None or c["uid"] in uids)]
+            changed = [c for c in chunks if c["speaker"] == old and (named is None or c["uid"] in named)]
             for chunk in changed:
                 chunk["speaker"] = new
                 chunk.pop("speaker_ok", None)

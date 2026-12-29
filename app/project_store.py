@@ -472,13 +472,14 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
 
 
 def remove_write_leftovers(data_dir: str, config_file: str) -> None:
-    """Delete the temporary files that killed writes left beside the files of the working project. Call it at startup,
-    while no process of the app writes there."""
+    """Delete the temporary files that killed writes left beside the files of the working project, and what killed
+    uploads left of the files they received. Call it at startup, while no process of the app writes there."""
     folders = [data_dir, os.path.dirname(config_file)]
     for name in (exports.EXPORTS_DIR, voice_assets.DESIGNED, voice_assets.UPLOADED, *COPIED_DIRS, "uploads"):
         folders += [folder for folder, _, _ in os.walk(os.path.join(data_dir, name))]
     for folder in folders:
         utils.remove_write_leftovers(folder)
+    shutil.rmtree(os.path.join(data_dir, "uploads", ".incoming"), ignore_errors=True)
 
 
 def _saved_at(folder):
