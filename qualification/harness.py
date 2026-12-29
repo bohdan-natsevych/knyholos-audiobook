@@ -257,15 +257,15 @@ class App:
             raise RuntimeError(f"{method} {path}: {reply.status_code} {reply.text[:500]}")
         return reply.json()
 
-    def wait(self, job_id):
+    def wait(self, job_id, seconds=WAIT_SECONDS):
         """The job once it has ended."""
-        deadline = time.time() + WAIT_SECONDS
+        deadline = time.time() + seconds
         while time.time() < deadline:
             job = self.get(f"/api/jobs/{job_id}")
             if job["state"] not in ("queued", "running"):
                 return job
             time.sleep(0.05)
-        raise RuntimeError(f"the job {job_id} did not end within {WAIT_SECONDS} s")
+        raise RuntimeError(f"the job {job_id} did not end within {seconds} s")
 
     def work(self, path, body=None):
         """The job that this request starts, once it has succeeded."""
@@ -350,6 +350,11 @@ def until(what, condition, seconds=20):
             return found
         time.sleep(0.0005)
     raise RuntimeError(f"it did not come to this within {seconds} s: {what}")
+
+
+def in_use(path):
+    """The file, open: Windows lets nobody replace or delete it until it is closed, so the app stands still in its write."""
+    return open(path, "rb")
 
 
 def config_code(language):

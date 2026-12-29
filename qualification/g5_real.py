@@ -21,7 +21,7 @@ from pathlib import Path
 import harness
 import server_process
 from harness import HERE, App, Check, until
-from g5_recovery import batch, clips, counts, disk_lines, end_check, named, outcome
+from g5_recovery import batch, clips, counts, disk_lines, end_check, named, outcome, pending
 
 # What of a data root is the project: the finished roots are copies of the whole repo too.
 PROJECT = ("annotated_script.json", "character_guide.json", "chunks.json", "persona_lines.json", "persona_progress.json",
@@ -66,15 +66,6 @@ class Project:
     def lines(self):
         return self.app.lines()
 
-    def wait(self, job_id):
-        deadline = time.time() + JOB_SECONDS
-        while time.time() < deadline:
-            job = self.app.get(f"/api/jobs/{job_id}")
-            if job["state"] not in ("queued", "running"):
-                return job
-            time.sleep(0.5)
-        raise RuntimeError(f"the job {job_id} did not end within {JOB_SECONDS} s")
-
     def takes(self):
         return {uid: line.get("clip_version") for uid, line in disk_lines(self.app).items()}
 
@@ -100,23 +91,19 @@ class Project:
     def render(self, what, asked, fast=False):
         before, began = self.takes(), time.time()
         job_id, asked = batch(self.app, asked, fast)
-        self.judged(what, self.wait(job_id), asked, before, began)
+        self.judged(what, self.app.wait(job_id, JOB_SECONDS), asked, before, began)
 
     def gen(self, what, uid):
         before, began = self.takes(), time.time()
         job_id = self.app.post(f"/api/chunks/{uid}/generate", {"voice_revision": self.app.lists()["voice_revision"]})["job_id"]
-        self.judged(what, self.wait(job_id), [uid], before, began)
-
-    def pending(self):
-        return [line["uid"] for line in self.lines()
-                if line["has_word"] and (line["status"] != "done" or (line.get("check") or {}).get("state") == "failed")]
+        self.judged(what, self.app.wait(job_id, JOB_SECONDS), [uid], before, began)
 
     def lose(self, what, uids):
         """Delete the clips of these lines: they are pending then, and Render Pending takes exactly them."""
         for line in self.lines():
             if line["uid"] in uids:
                 os.remove(self.app.path(line["audio_path"]))
-        self.check(f"{what}: the lines that Render Pending takes after their clips are gone", sorted(self.pending()), sorted(uids))
+        self.check(f"{what}: the lines that Render Pending takes after their clips are gone", sorted(pending(self.app)), sorted(uids))
 
     def short_lines(self, speaker=None, n=1, skip=()):
         """The uids of the n shortest lines of 4 words or more, of the speaker."""
@@ -140,10 +127,10 @@ class Project:
         lines = {line["uid"]: line for line in self.lines()}
         self.check(f"{what}: after the start the recorded clips are kept, the other lines are pending, none is generating",
                    (all(lines[uid]["status"] == "done" and lines[uid]["audio_path"] == path for uid, path in kept.items()),
-                    sorted(self.pending()), Counter(line["status"] for line in lines.values())["generating"]),
+                    sorted(pending(self.app)), Counter(line["status"] for line in lines.values())["generating"]),
                    (True, sorted(set(asked) - set(kept)), 0))
         self.note(f"{what}: killed", recorded=len(kept), of=len(asked), start_seconds=round(time.time() - began))
-        self.render(f"{what}: resumed with Render Pending", self.pending(), fast=True)
+        self.render(f"{what}: resumed with Render Pending", pending(self.app), fast=True)
 
     def end(self):
         stages = self.app.get("/api/runtime")["stages"]
@@ -159,7 +146,7 @@ def every_way(project, kill_lines=8):
     project.gen(f"{name}: Gen of one line", project.short_lines()[0])
     lost = project.short_lines(n=3, skip=project.short_lines())
     project.lose(f"{name}: 3 clips deleted", lost)
-    project.render(f"{name}: Render Pending", project.pending(), fast=True)
+    project.render(f"{name}: Render Pending", pending(project.app), fast=True)
     by_speaker = Counter(line["speaker"] for line in project.lines() if line["has_word"])
     speaker = min((s for s in by_speaker if by_speaker[s] >= 2), key=by_speaker.get)
     project.render(f"{name}: one speaker again ({speaker})",
@@ -193,7 +180,7 @@ def qwen(check, results, books, work):
         one, two = project.short_lines(), project.short_lines(n=2, skip=project.short_lines())
         project.gen(f"book {book}: Gen of one line", one[0])
         project.lose(f"book {book}: 2 clips deleted", two)
-        project.render(f"book {book}: Render Pending", project.pending(), fast=True)
+        project.render(f"book {book}: Render Pending", pending(project.app), fast=True)
         project.end()
 
 

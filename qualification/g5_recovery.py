@@ -18,7 +18,7 @@ from collections import Counter
 
 import soundfile as sf
 
-from harness import EN_BOOK, PROBE, RU_BOOK, WAIT_SECONDS, App, config_code, run_cases, until, HERE
+from harness import EN_BOOK, PROBE, RU_BOOK, WAIT_SECONDS, App, config_code, in_use, run_cases, until, HERE
 
 import jobs
 
@@ -143,11 +143,6 @@ def cancel(app, job_id):
     app.post(f"/api/jobs/{job_id}/cancel")
 
 
-def in_use(app, rel):
-    """The file, open: Windows lets nobody replace or delete it until it is closed."""
-    return open(app.path(rel), "rb")
-
-
 def status(app, task):
     return app.get(f"/api/status/{task}")
 
@@ -164,9 +159,13 @@ def active_jobs(app):
 
 
 def said_in(app, fakes, rel):
-    """What the fake engine was asked to speak in the clip: the clip of a request has a length of its own, and a clip of two
-    parts has theirs and the pause between them."""
-    frames = sf.info(app.path(rel)).frames
+    """What the fake engine was asked to speak in the clip."""
+    return said(fakes, sf.info(app.path(rel)).frames)
+
+
+def said(fakes, frames):
+    """What the fake engine was asked to speak in a clip of this length, None if none: the clip of a request has a length of
+    its own, and a clip of two parts has theirs and the pause between them."""
     if frames in fakes.said:
         return fakes.said[frames]
     for first in fakes.said:
@@ -335,7 +334,7 @@ def retries(check, fakes, work):
         if server != "whisper":
             return reply
         status_, kind, data = reply
-        text = json.loads(data)["text"] or joined(body["frames"])
+        text = json.loads(data)["text"] or said(fakes, body["frames"]) or ""
         for name, line in (("a", a), ("b", b), ("c", c)):
             whole = words(text) == words(line["text"])
             if whole or (name == "c" and words(text)[-3:] == words(line["text"])[-3:]):
@@ -344,10 +343,6 @@ def retries(check, fakes, work):
                 if name != "a" or heard_of["a"] <= 3:
                     text = " ".join(words(text)[:-max(cut, 1) - (name == "c")])
         return status_, kind, json.dumps({"text": text}).encode()
-
-    def joined(frames):
-        return next((f"{fakes.said[n]} {fakes.said[n + 3]}" for n in fakes.said
-                     if n + 3 in fakes.said and 2 * n + 3 + JOIN_FRAMES == frames), "")
 
     def requests_of(line, since):
         whole = words(line["text"])
@@ -474,7 +469,7 @@ def stage(name, book, check, fakes, work):
     with held_at(fakes, "llm", skip=units - 1) as (arrived, go):
         job_id = start()
         held(check, "long delay", arrived, app, job_id)
-        with in_use(app, "chunks.json"):
+        with in_use(app.path("chunks.json")):
             go.set()
             job = app.wait(job_id)
     check("long delay: the moment (the job failed and names chunks.json in use)",
@@ -493,7 +488,7 @@ def stage(name, book, check, fakes, work):
         job_id = start()
         held(check, "short delay", arrived, app, job_id)
         script = app.read("annotated_script.json")
-        with in_use(app, "chunks.json"):
+        with in_use(app.path("chunks.json")):
             go.set()
             whole = units if name == "review" else len(json.loads(script))
             until("the last unit is saved", lambda: saved() == whole)
@@ -572,7 +567,7 @@ def design(book, check, fakes, work):
         with held_at(fakes, "design") as (arrived, go):
             job_id = start(speakers=[other])
             held(check, what, arrived, app, job_id)
-            with in_use(app, "voice_config.json"):
+            with in_use(app.path("voice_config.json")):
                 go.set()
                 until("the new clip", lambda: set(os.listdir(app.path("designed_voices"))) - library - {"previews", "takes"})
                 time.sleep(seconds)
@@ -596,7 +591,8 @@ def design(book, check, fakes, work):
 # --- Render ---------------------------------------------------------------------------------------------------------------
 
 def render(book, check, fakes, work):
-    """A render cancelled, killed and resumed, its write delayed, and lines edited while it works."""
+    """A render cancelled, killed and resumed, also during its retries, its write delayed, lines edited while it works,
+    and a Gen that ends before the batch that rendered the line first."""
     app = setup(fakes, work, book)
     uids = [line["uid"] for line in app.lines()]
     total = len(uids)
@@ -614,6 +610,21 @@ def render(book, check, fakes, work):
     check("cancel: the job is cancelled; the lines done are those counted; the others are pending",
           (job["state"], done == out["done"], done >= 3, statuses(app)["pending"]), ("cancelled", True, True, total - done))
     end_check(check, "cancel", app)
+
+    # Cancel of a fast batch, as Render Pending makes it: the group of lines that the engine has (Max Items/Batch) is
+    # rendered to its end, and no other is made.
+    group, since = app.get("/api/config")["tts"]["sub_batch_max_items"] or 16, len(fakes.asked)
+    with held_at(fakes, "drama3", skip=2) as (arrived, go):
+        job_id, asked = batch(app, pending(app), fast=True)
+        held(check, "cancel of a fast batch", arrived, app, job_id)
+        cancel(app, job_id)
+        go.set()
+        job = app.wait(job_id)
+    out = counts(check, "cancel of a fast batch", job, asked)
+    check(f"cancel of a fast batch: cancelled; the {group} lines of the running group are done, the others stay pending",
+          (job["state"], outcome(out), len(sent(fakes, "drama3", since)), statuses(app)["pending"]),
+          ("cancelled", {"done": group, "cancelled": len(asked) - group}, group, len(asked) - group))
+    end_check(check, "cancel of a fast batch", app)
 
     # Kill in a fast batch, in the middle of a call of the engine
     def killed(what, asked, skip, hit):
@@ -655,7 +666,7 @@ def render(book, check, fakes, work):
         with held_at(fakes, "drama3") as (arrived, go):
             job_id, _ = batch(app, gone, fast=True)
             held(check, what, arrived, app, job_id)
-            handle = in_use(app, "chunks.json")
+            handle = in_use(app.path("chunks.json"))
             go.set()
             job = app.wait(job_id)
         out = counts(check, what, job, gone)
@@ -703,6 +714,112 @@ def render(book, check, fakes, work):
     check("its requests have the new direction",
           [request["body"]["input"].startswith("[much louder]") for request in sent(fakes, "drama3")[-2:]], [True, True])
     end_check(check, "edit during the render", app)
+
+    older_render(app, check, fakes, uids[:8])
+    stopped_retries(app, check, fakes)
+
+
+def older_render(app, check, fakes, asked):
+    """A fast batch renders a line, the user presses Gen on it, and the Gen ends before the batch writes its clips."""
+    what, uid, since = "Gen during a batch", asked[0], len(fakes.asked)
+    original, count = fakes._answer, []
+    arrived, go, last = threading.Event(), threading.Event(), threading.Event()
+
+    def answer(server, body):
+        if server == "drama3" and not body["input"].endswith(PROBE):
+            count.append(body)
+            if len(count) == 3:     # the engine sends one request at a time: the Gen waits behind this one
+                arrived.set()
+                go.wait(WAIT_SECONDS)
+            elif len(count) == len(asked) + 1:      # the batch's last request, once the Gen had its turn
+                last.wait(WAIT_SECONDS)
+        return original(server, body)
+
+    fakes._answer = answer
+    try:
+        job_id, _ = batch(app, asked, fast=True)
+        held(check, what, arrived, app, job_id)
+        gen = app.post(f"/api/chunks/{uid}/generate", {"voice_revision": app.lists()["voice_revision"]})["job_id"]
+        time.sleep(1)       # the Gen's job reaches the engine
+        go.set()
+        ended = app.wait(gen)
+        newer = next(line["audio_path"] for line in app.lines() if line["uid"] == uid)
+        check(f"{what}: the moment (the Gen succeeded and gave the line its clip while the batch runs)",
+              (ended["state"], app.get(f"/api/jobs/{job_id}")["state"]), ("succeeded", "running"))
+    finally:
+        go.set()
+        last.set()
+        fakes._answer = original
+    job = app.wait(job_id)
+    out = counts(check, what, job, asked)
+    check(f"{what}: the batch counts the line as changed meanwhile, by another render",
+          (job["state"], outcome(out), out["reasons"].get(uid), len(sent(fakes, "drama3", since))),
+          ("succeeded", {"done": len(asked) - 1, "invalidated": 1}, "another render gave the line a newer clip", len(asked) + 1))
+    line = next(line for line in app.lines() if line["uid"] == uid)
+    check(f"{what}: the line keeps the take of the Gen, and the clip of the batch is not kept",
+          (line["status"], line["audio_path"] == newer, clips(app) == named(app)), ("done", True, True))
+    end_check(check, what, app)
+
+
+def stopped_retries(app, check, fakes):
+    """A render whose clips fail their check for two lines, cancelled and killed while it renders them again."""
+    set_tts(app, check_clips=True)
+    until("the checks of the clips of before", lambda: not active_jobs(app), 60)
+    lines = {line["uid"]: line for line in app.lines()}
+    asked = [uid for uid, line in lines.items() if len(words(line["text"])) >= 8][:6]
+    two = asked[:2]
+    texts = [words(lines[uid].get("spoken") or lines[uid]["text"]) for uid in two]
+    takes = Counter()
+
+    def change(server, body, reply):
+        """Whisper hears the two lines without their last words, fewer at each take: every take fails in another way, so
+        the render would make all its retries."""
+        status_, kind, data = reply
+        if server != "whisper" or (heard := words(json.loads(data)["text"])) not in texts:
+            return reply
+        takes[n := texts.index(heard)] += 1
+        return status_, kind, json.dumps({"text": " ".join(heard[:-max(7 - takes[n], 3)])}).encode()
+
+    def failed_lines():
+        return sorted(line["uid"] for line in app.lines() if (line.get("check") or {}).get("state") == "failed")
+
+    def retried(since):
+        """The requests after those of the first pass."""
+        return [words(request["text"]) for request in sent(fakes, "drama3", since)][len(asked):]
+
+    with answers(fakes, change):
+        what, since = "cancel during the retries", len(fakes.asked)
+        with held_at(fakes, "drama3", skip=len(asked)) as (arrived, go):
+            job_id, _ = batch(app, asked, fast=True)
+            held(check, what, arrived, app, job_id)
+            cancel(app, job_id)
+            go.set()
+            job = app.wait(job_id)
+        out = counts(check, what, job, asked)
+        check(f"{what}: cancelled; the retry of the two lines that was running ends, and no other is made",
+              (job["state"], retried(since)), ("cancelled", texts))
+        check(f"{what}: every line has a clip", (statuses(app)["done"], out["done"] + out["failed"]),
+              (len(app.lines()), len(asked)))
+        end_check(check, what, app)
+
+        what, since = "kill during the retries", len(fakes.asked)
+        takes.clear()
+        with held_at(fakes, "drama3", skip=len(asked)) as (arrived, go):
+            job_id, _ = batch(app, asked, fast=True)
+            held(check, what, arrived, app, job_id)
+            app.kill()
+        app.start()
+        until("the checks of the start", lambda: failed_lines() == sorted(two), 60)
+        check(f"{what}: the moment (the first retry was asked for); the start renders nothing",
+              retried(since), texts[:1])
+        check(f"{what}: every line keeps a clip, and the two have their failed check",
+              (statuses(app), failed_lines()), (Counter(done=len(app.lines())), sorted(two)))
+        end_check(check, what, app)
+
+    render_pending(check, "the two failed lines after the retries were stopped", app, two)
+    check("then no check is failed", failed_lines(), [])
+    set_tts(app, check_clips=False)
+    end_check(check, "after the stopped retries", app)
 
 
 # --- Clip checks ----------------------------------------------------------------------------------------------------------
@@ -770,7 +887,7 @@ def checks(book, check, fakes, work):
         set_tts(app, check_clips=True)
         job_id = check_job()
         held(check, "delayed write", arrived, app, job_id)
-        with in_use(app, "chunks.json"):
+        with in_use(app.path("chunks.json")):
             go.set()
             job = app.wait(job_id)
             waiting = (len(passed()), check_states(app.lines()))
@@ -901,7 +1018,7 @@ def merge(book, check, fakes, work):
     for what, seconds in (("long delay", 3), ("short delay", 0.2)):
         outdate(1 if seconds > 1 else 2)
         files, listed, before = mp3s(), app.read("exports/exports.json"), exports_()
-        with in_use(app, "exports/exports.json"):
+        with in_use(app.path("exports/exports.json")):
             job_id = start("mp3")
             until("the new file has its place", lambda: mp3s() - files, 60)
             time.sleep(seconds)

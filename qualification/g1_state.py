@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 
-from harness import EN_BOOK, RU_BOOK, App, run_cases, until
+from harness import EN_BOOK, RU_BOOK, App, in_use, run_cases, until
 
 # --- Which files belong to what ------------------------------------------------------------------------------------------
 
@@ -346,11 +346,6 @@ def round_trip(check, fakes, work):
 
 
 # --- Kills
-
-def in_use(path):
-    """The file, open: Windows lets nobody replace or rename it until it is closed, so the app stands still in its write."""
-    return open(path, "rb")
-
 
 def sizes(app, pattern):
     """{name: bytes} of the files that match, as they are on the disk now."""
