@@ -1448,7 +1448,7 @@ def _epub_file_name(info: zipfile.ZipInfo) -> str:
 
 def _convert_upload(upload_path: str) -> str:
     """The file to keep for an uploaded book: an EPUB's text in a new .txt file next
-    to it, else the upload itself. A .txt has its markup stripped.
+    to it, else the upload itself, which must be UTF-8. A .txt has its markup stripped.
 
     CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers, which TTS
     would read aloud, and EPUBs soft hyphens, which hide a heading (script_check.strip_markup)."""
@@ -1465,15 +1465,15 @@ def _convert_upload(upload_path: str) -> str:
         with open(txt_path, 'w', encoding='utf-8') as f:
             f.write(text)
         return txt_path
-    if ext.lower() == '.txt':
-        try:
-            with open(upload_path, 'r', encoding='utf-8') as f:
-                text = f.read()
-        except UnicodeDecodeError:
-            return upload_path
-        if strip_markup(text) != text:
-            with open(upload_path, 'w', encoding='utf-8', newline='') as f:
-                f.write(strip_markup(text))
+    try:
+        with open(upload_path, 'r', encoding='utf-8') as f:
+            text = f.read()
+    except UnicodeDecodeError as e:
+        raise HTTPException(status_code=400, detail="The book is not a UTF-8 text: save it with the encoding UTF-8 and "
+                                                    "upload it again.") from e
+    if ext.lower() == '.txt' and strip_markup(text) != text:
+        with open(upload_path, 'w', encoding='utf-8', newline='') as f:
+            f.write(strip_markup(text))
     return upload_path
 
 

@@ -992,8 +992,8 @@ def test_upload_epub():
 
 
 def test_refused_uploads_keep_the_book():
-    """An EPUB without one of its chapters, with one that is unreadable, not finished or encrypted, and names
-    that no file can have."""
+    """An EPUB without one of its chapters, with one that is unreadable, not finished or encrypted, a text in another
+    encoding than UTF-8, and names that no file can have."""
     files = {"OEBPS/ch1.xhtml": "<html><body><p>One.</p></body></html>"}
     book = epub_book(["ch1.xhtml", "ch2.xhtml"], files)
     garbled = epub_book(["ch1.xhtml"], {"OEBPS/ch1.xhtml": "<html><body><p>Раз.</p></body></html>".encode("cp1251")})
@@ -1006,6 +1006,8 @@ def test_refused_uploads_keep_the_book():
                (f"{TEST_PREFIX}garbled.epub", garbled, "OEBPS/ch1.xhtml (its text is not utf-8)"),
                (f"{TEST_PREFIX}unfinished.epub", unfinished, "OEBPS/ch1.xhtml (a comment in it has no end)"),
                (f"{TEST_PREFIX}protected.epub", protected, "copy-protected"),
+               (f"{TEST_PREFIX}cp1251.txt", "Раз, два.".encode("cp1251"), "UTF-8"),
+               (f"{TEST_PREFIX}cp1251.md", "Раз, два.".encode("cp1251"), "UTF-8"),
                (f"{TEST_PREFIX}{'x' * 300}.txt", b"New.", "too long")]
     if shared["local"] and os.name == "nt":
         uploads += [("a?.txt", b"New.", "a?.txt"), ("NUL", b"New.", "NUL")]
