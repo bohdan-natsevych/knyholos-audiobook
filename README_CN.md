@@ -17,22 +17,22 @@
 ## 主要功能
 
 ### AI 驱动流水线
-- **本地与云端 LLM 支持** — 兼容任何 OpenAI 兼容 API（LM Studio、Ollama、OpenAI 等）
+- **通过 API 使用 LLM** — 脚本、审校和角色描述来自 OpenAI 兼容服务器。已用 llama.cpp 测试；其他服务器和云端 API 未测试
 - **自动脚本标注** — LLM 将文本解析为包含说话人、对话和 TTS 指令的 JSON 格式
 - **LLM 脚本审校** — 可选的二次 LLM 校验，修复常见标注错误
 - **角色生成** — LLM 分析脚本为每个角色创建声音描述，通过 VoiceDesign 生成参考音频并自动分配克隆声音 — 一键完成从脚本到全角色配音
 - **说话人别名** — 将多个说话人名映射到同一声音（例如"年轻的艾琳娜" → "艾琳娜"），共享声音配置
 - **智能分块** — 按说话人连续分组（最多 500 字符），保持自然语流
-- **上下文保持** — 在分块间传递角色名单和最后 3 条脚本条目，确保角色和风格连贯
+- **上下文保持** — 在分块间传递角色名单和最后几条脚本条目，确保角色和风格连贯
 
 ### 语音生成
-- **内置 TTS 引擎** — Qwen3-TTS 本地运行，无需外部服务器
+- **内置 TTS 引擎** — Qwen3-TTS 在应用内运行，用于预置声音和 Qwen 克隆声音
+- **克隆引擎** — 克隆声音由 Fish Audio Drama 3（单独的 audio.cpp 服务器）或内置的 Qwen3-TTS 渲染
 - **支持的语言** — 英语和俄语
 - **预置声音** — 9 种预训练声音，支持基于指令的情感/语调控制
-- **声音克隆** — 仅需 5-15 秒参考音频即可克隆任何声音
+- **声音克隆** — 用一段短参考音频及其转录文本克隆声音（Drama 3 最长 30 秒）
 - **声音设计器** — 通过文字描述创建新声音（例如："温暖、低沉的男性声音，语调沉稳"）
-- **批量处理** — 同时生成数十个语音块，吞吐量达实时速度的 3-6 倍
-- **编解码器编译** — 可选的 `torch.compile` 优化，批量解码速度提升 3-4 倍
+- **批量处理** — Qwen 模型一次调用渲染多行
 
 ### Web UI 编辑器
 - **简洁界面** — 5 步核心流水线（设置、脚本、声音、编辑器、结果）加高级工具（设计器）
@@ -43,57 +43,58 @@
 
 ### 导出选项
 - **合并有声书** — 包含所有声音和自然停顿的单个 MP3 文件
-- **单独语音行** — 每行单独导出 MP3，方便在 DAW 中编辑
-- **Audacity 导出** — 一键导出 ZIP，包含按说话人分轨的 WAV 文件、LOF 项目文件和标签
+- **单独语音行** — 每行一个 WAV 文件，方便在 DAW 中编辑
+- **Audacity 导出** — 一键导出 ZIP，包含按说话人分轨的 FLAC 文件、LOF 项目文件和标签
 - **M4B 有声书** — 带章节标记的 M4B 格式（AAC），支持自动检测章节或逐块章节，适用于 Audiobookshelf、Apple Books、VLC 等播放器
 
 ---
 
 ## 系统要求
 
-- [Pinokio](https://pinokio.computer/)
-- LLM 服务器（以下任选其一）：
-  - [LM Studio](https://lmstudio.ai/)（本地）— 推荐使用 Qwen3 或类似模型
-  - [Ollama](https://ollama.ai/)（本地）
-  - [OpenAI API](https://platform.openai.com/)（云端）
-  - 任何 OpenAI 兼容 API
-- **GPU：** 最低 8 GB 显存，推荐 16 GB 以上 — 详见下方兼容性表格
-  - 每个 TTS 模型占用约 3.4 GB 显存；剩余显存决定批量大小
-  - 所有平台均可使用 CPU 模式，但速度明显较慢
-- **内存：** 推荐 16 GB（最低 8 GB）
-- **磁盘：** 约 20 GB（8 GB venv/PyTorch + 约 7 GB 模型权重 + 音频工作空间）
+本版本在一台电脑上测试过：
+
+- Windows 11（Windows 10 应可运行，但未测试）
+- 一块 12 GB 显存的 NVIDIA GPU（RTX 3060），驱动支持 CUDA 12.8
+- 48 GB 内存：notebook 使用的 LLM（Qwen4-35B）占用最多 38 GB。单一旁白的书不需要 LLM
+- notebook 内核使用 Python 3.10-3.12（在 VS Code 中）
+- 磁盘空间：使用 Drama 3 的多角色书籍约需下载 70 GB，应用内的 Qwen 声音另需约 9 GB，再加 Python 环境
+- 首次下载需要网络；使用网页界面时也需要（页面从网络加载样式）
 
 ### GPU 兼容性
 
-| GPU | 操作系统 | 状态 | 驱动要求 | 备注 |
-|-----|---------|------|---------|------|
-| **NVIDIA** | Windows | 完全支持 | 驱动 550+（CUDA 12.8） | 包含 Flash Attention 加速编码 |
-| **NVIDIA** | Linux | 完全支持 | 驱动 550+（CUDA 12.8） | 包含 Flash Attention + Triton |
-| **AMD** | Linux | 完全支持 | ROCm 6.3+ | 自动应用 ROCm 优化 |
-| **AMD** | Windows | 仅 CPU | 不适用 | 不支持 GPU 加速 — 如需 AMD GPU 加速请使用 Linux |
-| **Apple Silicon** | macOS | 仅 CPU | 不适用 | 暂不支持 MPS 加速，可运行但速度较慢 |
-
-> **提示：** 无需外部 TTS 服务器。Alexandria 内置 Qwen3-TTS 引擎，模型权重在首次使用时自动从 Hugging Face 下载（每个模型变体约 3.5 GB）。
+| 硬件 | 状态 |
+|------|------|
+| NVIDIA 12 GB（RTX 3060），Windows | 已测试 |
+| 其他 NVIDIA 显卡、Linux 上的 NVIDIA | 未测试 |
+| AMD（ROCm）、Apple Silicon（MPS）、仅 CPU | 不可用：应用内的 Qwen 模型只在 NVIDIA GPU 上运行 |
 
 ---
 
 ## 安装
 
-### 方式 A：Pinokio（推荐）
+### 方式 A：本地 Notebook（Windows，一块 NVIDIA GPU）
 
-1. 安装 [Pinokio](https://pinokio.computer/)（如尚未安装）
-2. 在 Pinokio 中打开 Alexandria：**[通过 Pinokio 安装](https://beta.pinokio.co/apps/github-com-finrandojin-alexandria-audiobook)**
-   - 或手动操作：在 Pinokio 中点击 **Download**，粘贴 `https://github.com/Finrandojin/alexandria-audiobook`
-3. 点击 **Install** 安装依赖
-4. 点击 **Start** 启动 Web 界面
+这是经过测试的方式。
 
-### 方式 B：Google Colab（无需安装）
+```bash
+git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
+```
 
-没有 GPU 或系统不兼容？在浏览器中使用免费 T4 GPU 运行 Alexandria：
+在 VS Code 中用 Python 3.10 内核打开 `alexandria_local_steps_run.ipynb`。运行 Step 1，首次运行 Step 2（安装应用）。在 Step 3 中选择书籍，然后运行 Step 4 和 Step 5。notebook 会安装并启动所需的 LLM 服务器（llama.cpp）、audio.cpp 服务器和应用。
 
-[![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Finrandojin/alexandria-audiobook/blob/main/alexandria_colab.ipynb)
+### 方式 B：Pinokio（本版本未测试）
 
-需要免费的 [ngrok 账号](https://dashboard.ngrok.com/signup) 用于 Web UI 隧道。详细说明请参阅 notebook。
+`install.js` 和 `start.js` 未随本版本运行过。原项目的 Pinokio 链接安装的是原项目，而不是本版本。请使用本地 notebook。
+
+### 方式 C：Google Colab（本版本未测试）
+
+[![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_colab_run.ipynb)
+
+Colab notebook 使用 Qwen3-TTS 克隆声音（没有 Drama 3 服务器），未随本版本运行过。
+
+### 方式 D：Docker（本版本未测试）
+
+见 [English README](README.md#option-d-docker-not-tested-in-this-release)。
 
 ---
 
@@ -103,57 +104,41 @@
 
 ### 1. 必须先启动 LLM 服务器
 
-Alexandria **不包含** LLM — 它通过 API 连接到外部 LLM。在生成脚本之前，你必须先启动以下任一服务：
+Alexandria **不包含** LLM — 它通过 API 连接到外部 LLM。多角色书籍的脚本、审校和角色生成需要 LLM；单一旁白的书不需要。本地 notebook 会启动 llama.cpp（Qwen4-35B-A3B），这也是默认设置：
 
-| 服务器 | 默认 URL | 安装方式 |
-|--------|---------|---------|
-| [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | 下载安装，加载模型，启动服务器 |
-| [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | 安装后运行 `ollama run qwen3` |
-| [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | 获取 API Key |
+| 服务器 | 默认 URL | 已测试 |
+|--------|---------|--------|
+| llama.cpp（由 notebook 启动） | `http://127.0.0.1:8080/v1` | 是 |
+| [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | 否 |
+| [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | 否 |
+| [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | 否 |
 
-如果在点击"Generate Script"时 LLM 服务器未运行，生成将会失败。请查看 Pinokio 终端获取错误详情。
+如果在点击"Generate Annotated Script"时 LLM 服务器未运行，生成将会失败，页面上的日志会说明原因。
 
-### 2. 首次 TTS 生成会下载约 3.5 GB 模型
+### 2. 首次运行会下载模型
 
-TTS 模型**不包含在安装中**，首次生成音频时会自动从 Hugging Face 下载：
+模型**不包含在安装中**：
 
-- **每个模型变体约 3.5 GB**（CustomVoice、Base/克隆、VoiceDesign）
-- 只有你使用的变体才会下载（大多数用户从 CustomVoice 开始）
-- 下载在后台进行 — **请在 Pinokio 终端中查看进度**
-- 此时 Web UI 可能看起来没有响应，这是正常的 — 它在等待下载完成
-- 首次下载后，模型将缓存在本地，后续加载只需几秒钟
+- 应用内的 Qwen3-TTS 模型和 Whisper（片段检查）首次使用时从 Hugging Face 下载，每个 Qwen 模型约 4 GB，Whisper 约 1.6 GB
+- 本地 notebook 在某一阶段需要时下载 LLM（约 35 GB）、Drama 3（约 25 GB）和声音设计模型（约 4 GB）
+- 克隆声音默认使用 Fish Audio Drama 3，声音设计默认也在 audio.cpp 服务器上运行。**Alexandria 本身不安装也不启动这些服务器。** 本地 notebook 会做到
+- 下载进度显示在应用控制台中（notebook：`.local_run/alexandria_server.log`）
 
-> **提示：** 如果下载似乎卡住了，请检查网络连接。如果失败，重启应用再试 — 会从断点处继续下载。
+> **提示：** 如果下载失败，请检查网络连接，重启应用再试 — 会从断点处继续下载。
 
-> **中国大陆用户：** 如果 Hugging Face 下载缓慢或无法连接，请在启动前设置镜像：将环境变量 `HF_ENDPOINT` 设为 `https://hf-mirror.com`。也可以在 start.js 的 `env` 字段中添加：`env: { HF_ENDPOINT: "https://hf-mirror.com" }`。如果遇到速率限制，可注册免费的 [Hugging Face 账号](https://huggingface.co/join) 并设置 `HF_TOKEN` 为你的访问令牌。
+> **中国大陆用户：** 如果 Hugging Face 下载缓慢或无法连接，请在启动应用前设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。如果遇到速率限制，可注册免费的 [Hugging Face 账号](https://huggingface.co/join) 并设置 `HF_TOKEN` 为你的访问令牌。
 
-### 3. 首批生成需要额外预热时间
+### 3. 首次渲染需要更长时间
 
-每个会话中的首次批量生成比后续生成更慢：
-
-- **MIOpen 自动调优**（AMD GPU）：GPU 核心优化器每个会话运行一次，增加约 30-60 秒
-- **编解码器编译**（如已启用）：一次性约 30-60 秒预热，之后所有批次速度提升 3-4 倍
-- **这是正常现象。** 首批之后，生成速度会稳定下来
+启动后的第一次渲染要先加载模型。
 
 ### 4. 显存决定你能做什么
 
-| 可用显存 | 可行操作 |
-|---------|---------|
-| 8 GB | 一次只能加载一个模型，小批量（2-5 个语音块），可能需要 CPU 卸载 |
-| 16 GB | 大多数用例都能舒适运行，批量 10-20 个语音块 |
-| 24 GB+ | 全速运行，批量 40-60 个语音块，搭配编解码器编译 |
-
-- 如果显存不足，请在设置标签页中降低 **Max Items/Batch**
-- 生成前关闭其他 GPU 应用程序（游戏、其他 AI 工具）
-- 切换声音类型（Custom → Clone → Design）时会卸载并重新加载模型，暂时释放显存
+在测试用的 12 GB 显卡上，LLM、Drama 3 和声音设计模型无法同时装入。notebook 只启动每个阶段需要的服务器。显存不足时，请在设置标签页中降低 **Max Items/Batch**，并关闭其他占用 GPU 的程序。
 
 ### 5. 出问题时去哪里查看
 
-Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
-
-- 点击 Pinokio 侧栏中的 **Terminal** 查看实时输出
-- 模型加载、下载进度、显存估算和错误信息都会显示在这里
-- 如果 UI 中生成静默失败，终端会显示原因
+网页会显示每个任务的日志。完整日志在应用文件夹的 `logs/<任务>_<时间>.log`；使用 notebook 时，服务器和应用的日志在 `.local_run/` 中。
 
 ---
 
@@ -165,9 +150,9 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 
 **第 1 步 — 设置**
 配置 LLM 连接和 TTS 引擎，至少需要：
-- **LLM Base URL**：`http://localhost:1234/v1`（LM Studio）或 `http://localhost:11434/v1`（Ollama）
+- **LLM Base URL**：你的 LLM 服务器地址。默认 `http://127.0.0.1:8080/v1` 是 notebook 启动的 llama.cpp
 - **LLM API Key**：你的 API 密钥（本地服务器使用 `local`）
-- **LLM Model Name**：要使用的模型（例如 `qwen2.5-14b`）
+- **LLM Model Name**：要使用的模型（默认 `qwen4-35b-a3b`）
 - **Language**：书籍的语言，俄语（默认）或英语
 - **Clone Voice Engine**：Fish Audio Drama 3（默认，需要单独的 audio.cpp 服务器）或 Qwen3-TTS（内置）
 - 完成后点击 **Save Configuration**
@@ -175,7 +160,8 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 **第 2 步 — 脚本**
 - 使用文件选择器选取书籍文件（.txt、.md 或 .epub）— 选择后自动上传，EPUB 文件会自动转换为纯文本
 - 点击 **Generate Annotated Script** — 将书籍发送给 LLM，分割为带有说话人标签和语音指令的标注块
-- *（可选）* 如果生成的脚本有问题，点击 **Review Script** — 运行二次 LLM 校验，修复说话人归属错误或格式问题
+- *（可选）* 如果生成的脚本有问题，点击 **Review Script** 或 **Contextual Review** — 运行二次 LLM 校验，修复说话人归属错误或格式问题
+- **渲染前请在编辑器中检查说话人。** LLM 会把一些台词分给错误的说话人，应用的任何检查都发现不了（测试书中：一章俄语小说有 10.5% 的词，一篇英语短篇有 2%）
 - 下方 **Projects** 中的 **Save Project** 可保存整个项目（脚本、声音、音频片段和设置），供以后打开；**Download Script** 将脚本行下载为 JSON
 
 **第 3 步 — 声音**
@@ -194,7 +180,7 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 
 **第 5 步 — 结果**
 - 在浏览器中试听完成的有声书
-- 下载 MP3，导出 **M4B**（带章节标记），或点击 **Export to Audacity** 导出按说话人分轨的 WAV 文件
+- 下载 MP3，导出 **M4B**（带章节标记），或点击 **Export to Audacity** 导出按说话人分轨的 FLAC 文件
 - M4B 导出支持填写书名、作者、朗读者等元数据，并可嵌入封面图片
 
 ### 高级工具（可选）
@@ -212,54 +198,47 @@ Web UI 显示的是高层状态，**详细日志在 Pinokio 终端中**：
 - 思维链模型（DeepSeek-R1、GLM4 等）可能干扰 JSON 输出。如需使用，请在设置中的 **Banned Tokens** 字段添加 `<think>` 以禁用思考模式
 
 ### 模型下载失败或速度很慢
-- TTS 模型（每个约 3.5 GB）在首次使用时从 Hugging Face 下载
+- 模型在首次使用时从 Hugging Face 下载
 - **中国大陆用户**：设置环境变量 `HF_ENDPOINT=https://hf-mirror.com` 使用国内镜像
 - 如遇速率限制，注册免费 [Hugging Face 账号](https://huggingface.co/join) 并设置 `HF_TOKEN`
 - 下载中断后会自动续传 — 重启应用即可
 
 ### TTS 生成失败
-- 查看 Pinokio 终端中的模型加载错误
-- 确保有足够的显存（推荐 16 GB 以上 bfloat16）
-- 检查 voice_config.json 中所有说话人的设置是否有效
-- 克隆声音时，确认参考音频存在且转录文本准确
+- 查看页面上的渲染日志和应用日志
+- 使用 Drama 3 克隆声音时，其服务器必须在运行：`GET /api/readiness?features=drama3` 可以检查
+- 关闭其他占用 GPU 的程序
+- 没有可用声音的说话人会在渲染前被拒绝，并给出原因。克隆声音请检查参考音频及其转录文本
 
 ### 生成速度慢
-- 在设置中启用 **Compile Codec**（首次预热后速度提升 3-4 倍）
 - 如果显存允许，增加 **Max Items/Batch**（批量大小）
-- 使用 **Batch (Fast)** 渲染模式而非 Standard
-- 首批生成较慢是正常现象（参见上方"首次启动"部分）
+- 使用 **Render Pending** 渲染，而不是逐行生成
+- Windows 上请勿启用 **Compile Codec**（它需要 Triton，Windows 版 PyTorch 没有）
 
 ### 显存不足 / OOM 错误
 - 在设置中降低 **Max Items/Batch**（批量大小，特别是使用克隆声音且参考音频较长时）
 - 关闭其他 GPU 密集型应用程序
 
-### MP3 文件损坏或很小（428 字节）
-Conda 自带的 ffmpeg 在 Windows 上通常缺少 MP3 编码器（libmp3lame）。Alexandria 会自动检测并回退到 WAV 格式。如需 MP3 输出：
-- 安装带 MP3 支持的 ffmpeg：`conda install -c conda-forge ffmpeg`
-- 或移除 conda 的 ffmpeg 以使用系统自带的：`conda remove ffmpeg`
-
-### 本版本不提供的功能
-- 其他语言（包括中文和自动检测）、外部 Gradio TTS 服务器、LoRA 声音及其训练、数据集工具。页面不显示这些选项，API 会拒绝它们
-- 磁盘上已有的数据集和适配器会保留
+### MP3 或 M4B 导出失败
+ffmpeg 需要 `libmp3lame` 和 `aac` 编码器。Windows 上 Conda 自带的 ffmpeg 常缺少前者；notebook 的 Step 2 会安装包含两者的版本。`GET /api/readiness?features=export` 可以检查。
 
 ---
 
-## 推荐 LLM 模型
+## LLM 模型
 
-用于脚本生成，非思维链模型效果最佳：
-- **Qwen3-next**（80B-A3B-instruct）— JSON 输出和指令方向优秀
-- **Gemma3**（推荐 27B）— JSON 输出和指令方向出色
-- **Qwen2.5**（任意大小）— JSON 输出稳定
-- **Qwen3**（非思维链变体）
-- **Llama 3.1/3.2** — 角色区分能力强
-- **Mistral/Mixtral** — 速度快，稳定可靠
+已测试：llama.cpp 上的 **Qwen4-35B-A3B**（Unsloth UD-Q4_K_M），关闭思考模式，即 notebook 启动的方式。非思维链模型效果最佳。以下模型本版本未测试：
+
+- **Qwen3-next**（80B-A3B-instruct）
+- **Gemma3**（27B）
+- **Qwen2.5**、**Qwen3**（非思维链变体）
+- **Llama 3.1/3.2**
+- **Mistral/Mixtral**
 
 ---
 
 ## 更多文档
 
 完整文档请参阅：
-- [English README](README.md) — 完整英文文档，包含 API 参考和项目结构
+- [English README](README.md) — 本文档没有的内容（脚本审校与文本校对细节、性能数据、API 参考、项目结构等）请见英文版
 - [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) — 详细指南：声音类型、批量生成等
 
 ## 致谢

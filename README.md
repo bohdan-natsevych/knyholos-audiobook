@@ -10,7 +10,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 ## About This Fork
 
-This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/alexandria-audiobook) (branch `my-branch`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from upstream:
+This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/alexandria-audiobook) (branch `drama3`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from upstream:
 
 - **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
@@ -20,7 +20,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; Whisper picks the one whose speech matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what Whisper heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
-- **Local notebook** - `alexandria_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option D](#option-d-local-notebook-windows-single-gpu)).
+- **Local notebook** - `alexandria_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
 
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
@@ -32,7 +32,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 ## Features
 
 ### AI-Powered Pipeline
-- **Local & Cloud LLM Support** - Use any OpenAI-compatible API (LM Studio, Ollama, OpenAI, etc.)
+- **LLM over an API** - Scripts, reviews and personas come from an OpenAI-compatible server. Tested with llama.cpp; other servers and cloud APIs were not tested
 - **Automatic Script Annotation** - LLM parses text into JSON with speakers, dialogue, and TTS instruct directions
 - **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: moves attribution tags out of dialogue into NARRATOR entries (word for word), splits misattributed narration/dialogue, checks the speaker of every character line, merges over-split narrator entries, and validates instruct fields
 - **Persona Generation** - LLM analyzes the script to create voice descriptions for each character, then generates reference audio via VoiceDesign and assigns clone voices automatically — one click to go from script to fully-voiced cast
@@ -41,14 +41,13 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Context Preservation** - Passes character roster, the last script entries, the preceding book text and the whole-book character guide between chunks for name and style continuity
 
 ### Voice Generation
-- **Built-in TTS Engine** - Qwen3-TTS runs locally with no external server required
+- **Built-in TTS Engine** - Qwen3-TTS runs inside the app, for preset voices and Qwen clone voices
 - **Clone Engines** - Clone voices are rendered by Fish Audio Drama 3 (on its own audio.cpp server) or by the built-in Qwen3-TTS
 - **Languages** - English and Russian
 - **Custom Voices** - 9 pre-trained voices with instruct-based emotion/tone control
-- **Voice Cloning** - Clone any voice from a 5-15 second reference audio sample
+- **Voice Cloning** - Clone a voice from a short reference clip and its transcript (up to 30 seconds for Drama 3)
 - **Voice Designer** - Create new voices from text descriptions (e.g. "A warm, deep male voice with a calm and steady tone")
-- **Batch Processing** - Generate dozens of chunks simultaneously with 3-6x real-time throughput
-- **Codec Compilation** - Optional `torch.compile` optimization for 3-4x faster batch decoding
+- **Batch Processing** - Renders many lines in one call of a Qwen model (measured speeds in [Performance](#performance))
 - **Non-verbal Sounds** - LLM writes natural vocalizations ("Ahh!", "Mmm...", "Haha!") with context-aware instruct directions
 - **Natural Pauses** - Configurable silence between speakers (default 500ms), same-speaker segments (default 250ms) and scene breaks (default 1500ms)
 
@@ -75,66 +74,58 @@ Other languages (Auto included), an external Gradio TTS server, LoRA voices and 
 
 ## Requirements
 
-- [Pinokio](https://pinokio.computer/)
-- LLM server (one of the following):
-  - [LM Studio](https://lmstudio.ai/) (local) - recommended: Qwen3 or similar
-  - [Ollama](https://ollama.ai/) (local)
-  - [OpenAI API](https://platform.openai.com/) (cloud)
-  - Any OpenAI-compatible API
-- **GPU:** 8 GB VRAM minimum, 16 GB+ recommended — see compatibility table below
-  - Each TTS model uses ~3.4 GB; remaining VRAM determines batch size
-  - CPU mode available on all platforms but significantly slower
-- **RAM:** 16 GB recommended (8 GB minimum)
-- **Disk:** ~20 GB (8 GB venv/PyTorch, ~7 GB for model weights, working space for audio)
+This release was tested on one PC:
+
+- Windows 11 (Windows 10 should work, but was not tested)
+- One NVIDIA GPU with 12 GB (RTX 3060) and a driver that supports CUDA 12.8
+- 48 GB of RAM: the LLM of the notebook (Qwen4-35B) took up to 38 GB. A book with one narrator needs no LLM
+- Python 3.10-3.12 for the notebook's kernel, in VS Code
+- Free disk space: about 70 GB of downloads for a multi-voice book with Drama 3, about 9 GB more for the Qwen voices of the app, and the Python environment
+- An internet connection for the first downloads, and while you use the web page (it loads its styles from the internet)
 
 ### GPU Compatibility
 
-| GPU | OS | Status | Driver Requirement | Notes |
-|-----|-----|--------|-------------------|-------|
-| **NVIDIA** | Windows | Full support | Driver 550+ (CUDA 12.8) | Flash attention included for faster encoding |
-| **NVIDIA** | Linux | Full support | Driver 550+ (CUDA 12.8) | Flash attention + triton included |
-| **AMD** | Linux | Full support | ROCm 6.3+ | ROCm optimizations applied automatically |
-| **AMD** | Windows | CPU only | N/A | GPU acceleration is not supported — the app runs in CPU mode. For GPU acceleration with AMD, use Linux |
-| **Apple Silicon** | macOS | CPU only | N/A | MPS acceleration is not currently supported. Functional but slow |
-| **Intel** | macOS | CPU only | N/A | |
+| Hardware | Status |
+|----------|--------|
+| NVIDIA with 12 GB (RTX 3060), Windows | Tested |
+| Other NVIDIA cards, NVIDIA on Linux | Not tested |
+| AMD (ROCm), Apple Silicon (MPS), CPU only | Not available: the Qwen models in the app run only on an NVIDIA GPU and refuse these; nothing else was tested on them |
 
-> **Note:** No external TTS server is required. Alexandria includes a built-in Qwen3-TTS engine that loads models directly. Model weights are downloaded automatically on first use (~3.5 GB per model variant).
-
-> **Documentation:** For in-depth guidance on voice types, batch generation, and more, see the [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki).
+> **Documentation:** The original project's [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) has more on voice types and batch generation. It does not describe this fork's changes.
 
 ## Installation
 
-### Option A: Pinokio (Recommended)
+### Option A: Local Notebook (Windows, one NVIDIA GPU)
 
-1. Install [Pinokio](https://pinokio.computer/) if you haven't already
-2. Open Alexandria on Pinokio: **[Install via Pinokio](https://beta.pinokio.co/apps/github-com-finrandojin-alexandria-audiobook)**
-   - Or manually: in Pinokio, click **Download** and paste `https://github.com/Finrandojin/alexandria-audiobook`
-3. Click **Install** to set up dependencies
-4. Click **Start** to launch the web interface
-
-### Option B: Google Colab (No Install Required)
-
-No GPU or wrong OS? Run Alexandria on a free T4 GPU in your browser:
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/my-branch/alexandria_colab_run.ipynb)
-
-Requires a free [ngrok account](https://dashboard.ngrok.com/signup) for the web UI tunnel. See the notebook for full instructions.
-
-### Option C: Docker (NVIDIA GPU)
-
-For integration into automated pipelines or server deployments:
+This is the tested way.
 
 ```bash
-git clone https://github.com/Finrandojin/alexandria-audiobook.git
+git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
+```
+
+Open `alexandria_local_steps_run.ipynb` in VS Code with a Python 3.10 kernel. Run Step 1, and Step 2 once (it installs the app). Choose your book in Step 3, then run Step 4 and Step 5.
+
+The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. Before it starts one, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Models are kept in `alexandria_local_models/` next to the repo.
+
+### Option B: Pinokio (not tested in this release)
+
+`install.js` and `start.js` were not run with this release. The Pinokio links of the original project install the original project, not this release. Use the local notebook.
+
+### Option C: Google Colab (not tested in this release)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_colab_run.ipynb)
+
+The Colab notebook uses Qwen3-TTS for clone voices: it has no Drama 3 server. It was not run with this release.
+
+### Option D: Docker (not tested in this release)
+
+```bash
+git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 cd alexandria-audiobook
 docker compose up --build
 ```
 
-Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume. User data (uploads, voice configs, audio output) persists via bind mounts to the project directory.
-
-### Option D: Local Notebook (Windows, single GPU)
-
-`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with Qwen4-35B-A3B for the LLM stages (it took up to 38 GB of RAM; a book with one narrator needs no LLM), audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. Before it starts one, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Open it in VS Code with a Python 3.10 kernel. Models are kept in `alexandria_local_models/` next to the repo.
+Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI would be at `http://localhost:4200`. The image has no LLM, Drama 3 or voice design server.
 
 ## First Launch — What to Expect
 
@@ -142,58 +133,48 @@ If this is your first time running Alexandria, read this before anything else.
 
 ### 1. You Need an LLM Server Running First
 
-Alexandria does **not** include an LLM — it connects to one over an API. Before generating a script, you must have one of these running:
+Alexandria does **not** include an LLM: it connects to one over an API. A multi-voice book needs one for the script, the review and the personas; a book with one narrator needs none. The local notebook starts llama.cpp with Qwen4-35B-A3B, which is also the default setting:
 
-| Server | Default URL | Install |
-|--------|-------------|---------|
-| [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | Download, load a model, start server |
-| [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | `ollama run qwen3` |
-| [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | Get an API key |
+| Server | Default URL | Tested |
+|--------|-------------|--------|
+| llama.cpp (started by the notebook) | `http://127.0.0.1:8080/v1` | Yes |
+| [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | No |
+| [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | No |
+| [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | No |
 
-If the LLM server isn't running when you click "Generate Script", the generation will fail. Check the Pinokio terminal for error details.
+If the LLM server is not running when you click "Generate Annotated Script", the run fails and its log on the page says why.
 
-### 2. First TTS Generation Downloads ~3.5 GB
+### 2. The First Run Downloads Models
 
-The TTS models are **not** included in the install. They download automatically from Hugging Face the first time you generate audio. This is normal:
+The models are **not** part of the install:
 
-- **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
-- Only the variant you use gets downloaded (most users start with CustomVoice)
-- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU). **Alexandria neither installs nor starts these servers, nor the LLM server.** The local notebook does; with Pinokio or Docker run them yourself, or set **Clone Voice Engine** to Qwen3-TTS (which the Colab notebook does) and **Voice Design Engine** to PyTorch. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
-- Downloads happen in the background — **check the Pinokio terminal** for progress
-- The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
-- After the first download, models are cached locally and load in seconds
+- The Qwen3-TTS models of the app (preset voices, Qwen clone voices) and Whisper (the clip check) download from Hugging Face when they are used first, about 4 GB per Qwen model and 1.6 GB for Whisper
+- The local notebook downloads the LLM (about 35 GB), Drama 3 (about 25 GB) and voice design (about 4 GB) when a stage needs them
+- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF). **Alexandria neither installs nor starts these servers, nor the LLM server.** The local notebook does. Without it you have to run them yourself. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
+- While a model downloads or loads, a job stays "running" for a long time. The app's console shows the download (with the notebook: `.local_run/alexandria_server.log`)
+- After the first download, models are cached and load in seconds
 
-> **Tip:** If the download seems stuck, check your internet connection. If it fails, restart the app and try again — it will resume from where it left off.
+> **Tip:** If a download fails, check your internet connection, restart the app and try again: it goes on where it stopped.
 
-### 3. First Batch Has Extra Warmup Time
+### 3. The First Render Takes Longer
 
-The very first batch generation in a session takes longer than subsequent ones:
-
-- **MIOpen autotuning** (AMD GPUs): The GPU kernel optimizer runs once per session, adding 30-60 seconds
-- **Codec compilation** (if enabled): One-time ~30-60 second warmup, then 3-4x faster for all remaining batches
-- **This is expected.** After the first batch, generation speed stabilizes
+The first render after a start loads its model first.
 
 ### 4. VRAM Determines What You Can Do
 
-| Available VRAM | What Works |
-|---------------|------------|
-| 8 GB | One model at a time, small batches (2-5 chunks), CPU offload may be needed |
-| 16 GB | Comfortable for most use cases, batches of 10-20 chunks |
-| 24 GB+ | Full speed, batches of 40-60 chunks with codec compilation |
+On the tested 12 GB card the LLM, Drama 3 and voice design do not fit together. The notebook starts the servers that each stage needs and stops the others. If you run them yourself, run one GPU program at a time, and close games and other AI tools.
 
 - If you run out of VRAM, reduce **Max Items/Batch** in the Setup tab
-- Close other GPU applications (games, other AI tools) before generating
-- Switching between voice types (Custom → Clone → Design) unloads and reloads models, which temporarily frees VRAM
+- Switching between voice types (Custom → Clone) unloads and reloads models, which frees VRAM for a while
 
 ### 5. Where to Look When Something Goes Wrong
 
-The web UI shows high-level status, but **detailed logs are in the Pinokio terminal**:
+The web page shows the log of each job. The full logs are files:
 
-- Click **Terminal** in the Pinokio sidebar to see real-time output
-- Model loading, download progress, VRAM estimates, and errors all appear here
-- If generation fails silently in the UI, the terminal will show why
+- `logs/<task>_<time>.log` in the Alexandria folder: one per script, review or persona run
+- With the notebook, `.local_run/` has the logs of the servers (`llama_server.log`, `drama3_server.log`, `voice_design_server.log`) and of the app (`alexandria_server.log`)
 
-For common issues and solutions, see [Troubleshooting](https://github.com/Finrandojin/alexandria-audiobook/wiki/Troubleshooting).
+For common issues and solutions, see [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -205,9 +186,9 @@ The interface is split into a **5-step core pipeline** (green tabs, numbered) an
 
 **Step 1 — Setup**
 Configure your LLM connection and TTS engine. At minimum you need:
-- **LLM Base URL**: `http://localhost:1234/v1` (LM Studio) or `http://localhost:11434/v1` (Ollama)
+- **LLM Base URL**: the address of your LLM server. The default, `http://127.0.0.1:8080/v1`, is llama.cpp as the notebook starts it
 - **LLM API Key**: Your API key (use `local` for local servers)
-- **LLM Model Name**: The model to use (e.g., `qwen2.5-14b`)
+- **LLM Model Name**: The model to use (default `qwen4-35b-a3b`)
 - **Language**: the book's language, Russian (default) or English
 - **Clone Voice Engine**: Fish Audio Drama 3 (default, needs its own audio.cpp server) or Qwen3-TTS (built in)
 - Click **Save Configuration** when done
@@ -216,7 +197,8 @@ Configure your LLM connection and TTS engine. At minimum you need:
 - Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
 - Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
   - *(Optional)* Turn on **Single speaker mode** first to have one narrator read the whole book: no LLM is needed, and the book can have no review and no personas until you click **Convert to multi-voice**
-- *(Optional)* Click **Review Script** if the generated script has issues — this runs a second LLM pass to fix speaker misattributions or formatting problems
+- *(Optional)* Click **Review Script** or **Contextual Review** if the generated script has issues — a second LLM pass fixes speaker misattributions or formatting problems
+- **Read the speakers in the Editor before you render.** The LLM gives some lines to the wrong speaker, and no check of the app sees it (in the tested books: 10.5% of the words of a Russian chapter, 2% of an English story)
 - **Save Project** under **Projects** keeps the whole book (script, voices, clips and settings) to open later; **Download Script** saves the lines as JSON
 
 **Step 3 — Voices**
@@ -253,7 +235,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
 - **Max Items/Batch** - The most lines that a Qwen model in Alexandria gets in one call (default: 12; higher = more VRAM usage). It gets fewer when fewer fit the free VRAM; 0 = as many as fit, 16 at most
 - **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
-- **Compile Codec** - Enable `torch.compile` for 3-4x faster batch decoding (adds ~30-60s warmup on first generation)
+- **Compile Codec** - `torch.compile` of the codec of the Qwen models. **Leave it off on Windows**: it needs Triton, which PyTorch on Windows does not have
 - **Sub-batching** - Also split batches by text length to reduce wasted GPU compute on padding (enabled by default)
 - **Min Sub-batch Size** - Minimum chunks per sub-batch before allowing a split (default: 4)
 - **Length Ratio** - Maximum longest/shortest text length ratio before forcing a sub-batch split (default: 5)
@@ -262,10 +244,10 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
 - **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Max Items/Batch, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
-- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
+- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)** (not tested with the real model in this release)
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
-- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It cannot hear a wrong stress, so listen to the lines that matter. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). With **Second Hearing** on (off by default) a clip that failed or is uncertain is heard once more with other settings first (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered. On by default. With the checks on, a final merge or export takes a clip only once its check passed or you accepted it. A clip that nobody heard, because Whisper could not run or its check did not end, is "unchecked": press **Check Clips**, or accept such clips with a note (**Accept unchecked** in the Editor); every start queues those still unheard (**Cancel** under **Check Clips** stops it). With the checks off every rendered clip counts as checked, also one that failed before, and a check that waits is dropped; what was heard stays in the Editor as information. Turning the checks on queues the clips that nobody heard at once, and the rule holds again. An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
+- **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It compares words only: it cannot hear a wrong stress, loud distortion passes, and a repeated word or ending often passes too ([what was measured](qualification/results/G6.md)). So listen to your book. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). With **Second Hearing** on (off by default) a clip that failed or is uncertain is heard once more with other settings first (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered. On by default. With the checks on, a final merge or export takes a clip only once its check passed or you accepted it. A clip that nobody heard, because Whisper could not run or its check did not end, is "unchecked": press **Check Clips**, or accept such clips with a note (**Accept unchecked** in the Editor); every start queues those still unheard (**Cancel** under **Check Clips** stops it). With the checks off every rendered clip counts as checked, also one that failed before, and a check that waits is dropped; what was heard stays in the Editor as information. Turning the checks on queues the clips that nobody heard at once, and the rule holds again. An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
 - **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
 - **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
@@ -286,7 +268,7 @@ Every script reply must reproduce its part of the book word for word. Words that
 
 **Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
 
-**Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
+**Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors. **Contextual Review** does the same and shows the LLM a number of entries on each side of every batch (**Context Window**, 1-12, default 4):
 1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
 2. Narration mixed into character entries is split out as NARRATOR
 3. Dialogue embedded in narrator entries is extracted as the correct speaker
@@ -319,7 +301,7 @@ Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of ano
 
 Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
 
-**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them. A corrected text of the same book counts as another book: its voices are cleared too, and the backup and the libraries have them.
+**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them. A corrected text of the same book counts as another book: its voices are cleared too, and the backup and the libraries have them. The cover picture of the M4B stays, also for another book: choose a new one before you export.
 
 **Saving:** the cards save themselves, and only the settings that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
 
@@ -377,7 +359,6 @@ The Editor's button, which renders as Batch (Fast) below does. The API also has 
 #### Batch (Fast)
 High-speed rendering that sends multiple lines to the TTS engine in a single batched call. Chunks are sorted by text length and processed in optimized sub-batches to minimize padding waste.
 
-- **3-6x real-time throughput** - With codec compilation enabled, large batches process at 3-6x real-time speed
 - **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
 - **Random seeds** - The lines of one batched call share one random seed; Drama 3 lines get one each
 - **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones are sequential
@@ -394,50 +375,18 @@ Lists every export with its date and length: finals and partial previews, and wh
 
 ## Performance
 
-### Recommended Settings for Batch Generation
+Measured on the tested PC (RTX 3060 12 GB). The four books are short:
 
-| Setting | Recommended | Notes |
-|---------|-------------|-------|
-| Compile Codec | `true` | 3-4x faster decoding after one-time warmup |
-| Max Items/Batch | 12 for 12 GB VRAM | Higher = more throughput, more VRAM |
-| Render Mode | Batch (Fast) | Uses batched TTS calls |
+| Book | Voices | Audio | Render |
+|------|--------|-------|--------|
+| Russian chapter, a voice per character | Drama 3, personas | 8.8 min | 15.8 min |
+| English story, a voice per character | Qwen3-TTS Base, personas and one supplied clip | 11.1 min | 19.0 min |
+| Russian chapter, one narrator | Qwen3-TTS Base, one designed voice | 14.9 min | 12.0 min |
+| English story, one narrator | Qwen preset voice | 12.5 min | 12.2 min |
 
-### Benchmarks
+The persona voices of a multi-voice book take 3 to 6 minutes more, the script and its review a few minutes.
 
-Tested on AMD RX 7900 XTX (24 GB VRAM, ROCm 6.3/7.2):
-
-| Configuration | Throughput |
-|--------------|------------|
-| Standard mode (sequential) | ~1x real-time |
-| Batch mode, no codec compile | ~2x real-time |
-| Batch mode + compile_codec | **3-6x real-time** |
-
-A 273-chunk audiobook (~54 minutes of audio) generates in approximately 16 minutes with batch mode and codec compilation enabled.
-
-### ROCm (AMD GPU) Notes
-
-> **Linux only.** AMD GPU acceleration requires ROCm 6.3+ on Linux. AMD GPUs on Windows run in CPU mode — see [GPU Compatibility](#gpu-compatibility).
-
-Alexandria automatically applies ROCm-specific optimizations when running on AMD GPUs:
-- **MIOpen fast-find mode** - Prevents workspace allocation failures that cause slow GEMM fallback
-- **Triton AMD flash attention** - Enables native flash attention for the whisper encoder
-- **triton_key compatibility shim** - Fixes `torch.compile` on pytorch-triton-rocm
-
-These are applied transparently and require no configuration.
-
-> **ROCm 7.x GPU downclocking fix:** ROCm 7.x has a regression where the GPU's DPM controller aggressively downclocks the shader engine between autoregressive generation steps, causing batch generation to slow to a crawl or appear to hang. The fix is to set the GPU power profile to COMPUTE, which enforces a minimum clock frequency floor:
->
-> ```bash
-> echo 5 | sudo tee /sys/class/drm/card1/device/pp_power_profile_mode
-> ```
->
-> This needs to be run once per boot (it does not persist across reboots). You can add it to your system startup or run it manually before launching Alexandria. To verify it's active, check for `COMPUTE*` in the output of:
->
-> ```bash
-> cat /sys/class/drm/card1/device/pp_power_profile_mode
-> ```
->
-> ROCm 6.x users and NVIDIA users are not affected.
+Settings: keep **Max Items/Batch** at 12 on a 12 GB card, keep **Compile Codec** off on Windows, and render with **Render Pending**, which renders in batches.
 
 ## Script Format
 
@@ -534,12 +483,12 @@ curl -X POST http://127.0.0.1:4200/api/config \
   -H "Content-Type: application/json" \
   -d '{
     "language": "English",
-    "llm": {"base_url": "...", "api_key": "...", "model_name": "..."},
+    "llm": {"base_url": "http://127.0.0.1:8080/v1", "api_key": "local", "model_name": "qwen4-35b-a3b"},
     "tts": {
       "device": "auto",
       "sub_batch_max_items": 12,
       "batch_seed": 12345,
-      "compile_codec": true,
+      "compile_codec": false,
       "sub_batch_enabled": true,
       "sub_batch_min_size": 4,
       "sub_batch_ratio": 5,
@@ -631,6 +580,11 @@ curl -X POST http://127.0.0.1:4200/api/jobs/job_id_here/cancel
 # Review script (fix attribution tags, misattributed lines, etc.); 409 while the lines were made from another book
 curl -X POST http://127.0.0.1:4200/api/review_script
 
+# The same with window_size entries shown on each side of every batch (1-12)
+curl -X POST http://127.0.0.1:4200/api/review_script_contextual \
+  -H "Content-Type: application/json" \
+  -d '{"window_size": 4}'
+
 # Check review status
 curl http://127.0.0.1:4200/api/status/review
 ```
@@ -639,9 +593,6 @@ curl http://127.0.0.1:4200/api/status/review
 ```bash
 # Get voices and config. The header X-Voices-Revision names the voices as they are now
 curl -i http://127.0.0.1:4200/api/voices
-
-# Parse voices from script
-curl -X POST http://127.0.0.1:4200/api/parse_voices
 
 # Save the voices of the named speakers; the others stay, and so do fields left out. 409 with voices_changed
 # when the revision is not that of the saved voices any more, 422 for a type that is not available in this
@@ -724,8 +675,10 @@ curl -X POST http://127.0.0.1:4200/api/merge \
 # Check rendered clips that were never checked, also while the clip checks are off (409 when the project has no lines).
 # The outputs of its job have the number of clips "checked", "failed", "uncertain" (the check cannot tell: listen to
 # them), "unchecked" and "invalidated" (the line was deleted or got another clip before the check, which is no failure);
-# the job is failed when clips could not be checked
-curl -X POST http://127.0.0.1:4200/api/check_clips
+# the job is failed when clips could not be checked. The body names the lines ({"uids": [...]}); {} means all of them
+curl -X POST http://127.0.0.1:4200/api/check_clips \
+  -H "Content-Type: application/json" \
+  -d '{}'
 
 # Accept clips as they are (failed, uncertain or unchecked), with a note. Each line names the take (clip_version) and the
 # check state that you saw; a line that has another one now is refused. Each acceptance holds for that take only, and one
@@ -842,7 +795,10 @@ curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
 # why not ("outdated")
 curl http://127.0.0.1:4200/api/exports
 
-# The same for the M4B audiobook
+# The M4B audiobook with chapters: start its job (all fields may be left out), then download it
+curl -X POST http://127.0.0.1:4200/api/merge_m4b \
+  -H "Content-Type: application/json" \
+  -d '{"title": "My Book", "author": "Name", "narrator": "Name", "year": "2026", "description": "", "per_chunk_chapters": false}'
 curl http://127.0.0.1:4200/api/audiobook_m4b --output audiobook.m4b
 
 # A preview (of "allow_partial"), or a final MP3 or M4B to listen to, also an outdated one: "path" of /api/exports
@@ -969,58 +925,50 @@ await run("/api/export_audacity");
 // Download zip from GET /api/export_audacity
 ```
 
-## Recommended LLM Models
+## LLM Models
 
-For script generation, non-thinking models work best:
-- **Qwen3-next** (80B-A3B-instruct) - Excellent JSON output and instruct directions
-- **Gemma3** (27B recommended) - Strong JSON output and instruct directions
-- **Qwen2.5** (any size) - Reliable JSON output
-- **Qwen3** (non-thinking variant)
-- **Llama 3.1/3.2** - Good character distinction
-- **Mistral/Mixtral** - Fast and reliable
+Tested: **Qwen4-35B-A3B** (Unsloth UD-Q4_K_M) with llama.cpp, thinking off, as the notebook starts it. Non-thinking models work best. These are not tested with this release:
+
+- **Qwen3-next** (80B-A3B-instruct)
+- **Gemma3** (27B)
+- **Qwen2.5**, **Qwen3** (non-thinking variant)
+- **Llama 3.1/3.2**
+- **Mistral/Mixtral**
 
 **Thinking models** (DeepSeek-R1, GLM4-air, etc.) can interfere with JSON output. If you must use one, add `<think>` to the **Banned Tokens** field in Setup to disable thinking mode.
 
 ## Troubleshooting
 
 ### Script generation fails
-- Check LLM server is running and accessible
+- Check that the LLM server is running (with the notebook: `.local_run/llama_server.log`)
 - Verify model name matches what's loaded
 - Try a different model - some struggle with JSON output
 
 ### Model download fails or is very slow
-- TTS models (~3.5 GB each) are downloaded from Hugging Face on first use
-- If downloads are slow or fail due to network restrictions (common in mainland China), set a Hugging Face mirror before launching:
-  - Set the environment variable `HF_ENDPOINT=https://hf-mirror.com` before starting the app
-  - Or in Pinokio, add it to start.js `env` field: `env: { HF_ENDPOINT: "https://hf-mirror.com" }`
+- The models download from Hugging Face on first use
+- If downloads are slow or fail due to network restrictions (common in mainland China), set the environment variable `HF_ENDPOINT=https://hf-mirror.com` before you start the app
 - If you hit rate limits, create a free [Hugging Face account](https://huggingface.co/join) and set `HF_TOKEN` to your access token
 - Downloads resume automatically if interrupted — just restart the app
 
 ### TTS generation fails
-- Check the Pinokio terminal for model loading errors
-- Ensure sufficient VRAM (16+ GB recommended for bfloat16)
-- Check voice_config.json has valid settings for all speakers
-- For clone voices, the voice card names a reference clip that cannot be used; check that the transcript is accurate
+- Read the log of the render on the page, and the app's log
+- For clone voices with Drama 3, its server must run: `GET /api/readiness?features=drama3` says whether it does
+- Close other programs that use the GPU
+- A speaker without a usable voice is refused before the render, with the reason. For a clone voice, check the reference clip and its transcript
 
 ### Slow batch generation
-- Enable **Compile Codec** in Setup (adds warmup time but 3-4x faster after)
 - Increase **Max Items/Batch** if VRAM allows
-- Use **Batch (Fast)** render mode instead of Standard
-- If you see MIOpen warnings on AMD, these are handled automatically
+- Render with **Render Pending**, not one line at a time
 
 ### Out of memory errors
 - Reduce **Max Items/Batch**; a line that runs out of memory alone needs a shorter text or a lower **Max New Tokens**
 - Close other GPU-intensive applications
 
-### Broken or tiny MP3 files (428 bytes)
-Conda's bundled ffmpeg on Windows often lacks the MP3 encoder (libmp3lame). Alexandria now detects this and automatically falls back to WAV, but if you want MP3 output:
-- Install ffmpeg with MP3 support: `conda install -c conda-forge ffmpeg`
-- Or remove conda's ffmpeg to use your system one: `conda remove ffmpeg`
-- Verify with: `ffmpeg -encoders 2>/dev/null | grep mp3`
+### An MP3 or M4B export fails
+ffmpeg needs the encoders `libmp3lame` and `aac`. Conda's ffmpeg on Windows often lacks the first; the notebook's Step 2 installs one that has both. `GET /api/readiness?features=export` checks it.
 
 ### Audio quality issues
-- Use 5-15 second clear reference audio for cloning
-- Avoid background noise in reference samples
+- Use a clear reference clip without background noise (up to 30 s for Drama 3)
 - Try different seeds for custom voices
 
 ### Mojibake characters in output
@@ -1072,7 +1020,6 @@ Alexandria/
 │   ├── review_prompts.py      # Review prompt loader (prompts/<language>/review_prompts.txt)
 │   ├── persona_prompts.py     # Persona prompt loader (prompts/<language>/persona_prompts.txt)
 │   ├── project.py             # Chunk management & batch generation
-│   ├── parse_voices.py        # Voice extraction
 │   ├── script_stages.py       # What a script and its review were made from
 │   ├── server_process.py      # Local notebook: which process a server is, and how to stop only that one
 │   ├── stage_plan.py          # Local notebook: the stages that a choice needs, and the memory and disk of each
@@ -1088,6 +1035,7 @@ Alexandria/
 ├── lora_datasets/             # LoRA training datasets (not available in this release; gitignored)
 ├── lora_models/               # Trained LoRA adapters (not available in this release; gitignored)
 ├── prompts/                   # LLM prompts for script generation, review and personas, per language
+├── qualification/             # The checks of this release and their results
 ├── alexandria_local_steps_run.ipynb # Local single-GPU notebook (Windows)
 ├── alexandria_colab_run.ipynb # Google Colab notebook
 ├── install.js                 # Pinokio installer

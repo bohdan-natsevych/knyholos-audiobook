@@ -34,7 +34,7 @@ module.exports = {
   }, {
     method: "notify",
     params: {
-      html: "Installation Complete! Click 'Start' to launch the application."
+      html: "Installation Complete! Click 'Start' to launch the application.<br>This launcher was not tested with this release. The tested way is the notebook alexandria_local_steps_run.ipynb (see the README)."
     }
   }]
 }
