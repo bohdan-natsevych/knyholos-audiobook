@@ -1,0 +1,11 @@
+{
+ "RESUME": true,
+ "REVIEW": "none",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Aiden",
+ "BOOK": "qualification/books/book4_gift_of_the_magi.txt",
+ "LANGUAGE": "English",
+ "NARRATION": "single",
+ "VOICE_SOURCE": "preset",
+ "CLONE_ENGINE": "qwen"
+}

@@ -1,0 +1,11 @@
+{
+ "RESUME": true,
+ "REVIEW": "none",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Ryan",
+ "BOOK": "qualification/books/mixed_heading.txt",
+ "LANGUAGE": "English",
+ "NARRATION": "multi",
+ "VOICE_SOURCE": "personas",
+ "CLONE_ENGINE": "drama3"
+}

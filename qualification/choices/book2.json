@@ -1,0 +1,13 @@
+{
+ "RESUME": true,
+ "REVIEW": "ordinary",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Ryan",
+ "BOOK": "qualification/books/book2 The Gift of the Magi é.epub",
+ "LANGUAGE": "English",
+ "NARRATION": "multi",
+ "VOICE_SOURCE": "personas",
+ "CLONE_ENGINE": "qwen",
+ "SUPPLIED_SPEAKER": "DELLA",
+ "SUPPLIED_VOICE": "qualification/voices/en.wav"
+}

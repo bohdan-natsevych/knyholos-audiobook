@@ -1,0 +1,11 @@
+{
+ "RESUME": true,
+ "REVIEW": "contextual",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Ryan",
+ "BOOK": "qualification/books/book1_pikovaya_dama_ch1.txt",
+ "LANGUAGE": "Russian",
+ "NARRATION": "multi",
+ "VOICE_SOURCE": "personas",
+ "CLONE_ENGINE": "drama3"
+}

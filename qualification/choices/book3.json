@@ -1,0 +1,14 @@
+{
+ "RESUME": true,
+ "REVIEW": "none",
+ "SAVED_VOICE": "ask",
+ "PRESET_VOICE": "Ryan",
+ "BOOK": "qualification/books/book3_pikovaya_dama_ch3.md",
+ "LANGUAGE": "Russian",
+ "NARRATION": "single",
+ "VOICE_SOURCE": "designed_once",
+ "CLONE_ENGINE": "qwen",
+ "NARRATOR_NAME": "Белкин",
+ "DESCRIPTION": "A man in his forties with a soft, deep voice, an unhurried reader of classic prose.",
+ "SAMPLE": "Вечером в доме зажгли свечи, и разговор понемногу оживился. Хозяйка разливала чай, её брат листал старый альбом с видами южных городов, а гости вспоминали, кто где бывал в молодости. За окном шёл мелкий осенний дождь, и никому не хотелось уходить. Часы в передней пробили девять, потом десять, а беседа всё продолжалась."
+}
