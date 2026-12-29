@@ -743,22 +743,23 @@ def _confirmed_keys(confirmed, language):
 
 
 @functools.lru_cache(maxsize=1 << 14)
-def _judged_by(expected, heard, language, whole, confirmed=()):
+def _judged_by(expected, heard, language, whole, confirmed=(), all_heard=False):
     """(the CheckResult of judge, ((identifier, heard form), ...): the confirmed hearings by which alone the transcript
     says identifiers of the line), of hearings `confirmed` ((identifier, (heard form, ...)), ...)."""
     compared = _compared(expected, heard, language, dict(confirmed))
-    return _verdict(compared, whole), tuple(dict.fromkeys(tuple(pl.by) for pl in compared.placed if pl.by))
+    return _verdict(compared, whole, all_heard=all_heard), tuple(dict.fromkeys(tuple(pl.by) for pl in compared.placed if pl.by))
 
 
 def _frozen(confirmed):
     return tuple((identifier, tuple(forms)) for identifier, forms in confirmed.items())
 
 
-def judge(expected, heard, language, whole, confirmed=None):
+def judge(expected, heard, language, whole, confirmed=None, all_heard=False):
     """The CheckResult of the stored transcript `heard` of a clip of `expected`, None when it passes, as its check
     judges it (`whole`: whole_line_problem, else ending_problem), with the hearings `confirmed` for the book. The clip's
-    length is not stored, so "too long" is not judged: a take that its check passed or found uncertain is not too long."""
-    result = _judged_by(expected, heard, language, whole, _frozen(confirmed or {}))[0]
+    length is not stored, so "too long" is not judged: a take that its check passed or found uncertain is not too long.
+    `all_heard`: ending_problem."""
+    result = _judged_by(expected, heard, language, whole, _frozen(confirmed or {}), all_heard)[0]
     return result and dict(result)
 
 
@@ -773,9 +774,10 @@ def settled_check(text, check, confirmed):
     if not rests and not (unsure and confirmed):
         return check
     asked = text, check["heard"], check["language"], check["policy"] == "whole_line"
-    result, relied = _judged_by(*asked, _frozen(confirmed))
+    all_heard = check.get("all_heard", False)
+    result, relied = _judged_by(*asked, _frozen(confirmed), all_heard)
     if result and result["outcome"] == "failed":    # a confirmed hearing never makes a clip fail
-        result, relied = _judged_by(*asked)
+        result, relied = _judged_by(*asked, all_heard=all_heard)
     relied = [list(pair) for pair in relied]
     if not rests and relied == mine:
         return check
@@ -799,7 +801,8 @@ def hearing_to_confirm(text, check, confirmed):
         if pl.unit.kind == "id" and not pl.said and min(pl.unit.tokens) == check["at"] and pl.heard:
             identifier, form = pl.unit.written, " ".join(compared.raw_heard[t] for t in sorted(pl.heard))
             more = {**confirmed, identifier: [*confirmed.get(identifier, []), form]}
-            return (identifier, form) if judge(text, heard, language, whole, more) is None else None
+            passes = judge(text, heard, language, whole, more, check.get("all_heard", False)) is None
+            return (identifier, form) if passes else None
     return None
 
 
@@ -832,7 +835,8 @@ def _ends_early(compared):
 
 
 def _heard_from(compared):
-    """The first line word that the ending check judges: the transcript of the clip's last seconds is taken to begin
+    """The first line word that the ending check judges when the clip was longer than what was heard of it: the
+    transcript of its last seconds is taken to begin
     as many line words before its longest stretch of line words as it has real heard words before that stretch."""
     inserted = {compared.exp[pl.index] for pl in compared.placed if not pl.heard}
     real = [word not in inserted for word in compared.got]
@@ -847,18 +851,19 @@ def _heard_from(compared):
     return max(0, i1 - sum(real[:j1]))
 
 
-def ending_problem(expected, heard, language=None):
+def ending_problem(expected, heard, language=None, all_heard=False):
     """The CheckResult of the ending check of a clip whose last seconds are heard as `heard`, None when it passes:
     "ends early" (_ending_heard), else "identifier" and then "protected word" (uncertain, _problems) inside the heard
-    part (_heard_from). Words before it are not judged."""
-    return _verdict(_compared(expected, heard, language), whole=False)
+    part (_heard_from). Words before it are not judged. `all_heard`: those seconds are the whole clip, so `heard` begins
+    at the line's first word and the whole line is judged."""
+    return _verdict(_compared(expected, heard, language), whole=False, all_heard=all_heard)
 
 
-def _verdict(compared, whole, too_long=False):
+def _verdict(compared, whole, too_long=False, all_heard=False):
     """The CheckResult of the whole-line check (whole_line_problem) or of the ending check (ending_problem)."""
     if whole:
         return _judged(compared, lambda c: _whole_line_problem(c, too_long))
-    return _judged(compared, lambda c: _ends_early(c) or _uncertain(_problems(c, _heard_from(c))))
+    return _judged(compared, lambda c: _ends_early(c) or _uncertain(_problems(c, 0 if all_heard else _heard_from(c))))
 
 
 def _judged(compared, problem):
@@ -1189,11 +1194,12 @@ def _problems(compared, start=0):
 _STATE_ORDER = ("uncertain", "missing", "extra", "similar", "same", "before")
 
 
-def compare_words(expected, heard, language=None, whole=True, confirmed=None):
+def compare_words(expected, heard, language=None, whole=True, confirmed=None, all_heard=False):
     """Word-by-word comparison of a line with the transcript of its clip, for review, as the check compares them
     (_compared), so what made the check fail or be uncertain is what is marked. `whole`: the transcript is of the
     whole clip (the whole-line check), else of its last seconds (the ending check), which judges only its heard part
-    (_heard_from): the words before it are "before". `confirmed`: the hearings confirmed for the book.
+    (_heard_from): the words before it are "before", unless they are the whole clip (`all_heard`, ending_problem).
+    `confirmed`: the hearings confirmed for the book.
 
     Returns (line, heard): lists of [word as written, state]. States: "same" (a number or identifier said in any
     of its forms too); "similar" (a fuzzy match, e.g. a misheard name); "missing" (a line word not heard); "extra"
@@ -1214,7 +1220,7 @@ def compare_words(expected, heard, language=None, whole=True, confirmed=None):
             for k in range(min(i2 - i1, j2 - j1)):
                 if _ratio(exp[i1 + k], got[j1 + k]) >= LAST_WORD_MATCH:
                     exp_state[i1 + k] = got_state[j1 + k] = "similar"
-    start = 0 if whole else _heard_from(compared)
+    start = 0 if whole or all_heard else _heard_from(compared)
     exp_state[:start] = ["before"] * start
     first_heard = min((j1 + max(0, start - i1) for op, i1, i2, j1, j2 in ops if op == "equal" and i2 > start),
                       default=len(got))
@@ -1260,12 +1266,18 @@ def second_verdict(first, ok, heard, result):
     return False, heard, check_result("uncertain", result["kind"], result["at"])
 
 
+class WholeClipTranscript(str):
+    """A transcript of all of its clip that the ending check heard (ending_problem, `all_heard`): the clip was no longer
+    than the window. Keep that with a stored transcript (chunk["check"]["all_heard"])."""
+
+
 def check_clip(path, text, language, whole=False, decoding="default"):
     """(ok, transcript heard, CheckResult or None when ok) for a clip of `text`, spoken in
     `language` (a name in config_store.LANGUAGE_CODES).
 
     whole=False hears the clip's last seconds and checks only its ending (ending_problem); a clip that ends early in
-    the first window is heard again in the second (TAIL_WINDOWS_SECONDS), and any other result is final.
+    the first window is heard again in the second (TAIL_WINDOWS_SECONDS), and any other result is final. The transcript
+    of a window that covers the clip is a WholeClipTranscript.
     whole=True hears the whole clip (whole_line_problem). `decoding`: ref_check.DECODINGS."""
     import soundfile as sf
 
@@ -1275,15 +1287,16 @@ def check_clip(path, text, language, whole=False, decoding="default"):
         heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits, decoding=decoding)
         result = whole_line_problem(text, heard, seconds, language)
         return result is None, heard, result
-    heard, result = "", None
+    heard, result, all_heard = "", None, False
     for n, window in enumerate(TAIL_WINDOWS_SECONDS):
         if n and seconds <= window:
             break  # this window would hear the same audio again
+        all_heard = seconds <= window
         heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits, decoding=decoding)
-        result = ending_problem(text, heard, language)
+        result = ending_problem(text, heard, language, all_heard)
         if result is None or result["kind"] != "ends early":
             break
-    return result is None, heard, result
+    return result is None, WholeClipTranscript(heard) if all_heard else heard, result
 
 
 @dataclass(frozen=True)
@@ -1388,7 +1401,8 @@ class ClipChecker:
         ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default")
         if ok or not job.second_hearing or not hears_again(result):
             return ok, heard, result, 1
-        if result["kind"] == "identifier" and judge(job.text, heard, job.language, whole, self._confirmed_fn()) is None:
+        if result["kind"] == "identifier" and judge(job.text, heard, job.language, whole, self._confirmed_fn(),
+                                                    isinstance(heard, WholeClipTranscript)) is None:
             return ok, heard, result, 1
         with self._cond:
             if self._dropped:

@@ -71,11 +71,12 @@ def _is_structural_text(text):
 # "pending" / "checking": a job of the ClipChecker hears it (or it waits for the voice settings, _waiting_checks), never
 # otherwise (_settle_checks); "passed" / "failed" / "uncertain": what was heard (for the last two "reason" is the kind of
 # the clip_check.CheckResult and "at" the index of the first line word involved; "language" and "policy" are those it was
-# heard in and by, which its review compares by; "confirmed" [[identifier, heard form]] the confirmed hearings that the
-# verdict rests on, _settle_hearings); "unverified": nobody heard it (checks
-# off, the checker could not run, or its check did not end; "error" says why the checker could not run); "exempt": the
-# policy of its route does not check such a line. "accepted" {"take", "at", "note", "state"} is the user's word that this
-# take may go into a final, given while its check was in "state". The render's outcome is the row's "status".
+# heard in and by, which its review compares by; "all_heard" (only when true) that "heard" is of the whole clip although
+# the ending check heard it (clip_check.WholeClipTranscript); "confirmed" [[identifier, heard form]] the confirmed
+# hearings that the verdict rests on, _settle_hearings); "unverified": nobody heard it (checks off, the checker could not
+# run, or its check did not end; "error" says why the checker could not run); "exempt": the policy of its route does not
+# check such a line. "accepted" {"take", "at", "note", "state"} is the user's word that this take may go into a final,
+# given while its check was in "state". The render's outcome is the row's "status".
 HEARD_WRONG = ("failed", "uncertain")
 CHECKS_OFF = "the clip checks are off"
 NOT_CHECKED = "its check did not end"
@@ -1128,6 +1129,8 @@ class ProjectManager:
         else:
             found = {"state": result["outcome"], "reason": result["kind"], "at": result["at"], "heard": heard,
                      "language": job.language, "policy": job.policy, "hearings": hearings}
+        if isinstance(found.get("heard"), clip_check.WholeClipTranscript):
+            found.update(heard=str(found["heard"]), all_heard=True)
         heard_row = {"text": job.text, "status": "done", "clip_version": check["take"],
                      "check": {**new_check(None, check["take"]), "accepted": check.get("accepted"), **found}}
         self._settle_hearings([heard_row])
@@ -1536,7 +1539,8 @@ class ProjectManager:
         text = spoken_text(chunk, check["language"])
         confirmed = self.confirmed_hearings() if clip_check.find_identifiers(text) else {}
         line, heard = clip_check.compare_words(text, check["heard"], check["language"],
-                                               whole=check["policy"] == "whole_line", confirmed=confirmed)
+                                               whole=check["policy"] == "whole_line", confirmed=confirmed,
+                                               all_heard=check.get("all_heard", False))
         found = None if self._why_not_acceptable(chunk) else clip_check.hearing_to_confirm(text, check, confirmed)
         confirmable = found and {"identifier": found[0], "heard": found[1]}
         return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),

@@ -9087,6 +9087,85 @@ class NumberUnitTests(unittest.TestCase):
             with self.subTest(line=line, heard=heard):
                 self.assertEqual(_kind(clip_check.ending_problem(line, heard, language)), "protected word")
 
+    def test_a_clip_heard_whole_is_judged_from_the_lines_first_word(self):
+        # A negation lost at the start: the transcript of all of a clip begins at the line's first word, that of the last
+        # seconds of a longer clip somewhere inside the line. As written, glued, a letter less and misheard.
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        short, long = os.path.join(out, "short.wav"), os.path.join(out, "long.wav")
+        sf.write(short, np.zeros(16000 * 5, dtype=np.float32), 16000)
+        sf.write(long, np.zeros(16000 * 21, dtype=np.float32), 16000)
+        for language, line, variants in (
+                ("English", "Don\u2019t you like me just as well, anyhow?",
+                 ("You like me just as well, anyhow?", "Youlike me just as well, anyhow?",
+                  "Yo like me just as well, anyhow?", "You'd like me just as well, anyhow?")),
+                ("English", "Don\u2019t make any mistake, Dell, he said, about me.",
+                 ("Make any mistake, Dell, he said, about me.", "Makeany mistake, Dell, he said, about me.",
+                  "Mak any mistake, Dell, he said, about me.", "Take any mistake, Dell, he said, about me.")),
+                ("Russian", "Не было ничего кроме ударов сердца.",
+                 ("Было ничего кроме ударов сердца.", "Былоничего, кроме ударов сердца.",
+                  "Был ничего, кроме ударов сердца.", "Били ничего, кроме ударов сердца.")),
+                ("Russian", "Не имело значения, что все эти годы прошли.",
+                 ("Имело значения, что все эти годы прошли.", "Имелозначения, что все эти годы прошли.",
+                  "Имел значения, что все эти годы прошли.", "Умела значения, что все эти годы прошли."))):
+            for heard in variants:
+                with self.subTest(line=line, heard=heard), \
+                        mock.patch.object(ref_check, "transcribe", return_value=heard):
+                    ok, got, result = clip_check.check_clip(short, line, language)
+                    self.assertEqual((ok, got, _kind(result)), (False, heard, "protected word"))
+                    self.assertIsInstance(got, clip_check.WholeClipTranscript)
+                    ok, got, result = clip_check.check_clip(long, line, language)
+                    self.assertEqual(result, clip_check.ending_problem(line, heard, language))
+                    self.assertNotIsInstance(got, clip_check.WholeClipTranscript)
+            # The line heard as written passes.
+            with self.subTest(line=line), mock.patch.object(ref_check, "transcribe", return_value=line):
+                self.assertEqual(clip_check.check_clip(short, line, language), (True, line, None))
+
+    def test_the_second_window_of_a_short_clip_is_a_part_of_it(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        path = os.path.join(out, "clip.wav")
+        sf.write(path, np.zeros(16000 * 15, dtype=np.float32), 16000)
+        line = "Don\u2019t make any mistake, Dell, he said, about me."
+        with mock.patch.object(ref_check, "transcribe", side_effect=["Make any", "mistake, Dell, he said, about me."]):
+            ok, heard, _ = clip_check.check_clip(path, line, "English")
+        self.assertTrue(ok)
+        self.assertNotIsInstance(heard, clip_check.WholeClipTranscript)
+
+    def test_a_stored_transcript_of_a_whole_clip_is_judged_again_as_it_was_heard(self):
+        line, heard = "Not once did KRRJ-1211 stop there.", "Once did K R R J twelve ten stop there."
+        # A check without "all_heard", as one of the last seconds or made before there was one: the start is not judged.
+        cut = _heard_check(line, heard, "English", whole=False)
+        whole = {**cut, "all_heard": True}
+        identifier, form = clip_check.hearing_to_confirm(line, cut, {})
+        confirmed = {identifier: [form]}
+        self.assertEqual(clip_check.settled_check(line, cut, confirmed)["state"], "passed")
+        self.assertIsNone(clip_check.hearing_to_confirm(line, whole, {}))
+        settled = clip_check.settled_check(line, whole, confirmed)
+        self.assertEqual((settled["state"], settled["reason"], settled["at"], settled["all_heard"]),
+                         ("uncertain", "protected word", 0, True))
+        # Taken back, the hearing leaves the verdict that the transcript alone gives.
+        self.assertEqual(clip_check.settled_check(line, settled, {})["reason"], "identifier")
+        for all_heard, first in ((False, "before"), (True, "uncertain")):
+            words = clip_check.compare_words(line, heard, "English", whole=False, all_heard=all_heard)[0]
+            self.assertEqual(words[0], ["Not", first])
+
+    def test_the_second_hearing_of_a_whole_clip_judges_it_from_the_first_word(self):
+        # A take that passes with the confirmed hearings is not heard again; this one does not: its negation is lost.
+        line, heard = "Not once did KRRJ-1211 stop there.", "Once did K R R J twelve ten stop there."
+        confirmed = {"KRRJ-1211": ["K R R J twelve ten"]}
+        for transcript, hearings in ((heard, 1), (clip_check.WholeClipTranscript(heard), 2)):
+            results = []
+
+            def check(path, text, language, whole, decoding="default"):
+                return False, transcript, clip_check.check_result("uncertain", "identifier", 3)
+            checker = clip_check.ClipChecker(lambda job, *result: results.append(result), check_fn=check,
+                                             confirmed_fn=lambda: confirmed)
+            checker.submit(clip_check.CheckJob("u", "a.wav", "t", "qwen_base", "English", "ending", None, line,
+                                               second_hearing=True))
+            self.assertTrue(checker.wait())
+            self.assertEqual(results[0][-1], hearings)
+
     def test_the_second_window_only_answers_an_early_end(self):
         # Finding 2: a result of the first window other than "ends early" is final.
         out = tempfile.mkdtemp()
@@ -21617,6 +21696,24 @@ class ClipCheckRenderTests(unittest.TestCase):
         # It compares as the check did, whatever the voices are now.
         utils.atomic_json_write({}, self.pm.voice_config_path)
         self.assertEqual(self.pm.clip_review(uid_at(self.pm, 1))[0]["line"][0], ["Second", "uncertain"])
+
+    def test_a_clip_heard_whole_keeps_that_with_its_check(self):
+        """Its review and whatever judges the stored transcript again see the start of the line, as the check did."""
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result)
+        lines = {**dict(enumerate(self.LINES)), 0: "Not the first line is fine."}
+        chunks = self.pm.load_chunks()
+        self.pm.update_chunk(chunks[0]["uid"], {"text": lines[0]})
+
+        def hear(path, **kwargs):
+            return next(lines[n] for n, c in enumerate(chunks) if c["uid"] in os.path.basename(path)).replace("Not the", "The")
+        with mock.patch.object(ref_check, "transcribe", side_effect=hear), contextlib.redirect_stdout(io.StringIO()):
+            self._render()
+        chunks = self.pm.load_chunks()
+        check = chunks[0]["check"]
+        self.assertEqual((check["state"], check["reason"], check["all_heard"], check["policy"]),
+                         ("uncertain", "protected word", True, "ending"))
+        self.assertIs(type(check["heard"]), str)
+        self.assertEqual(self.pm.clip_review(chunks[0]["uid"])[0]["line"][0], ["Not", "uncertain"])
 
     def test_old_result_cannot_finish_a_new_take(self):
         """A check of an old take that ends or is cancelled after the line was rendered again to the same path, with
