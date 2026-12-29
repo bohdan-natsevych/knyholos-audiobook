@@ -13979,7 +13979,7 @@ class ProjectApiTests(ProjectAppCase):
                     reply = asyncio.run(self.app.delete_chunk(uid_at(self.pm, 1)))
                     self.run_tasks(tasks)
                     asyncio.run(self.app.restore_chunk(self.app.ChunkRestoreRequest(
-                        chunk=reply["deleted"], after_uid=reply["after_uid"])))
+                        chunk=reply["deleted"], after_uid=reply["after_uid"], before_uid=reply["before_uid"])))
                     self.assertIn(failed + "The lines changed while the export was starting: start it again.",
                                   self.logs(task))
                     self.assertEqual(self.pm.exports.read(), {"final": {}, "preview": {}})
@@ -14240,7 +14240,7 @@ class ProjectApiTests(ProjectAppCase):
         for name, call in self.renders().items():
             with self.subTest(name, voice=None):
                 self.assertEqual(self.refused_reply(call)["route_errors"], errors)
-        relabelled = app.relabel_speaker(app.RelabelRequest(old="B", new="A"))
+        relabelled = app.relabel_speaker(app.RelabelRequest(old="B", new="A", uids=uids_at(self.pm, (0, 1))))
         self.assertEqual(asyncio.run(relabelled)["changed"], 1)
         self.assertEqual((list(asyncio.run(app.get_routes())), self.errors()), (["A"], {}))
 
@@ -14487,7 +14487,7 @@ class ProjectApiTests(ProjectAppCase):
         for name, clear in (("speaker ok", lambda: self.app.set_chunk_speaker_ok(
                                 uid_at(self.pm, 1), self.app.SpeakerOkRequest())),
                             ("relabel", lambda: self.app.relabel_speaker(
-                                self.app.RelabelRequest(old="NARRATOR", new="B")))):
+                                self.app.RelabelRequest(old="NARRATOR", new="B", uids=[uid_at(self.pm, 1)])))):
             with self.subTest(name):
                 uid = self.fallback_root()
                 self.assertEqual(self.pm.text_check()["fallback_rows"], [uid])
@@ -14639,7 +14639,7 @@ class ProjectApiTests(ProjectAppCase):
             "confirm hearing": lambda: app.confirm_hearing(uid, seen),
             "take back hearing": lambda: app.take_back_hearing(uid, seen),
             "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
-            "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B")),
+            "relabel": lambda: app.relabel_speaker(app.RelabelRequest(old="A", new="B", uids=[uid])),
             "approve": lambda: app.approve_text_discrepancies(app.TextApprovalRequest(ids=["x"], note="fine")),
             "render": lambda: app.generate_chunk_endpoint(uid, self.render_request(), tasks),
             "batch": lambda: app.generate_batch_endpoint(batch, tasks),
@@ -14654,14 +14654,18 @@ class ProjectApiTests(ProjectAppCase):
                 "check review": ("GET", f"{line}/check_review", None),
                 "accept": ("POST", "/api/chunks/accept", {"takes": {uid: {"take": "t2", "state": "failed"}}, "note": "fine"}),
                 "speaker ok": ("POST", f"{line}/speaker_ok", {"ok": True}),
-                "restore": ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": uid})}
+                "restore": ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": uid}),
+                "relabel": ("POST", "/api/speakers/relabel", {"old": "A", "new": "C", "uids": [uid]})}
 
     def test_a_request_about_a_line_that_is_gone_changes_nothing(self):
         gone = uid_at(self.pm, 1)
         self.pm.delete_chunk(gone)
         self.pm.insert_chunk(uid_at(self.pm, 0))    # another line has its position now
         before, details = self.read("chunks.json"), set()
-        for name, request in self.line_requests(gone).items():
+        # The first line of other lines, and a relabel of one line that is there and one that is not.
+        first = ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": None, "before_uid": gone})
+        both = ("POST", "/api/speakers/relabel", {"old": "A", "new": "C", "uids": [uid_at(self.pm, 0), gone]})
+        for name, request in {**self.line_requests(gone), "restore the first line": first, "relabel both": both}.items():
             with self.subTest(name):
                 reply = self.request(*request)
                 self.assertEqual((reply.status_code, reply.json().get("line_gone")), (409, True), reply.text)
@@ -14671,7 +14675,6 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(len(details), 1)
         self.assertRegex(details.pop(), "no longer in the script.*nothing was changed.*[Ll]oad the lines again")
         os.remove(self.app.CHUNKS_PATH)     # a new script has no rows yet
-        first = ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": None})
         for name, request in {**self.line_requests(gone), "restore the first line": first}.items():
             with self.subTest(name, rows=None):
                 reply = self.request(*request)
@@ -14685,7 +14688,7 @@ class ProjectApiTests(ProjectAppCase):
                                                  language="English", policy="ending"))
         uid = rows[1]["uid"]
         changes = {"edit": {"text": "Edited."}, "render": {"status": "done"}, "accept": {"status": "done"},
-                   "speaker ok": {"speaker_ok": True}, "check review": {}}
+                   "speaker ok": {"speaker_ok": True}, "check review": {}, "relabel": {"speaker": rows[1]["speaker"]}}
 
         def contents(lines):
             return [{k: v for k, v in line.items() if k != "id"} for line in lines]
@@ -14723,7 +14726,8 @@ class ProjectApiTests(ProjectAppCase):
             with self.subTest(index):
                 reply = self.request("DELETE", f"/api/chunks/{before[index]['uid']}").json()
                 self.assertEqual(reply["after_uid"], before[index - 1]["uid"] if index else None)
-                body = {"chunk": reply["deleted"], "after_uid": reply["after_uid"]}
+                self.assertEqual(reply["before_uid"], None if index else before[1]["uid"])
+                body = {"chunk": reply["deleted"], "after_uid": reply["after_uid"], "before_uid": reply["before_uid"]}
                 self.assertEqual(self.request("POST", "/api/chunks/restore", body).json(), {"status": "ok", "total": 3})
                 self.assertEqual(self.pm.load_chunks(), before)
 
@@ -16010,7 +16014,7 @@ class RenderByUidTests(ProjectAppCase):
 
                 def insert():
                     self.pm.insert_chunk("u0")
-                    self.pm.restore_chunk(None, {"uid": "first", "speaker": "A", "text": "New.", "status": "pending"})
+                    self.pm.restore_chunk(None, {"uid": "first", "speaker": "A", "text": "New.", "status": "pending"}, "u0")
                 self.engine.during["One."] = insert
                 results = self.render(path)
                 self.assertEqual(self.engine.texts, list(self.TEXTS))

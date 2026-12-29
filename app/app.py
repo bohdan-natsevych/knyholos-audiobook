@@ -2034,13 +2034,15 @@ async def get_chunks(request: Request, since: Optional[str] = None):
 
 class ChunkRestoreRequest(BaseModel):
     chunk: dict
-    after_uid: Optional[str]    # None: before the first line
+    after_uid: Optional[str]    # None: before the first line, which is then `before_uid`
+    before_uid: Optional[str] = None
 
 @app.post("/api/chunks/restore")
 async def restore_chunk(request: ChunkRestoreRequest):
-    """Put a deleted line back; `deleted` and `after_uid` of the delete reply say what and where."""
+    """Put a deleted line back; `deleted`, `after_uid` and `before_uid` of the delete reply say what and where."""
     _require_lines_kept()
-    return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk))}
+    return {"status": "ok", "total": len(project_manager.restore_chunk(request.after_uid, request.chunk,
+                                                                       request.before_uid))}
 
 class SeenTake(BaseModel):
     """A line's take (clip_version) and the state of its check, as the user saw them."""
@@ -2122,7 +2124,8 @@ async def delete_chunk(uid: str):
     if result is None:
         raise HTTPException(status_code=400, detail="Cannot delete chunk (last remaining chunk)")
     deleted, after_uid, chunks = result
-    return {"status": "ok", "deleted": deleted, "after_uid": after_uid, "total": len(chunks)}
+    return {"status": "ok", "deleted": deleted, "after_uid": after_uid,
+            "before_uid": None if after_uid else chunks[0]["uid"], "total": len(chunks)}
 
 @app.post("/api/chunks/{uid}/generate")
 async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_tasks: BackgroundTasks):
@@ -2500,13 +2503,15 @@ async def set_chunk_speaker_ok(uid: str, request: SpeakerOkRequest):
 class RelabelRequest(BaseModel):
     old: str
     new: str
+    uids: LineUids      # the lines labelled `old` that the user saw
 
 @app.post("/api/speakers/relabel")
 async def relabel_speaker(request: RelabelRequest):
-    """CLAUDE CODE: Give every Editor line labelled `old` the label `new`."""
+    """CLAUDE CODE: Give those of the lines `uids` that are labelled `old` the label `new`. The uids tell these lines
+    from those of another book, which can have the same labels."""
     _require_lines_kept()
     try:
-        changed = project_manager.relabel_speaker(request.old, request.new)
+        changed = project_manager.relabel_speaker(request.old, request.new, request.uids)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"status": "ok", "changed": changed}

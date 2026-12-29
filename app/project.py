@@ -1477,8 +1477,9 @@ class ProjectManager:
             self._write_lines(chunks)
             return chunk
 
-    def relabel_speaker(self, old, new):
-        """Give every line labelled `old` the label `new`; returns how many changed.
+    def relabel_speaker(self, old, new, uids=None):
+        """Give every line labelled `old`, or those of them in `uids`, the label `new`; returns how many changed.
+        Raises LineGone when one of `uids` is gone.
         Lines whose render failed become pending; done lines stay done until refresh_stale finds their
         clip's voice changed (another label of the same voice keeps the clip). The one narrator
         of a book is still known under the new label (utils.read_narration)."""
@@ -1486,10 +1487,11 @@ class ProjectManager:
         if not new or new == old:
             raise ValueError("The new label must differ from the old one and not be empty")
         with self._chunks_lock:
-            if not os.path.exists(self.chunks_path):
-                return 0
-            chunks, narration = self._read_chunks(), read_narration(self.root_dir)
-            changed = [c for c in chunks if c["speaker"] == old]
+            chunks = self._read_chunks() if os.path.exists(self.chunks_path) else []
+            if set(uids or ()) - {c["uid"] for c in chunks}:
+                raise LineGone
+            narration = read_narration(self.root_dir)
+            changed = [c for c in chunks if c["speaker"] == old and (uids is None or c["uid"] in uids)]
             for chunk in changed:
                 chunk["speaker"] = new
                 chunk.pop("speaker_ok", None)
@@ -1864,9 +1866,9 @@ class ProjectManager:
             self._write_lines(chunks)
             return deleted, after_uid, chunks
 
-    def restore_chunk(self, after_uid, chunk_data):
-        """Put a deleted line back after the line `after_uid`, or before the first one (None). Returns the new list.
-        Raises LineGone when that line is gone, or no line is left.
+    def restore_chunk(self, after_uid, chunk_data, before_uid=None):
+        """Put a deleted line back after the line `after_uid`, or with None before `before_uid`, which was the second
+        line then. Returns the new list. Raises LineGone when that line is gone.
 
         CLAUDE CODE: The render or clip check that a line waits for may have ended while the
         line was deleted: it comes back with the status of its clip (_release), and a check that nobody hears any more
@@ -1877,12 +1879,8 @@ class ProjectManager:
         if (chunk_data.get("status") == "generating" or cut_off) and (lines := self._lines_now()) is not None:
             lines.read_references(self._references_in_use)
         with self._chunks_lock:
-            if after_uid is not None:
-                chunks, before = self._find_line(after_uid)
-            elif os.path.exists(self.chunks_path):
-                chunks, before = self._read_chunks(), -1
-            else:
-                raise LineGone
+            chunks, place = self._find_line(before_uid if after_uid is None else after_uid)
+            place += after_uid is not None
 
             chunk_data = {**chunk_data, "speaker": get_speaker(chunk_data)}
             if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
@@ -1898,7 +1896,7 @@ class ProjectManager:
             jobs = (self._unheard_check_jobs([chunk_data], lines)[0]
                     if requeue and lines is not None and self._unheard(chunk_data)
                     and (chunk_data["uid"], chunk_data["clip_version"]) not in queued else [])
-            chunks.insert(before + 1, chunk_data)
+            chunks.insert(place, chunk_data)
 
             # Re-number all IDs
             for i, chunk in enumerate(chunks):

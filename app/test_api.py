@@ -1823,7 +1823,11 @@ def test_requests_about_a_line_that_is_gone():
                "render": post(f"{gone}/generate", json=with_voices()), "review": get(f"{gone}/check_review"),
                "accept": post("/api/chunks/accept", json={"takes": {uid: {"take": "x", "state": "unverified"}}, "note": "x"}),
                "speaker ok": post(f"{gone}/speaker_ok", json={"ok": True}),
-               "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid})}
+               "restore": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": uid}),
+               "restore the first line": post("/api/chunks/restore", json={"chunk": {"text": "nope"}, "after_uid": None,
+                                                                           "before_uid": uid}),
+               "relabel": post("/api/speakers/relabel", json={"old": get("/api/chunks").json()[0]["speaker"], "new": "nope",
+                                                              "uids": [get("/api/chunks").json()[0]["uid"], uid]})}
     for name, r in replies.items():
         assert_status(r, 409, name)
         if r.json() != replies["edit"].json() or r.json()["line_gone"] is not True \
@@ -1898,12 +1902,15 @@ def test_speaker_ok_round_trip():
 
 def test_relabel_speaker():
     # A label no line has: nothing changes.
-    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": f"{TEST_PREFIX}other"})
+    uids = [line["uid"] for line in get("/api/chunks").json()]
+    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": f"{TEST_PREFIX}other", "uids": uids})
     assert_status(r, 200)
     if r.json().get("changed") != 0:
         raise TestFailure(f"Expected changed=0, got {r.json()}")
-    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": " "})
+    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": " ", "uids": uids})
     assert_status(r, 400, "an empty new label must be rejected")
+    r = post("/api/speakers/relabel", json={"old": "A", "new": "B"})
+    assert_status(r, 422, "a relabel must name its lines")
 
 
 def test_labels_have_no_outer_spaces():
@@ -1914,7 +1921,8 @@ def test_labels_have_no_outer_spaces():
         assert_status(r, 200)
         if r.json()["speaker"] != label or label not in get("/api/routes").json():
             raise TestFailure(f"The label was stored as {r.json()['speaker']!r}")
-        r = post("/api/speakers/relabel", json={"old": f"{label} ", "new": f" {speaker} "})
+        uids = [line["uid"] for line in get("/api/chunks").json() if line["speaker"] == label]
+        r = post("/api/speakers/relabel", json={"old": f"{label} ", "new": f" {speaker} ", "uids": uids})
         assert_status(r, 200)
         if r.json()["changed"] != 1 or get("/api/chunks").json()[0]["speaker"] != speaker:
             raise TestFailure(f"The relabel did not find the line: {r.json()}")
@@ -2149,7 +2157,7 @@ def test_delete_chunk():
         raise TestFailure(f"The reply does not say which line was deleted from where: {data}")
 
     # Save deleted chunk for restore test
-    shared["deleted_chunk"] = {"chunk": data["deleted"], "after_uid": data["after_uid"]}
+    shared["deleted_chunk"] = {"chunk": data["deleted"], "after_uid": data["after_uid"], "before_uid": data["before_uid"]}
 
 
 def test_restore_chunk():
@@ -2177,7 +2185,12 @@ def test_restore_chunk():
     # Before the first line, too; then delete it, so we leave chunks as we found them
     restored = f"/api/chunks/{deleted['chunk']['uid']}"
     assert_status(delete(restored), 200)
-    assert_status(post("/api/chunks/restore", json={**deleted, "after_uid": None}), 200)
+    first = {**deleted, "after_uid": None}
+    r = post("/api/chunks/restore", json={**first, "before_uid": f"{TEST_PREFIX}gone"})
+    assert_status(r, 409, "a first line of other lines")
+    if r.json().get("line_gone") is not True:
+        raise TestFailure(f"Unexpected answer: {r.text}")
+    assert_status(post("/api/chunks/restore", json={**first, "before_uid": get("/api/chunks").json()[0]["uid"]}), 200)
     if get("/api/chunks").json()[0]["uid"] != deleted["chunk"]["uid"]:
         raise TestFailure("The line is not back before the first one")
     assert_status(delete(restored), 200)
@@ -2991,7 +3004,7 @@ def test_interrupted_open_blocks_work():
             ("/api/chunks/accept", {"json": {"takes": seen_takes(get("/api/chunks").json()[:1]), "note": "x"}}),
             (line_url(0, "/confirm_hearing"), {"json": {"take": "t", "identifier": "KR-7", "heard": "care seven"}}),
             (line_url(0, "/speaker_ok"), {"json": {"ok": True}}),
-            ("/api/speakers/relabel", {"json": {"old": "A", "new": "B"}}),
+            ("/api/speakers/relabel", {"json": {"old": "A", "new": "B", "uids": []}}),
             ("/api/text_check/approve", {"json": {"ids": ["x"], "note": "x"}}),
             (line_url(0, "/generate"), {"json": with_voices()}),
             ("/api/generate_batch", {"json": with_lines([])}),

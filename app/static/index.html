@@ -3113,8 +3113,6 @@
 
         // CLAUDE CODE: For lines that were or may have been replaced.
         function reloadLines() {
-            // The server refuses to put a line back after one that is gone, but any lines have a first place.
-            if (_lastDeleted?.after_uid === null) _lastDeleted = null;
             if (document.getElementById('editor-tab').style.display !== 'none') loadChunks(true);
             else drawRows('');
         }
@@ -3325,7 +3323,7 @@
                 const res = await fetch(`/api/chunks/${encodeURIComponent(uid)}`, { method: 'DELETE' });
                 await API._handleError(res);
                 const data = await res.json();
-                offerUndo({ chunk: data.deleted, after_uid: data.after_uid });
+                offerUndo({ chunk: data.deleted, after_uid: data.after_uid, before_uid: data.before_uid });
                 await loadChunks(true);
             } catch (e) {
                 showLineError('Failed to delete line', e);
@@ -3821,14 +3819,14 @@
             const entered = prompt(`New label for every line of ${old}:`, old);
             const label = (entered || '').trim();
             if (!label || label === old) return;
-            const count = cachedChunks.filter(c => c.speaker === old).length;
-            if (!await showConfirm(`Relabel ${count} line(s) from ${old} to ${label}?`)) return;
+            const uids = cachedChunks.filter(c => c.speaker === old).map(c => c.uid);
+            if (!await showConfirm(`Relabel ${uids.length} line(s) from ${old} to ${label}?`)) return;
             try {
-                const result = await API.post('/api/speakers/relabel', { old, new: label });
+                const result = await API.post('/api/speakers/relabel', { old, new: label, uids });
                 showToast(`Relabelled ${result.changed} line(s) to ${label}`, 'success');
                 await loadChunks(true);
             } catch (e) {
-                showToast('Relabel failed: ' + e.message, 'error');
+                showLineError('Relabel failed', e);
             }
         };
 
