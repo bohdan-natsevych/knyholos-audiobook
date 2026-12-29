@@ -132,9 +132,10 @@ def refused_files(check, fakes, work):
         app.write("config.json", json.dumps(old).encode())
         app.restart()
         # After a start no list of lines is known, so a batch render is refused for that before the settings are read.
-        wrong = refused(app, start, 409, lambda name: "" if name in ("render", "render fast") else "config.json is invalid")
-        check(f"config.json with {setting} {value}, at a start: {len(start)} requests that need it are refused (409, which file),"
-              " no job, no file: faults", wrong, {})
+        unknown = dict.fromkeys(("render", "render fast"), "The lines changed since they were loaded")
+        wrong = refused(app, start, 409, lambda name: unknown.get(name, "config.json is invalid"))
+        check(f"config.json with {setting} {value}, at a start: {len(start) - len(unknown)} kinds of work are refused for the file (409,"
+              f" which file), the {len(unknown)} batch renders because no list of lines is known, no job, no file: faults", wrong, {})
         check("  the setting that the page names", [p.split(":")[0] for p in app.send("GET", "/api/config").json()["problems"]], [setting])
     app.write("config.json", json.dumps(config).encode())
     app.restart()
@@ -330,9 +331,10 @@ def made_again(check, fakes, work):
         until_heard(app)
         bodies = [a for a in fakes.asked[asked:] if a["server"] == "drama3" and a["text"] != PROBE]
         needs = [uid for uid in uids if len(re.findall(r"\w+", texts[uid])) > 0]
-        check(f"{what}: rendered, with these fields, and heard in this language",
+        check(f"{what}: rendered, with these fields, and exactly these clips heard, in this language",
               (job["state"], Counter(a["text"] for a in bodies) == Counter(texts[uid] for uid in uids),
-               {key: {a["body"][key] for a in bodies} for key in sent}, len(fakes.heard) - heard >= len(needs),
+               {key: {a["body"][key] for a in bodies} for key in sent},
+               Counter(h["text"] for h in fakes.heard[heard:]) == Counter(texts[uid] for uid in needs),
                {h["language"] for h in fakes.heard[heard:]}, Counter(line["status"] for line in app.lines())),
               ("succeeded", True, {key: {value} for key, value in sent.items()}, True,
                {config_store.LANGUAGE_CODES[language]}, Counter(done=len(texts))))

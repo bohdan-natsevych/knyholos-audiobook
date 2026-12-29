@@ -4,11 +4,13 @@ the requests of a page that still shows another book. Projects are made through 
   <python> -B qualification/g1_state.py [--work DIR] [CASE...]"""
 import contextlib
 import glob
+import hashlib
 import json
 import os
 import random
 import re
 import socket
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -82,13 +84,36 @@ def project(app):
                       and not re.fullmatch(rf"{CLIPS}|\.stage_run\.json", rel)}, **shown}
 
 
+def differences(found, expected):
+    """What of two projects (project) differs; of the files, which."""
+    return [key if key != "files" else f"files {changed(expected['files'], found['files'])[:6]}"
+            for key in sorted(expected.keys() | found.keys()) if found.get(key) != expected.get(key)]
+
+
 def compare(check, what, app, expected):
     """The working project is the one of `expected` (project), file by file and as the app shows it."""
-    found = project(app)
-    different = [key if key != "files" else f"files {changed(expected['files'], found['files'])[:6]}"
-                 for key in expected.keys() | found.keys() if found.get(key) != expected.get(key)]
+    different = differences(project(app), expected)
     return check(f"{what}: {len(expected['files'])} files, {len(expected['lines'])} lines, their voices, exports and settings"
                  " are those that were saved", different, [])
+
+
+# What a project holds besides the lines, voices and exports. The app makes these in runs that a case does not do.
+EXTRA_FILES = ("recognition_variants.json", "character_guide.json", "persona_lines.json", "persona_progress.json",
+               "persona_refs/NARRATOR.json", "review_progress.json", "review_result.json", "m4b_cover.jpg")
+
+
+def extras(app):
+    """Give the working project each of EXTRA_FILES, with content of its own book: the cover through the app, the others
+    written as the app would hold them."""
+    book = os.path.basename(app.json("state.json")["input_file_path"])
+    source = app.get("/api/config")["source_id"]
+    os.makedirs(app.path("persona_refs"), exist_ok=True)
+    content = {"recognition_variants.json": {"KR-7": [book]}, "character_guide.json": {"source_id": source, "guide": [{"label": book}]}}
+    for rel in EXTRA_FILES[:-1]:
+        app.write(rel, json.dumps(content.get(rel, {"of": f"{rel} of {book}"}), ensure_ascii=False).encode())
+    cover = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0x{hashlib.sha256(book.encode()).hexdigest()[:6]}:s=64x64",
+                            "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-"], capture_output=True, check=True).stdout
+    app.post("/api/m4b_cover", files={"file": ("cover.jpg", cover, "image/jpeg")})
 
 
 def strangers(app, other):
@@ -98,10 +123,13 @@ def strangers(app, other):
     found = [f"uid {uid} twice" for uid, n in uids.items() if n > 1]
     found += [f"uid {uid}" for uid in uids if uid in other["uids"]]
     found += [f"clip {line['audio_path']}" for line in lines if any(uid in (line.get("audio_path") or "") for uid in other["uids"])]
-    for name in ("chunks.json", "annotated_script.json", "voice_config.json", "state.json", "exports/exports.json", "text_check.json"):
+    for name in ("chunks.json", "annotated_script.json", "voice_config.json", "state.json", "exports/exports.json", "text_check.json",
+                 *EXTRA_FILES[:-1]):
         if os.path.isfile(app.path(name)):
             text = app.read(name).decode()
             found += [f"{name} names {mark}" for mark in other["marks"] if json.dumps(mark, ensure_ascii=False)[1:-1] in text]
+    digests = app.digests()
+    found += [f"{rel} is that of the other book" for rel in EXTRA_FILES if digests.get(rel) in other.get("extras", ())]
     missing = [line["audio_path"] for line in lines if line.get("audio_path") and not os.path.isfile(app.path(line["audio_path"]))]
     return found + [f"missing {path}" for path in missing]
 
@@ -110,7 +138,9 @@ def marks(app):
     """What only this book has: its uids, its folder in uploads/ and its reference clips."""
     source = app.get("/api/config")["source_id"]
     clips = {voice["ref_audio"] for voice in app.json("voice_config.json").values() if voice.get("ref_audio")}
-    return {"uids": {line["uid"] for line in app.lines()}, "marks": {source, *clips}}
+    digests = app.digests()
+    return {"uids": {line["uid"] for line in app.lines()}, "marks": {source, *clips},
+            "extras": {digests[rel] for rel in EXTRA_FILES if rel in digests}}
 
 
 def save(app, name, overwrite=False):
@@ -123,27 +153,101 @@ def open_project(app, name):
 
 # --- Projects -------------------------------------------------------------------------------------------------------------
 
+def line_faults(expected, found):
+    """How the lines `found` differ from the lines `expected` (both as GET /api/chunks gives them), line by line by uid."""
+    want, got = ({line["uid"]: line for line in lines} for lines in (expected, found))
+    faults = [f"{uid} is gone" for uid in want.keys() - got.keys()] + [f"{uid} is new" for uid in got.keys() - want.keys()]
+    faults += [f"line {got[uid]['id']}: {key} is {got[uid].get(key)!r}, not {want[uid].get(key)!r}" for uid in want.keys() & got.keys()
+               for key in sorted(want[uid].keys() | got[uid].keys()) if want[uid].get(key) != got[uid].get(key)]
+    if not faults and list(want) != list(got):
+        faults.append("the order of the lines is another")
+    return faults
+
+
+class Editor:
+    """Sends changes of single lines. After each, the lines must be those before it with exactly what was sent; what
+    differs is in `faults`."""
+
+    def __init__(self, app):
+        self.app, self.lines, self.faults = app, app.lines(), []
+
+    def change(self, uid, **fields):
+        self.app.post(f"/api/chunks/{uid}", fields)
+        line = self.lines[self._row(uid)]
+        if line["status"] == "done" and fields.keys() & {"text", "instruct", "speaker"}:
+            line["status"] = "pending"      # its clip is of other words
+            line.pop("error", None)
+        line.update(fields)
+        if "text" in fields:
+            line["has_word"] = True
+        self._compare(f"{', '.join(fields)} of line {line['id']}")
+
+    def insert(self, after):
+        """The uid of the new line, which the app names."""
+        row = self._row(after)
+        self.app.post(f"/api/chunks/{after}/insert")
+        uid = self.app.lines()[row + 1]["uid"]
+        self.lines.insert(row + 1, {"uid": uid, "speaker": self.lines[row]["speaker"], "text": "", "instruct": "", "status": "pending",
+                                    "audio_path": None, "check_blocks": False, "has_word": False})
+        self._compare(f"a line inserted after line {row}")
+        return uid
+
+    def delete(self, uid):
+        gone = self.lines.pop(self._row(uid))
+        reply = self.app.ok("DELETE", f"/api/chunks/{uid}")["deleted"]
+        if reply["text"] != gone["text"]:
+            self.faults.append(f"the delete of line {gone['id']} replied with another line")
+        self._compare(f"line {gone['id']} deleted")
+
+    def _row(self, uid):
+        return next(n for n, line in enumerate(self.lines) if line["uid"] == uid)
+
+    def _compare(self, what):
+        for n, line in enumerate(self.lines):
+            line["id"] = n
+        found = self.app.lines()
+        self.faults += [f"{what}: {fault}" for fault in line_faults(self.lines, found)]
+        self.lines = found
+
+
 def make_edits(app):
     """What a person changes in the Editor: a direction, a pause, a relabel, a line inserted and one deleted with its text
-    moved into the next, and an approved difference with the book. Returns the lines as they must stay."""
-    lines = app.lines()
-    app.post(f"/api/chunks/{lines[13]['uid']}", {"instruct": "Slowly, with a smile."})
-    app.post(f"/api/chunks/{lines[14]['uid']}", {"pause_after": 900})
-    app.post(f"/api/chunks/{lines[-1]['uid']}", {"speaker": lines[17]["speaker"]})
-    app.post(f"/api/chunks/{lines[14]['uid']}/insert")
-    new = app.lines()[15]
-    app.post(f"/api/chunks/{new['uid']}", {"text": "Конец первой сцены.", "speaker": "NARRATOR"})
-    gone = app.ok("DELETE", f"/api/chunks/{lines[3]['uid']}")["deleted"]
-    app.post(f"/api/chunks/{lines[4]['uid']}", {"text": f"{gone['text']} {lines[4]['text']}"})
+    moved into the next, and an approved difference with the book. Returns how the lines differ, after each, from those
+    before it with exactly what was sent."""
+    editor = Editor(app)
+    lines = [dict(line) for line in editor.lines]
+    editor.change(lines[13]["uid"], instruct="Slowly, with a smile.")
+    editor.change(lines[14]["uid"], pause_after=900)
+    editor.change(lines[-1]["uid"], speaker=lines[17]["speaker"])
+    editor.change(editor.insert(lines[14]["uid"]), text="Конец первой сцены.", speaker="NARRATOR")
+    editor.delete(lines[3]["uid"])
+    editor.change(lines[4]["uid"], text=f"{lines[3]['text']} {lines[4]['text']}")
     differences = app.get("/api/text_check")["discrepancies"]
     app.post("/api/text_check/approve", {"ids": [d["id"] for d in differences], "note": "a line of the reader"})
-    return app.lines()
+    return editor.faults + [f"the approval: {fault}" for fault in line_faults(editor.lines, app.lines())]
+
+
+def lines_and_clips(app):
+    """{uid: (the line, the sha256 of the file of its clip)}."""
+    digests = app.digests()
+    return {line["uid"]: (line, digests.get(line.get("audio_path"))) for line in app.lines()}
+
+
+def only_these(check, what, app, asked, work):
+    """Run `work`, which may change the lines `asked` (uids): the others, and their clips, stay the same."""
+    before = lines_and_clips(app)
+    result = work()
+    after = lines_and_clips(app)
+    check(f"{what}: of the {len(before.keys() - set(asked))} lines that were not asked for, those that changed or whose clip did",
+          sorted(uid for uid in before.keys() | after.keys() if uid not in asked and before.get(uid) != after.get(uid))[:8], [])
+    return result
 
 
 def finished_project(app, book=RU_BOOK):
     app.upload(book)
     app.make_script()
     app.make_voices()
+    extras(app)
     app.render()
     app.finish()
 
@@ -171,12 +275,21 @@ def round_trip(check, fakes, work):
     watch("script", app.make_script)
     watch("read", app.lines)
     watch("voices", app.make_voices)
-    edited = watch("edit", lambda: make_edits(app))
+    extras(app)
+    check("each edit changes what it sent, and no other line", watch("edit", lambda: make_edits(app)), [])
+    edited = app.lines()
     keep("a_edited")
-    watch("render", lambda: app.render(range(30)))
+
+    def render(positions, what):
+        asked = [line["uid"] for n, line in enumerate(app.lines()) if n in positions]
+        only_these(check, what, app, asked, lambda: watch("render", lambda: app.render(positions)))
+
+    def export(what):
+        only_these(check, what, app, [], lambda: watch("export", app.finish))
+    render(range(30), "the render of 30 lines of A")
     keep("a_partly")
-    watch("render", lambda: app.render(range(30, len(edited))))
-    watch("export", app.finish)
+    render(range(30, len(edited)), "the render of the rest of A")
+    export("the finals of A")
     keep("a_completed")
     a = marks(app)
     check("the four projects of A: (lines, rendered lines, current finals)",
@@ -192,11 +305,16 @@ def round_trip(check, fakes, work):
     watch("read", app.lines)
     check("the script of B has no voice of A", [v["name"] for v in app.get("/api/voices") if v["has_voice"]], [])
     watch("voices", app.make_voices)
-    watch("render", app.render)
-    watch("export", app.finish)
+    extras(app)
+    render(range(len(app.lines())), "the render of B")
+    export("the finals of B")
     keep("b")
     b = marks(app)
     check("nothing of A is in the project of B", strangers(app, a), [])
+    held = {name: {rel.removeprefix(f"projects/{name}/files/") for rel in app.digests() if rel.startswith(f"projects/{name}/files/")}
+            for name in saved}
+    check(f"of the {len(EXTRA_FILES)} other files of a project, those that each saved one holds",
+          {name: len(files & set(EXTRA_FILES)) for name, files in held.items()}, {**dict.fromkeys(saved, len(EXTRA_FILES)), "a_empty": 0})
 
     order = ["a_partly", "b", "a_empty", "a_completed", "b", "a_edited", "a_completed", "a_partly", "b"]
     for name in order:
@@ -211,8 +329,9 @@ def round_trip(check, fakes, work):
         if name != "a_empty":
             check(f"open {name}: no uid twice, and nothing of the other book", strangers(app, b if name[0] == "a" else a), [])
 
-    line = app.lines()[2]
-    watch("edit", lambda: app.post(f"/api/chunks/{line['uid']}", {"instruct": "An edit that nobody saved."}))
+    editor = Editor(app)
+    watch("edit", lambda: editor.change(editor.lines[2]["uid"], instruct="An edit that nobody saved."))
+    check("that edit changes what it sent, and no other line", editor.faults, [])
     unsaved = project(app)
     backup = watch("open", lambda: open_project(app, "a_partly"))["backup"]
     app.restart()
@@ -220,7 +339,7 @@ def round_trip(check, fakes, work):
     watch("open", lambda: open_project(app, backup))
     compare(check, "the backup that an open made, with the unsaved edit", app, unsaved)
     watch("open", lambda: open_project(app, "a_partly"))
-    watch("render", lambda: app.render(range(30, len(edited))))
+    render(range(30, len(edited)), "a_partly goes on")
     check("a_partly goes on: every line has a clip", {line["status"] for line in app.lines()}, {"done"})
     check(f"{watch.operations} operations: the files that one changed and may not", watch.outside, {})
     check("the files of the second app, which had B open meanwhile", changed(idle, other.digests()), [])
@@ -242,6 +361,16 @@ def sizes(app, pattern):
     return found
 
 
+def stuck(app):
+    """Whether an upload waits for a file in use: its journal is there, and a temporary file of a write stays."""
+    def temporary():
+        return {*sizes(app, ".tmp_*"), *sizes(app, "exports/.tmp_*")}
+    if not os.path.exists(app.path(".project_open.json")) or not (first := temporary()):
+        return False
+    time.sleep(0.2)
+    return bool(first & temporary())
+
+
 def in_background(work):
     """`work` in a thread; what it raises is expected, since its app is killed."""
     def quiet():
@@ -258,7 +387,7 @@ def kill_clip_store(check, fakes, work):
     app.upload(RU_BOOK)
     app.make_script()
     app.make_voices()
-    make_edits(app)
+    check("each edit changes what it sent, and no other line", make_edits(app), [])
     save(app, "before")
     prior, texts = project(app), [line["text"] for line in app.lines()]
     fakes.delay["drama3"] = 0.15
@@ -378,7 +507,8 @@ def kill_save(check, fakes, work):
             kept["one"] += state == one
             kept["two"] += state == two
             if state != one and (state != two or kind != "over" or hit):
-                wrong.append(f"{what}: prior is not the project that was saved")
+                wrong.append(f"{what}, hit {bool(hit)}: prior is not the project that was saved; it differs from the old one in "
+                             f"{differences(state, one)}, from the new one in {differences(state, two)}")
             if finished:
                 app.ok("DELETE", "/api/projects/new")
     check(f"kills that hit the save, by its unfinished folder ({tries} kills; a save takes {took * 1000:.0f} ms)", dict(hits),
@@ -397,6 +527,7 @@ def kill_open(check, fakes, work):
     app.post("/api/config", ENGLISH)
     app.make_script()
     app.make_voices()
+    extras(app)
     app.render(range(12))
     save(app, "b")
     refused, wrong, hits, mixed = {}, [], Counter(), 0
@@ -471,7 +602,8 @@ def corrupt(check, fakes, work):
     requests_ = {
         "lines": ("GET", "/api/chunks", None), "voices": ("GET", "/api/voices", None), "routes": ("GET", "/api/routes", None),
         "text check": ("GET", "/api/text_check?force=true", None), "speaker checks": ("GET", "/api/speaker_checks", None),
-        "edit": ("POST", f"/api/chunks/{uid}", {"instruct": "x"}), "delete": ("DELETE", f"/api/chunks/{uid}", None),
+        "edit": ("POST", f"/api/chunks/{uid}", {"instruct": "x"}), "insert": ("POST", f"/api/chunks/{uid}/insert", None),
+        "delete": ("DELETE", f"/api/chunks/{uid}", None),
         "relabel": ("POST", "/api/speakers/relabel", {"old": "NARRATOR", "new": "N", "uids": page["uids"]}),
         "save voices": ("POST", "/api/save_voice_config", {"revision": page["voice_revision"], "voices": {"NARRATOR": {"seed": 5}}}),
         "render": ("POST", "/api/generate_batch", page), "render one": ("POST", f"/api/chunks/{uid}/generate", {"voice_revision": page["voice_revision"]}),
@@ -479,10 +611,10 @@ def corrupt(check, fakes, work):
         "merge": ("POST", "/api/merge", {}), "exports": ("GET", "/api/exports", None),
         "impact": ("POST", "/api/config/impact", {"language": "English"}), "save": ("POST", "/api/projects/save", {"name": "damaged"}),
         "status": ("GET", "/api/project/status", None)}
-    # Which of them need the file: all the others work without it.
-    uses = {"chunks.json": {"lines", "voices", "routes", "text check", "speaker checks", "edit", "delete", "relabel", "render", "render one",
-                            "personas", "merge", "exports", "impact", "save", "status"},
-            "voice_config.json": {"lines", "voices", "routes", "save voices", "render", "render one", "personas", "review", "merge",
+    # Which of them need the file; the others work without it.
+    uses = {"chunks.json": {"lines", "voices", "routes", "text check", "speaker checks", "edit", "insert", "delete", "relabel", "render", "render one",
+                            "personas", "review", "merge", "exports", "impact", "save", "status"},
+            "voice_config.json": {"lines", "voices", "routes", "speaker checks", "edit", "save voices", "render", "render one", "personas", "review", "merge",
                                   "exports", "impact", "save", "status"}}
     shapes = {"chunks.json": [b"{}", b"[1, 2]", b'[{"uid": "a", "text": 5, "speaker": "NARRATOR"}]'],
               "voice_config.json": [b"[]", b'{"NARRATOR": 5}', b'{"NARRATOR": {"type": "clone", "ref_audio": 7, "ref_text": "x"}}']}
@@ -505,6 +637,12 @@ def corrupt(check, fakes, work):
                 check(f"{file}, {how}, {when}: of the {len(reads)} requests that need it, those that go on, or do not say which file",
                       answers, {})
                 check(f"{file}, {how}, {when}: changed files", changed(before, app.digests()), [])
+                others = {}
+                for name in sorted(requests_.keys() - reads, key=lambda name: (name == "delete", name)):
+                    reply = app.send(*requests_[name][:2], requests_[name][2])
+                    if reply.status_code != 200:
+                        others[name] = (reply.status_code, reply.text[:150])
+                check(f"{file}, {how}, {when}: of the {len(requests_) - len(reads)} requests that do not need it, those refused", others, {})
                 open_project(app, "good")
                 compare(check, f"{file}, {how}, {when}: the saved project opened", app, good)
 
@@ -529,11 +667,11 @@ def corrupt(check, fakes, work):
 
 
 def failed_upload(check, fakes, work):
-    """Uploads that fail: a broken EPUB, no text, a name that cannot be kept, a cut connection, a kill, a file in use."""
+    """Uploads that fail: a broken EPUB, no text, a name that cannot be kept, a cut connection, a file in use, a kill."""
     app = App(work / "app", fakes)
     finished_project(app)
     save(app, "good")
-    good, before = project(app), app.digests()
+    good, before, page = project(app), app.digests(), app.lists()
     epub = EN_BOOK.read_bytes()
     for what, name, data in (("half an EPUB", "half.epub", epub[:len(epub) // 2]), ("an EPUB that is a text", "text.epub", b"No zip."),
                              ("an empty EPUB", "empty.epub", b""), ("a name that is too long", "x" * 250 + ".txt", b"One day."),
@@ -549,21 +687,47 @@ def failed_upload(check, fakes, work):
     check("a connection cut in the middle: no file changes", changed(before, app.digests()), [])
     compare(check, "after them the project", app, good)
 
-    results = []
-    for file in ("voice_config.json", "state.json", "exports/exports.json") * 2:
-        with in_use(app.path(file)):
-            request = in_background(lambda: app.upload(EN_BOOK))
-            until("the upload waits for the file", lambda: sizes(app, ".tmp_*") or sizes(app, "exports/.tmp_*"))
-            app.kill()
-        request.join(30)
-        new_state = app.json("state.json")["input_file_path"].endswith(".txt") and "Magi" in app.json("state.json")["input_file_path"]
-        app.start()
-        status = app.get("/api/project/status")
-        backup = next(p["name"] for p in app.get("/api/projects") if p["kind"] == "auto")
-        open_project(app, backup)
-        results.append((file, new_state, status["error"], project(app) == good, [rel for rel in app.digests() if ".tmp" in rel or ".incoming/" in rel]))
-    check("the app killed in an upload: (held file, whether B is the book, an error, the backup is the whole project, what is left)", results,
-          [(file, False, None, True, []) for file in ("voice_config.json", "state.json", "exports/exports.json") * 2])
+    # An upload that stops after its backup: with a file of the project held by another program, without and with a kill.
+    held = ["voice_config.json", "state.json", "exports/exports.json"]
+    results, texts = [], set()
+    for how, files in (("an error", [*held, "recognition_variants.json"]), ("a kill", held * 2)):
+        for file in files:
+            what = f"{how} at {file}"
+            with in_use(app.path(file)):
+                if how == "an error":
+                    reply = app.send("POST", "/api/upload", files={"file": (EN_BOOK.name, epub)})
+                    check(f"{what}: 500, and the reply names a backup to open and the cause",
+                          (reply.status_code, "open the backup auto-" in reply.text, "Cause: " in reply.text), (500, True, True))
+                else:
+                    request = in_background(lambda: app.upload(EN_BOOK))
+                    until("the upload waits for the file", lambda: stuck(app))
+                    app.kill()
+                    request.join(30)
+            if how == "a kill":
+                app.start()
+            journal = app.get("/api/project/status")["interrupted_open"] or {}
+            backup = journal.get("backup")
+            said = (journal.get("upload"), journal.get("revision") == backup, str(backup).startswith("auto-"))
+            refused = True
+            for method, path, body in (("POST", "/api/upload", None), ("POST", "/api/generate_batch", page),
+                                       ("POST", f"/api/chunks/{page['uids'][3]}", {"instruct": "x"}), ("POST", "/api/merge", {}),
+                                       ("POST", "/api/projects/save", {"name": "mix"}), ("DELETE", f"/api/projects/{backup}", None)):
+                reply = app.send(method, path, body, **({"files": {"file": (EN_BOOK.name, epub)}} if path == "/api/upload" else {}))
+                refused &= reply.status_code == 409 and "Replacing the book by" in reply.text and str(backup) in reply.text
+                texts.add(reply.json().get("detail", "").replace(str(backup), "<backup>"))
+            open_project(app, backup)
+            results.append((what, said, refused, app.get("/api/project/status")["interrupted_open"], project(app) == good,
+                            [rel for rel in app.digests() if ".tmp" in rel or ".incoming/" in rel]))
+    check("after each: (what, what the app says to open: (upload, its backup, automatic), other work refused, the journal and "
+          "the project once that is opened, what is left)", results,
+          [(what, (EN_BOOK.name, True, True), True, None, True, []) for what, *_ in results])
+    check(f"the {len(results)} uploads stopped at: {len(held) + 1} held files with an error, {len(held)} twice with a kill", len(results), 10)
+    print("         the refusals:", *sorted(texts), sep="\n           ")
+    reply = app.upload(EN_BOOK)
+    check("then the upload goes through: no journal, a backup, no voice",
+          (app.get("/api/project/status")["interrupted_open"], reply["backup"].startswith("auto-"), app.json("voice_config.json")),
+          (None, True, {}))
+    open_project(app, "good")
     compare(check, "the prior revision", app, good)
 
 
@@ -607,34 +771,47 @@ def stale_tab(check, fakes, work):
     app.make_script()
     app.make_voices()
     app.render(range(10))
+    save(app, "b")
+    open_project(app, "b")      # which forgets the lists that were sent of A
     app.get("/api/text_check")      # the first one writes its file
     voices = app.json("voice_config.json")      # a reference of B whose text waits for the user, as the one of A did
     voices["NARRATOR"]["ref_check"] = {"ref_audio": voices["NARRATOR"]["ref_audio"], "best": 0, "takes": []}
     app.write("voice_config.json", json.dumps(voices, ensure_ascii=False).encode())
     speakers = {line["speaker"] for line in app.lines()}
     check("a label that both books have", "NARRATOR" in speakers, True)
+    now = app.lists()
 
     uid = page["uids"][3]
     line, voices = f"/api/chunks/{uid}", {"revision": page["voice_revision"], "voices": {"NARRATOR": {"seed": 5}}}
+    # Each with why it is refused: a mark of a 409 reply, or (status, words of the reply).
     stale = {
-        "POST /api/chunks/{uid}": (line, {"text": "Of A."}), "DELETE /api/chunks/{uid}": (line, None),
-        "POST /api/chunks/{uid}/insert": (f"{line}/insert", None),
-        "POST /api/chunks/{uid}/generate": (f"{line}/generate", {"voice_revision": page["voice_revision"]}),
-        "POST /api/chunks/{uid}/speaker_ok": (f"{line}/speaker_ok", {"ok": True}),
-        "POST /api/chunks/{uid}/confirm_hearing": (f"/api/chunks/{code}/confirm_hearing", seen),
-        "DELETE /api/chunks/{uid}/confirm_hearing": (f"/api/chunks/{code}/confirm_hearing", seen),
-        "POST /api/chunks/accept": ("/api/chunks/accept", {"takes": {code: {"take": checked["clip_version"], "state": "failed"}}, "note": "fine"}),
+        "POST /api/chunks/{uid}": (line, {"text": "Of A."}, "line_gone"), "DELETE /api/chunks/{uid}": (line, None, "line_gone"),
+        "POST /api/chunks/{uid}/insert": (f"{line}/insert", None, "line_gone"),
+        "POST /api/chunks/{uid}/generate": (f"{line}/generate", {"voice_revision": page["voice_revision"]}, "line_gone"),
+        "POST /api/chunks/{uid}/speaker_ok": (f"{line}/speaker_ok", {"ok": True}, "line_gone"),
+        "POST /api/chunks/{uid}/confirm_hearing": (f"/api/chunks/{code}/confirm_hearing", seen, "line_gone"),
+        "DELETE /api/chunks/{uid}/confirm_hearing": (f"/api/chunks/{code}/confirm_hearing", seen, "line_gone"),
+        "POST /api/chunks/accept": ("/api/chunks/accept", {"takes": {code: {"take": checked["clip_version"], "state": "failed"}},
+                                                           "note": "fine"}, "line_gone"),
         "POST /api/chunks/restore": ("/api/chunks/restore", {"chunk": deleted["deleted"], "after_uid": deleted["after_uid"],
-                                                             "before_uid": deleted["before_uid"]}),
+                                                             "before_uid": deleted["before_uid"]}, "line_gone"),
         "POST /api/speakers/relabel": ("/api/speakers/relabel", {
-            "old": "NARRATOR", "new": "СУРИН", "uids": [line["uid"] for line in lines if line["speaker"] == "NARRATOR"]}),
-        "POST /api/generate_batch": ("/api/generate_batch", page), "POST /api/generate_batch_fast": ("/api/generate_batch_fast", page),
-        "POST /api/check_clips": ("/api/check_clips", {"uids": page["uids"][:9]}),
-        "POST /api/text_check/approve": ("/api/text_check/approve", {"ids": difference, "note": "fine"}),
-        "POST /api/save_voice_config": ("/api/save_voice_config", voices),
-        "POST /api/voices/{speaker}/ref_check": ("/api/voices/NARRATOR/ref_check", {"take": 0, "use": "heard", "ref_audio": "designed_voices/a.wav"}),
-        "POST /api/generate_script": ("/api/generate_script", {"source_id": source, "only_failed": False}),
-        "POST /api/jobs/{job_id}/cancel": (f"/api/jobs/{job}/cancel", None)}
+            "old": "NARRATOR", "new": "СУРИН", "uids": [line["uid"] for line in lines if line["speaker"] == "NARRATOR"]}, "line_gone"),
+        "POST /api/generate_batch": ("/api/generate_batch", page, "lines_changed"),
+        "POST /api/generate_batch_fast": ("/api/generate_batch_fast", page, "lines_changed"),
+        "POST /api/check_clips": ("/api/check_clips", {"uids": page["uids"][:9]}, "line_gone"),
+        "POST /api/text_check/approve": ("/api/text_check/approve", {"ids": difference, "note": "fine"}, (404, "There is no text discrepancy")),
+        "POST /api/save_voice_config": ("/api/save_voice_config", voices, "voices_changed"),
+        "POST /api/voices/{speaker}/ref_check": ("/api/voices/NARRATOR/ref_check",
+                                                 {"take": 0, "use": "heard", "ref_audio": "designed_voices/a.wav"}, "voices_changed"),
+        "POST /api/generate_script": ("/api/generate_script", {"source_id": source, "only_failed": False},
+                                     (409, "The book changed since it was selected")),
+        "POST /api/jobs/{job_id}/cancel": (f"/api/jobs/{job}/cancel", None, (200, '"status":"ended"'))}
+    # One part of the page of A at a time, the rest of B: each part is refused for itself.
+    alone = {"the lines of A": ({**now, "uids": page["uids"]}, "line_gone"),
+             "the chunks_version of A": ({**now, "chunks_version": page["chunks_version"]}, "lines_changed"),
+             "the voice_revision of A": ({**now, "voice_revision": page["voice_revision"]}, "voices_changed")}
+    check("the versions of A and B differ", [now[key] != page[key] for key in ("chunks_version", "voice_revision")], [True, True])
     unknown, closed = set(), 0
     for path, methods in app.get("/openapi.json")["paths"].items():
         for name in {f"{method.upper()} {path}" for method in methods if method != "get"} - stale.keys() - BY_DESIGN.keys():
@@ -644,12 +821,21 @@ def stale_tab(check, fakes, work):
             else:
                 unknown.add(name)
     check(f"endpoints that change something and are in no table of this case ({closed} more are closed in this release)", unknown, set())
-    for name, (path, body) in stale.items():
+    requests_ = [(name, name.split()[0], path, body, why) for name, (path, body, why) in stale.items()]
+    requests_ += [(f"POST /api/{kind} with {what}", "POST", f"/api/{kind}", body, why)
+                  for kind in ("generate_batch", "generate_batch_fast") for what, (body, why) in alone.items()]
+    requests_.append(("POST /api/chunks/{uid}/generate of a line of B with the voice_revision of A", "POST",
+                      f"/api/chunks/{now['uids'][3]}/generate", {"voice_revision": page["voice_revision"]}, "voices_changed"))
+    for name, method, path, body, why in requests_:
         before, jobs_before = app.digests(), {task: app.get(f"/api/status/{task}")["job_id"] for task in ("script", "audio", "line", "clip_check")}
-        reply = app.send(name.split()[0], path, body)
+        reply = app.send(method, path, body)
         jobs_after = {task: app.get(f"/api/status/{task}")["job_id"] for task in jobs_before}
-        found = (reply.status_code in (404, 409) or reply.json().get("status") == "ended", changed(before, app.digests()), jobs_before == jobs_after)
-        if not check(f"{name}: refused, no file changes, no job starts", found, (True, [], True)):
+        if isinstance(why, str):
+            because = reply.status_code == 409 and reply.json().get(why) is True
+        else:
+            because = reply.status_code == why[0] and why[1] in reply.text
+        found = (because, changed(before, app.digests()), jobs_before == jobs_after)
+        if not check(f"{name}: refused ({why}), no file changes, no job starts", found, (True, [], True)):
             print(f"         the reply: {reply.status_code} {reply.text[:200]}")
     check("no uid twice, and nothing of A in B", strangers(app, {"uids": {*page["uids"], deleted["deleted"]["uid"]}, "marks": {source}}), [])
 

@@ -28,6 +28,7 @@ import soundfile as sf
 
 import drama3_tts
 import paths
+import server_process
 import test_api
 
 RU_BOOK = HERE / "books" / "book1_pikovaya_dama_ch1.txt"
@@ -89,9 +90,6 @@ class Fakes:
             held["go"].set()
         self._server.shutdown()
         self._server.server_close()
-
-    def count(self, server):
-        return sum(a["server"] == server for a in self.asked)
 
     @contextlib.contextmanager
     def hold(self, server):
@@ -205,8 +203,11 @@ class App:
         return self
 
     def kill(self):
-        """TerminateProcess, on Windows: the app gets no chance to finish anything."""
-        self.process.kill()
+        """TerminateProcess, on Windows: the app gets no chance to finish anything. Returns when it has ended. The
+        python.exe of a venv runs the interpreter as a child of its own, which is what must have ended: a file that was held
+        for the app to wait at may be closed after this."""
+        if record := server_process.identity(self.process.pid):
+            server_process.stop(record)         # with its children
         self.process.wait(30)
 
     def restart(self):
