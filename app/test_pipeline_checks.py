@@ -7126,7 +7126,8 @@ class DeviceTests(unittest.TestCase):
             self.assertEqual((now._local_custom_model, tts.placements()), (None, [before.placement]))
 
     def test_no_two_models_load_at_the_same_time(self):
-        """After a restart Whisper loads for the clips left unchecked while a render loads its model."""
+        """After a restart Whisper loads for the clips left unchecked while a render loads its model, and readiness,
+        which imports the same libraries, is asked for."""
         self.torch(_card(0))
         loading, together = [], []
 
@@ -7143,16 +7144,21 @@ class DeviceTests(unittest.TestCase):
                     raise AttributeError(name)
                 load()      # these libraries import a class when it is asked for
                 return types.SimpleNamespace(from_pretrained=load)
-        engine = tts.TTSEngine(_settings())
+        engine, found = tts.TTSEngine(_settings()), []
+        imports = types.SimpleNamespace(import_module=lambda name: load())
+
+        def readiness_imports():
+            readiness._check_imports(lambda *result: found.append(result), "qwen_base", ("torch", "qwen_tts"))
         with (mock.patch.dict(sys.modules, {"qwen_tts": Library(), "transformers": Library()}),
               mock.patch.object(ref_check, "_asr", None), mock.patch.object(ref_check, "spelled_numbers"),
-              contextlib.redirect_stdout(io.StringIO())):
-            threads = [threading.Thread(target=work) for work in (ref_check._get_asr, engine._init_local_clone)]
+              mock.patch.object(readiness, "importlib", imports), contextlib.redirect_stdout(io.StringIO())):
+            threads = [threading.Thread(target=work)
+                       for work in (ref_check._get_asr, engine._init_local_clone, readiness_imports)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
-        self.assertEqual(together, [1] * 6)
+        self.assertEqual((together, len(found)), ([1] * 8, 1))
 
     def test_only_a_device_of_this_release_can_be_saved(self):
         for setting in ("auto", "cuda:0", "cuda:1"):

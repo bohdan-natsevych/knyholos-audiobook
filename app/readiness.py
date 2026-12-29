@@ -89,11 +89,14 @@ def _not_asked(check, feature):
 
 
 def _check_imports(check, feature, modules):
-    for module in modules:
-        try:
-            importlib.import_module(module)
-        except Exception as e:      # a DLL that is missing is no ImportError
-            return check(f"{feature}: imports", f"{module} cannot be imported: {e}. Install the packages of Alexandria again.", None)
+    # CLAUDE CODE: An import during a model load can fail (devices.loading_a_model), which would read as a broken install.
+    with devices.loading_a_model:
+        for module in modules:
+            try:
+                importlib.import_module(module)
+            except Exception as e:      # a DLL that is missing is no ImportError
+                return check(f"{feature}: imports",
+                             f"{module} cannot be imported: {e}. Install the packages of Alexandria again.", None)
     return check(f"{feature}: imports", None, f"{', '.join(modules)}")
 
 
