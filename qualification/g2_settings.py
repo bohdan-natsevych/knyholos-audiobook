@@ -321,11 +321,17 @@ def made_again(check, fakes, work):
     app = App(work / "app", fakes, check_clips=True)
     preset = voiced_project(app)
     kinds = attributes(app)
+    check("the heading of the book is spoken as its chapter number",
+          [(line["text"], line["spoken"]) for line in app.lines() if line.get("spoken")], [("I", "Глава первая")])
+
+    def said():
+        """{uid: what an engine gets and Whisper hears of the line}"""
+        return {line["uid"]: line.get("spoken") or line["text"] for line in app.lines()}
 
     def render(what, uids, language="Russian", **sent):
         """Render Pending: Drama 3 gets exactly these lines, and Whisper hears them in this language."""
         asked, heard = len(fakes.asked), len(fakes.heard)
-        page, texts = app.lists(), {line["uid"]: line["text"] for line in app.lines()}
+        page, texts = app.lists(), said()
         page["uids"] = [line["uid"] for line in app.lines() if line["status"] == "pending"]
         job = app.wait(app.post("/api/generate_batch", page)["job_id"])
         until_heard(app)
@@ -352,7 +358,7 @@ def made_again(check, fakes, work):
     check("the checks off: clips that were not heard, and requests to Whisper",
           ({line["uid"] for line in app.lines() if line["check"]["state"] == "unverified"} == set(directed), len(fakes.heard) - heard),
           (True, 0))
-    texts = {line["uid"]: line["text"] for line in app.lines()}
+    texts = said()
     app.post("/api/config", {"tts": {"check_clips": True}})
     until_heard(app)
     check("turned on again: exactly they are heard", {h["text"] for h in fakes.heard[heard:]}, {texts[uid] for uid in directed})
