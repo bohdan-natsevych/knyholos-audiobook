@@ -41,6 +41,7 @@ import urllib.parse
 import weakref
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 import httpx
@@ -24106,6 +24107,34 @@ class RealAppStageTests(ProjectAppCase):
 
 
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
+def _with_folders(cell, root):
+    """The first code cell of the notebook with its folders in `root`, whatever its settings say: the user edits the
+    notebook of the checkout, and tests write to the places that it names, over the server programs too."""
+    folders = {"ALEXANDRIA_DIR": repr(root), "MODELS_DIR": repr(os.path.join(root, "models")),
+               "VENV_DIR": 'APP_DIR / "env"'}
+    lines, found = cell.split("\n"), set()
+    for node in reversed(ast.parse(cell).body):     # from the end, so that the line numbers above stay
+        if isinstance(node, ast.Assign) and isinstance(name := node.targets[0], ast.Name) and name.id in folders:
+            lines[node.lineno - 1:node.end_lineno] = [f"{name.id} = {folders[name.id]}"]
+            found.add(name.id)
+    if missing := folders.keys() - found:
+        raise AssertionError(f"The first cell of the notebook does not set {', '.join(sorted(missing))}: a test cannot "
+                             "put its folders into its own.")
+    return "\n".join(lines)
+
+
+def _require_inside(namespace, root):
+    """Raises AssertionError unless every folder and file that the notebook's first cell names is in `root`."""
+    places = {name: value for name, value in namespace.items() if isinstance(value, Path)}
+    for n, path in enumerate(namespace["llm_files"]()):
+        places[f"LLM_FILES[{n}]"] = path
+    for folder, file in (("DRAMA3_DIR", "DRAMA3_FILE"), ("DESIGN_DIR", "DESIGN_FILE")):
+        places[file] = namespace[folder] / namespace[file]
+    own = Path(root).resolve()
+    if outside := [f"{name} = {path}" for name, path in places.items() if not path.resolve().is_relative_to(own)]:
+        raise AssertionError(f"The notebook names places outside the folder of the test: {'; '.join(outside)}")
+
+
 class NotebookTests(unittest.TestCase):
     """alexandria_local_steps_run.ipynb: the functions of its first code cell with an app and servers that only answer."""
     PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(stage_plan.__file__))), "alexandria_local_steps_run.ipynb")
@@ -24129,11 +24158,7 @@ class NotebookTests(unittest.TestCase):
         self.config_path = os.path.join(app, "config.json")
         path = list(sys.path)
         self.addCleanup(lambda: sys.path.__setitem__(slice(None), path))
-        self.nb = {"__name__": "notebook"}
-        source = self.code[0].replace('ALEXANDRIA_DIR = ""', f"ALEXANDRIA_DIR = {self.root!r}").replace(
-            'MODELS_DIR = ""', f"MODELS_DIR = {os.path.join(self.root, 'models')!r}")
-        self.helpers, _, self.system_check = source.partition(self.CHECK)
-        exec(compile(self.helpers, "notebook", "exec"), self.nb)
+        self.nb = self.load(self.code[0])
         self.alive, self.started, self.stopped, self.posted, self.running = set(), [], [], [], None
         self.real = {name: self.nb[name] for name in ("start_process", "stop_process", "process_running", "port_open")}
         self.nb.update(
@@ -24144,6 +24169,43 @@ class NotebookTests(unittest.TestCase):
         patcher = mock.patch.object(self.nb["time"], "sleep", lambda seconds: None)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def load(self, cell):
+        """The namespace of the functions of the first code cell `cell`, which work in self.root; fails before any
+        of them is called when one of its places is elsewhere."""
+        nb = {"__name__": "notebook"}
+        self.helpers, _, self.system_check = _with_folders(cell, self.root).partition(self.CHECK)
+        exec(compile(self.helpers, "notebook", "exec"), nb)
+        _require_inside(nb, self.root)
+        return nb
+
+    def test_the_tests_work_in_their_own_folder_whatever_the_notebook_says(self):
+        """They write programs to the places that the notebook names: over the real servers, if it named those."""
+        elsewhere = tempfile.mkdtemp()      # stands for the user's folders
+        self.addCleanup(shutil.rmtree, elsewhere)
+        os.makedirs(os.path.join(elsewhere, "app"))
+        open(os.path.join(elsewhere, "app", "app.py"), "w").close()
+
+        def with_line(cell, name, line):
+            changed, found = re.subn(rf"(?m)^{name} = .*$", lambda match: line, cell)
+            self.assertEqual(found, 1, name)
+            return changed
+        named = self.code[0]
+        for name, value in (("ALEXANDRIA_DIR", f"{elsewhere!r}  # mine"), ("MODELS_DIR", f"r'{elsewhere}'"),
+                            ("VENV_DIR", f"Path({elsewhere!r})")):
+            named = with_line(named, name, f"{name} = {value}")
+        nb, own = self.load(named), Path(self.root).resolve()
+        for name in ("ROOT", "MODELS", "VENV_DIR", "VENV_PY", "RUN_DIR", "HF_HOME", "LLAMA_DIR", "AUDIOCPP_DIR"):
+            self.assertTrue(nb[name].resolve().is_relative_to(own), f"{name}: {nb[name]}")
+        # What no setting of a folder reaches stops a test before its body.
+        outside = os.path.join(elsewhere, "x")
+        for name, line in (("MODELS", f"MODELS = Path({outside!r})"), ("LLAMA_CPP_BUILD", f"LLAMA_CPP_BUILD = {outside!r}"),
+                           ("LLM_PARALLEL", f"LLM_PARALLEL, LLM_FILES = 2, [{outside!r}]"),
+                           ("DRAMA3_FILE", f"DRAMA3_FILE = {outside!r}")):
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, "outside the folder of the test"):
+                self.load(with_line(self.code[0], name, line))
+        with self.assertRaisesRegex(AssertionError, "MODELS_DIR"):      # a setting that was renamed
+            self.load(with_line(self.code[0], "MODELS_DIR", "MODEL_FOLDER = ''\nMODELS_DIR: str = ''"))
 
     def start_process(self, name, cmd, cwd, env, log_path):
         self.alive.add(name)
