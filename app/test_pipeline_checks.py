@@ -7408,10 +7408,11 @@ class ClipCheckTests(unittest.TestCase):
                                           batch_decode=lambda ids, skip_special_tokens: ["words"])
         processor_call = lambda audio, sampling_rate, return_tensors: types.SimpleNamespace(input_features=mock.Mock())
         asr = (mock.Mock(side_effect=processor_call, feature_extractor=processor.feature_extractor,
-                         batch_decode=processor.batch_decode), model, [1], [1, 2])
+                         batch_decode=processor.batch_decode), model, {"suppress_tokens": [1]}, {"suppress_tokens": [1, 2]})
         with mock.patch.object(ref_check, "_get_asr", return_value=asr):
             self.assertEqual(ref_check.transcribe(path, "en"), "words")
             self.assertEqual(ref_check.transcribe(path, "en", decoding="second"), "words")
+        self.assertEqual([kwargs["suppress_tokens"] for kwargs in calls], [[1, 2], [1, 2]])
         extra = [{k: v for k, v in kwargs.items() if k not in ("language", "task", "suppress_tokens")} for kwargs in calls]
         self.assertEqual(extra, [ref_check.DECODINGS["default"], ref_check.DECODINGS["second"]])
         self.assertNotEqual(ref_check.DECODINGS["default"], ref_check.DECODINGS["second"])
@@ -7443,17 +7444,32 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual([s for _, s in heard], ["same", "same", "same", "extra", "extra"])
 
     def test_number_tokens_are_suppressed(self):
-        # Whisper writes "в 426-й раз" for a line that spells the number out.
+        # Whisper writes "в 426-й раз" for a line that spells the number out; with its digits taken away but not its
+        # signs it writes "$ate dollars" for "$8", "$one and eighty-seven cents" for "$1.87", or loops on "$.".
         class Tokenizer:
-            vocab = {"Ġ426": 1, "-": 2, "й": 3, "Ġраз": 4, "7": 5}
+            vocab = {"Ġ426": 1, "-": 2, "й": 3, "Ġраз": 4, "7": 5, "Ġ$": 6, "%.": 7, "°": 8, "Ġ£": 9, "£1": 10,
+                     "&": 11, ".": 12, "Ġ": 13, "#": 14, "Ġ#": 15,
+                     **{f"<{sign}>": 100 + n for n, sign in enumerate("$€£₽¢%°№")}}
 
             def get_vocab(self):
                 return self.vocab
 
             def convert_tokens_to_string(self, tokens):
-                return "".join(tokens).replace("Ġ", " ")
+                return "".join("\ufffd" if token[0] == "<" else token for token in tokens).replace("Ġ", " ")
 
-        self.assertEqual(ref_check.digit_token_ids(Tokenizer()), [1, 5])
+            def encode(self, text, add_special_tokens):
+                """A sign without a token of its own is two tokens that say nothing alone."""
+                whole = self.vocab.get(text.replace(" ", "Ġ"))
+                return [whole] if whole else [13] * text.startswith(" ") + [self.vocab[f"<{text.strip()}>"], 200]
+
+        spelled = ref_check.spelled_numbers(Tokenizer(), [12])
+        self.assertEqual(spelled["suppress_tokens"], [1, 5, 6, 7, 8, 9, 10, 12, 14, 15])
+        for sign in "€₽¢№":
+            for text in (sign, f" {sign}"):
+                with self.subTest(text=text):
+                    self.assertIn(Tokenizer().encode(text, add_special_tokens=False), spelled["bad_words_ids"])
+        self.assertIn(Tokenizer().encode("£", add_special_tokens=False), spelled["bad_words_ids"])
+        self.assertNotIn([9], spelled["bad_words_ids"])     # suppressed already
 
     def test_digits_in_the_line_match_spelled_numbers(self):
         # Whisper spells numbers out, so a line written with digits must still pass.

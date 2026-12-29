@@ -14,6 +14,7 @@ import threading
 
 import config_store
 import devices
+import spoken_forms
 
 ASR_MODEL = "openai/whisper-large-v3-turbo"
 # On CPU, because during persona generation the GPU already holds the
@@ -25,20 +26,28 @@ ASR_DEVICE = devices.CPU
 STRESS = "\u0300\u0301"
 WITHOUT_STRESS = str.maketrans("\u0450\u045d", "еи", STRESS)
 
-_asr = None  # (processor, model, token ids suppressed by default, the same plus every digit token)
+_asr = None  # (processor, model, settings of model.generate that allow digits, those that spell numbers out)
 _asr_lock = threading.Lock()
 
 
-def digit_token_ids(tokenizer):
-    """Ids of every vocabulary token that contains a digit.
+def spelled_numbers(tokenizer, default):
+    """The settings of model.generate that make Whisper spell numbers out; `default`: the token ids it suppresses anyway.
 
     CLAUDE CODE: Whisper writes spoken numbers as digits ("426-й"), while script
-    text spells them out ("четыреста двадцать шестой"). Suppressing these tokens
-    while decoding makes Whisper spell numbers out too (WhisperX's
-    suppress_numerals does the same).
+    text spells them out ("четыреста двадцать шестой"). Suppressing every token
+    with a digit makes it spell numbers out too (WhisperX's suppress_numerals
+    does the same). The signs of numbers (spoken_forms.NUMBER_SIGNS) go with the
+    digits: left with the sign alone, Whisper writes "$ate dollars" for "$8" or
+    loops on "$.". A sign without a token of its own is a sequence of tokens,
+    which are parts of other characters too, so only the sequence is forbidden.
     """
-    return sorted(i for token, i in tokenizer.get_vocab().items()
-                  if any(ch.isdigit() for ch in tokenizer.convert_tokens_to_string([token])))
+    unwanted = set(default)
+    for token, i in tokenizer.get_vocab().items():
+        if any(ch.isdigit() or ch in spoken_forms.NUMBER_SIGNS for ch in tokenizer.convert_tokens_to_string([token])):
+            unwanted.add(i)
+    written = [tokenizer.encode(space + sign, add_special_tokens=False)
+               for sign in sorted(spoken_forms.NUMBER_SIGNS) for space in ("", " ")]
+    return {"suppress_tokens": sorted(unwanted), "bad_words_ids": [ids for ids in written if unwanted.isdisjoint(ids)]}
 
 
 def _get_asr():
@@ -57,8 +66,8 @@ def _get_asr():
                 ASR_MODEL, dtype=getattr(torch, devices.precision(ASR_DEVICE)))
             # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
             default = sorted(set(model.generation_config.suppress_tokens or []))
-            no_digits = sorted(set(default) | set(digit_token_ids(processor.tokenizer)))
-            _asr = (processor, model.to(ASR_DEVICE.torch_name).eval(), default, no_digits)
+            _asr = (processor, model.to(ASR_DEVICE.torch_name).eval(), {"suppress_tokens": default},
+                    spelled_numbers(processor.tokenizer, default))
     return _asr
 
 
@@ -123,8 +132,8 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False, decodin
     import torch
     import torchaudio
 
-    processor, model, default, no_digits = _get_asr()
-    suppress = default if digits else no_digits
+    processor, model, with_digits, spelled = _get_asr()
+    numbers = with_digits if digits else spelled
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
@@ -139,12 +148,12 @@ def transcribe(wav_path, language=None, last_seconds=None, digits=False, decodin
         features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
         with torch.inference_mode():
             ids = model.generate(features.to(ASR_DEVICE.torch_name), language=language, task="transcribe",
-                                 suppress_tokens=suppress, **DECODINGS[decoding])
+                                 **numbers, **DECODINGS[decoding])
         texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
     return " ".join(t for t in texts if t)
 
 
-# CLAUDE CODE: Whisper spells numbers out (see digit_token_ids), so digits in the
+# CLAUDE CODE: Whisper spells numbers out (see spelled_numbers), so digits in the
 # text are spelled out too before the two are compared.
 # A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st".
 NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")

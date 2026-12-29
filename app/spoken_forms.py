@@ -414,6 +414,9 @@ def _digits_pattern(prof):
 
 _PATTERNS = {code: _digits_pattern(prof) for code, prof in PROFILES.items()}
 _PRE_MARKS = {"$": "$", "€": "€", "£": "£", "₽": "₽", "№": "№", "#": "№", "no.": "№", "nos.": "№"}
+# The signs written with a number and said as words ("$", "%", "°", "№"), of every language.
+NUMBER_SIGNS = frozenset(ch for sign in (*_PRE_MARKS, *(mark for prof in PROFILES.values() for mark, _ in prof.marks))
+                         for ch in sign if not ch.isalnum() and ch != ".")
 
 
 def digit_numbers(text, language):
