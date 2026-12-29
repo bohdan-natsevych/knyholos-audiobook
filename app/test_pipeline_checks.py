@@ -7445,31 +7445,50 @@ class ClipCheckTests(unittest.TestCase):
 
     def test_number_tokens_are_suppressed(self):
         # Whisper writes "в 426-й раз" for a line that spells the number out; with its digits taken away but not its
-        # signs it writes "$ate dollars" for "$8", "$one and eighty-seven cents" for "$1.87", or loops on "$.".
-        class Tokenizer:
-            vocab = {"Ġ426": 1, "-": 2, "й": 3, "Ġраз": 4, "7": 5, "Ġ$": 6, "%.": 7, "°": 8, "Ġ£": 9, "£1": 10,
-                     "&": 11, ".": 12, "Ġ": 13, "#": 14, "Ġ#": 15,
-                     **{f"<{sign}>": 100 + n for n, sign in enumerate("$€£₽¢%°№")}}
+        # signs it writes "$ate dollars" for "$8", "$one and eighty-seven cents" for "$1.87", or loops on "$.". Its
+        # tokens are bytes, so a sign that has a token of its own can be written by the tokens of its bytes too.
+        from transformers.models.whisper.tokenization_whisper import bytes_to_unicode
 
+        table = bytes_to_unicode()
+        back = {char: byte for byte, char in table.items()}
+        longer = [" 426".encode(), " раз".encode(), b" $", b"%.", "°".encode(), " °".encode(), " £".encode(),
+                  "£1".encode(), b" #", "€".encode(), " €".encode(), "€".encode()[:2], "€".encode()[1:]]
+        vocab = {"".join(table[byte] for byte in token): n
+                 for n, token in enumerate([bytes([byte]) for byte in range(256)] + longer)}
+        raw = {n: bytes(back[char] for char in token) for token, n in vocab.items()}
+
+        class Tokenizer:
             def get_vocab(self):
-                return self.vocab
+                return vocab
 
             def convert_tokens_to_string(self, tokens):
-                return "".join("\ufffd" if token[0] == "<" else token for token in tokens).replace("Ġ", " ")
+                return b"".join(raw[vocab[token]] for token in tokens).decode("utf-8", "replace")
 
-            def encode(self, text, add_special_tokens):
-                """A sign without a token of its own is two tokens that say nothing alone."""
-                whole = self.vocab.get(text.replace(" ", "Ġ"))
-                return [whole] if whole else [13] * text.startswith(" ") + [self.vocab[f"<{text.strip()}>"], 200]
+        spelled = ref_check.spelled_numbers(Tokenizer(), [256])
+        unwanted, forbidden = set(spelled["suppress_tokens"]), spelled["bad_words_ids"]
+        signs = spoken_forms.NUMBER_SIGNS
+        self.assertEqual(unwanted, {256} | {n for n, token in raw.items()
+                                            if any(c.isdigit() or c in signs for c in token.decode("utf-8", "replace"))})
 
-        spelled = ref_check.spelled_numbers(Tokenizer(), [12])
-        self.assertEqual(spelled["suppress_tokens"], [1, 5, 6, 7, 8, 9, 10, 12, 14, 15])
-        for sign in "€₽¢№":
-            for text in (sign, f" {sign}"):
-                with self.subTest(text=text):
-                    self.assertIn(Tokenizer().encode(text, add_special_tokens=False), spelled["bad_words_ids"])
-        self.assertIn(Tokenizer().encode("£", add_special_tokens=False), spelled["bad_words_ids"])
-        self.assertNotIn([9], spelled["bad_words_ids"])     # suppressed already
+        def ways(text):
+            """Every way to write the bytes `text` with tokens."""
+            if not text:
+                yield []
+            for n, token in raw.items():
+                if text.startswith(token):
+                    yield from ([n, *rest] for rest in ways(text[len(token):]))
+
+        written = {(space + sign).encode() for sign in signs for space in ("", " ")}
+        for text in sorted(written):
+            for way in ways(text):
+                with self.subTest(text=text, way=way):
+                    self.assertTrue(unwanted & set(way) or any(
+                        way[i:i + len(bad)] == bad for bad in forbidden for i in range(len(way))))
+        # Nothing but a sign is forbidden, so the other characters that share its bytes stay.
+        for bad in forbidden:
+            with self.subTest(bad=bad):
+                self.assertIn(b"".join(raw[n] for n in bad), written)
+                self.assertFalse(unwanted & set(bad))
 
     def test_digits_in_the_line_match_spelled_numbers(self):
         # Whisper spells numbers out, so a line written with digits must still pass.
@@ -9281,7 +9300,10 @@ class GeneratedCheckTests(unittest.TestCase):
 
     def test_money_heard_in_words_and_changed(self):
         """An amount with each sign of money that the check knows, heard in words: as itself it passes; another amount,
-        another currency, the currency or the amount left out never does. On both kinds of routes."""
+        another currency, the currency or the amount left out never does. An amount with hundredths also passes as its
+        two numbers without any currency ("one eighty-seven" for "$1.87"), as people read it, whatever its sign, unless
+        the two make one number together ("eight hundred ninety-one" for "$800.91" is 891); one without hundredths never
+        does ("$8" heard "eight"). On both kinds of routes."""
         rng = random.Random(self.SEED)
         frames = {"English": ("She paid {} for the coat at the old market.", "He offered her {} for the watch and left."),
                   "Russian": ("Она отдала {} за пальто на старом рынке.", "Он предложил ей {} за часы и ушёл.")}
@@ -9313,16 +9335,19 @@ class GeneratedCheckTests(unittest.TestCase):
                     bare = amount.rsplit(" ", 1)[0]
                     changed = (said(language, m, whole_names), said(language, n, other[0]), bare,
                                amount.rsplit(" ", 1)[1], "")
+                    numbers_alone = f"{bare} {num2words(cents, lang=config_store.LANGUAGE_CODES[language])}"
+                    # After a number of whole hundreds the hundredths go on as its tens and ones.
+                    readings, merged = (((numbers_alone,), ()) if n % 100 else ((), (numbers_alone,)))
                     cases = (
                         (f"{sign}{n}", (amount,), changed), (f"{n}{sign}", (amount,), changed),
                         (f"{cents}¢", (said(language, cents, signs["$"][1]),),
                          (said(language, other_cents, signs["$"][1]), said(language, cents, whole_names),
                           said(language, cents, signs["£"][1]), str(cents), "")),
-                        (f"{sign}{n}{point}{cents}", (amount + joiner + part,),
+                        (f"{sign}{n}{point}{cents}", (amount + joiner + part, *readings),
                          (said(language, m, whole_names) + joiner + part, amount, part, bare + joiner + part,
                           amount + joiner + said(language, other_cents, part_names),
                           amount + joiner + said(language, cents, other_part),
-                          said(language, n, other[0]) + joiner + part, bare, "")))
+                          said(language, n, other[0]) + joiner + part, bare, "", *merged)))
                     for written, right, changed in cases:
                         line = frame.format(written)
                         for whole in (True, False):
@@ -9335,6 +9360,16 @@ class GeneratedCheckTests(unittest.TestCase):
                                     missed.append((language, whole, written, heard))
         self.assertEqual(wrong, [], "amounts heard as themselves that do not pass")
         self.assertEqual(missed, [], "changed amounts that pass")
+        for whole in (True, False):
+            for language, frame, written, heard in (("English", "She paid {} for it.", "$8", "eight"),
+                                                    ("Russian", "Она отдала {} за это.", "$8", "восемь")):
+                with self.subTest(language=language, whole=whole):
+                    self.assertEqual(_kind(clip_check.judge(frame.format(written), frame.format(heard), language,
+                                                            whole)), "protected word")
+            for heard in ("one eighty-seven", "one point eight seven"):
+                with self.subTest(heard=heard, whole=whole):
+                    self.assertIsNone(clip_check.judge("She paid $1.87 for it.", f"She paid {heard} for it.",
+                                                       "English", whole))
 
     def test_dotted_and_slashed_identifiers_heard_as_themselves_and_changed(self):
         """Dates, versions and codes joined by a dot or a slash, on both kinds of routes, also as a hearing confirmed

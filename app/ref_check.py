@@ -38,16 +38,31 @@ def spelled_numbers(tokenizer, default):
     with a digit makes it spell numbers out too (WhisperX's suppress_numerals
     does the same). The signs of numbers (spoken_forms.NUMBER_SIGNS) go with the
     digits: left with the sign alone, Whisper writes "$ate dollars" for "$8" or
-    loops on "$.". A sign without a token of its own is a sequence of tokens,
-    which are parts of other characters too, so only the sequence is forbidden.
+    loops on "$.". The tokens are bytes (in the characters of bytes_to_unicode),
+    so a sign can be written by the tokens of its bytes, with or without the
+    space before it: those are parts of other characters too, so only each such
+    sequence is forbidden.
     """
+    from transformers.models.whisper.tokenization_whisper import bytes_to_unicode
+
+    vocab, table = tokenizer.get_vocab(), bytes_to_unicode()
     unwanted = set(default)
-    for token, i in tokenizer.get_vocab().items():
+    for token, i in vocab.items():
         if any(ch.isdigit() or ch in spoken_forms.NUMBER_SIGNS for ch in tokenizer.convert_tokens_to_string([token])):
             unwanted.add(i)
-    written = [tokenizer.encode(space + sign, add_special_tokens=False)
-               for sign in sorted(spoken_forms.NUMBER_SIGNS) for space in ("", " ")]
-    return {"suppress_tokens": sorted(unwanted), "bad_words_ids": [ids for ids in written if unwanted.isdisjoint(ids)]}
+
+    def ways(text):
+        """Every sequence of tokens that writes `text` without one of the unwanted."""
+        if not text:
+            yield []
+        for end in range(1, len(text) + 1):
+            i = vocab.get(text[:end])
+            if i is not None and i not in unwanted:
+                yield from ([i, *rest] for rest in ways(text[end:]))
+
+    signs = ("".join(table[byte] for byte in (space + sign).encode("utf-8"))
+             for sign in sorted(spoken_forms.NUMBER_SIGNS) for space in ("", " "))
+    return {"suppress_tokens": sorted(unwanted), "bad_words_ids": [ids for text in signs for ids in ways(text)]}
 
 
 def _get_asr():
