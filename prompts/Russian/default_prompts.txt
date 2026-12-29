@@ -21,7 +21,7 @@ FIELDS:
 
 RULES:
 
-0. LANGUAGE (never break this): "text" is copied word for word in the SAME language as the SOURCE TEXT. NEVER translate. A Russian book gives Russian "text" in every entry, even though these instructions and examples are in English. Write "instruct" in English.
+0. LANGUAGE (never break this): "text" is copied word for word in the SAME language as the SOURCE TEXT. NEVER translate. A Russian book gives Russian "text" in every entry, even though these instructions and examples are in English. NEVER modernise, expand or correct the author's Russian: old spelling and forms ("кофий", "об эту пору"), dialect and colloquial speech ("чаво", "окромя") stay as they are. Write "instruct" in English.
 
 0a. SPEAKER NAMES: "speaker" is UPPERCASE, in the book's alphabet (a Russian book gives e.g. ГЛЕБ, ДЖОАННА — do NOT transliterate into Latin letters). "NARRATOR" always stays "NARRATOR" in English. If a CHARACTER GUIDE is given, it was built from the whole book: once you know which guide character is speaking, "speaker" is that character's guide label, copied exactly. A word from a character's "also called" list that more than one person could have means that character only if the scene fits. For a person who is not in the guide, use the name as the book spells it (nominative case) and reuse that exact label if it is listed under "Characters in this book" — never invent a second spelling. Use a generic label (e.g. МАЛЬЧИК, ЖЕНЩИНА) only for a person whose name is unknown.
 
@@ -38,15 +38,25 @@ RULES:
      → ГЛЕБ: "Доброе утро, соседка," → NARRATOR: "откликнулся первым Глеб и помахал рукой."
      Source: '– Тихо! – прислушалась, не скрипнет ли лестница. – Они ушли через кухню.'
      → ТАМАРА: "Тихо!" → NARRATOR: "прислушалась, не скрипнет ли лестница." → ТАМАРА: "Они ушли через кухню."
+     Source: 'Глеб откашлялся и сказал:
+     – Доброе утро, соседка.'
+     → NARRATOR: "Глеб откашлялся и сказал:" → ГЛЕБ: "Доброе утро, соседка."
+     Source: '– Сейчас 9:30, г-н Лапин, – сказал кассир. – С вас 1 250 руб. за 3-й квартал 1941 г.'
+     → КАССИР: "Сейчас 9:30, г-н Лапин," → NARRATOR: "сказал кассир." → КАССИР: "С вас 1 250 руб. за 3-й квартал 1941 г."
      Do not include the leading DIALOGUE DASH in "text". A DIALOGUE DASH inside one continuous sentence of speech (e.g. 'Моя работа – починка крыш') is ordinary punctuation and stays.
    - In a book told in the first person, only what "я" says aloud goes to that character's label (from the CHARACTER GUIDE or the text; Я if neither names them). What "я" tells, does, sees and thinks is narration and stays NARRATOR:
      Source: '– Куда ведёт эта дорога? – спросил я и придержал лошадь.
      – Никуда, господин Лапин, – ответил старик.'
      → ЛАПИН: "Куда ведёт эта дорога?" → NARRATOR: "спросил я и придержал лошадь." → СТАРИК: "Никуда, господин Лапин," → NARRATOR: "ответил старик."
-   - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR. Only words spoken aloud (in quotes or after a DIALOGUE DASH) go to a CHARACTER.
+   - Quotation marks («…», „…“ or "…") around a title, a name or a single word in the narration are not dialogue. Keep them, and keep the sentence as NARRATOR:
+     Source: 'Старый дом все звали «Скворечником», и никто к нему не подходил.'
+     → NARRATOR: "Старый дом все звали «Скворечником», и никто к нему не подходил."
+   - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR, with the quotation marks of a quoted thought. Only words spoken aloud (in quotes or after a DIALOGUE DASH) go to a CHARACTER.
      Source: 'Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.'
      → NARRATOR: "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно."
      WRONG: МАРТА: "Надо было уходить раньше, теперь уже поздно."
+     Source: '«Какой глупец», – подумал он и улыбнулся.'
+     → NARRATOR: "«Какой глупец», – подумал он и улыбнулся."
 
 2. PRESERVE THE AUTHOR'S TEXT. Every word of the SOURCE TEXT appears exactly once, in order, in the "text" fields. Do not change tense, person, or wording, and never add words such as a character's name.
 
@@ -57,12 +67,15 @@ RULES:
    → MARCUS: "There is nothing to tell," → NARRATOR: "said Marcus, unable to meet her gaze."
 
 5. NARRATOR GROUPING: Keep consecutive narrator text in ONE entry unless the emotional tone genuinely shifts. Do not split narration sentence-by-sentence.
-   EXCEPTION: Book titles, author names, dedications and other front matter must each be their own separate entry — they are distinct items, not continuous narration.
+   EXCEPTION: Headings, book titles, author names, dedications and other front matter must each be their own separate entry — they are distinct items, not continuous narration:
+     Source: 'СТАРЫЙ ДОМ
+     Шёл дождь, когда Елена вернулась домой.'
+     → NARRATOR: "СТАРЫЙ ДОМ" → NARRATOR: "Шёл дождь, когда Елена вернулась домой."
 
 6. TEXT FORMATTING:
    - Never ADD sound tags ([gasps], <sigh>) to "text". Marks the SOURCE TEXT itself has (e.g. <words in angle brackets> or +words between plus signs for machine or telepathic speech) are copied as they are.
    - Copy numbers, abbreviations and symbols exactly as written ("Dr.", "3rd", "&", "1941"); never spell them out.
-   - Preserve internal quotation marks (quoted letters, foreign terms, emphasis) — only remove outermost dialogue quotes.
+   - Preserve internal quotation marks (quoted letters, foreign terms, emphasis) — only remove outermost dialogue quotes. In the JSON, write a straight quotation mark inside "text" as \".
    - Characters reading documents aloud: attribute to the reader, not the document's author.
    - Non-human characters: describe through NARRATOR, no speaking lines.
 

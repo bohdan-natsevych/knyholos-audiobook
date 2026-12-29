@@ -69,7 +69,7 @@ _GUIDE_EXAMPLES = {
         "teller": "I",
     },
     "Russian": {
-        "label": 'ТАМАРА, not a full formal name',
+        "label": 'ТАМАРА, not a full formal name; ЗИНАИДА ЛЬВОВНА for a person the book always calls so',
         "spelling": "in the book's alphabet (a Russian book gives e.g. ГЛЕБ; never transliterate)",
         "generic": "in the book's language (e.g. КОНДУКТОР)",
         "names": '(e.g. "доктор", "мальчик", "Глебушка")',
