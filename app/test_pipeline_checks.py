@@ -10110,12 +10110,11 @@ class BatchCapTests(unittest.TestCase):
             with mock.patch.object(devices, "memory", lambda asked: memory if asked is GPU else self.fail("asked the CPU")):
                 return tts.effective_batch_cap(device, lengths, configured, per_token)
         # 80 % of 1000 MB, a line of 100 tokens takes 200 MB: 4 lines, as long as the longest.
-        self.assertEqual([cap([5, 100, 7], configured) for configured in (0, 2, 4, 12)], [4, 2, 4, 4])
+        self.assertEqual([cap([5, 100, 7], configured) for configured in (2, 4, 12)], [2, 4, 4])
         self.assertEqual(cap([100], 12, free=0, reserved=0, allocated=0), 1)
-        self.assertEqual(cap([10 ** 6], 0), 1)
+        self.assertEqual(cap([10 ** 6], 12), 1)
         # What fits is not known.
-        self.assertEqual([cap([100], configured, per_token=None) for configured in (0, 3)], [1, 3])
-        self.assertEqual([cap([100], configured, device=devices.CPU) for configured in (0, 3)], [1, 3])
+        self.assertEqual((cap([100], 3, per_token=None), cap([100], 3, device=devices.CPU)), (3, 3))
 
     def test_no_call_of_a_model_gets_more_lines_than_the_cap(self):
         lines = [f"Line {n}." for n in range(6)]
@@ -22817,12 +22816,37 @@ class StageRunnerTests(unittest.TestCase):
         self.assertTrue(self.run_choice(self.MULTI)[0])
 
     def test_parts_that_failed_are_asked_for_once_more(self):
-        self.app.fails.update(script=[dict(self.PARTIAL)], review=[dict(self.PARTIAL)] * 2)
-        done, output = self.run_choice(self.MULTI)
+        """Also in a run that starts over: the script that lacks them is its new script."""
+        for resume in (True, False):
+            with self.subTest(resume=resume):
+                self.app = _NotebookApp()
+                self.app.fails.update(script=[dict(self.PARTIAL)], review=[dict(self.PARTIAL)] * 2)
+                done, output = self.run_choice(self.MULTI, resume=resume)
+                self.assertTrue(done, output)
+                self.assertEqual(self.requests()[:6], ["upload", "generate_script", "generate_script",
+                                                       *["review_script_contextual"] * 2, "generate_personas"])
+                self.assertEqual([body["only_failed"] for body in self.bodies("script")], [False, True])
+
+    def test_a_kernel_that_ends_during_a_request(self):
+        """Alexandria took it, and the script is written before the next run, which does not write it again."""
+        def ends(method, path):
+            if path == "/api/generate_script":
+                raise KeyboardInterrupt
+        self.app.after = ends
+        self.assertFalse(self.run_choice(self.MULTI, resume=False)[0])
+        self.app.after = lambda *args: None
+        self.app.end(self.app.latest["script"])
+        done, output = self.run_choice(self.MULTI, resume=False)
         self.assertTrue(done, output)
-        self.assertEqual(self.requests()[:6], ["upload", "generate_script", "generate_script", *["review_script_contextual"] * 2,
-                                               "generate_personas"])
-        self.assertEqual([j["body"]["only_failed"] for j in self.app.jobs.values() if j["kind"] == "script"], [False, True])
+        self.assertEqual(self.requests().count("generate_script"), 1)
+
+    def test_a_designed_voice_that_no_line_can_be_rendered_with_is_not_saved(self):
+        real = self.app.post
+        self.app.post = lambda path, body: {**real(path, body), "warning": "The clip is 41 s long: 30 s at most."} \
+            if path == "/api/voice_design/preview" else real(path, body)
+        done, output = self.run_choice(self.ONE, voice_source="designed_once", description="Calm.", sample="One.")
+        self.assertEqual((done, "STOPPED: The clip is 41 s long" in output), (False, True), output)
+        self.assertEqual((self.requests()[-1], self.app.voices), ("voice_design/preview", {}))
 
     def test_where_only_a_person_can_decide(self):
         ready = ["upload", "generate_script", "save_voice_config"]

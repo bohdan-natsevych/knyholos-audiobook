@@ -28,7 +28,7 @@ class Device:
 
 
 CPU = Device(None, "cpu", "CPU", None, None)
-NUMBER_BYTES = {"bfloat16": 2, "float16": 2, "float32": 4}      # of each precision()
+NUMBER_BYTES = {"bfloat16": 2, "float32": 4}      # of each precision()
 
 
 def _cards() -> list[tuple[Device, str | None]]:
@@ -93,7 +93,7 @@ def resolve(setting: str) -> Device:
                       "in Setup.")
 
 
-def precision(device: Device) -> Literal["bfloat16", "float16", "float32"]:
+def precision(device: Device) -> Literal["bfloat16", "float32"]:
     """What a model on `device` computes in. It makes a CUDA context there: ask only for a model that is to be loaded.
     CLAUDE CODE: float32 for a card without bfloat16 of its own: float16 has not the range of the bfloat16 that the
     Qwen models are trained in, and numbers over it turn into infinity."""

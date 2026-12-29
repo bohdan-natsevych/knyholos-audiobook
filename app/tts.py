@@ -68,16 +68,16 @@ def _all_engines():
 
 
 def effective_batch_cap(device, lengths, configured, bytes_per_token=None) -> int:
-    """The most lines that one call of a model on `device` may get: `configured` (0: no limit of the user), and not more
-    than fit its free memory. `lengths` are the tokens that each line can take, `bytes_per_token` what one of them takes
-    in the KV cache, None when that is not known. 1 when neither limit is known."""
-    limits = [configured] if configured else []
+    """The most lines that one call of a model on `device` may get: `configured`, and not more than fit its free memory.
+    `lengths` are the tokens that each line can take, `bytes_per_token` what one of them takes in the KV cache, None when
+    that is not known."""
+    cap = configured
     if device.kind == "cuda" and bytes_per_token:
         memory = devices.memory(device)
         free = memory["free"] + memory["reserved"] - memory["allocated"]
         # Every line of a call is padded to the longest. Prefill, codec and fragmentation take as much as the KV cache.
-        limits.append(int(0.8 * free // (max(lengths) * bytes_per_token * 2)))
-    return max(1, min(limits, default=1))
+        cap = min(cap, int(0.8 * free // (max(lengths) * bytes_per_token * 2)))
+    return max(1, cap)
 
 
 class _NoRoom(RuntimeError):
@@ -161,7 +161,7 @@ class TTSEngine:
         self._sub_batch_enabled = tts_config["sub_batch_enabled"]
         self._sub_batch_min_size = tts_config["sub_batch_min_size"]
         self._sub_batch_ratio = tts_config["sub_batch_ratio"]
-        self._sub_batch_max_items = tts_config["sub_batch_max_items"]  # 0 = as many as fit
+        self._batch_lines = config_store.TTSConfig(**tts_config).batch_lines  # the most lines of one call
 
         # Lazy-loaded backends (guarded by _model_lock to prevent concurrent loads)
         self._model_lock = threading.Lock()
@@ -286,10 +286,9 @@ class TTSEngine:
         overhead = 10  # role tokens + prefix + special tokens
         lengths = [overhead + clone_prompt_tokens + ref_text_chars // 3 + chars // 3 + self._max_new_tokens
                    for chars in text_chars]
-        configured = self._sub_batch_max_items or config_store.AUTO_BATCH_LINES
-        cap = effective_batch_cap(self.placement.device, lengths, configured, bytes_per_token)
+        cap = effective_batch_cap(self.placement.device, lengths, self._batch_lines, bytes_per_token)
         print(f"At most {cap} line(s) in one call on {self.placement.device.torch_name} "
-              f"({max(lengths)} tokens in the longest, Max Items/Batch {self._sub_batch_max_items or 'auto'})")
+              f"({max(lengths)} tokens in the longest, Max Items/Batch {self._batch_lines})")
         return cap
 
     def _build_sub_batches(self, texts, cap):
