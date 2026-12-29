@@ -2455,7 +2455,7 @@ class ProjectManager:
                 ways.insert(0, "press Check Clips")
             parts.append(f"{len(unchecked)} of {total} lines have a clip that no check passed: "
                          f"{self._rows_text(unchecked)}. To finish the book, {', or '.join(ways)}; a partial preview "
-                         "takes the clips that can be heard.")
+                         "leaves out lines whose check failed or is uncertain.")
         return " ".join(parts) or None
 
     def _write_timeline(self, chunks, pauses, book_path, allow_partial, track_dir=None, cancel_check=None):
@@ -2624,8 +2624,8 @@ class ProjectManager:
         return self._export("m4b", lines_digest, allow_partial, cancel_check, encode)
 
     def _export(self, kind, lines_digest, allow_partial, cancel_check, encode):
-        """Make the final of a kind (exports.KINDS) or, with allow_partial, its preview, which takes every clip that can
-        be heard; encode(folder, path of the whole book, timeline, {speaker: path of the track}) returns the path of the
+        """Make the final of a kind (exports.KINDS) or, with allow_partial, its preview, which leaves out the lines of
+        ExportPlan.problems; encode(folder, path of the whole book, timeline, {speaker: path of the track}) returns the path of the
         file. Returns (success, message). Raises JobCancelled when cancel_check() is true before the end.
 
         Nothing changes for the export of before until the new file is made, was decoded and has its place

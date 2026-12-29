@@ -22,11 +22,14 @@
 | 脚本审校 | 不审校、普通审校、上下文审校 | 普通审校用于一本英文书，上下文审校用于一本俄文书 |
 | 书籍文件 | TXT、Markdown、EPUB | 每种至少一本 |
 | 成品文件 | MP3、带章节的 M4B、Audacity ZIP | 与台词比对过；ZIP 未在 Audacity 中打开过 |
+| 保存、取消、恢复 | 项目、取消、崩溃后重启 | 大部分使用模拟模型服务器（[G1](qualification/results/G1.md)、[G2](qualification/results/G2.md)、[G5](qualification/results/G5.md)） |
 | 电脑 | Windows 10/11（在 11 上测试）、一块 12 GB NVIDIA GPU（RTX 3060）、48 GB 内存，由本地 notebook 启动 | |
 
 ### 本版本不提供的功能
 
 - 英语和俄语以外的语言（包括中文和自动检测）、外部 Gradio TTS 服务器、LoRA 声音及其训练、逐行重新设计的声音（`design`）、数据集工具。页面不显示这些选项，API 会拒绝它们
+- 指定了这些选项之一的 `config.json` 会被报告为无效；请检查设置并点击 **Save Configuration**
+- 声音类型不可用的声音会保留在项目中，其卡片上会注明，直到您选择其他类型或别名，或由 **Generate Personas** 给该说话人生成新声音（日志会写明，之前做的备份里保留旧声音）。在此之前它的台词不会被渲染
 - 不能在 AMD（ROCm）、Apple（MPS）或仅 CPU 上渲染
 - 磁盘上已有的数据集和适配器会保留
 

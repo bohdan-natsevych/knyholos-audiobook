@@ -2582,6 +2582,9 @@
         // with what Whisper heard, one that nobody heard an Accept button. A failed or uncertain check that does not
         // block (the checks are off) is shown as information.
         function statusCellHtml(chunk) {
+            if (!chunk.has_word) {
+                return '<span class="badge bg-light text-muted" title="A line without a letter or digit is not rendered and is in no export.">not spoken</span>';
+            }
             const check = takeCheck(chunk) || {}, state = checkState(chunk), blocks = chunk.check_blocks;
             const accepted = !blocks && check.accepted;
             let [label, color] = [chunk.status, { generating: 'warning', error: 'danger' }[chunk.status] || 'secondary'];
@@ -3196,7 +3199,7 @@
                         if (cached !== chunk) showSavedLine(rowByUid.get(chunk.uid), chunk);
                         if (playing || !cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
                                 || cached.clip_version !== chunk.clip_version || cached.error !== chunk.error
-                                || cached.check_blocks !== chunk.check_blocks
+                                || cached.check_blocks !== chunk.check_blocks || cached.has_word !== chunk.has_word
                                 || JSON.stringify(cached.check || null) !== JSON.stringify(chunk.check || null)) {
                             updateChunkRow(chunk, cached);
                         }
@@ -3532,6 +3535,10 @@
                 show(name => line[name]);
                 const tr = lineRow(uid);
                 if (tr) showSpoken(tr, line);
+                if (chunk && chunk.has_word !== line.has_word) {
+                    chunk.has_word = line.has_word;
+                    if (tr) tr.querySelector('.chunk-status').innerHTML = statusCellHtml(chunk);
+                }
             } catch (e) {
                 show((name, tr) => savedValue(tr.querySelector(CHUNK_FIELDS[name])));
                 throw e;
@@ -3874,7 +3881,7 @@
 
         document.getElementById('btn-merge').addEventListener('click', async () => {
              // The server marks lines whose clip no longer matches their text or voice as pending.
-             // CLAUDE CODE: No check may block a final (check_blocks); a preview takes every clip that can be heard.
+             // CLAUDE CODE: No check may block a final (check_blocks); a preview leaves out the clips heard wrong.
              let missing = 0, unchecked = 0;
              try {
                  const current = (await API.get('/api/chunks')).filter(c => c.has_word);

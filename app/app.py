@@ -2139,7 +2139,7 @@ async def update_chunk(uid: str, update: ChunkUpdate):
     logger.info(f"Updating line {uid} with data: {data}")
     chunk = project_manager.update_chunk(uid, data)
     logger.info(f"Line {uid} updated, instruct is now: '{chunk.get('instruct', '')}'")
-    return _with_spoken([chunk])[0]
+    return {**_with_spoken([chunk])[0], "has_word": has_word(chunk.get("text", ""))}
 
 @app.post("/api/chunks/{uid}/insert")
 async def insert_chunk(uid: str):

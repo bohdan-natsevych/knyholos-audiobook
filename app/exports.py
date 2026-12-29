@@ -1,6 +1,6 @@
 """CLAUDE CODE: The merged files of the book: exports/ in the data root with their list, exports.json.
 
-A final holds the whole verified book, a preview what can be heard of it; each kind has one of both at most. An export
+A final holds the whole verified book, a preview what of it has a usable clip; each kind has one of both at most. An export
 is a new file under a new name and is never written into, so neither a player that holds the old file nor a run that
 stops half way can damage one. The list is written after the file is in its place, and what it names no more is deleted
 after that. The user can keep files of their own in the folder: only made_as says which ones are the app's."""

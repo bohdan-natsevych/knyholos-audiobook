@@ -16105,6 +16105,11 @@ class ExportTests(ProjectAppCase):
                 self.assertEqual(self.download(kind), data[kind])
                 self.assertEqual(self.files(), self.named())
 
+    def test_the_reply_to_an_edit_says_whether_the_line_has_a_word(self):
+        uid = uid_at(self.pm, 0)
+        replies = [self.request("POST", f"/api/chunks/{uid}", {"text": text}).json() for text in ("\u2014", "One.")]
+        self.assertEqual([reply.get("has_word") for reply in replies], [False, True])
+
     def test_a_line_without_a_word_is_in_no_export(self):
         """Also not the clip that it has from before lines without a word were left out of renders."""
         self.configure(check_clips=True, pause_scene_break_ms=2000)
@@ -17809,14 +17814,34 @@ class RenderByUidTests(ProjectAppCase):
         passed, quiet = 0, []       # the seconds that the checks took, those without a line before each of them
         clock = types.SimpleNamespace(**{**vars(time), "time": lambda: time.time() + passed,
                                          "monotonic": lambda: time.monotonic() + passed})
+        looked = threading.Event()      # who waits for the clips has looked at how many are left
+        queued = threading.Event()      # the clips are in the queue, and its job has said so
+
+        def look_again():
+            looked.clear()
+            looked.wait(120)    # not a pause: it comes, unless nobody waits
+
+        def told(wait):
+            def waiting(cancel_check=None, mine=lambda job: True):
+                def look():
+                    stop = cancel_check()
+                    looked.set()
+                    return stop
+                return wait(cancel_check and look, mine)
+            return waiting
 
         def check(text):
             nonlocal passed
-            time.sleep(0.05)        # who waits for the clip before sees that it is heard
+            # Each clip is heard only once who waits has seen the one before, however long a render takes. The job
+            # of the queue has no waiter: the thread that hears writes its lines.
+            if waiter:
+                look_again()
+            else:
+                queued.wait(120)
             quiet.append(self.pm.jobs.latest(task).summary()["quiet_seconds"])
             passed += takes
             if takes > 60:
-                time.sleep(0.7)     # who waits looks again
+                look_again()
                 quiet.append(self.pm.jobs.latest(task).summary()["quiet_seconds"])
             return True, text, None
 
@@ -17830,8 +17855,11 @@ class RenderByUidTests(ProjectAppCase):
                   mock.patch.object(project, "time", clock), mock.patch.object(jobs, "time", clock)):
                 self.whisper(check)
                 self.pm.clip_checker._on_busy = self.pm._checks_busy    # the job of the queue, as in the app
+                self.pm.clip_checker.wait = told(self.pm.clip_checker.wait)
+                waiter = name != "the queue"
                 self.new_lines([f"This is line number {n}." for n in range(12)])
                 quiet.clear()
+                queued.clear()
                 if name == "a render":
                     self.render_job("/api/generate_batch_fast", uids)
                 else:
@@ -17839,6 +17867,7 @@ class RenderByUidTests(ProjectAppCase):
                     self.pm.generate_chunks_batch(uids, 12)
                     if name == "the queue":
                         switch(True)
+                        queued.set()
                     else:
                         self.request("POST", "/api/check_clips", {"uids": uids[:1] if takes > 60 else uids})
                 self.pm.clip_checker.wait()
@@ -18128,7 +18157,8 @@ class RenderByUidTests(ProjectAppCase):
         with mock.patch.object(self.app, "_queue_unheard_clips"):
             self.switch_checks(True)
         refusal = self.final_export()
-        for words in ("#1 (not checked: the clip checks are off)", "press Check Clips", "Accept"):
+        for words in ("#1 (not checked: the clip checks are off)", "press Check Clips", "Accept",
+                      "a partial preview leaves out lines whose check failed or is uncertain."):
             self.assertIn(words, refusal)
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u1", "u2"])
         self.switch_checks(False)

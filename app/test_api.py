@@ -2071,7 +2071,10 @@ def test_batches_name_the_lines_without_text():
         # An empty line, then lines without a word (English and Russian punctuation).
         for text in ("", "* * *", "«…» —"):
             if text:
-                assert_status(post(line_url(count), json={"text": text}), 200)
+                r = post(line_url(count), json={"text": text})
+                assert_status(r, 200)
+                if r.json().get("has_word") is not False:
+                    raise TestFailure(f"The reply to the edit does not say that the line has no word: {r.json()}")
             line = get("/api/chunks").json()[count]
             if (line["text"], line["has_word"], line["status"]) != (text, False, "pending"):
                 raise TestFailure(f"A line without a word: {line}")
