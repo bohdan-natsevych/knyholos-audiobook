@@ -23408,7 +23408,7 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual((len(self.started), self.stopped), (1, ["llm"]))
         self.call("start_llm", "shared")
         commands = [" ".join(cmd) for _, cmd in self.started]
-        self.assertEqual([re.search(r"--n-cpu-moe \d+$", c).group() for c in commands], ["--n-cpu-moe 26", "--n-cpu-moe 36"])
+        self.assertEqual([re.search(r"--n-cpu-moe \d+$", c).group() for c in commands], ["--n-cpu-moe 30", "--n-cpu-moe 36"])
         for command in commands:
             self.assertIn("-ngl 99 -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 2", command)
         self.alive.clear()
@@ -23613,6 +23613,9 @@ class NotebookTests(unittest.TestCase):
         self.nb["disk_free_gb"] = lambda path: 3.0
         stage = {"name": "render", "gpu": [], "downloads": []}
         self.assertIn("WARNING", self.call("require_room", stage))
+
+    def test_its_defaults_are_the_measured_ones(self):
+        self.assertEqual({"llm": self.nb["N_CPU_MOE"], "drama3": self.nb["DRAMA3_CPU_EXPERT_LAYERS"]}, stage_plan._LAYERS_IN_RAM)
 
     def test_a_server_starts_only_with_room(self):
         self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")

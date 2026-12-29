@@ -35,20 +35,21 @@ _UNPACKED_GB = {"llama.cpp": 1.4, "audio.cpp": 1.1}     # beside the zip files, 
 # stage puts on the GPU (its "gpu") and, for the files that it writes, by its name. `vram_gb` is that of the whole card, the
 # desktop included, `ram_gb` that of the server, `ram_free_gb` the least RAM that was free when a run began that went
 # well. None or missing: nobody measured it.
-# LLM and Drama 3: production/evidence/n05_llm_selection/runs/ (q4_*.csv, n06_32_*.csv). Voice design: 12.0 GB beside the
-# LLM that had 6.9 GB, and the desktop. Files of a render: a book of 15 hours.
+# LLM: production/evidence/runtime/runs/peaks_D30.txt, its RAM of a longer run: n05_llm_selection/runs/q4_ram.csv beside it.
+# Drama 3: n06_32_*.csv in that folder. Voice design: 12.0 GB beside the LLM that had 6.9 GB, and the desktop. Files of a
+# render: a book of 15 hours.
 PROFILE = {
     "gpu_name_pattern": "RTX 3060", "ram_gb": 48, "llm_name": "qwen4-35b-a3b",
-    "per_stage": {"llm": {"vram_gb": 11.8, "ram_gb": 37.7, "ram_free_gb": 28.8}, "drama3": {"vram_gb": 11.8, "ram_gb": 36.5},
+    "per_stage": {"llm": {"vram_gb": 10.4, "ram_gb": 37.7, "ram_free_gb": 28.8}, "drama3": {"vram_gb": 11.8, "ram_gb": 36.5},
                   "design": {"vram_gb": 5.6, "ram_gb": None}, "app models": {"vram_gb": None, "ram_gb": None},
                   "render": {"disk_gb": 5}}}
 # How many layers of the model had their experts in RAM then, and what each further one frees on the GPU.
-_LAYERS_IN_RAM = {"llm": 26, "drama3": 32}
+_LAYERS_IN_RAM = {"llm": 30, "drama3": 32}
 _LAYER_GB = 0.43
-# How much of a measured peak need not be free. The desktop of that PC holds 0.4 to 2.4 GB and the peaks fill the card, but the
-# stages run beside it: Windows moves its memory out of their way. So 3.7 GB held by others stop the LLM and Drama 3, less than
-# the desktop with the server of another stage.
-_DESKTOP_GB = 3.5
+# How much of a measured peak need not be free. The desktop of that PC holds 0.4 to 2.4 GB, and the stages run beside it, also
+# where their peak fills the card: Windows moves its memory out of their way. The LLM was measured beside 0.7 GB, with room
+# left. So 3.7 GB held by others stop it and Drama 3, less than the desktop with the server of another stage.
+_DESKTOP_GB = {"llm": 2.1, "drama3": 3.5, "design": 3.5}
 _LEAST_DISK_GB = 1      # a stage that writes files stops with less free; with less than its "disk_gb" it warns
 
 ORDER = ("import", "script", "review", "compile", "design", "voice", "render", "checks", "export")
@@ -313,7 +314,7 @@ def _least_free_gpu_gb(part, layers) -> float:
     if peak is None:        # at the least the weights
         return SIZES_GB["qwen base"]
     more = max(0, layers - _LAYERS_IN_RAM[part]) if layers else 0
-    return max(0.0, peak - _DESKTOP_GB - more * _LAYER_GB)
+    return max(0.0, peak - _DESKTOP_GB[part] - more * _LAYER_GB)
 
 
 _NAMES = {"app": "Alexandria", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Alexandria"}
