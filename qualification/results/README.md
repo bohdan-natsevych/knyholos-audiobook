@@ -1,7 +1,8 @@
 # Results of the qualification
 
 2026-12-28 and 2026-12-29, one PC. The details of each check are in [G1](G1.md), [G2](G2.md), [G3](G3.md), [G4](G4.md),
-[G5](G5.md), [G6](G6.md) and [install](install.md); how to run them is in [../README.md](../README.md). "Passed" is what the automatic checks found.
+[G5](G5.md), [G6](G6.md), [install](install.md) and [russian_stories](russian_stories.md); how to run them is in
+[../README.md](../README.md). "Passed" is what the automatic checks found.
 Of the books only the uncertain lines were heard by a person ([G3](G3.md), [G4](G4.md)).
 
 ## Options that passed
@@ -13,9 +14,9 @@ Books: 1 «Пиковая дама» chapter I (Russian, TXT), 2 "The Gift of th
 |---|---|---|
 | Russian; English | books 1, 3; books 2, 4 | G3, G4 |
 | One narrator; a voice for each character | books 3, 4; books 1, 2 | G3, G4 |
-| Drama 3 | book 1, one more Russian story, a short Russian and a short English text with one narrator | G2, G4, G5, [install](install.md) |
+| Drama 3 | book 1, three more Russian stories, a short Russian and a short English text with one narrator | G2, G4, G5, [install](install.md), [russian_stories](russian_stories.md) |
 | Qwen3-TTS Base | books 2, 3 and one English line | G2, G3, G4, G5 |
-| Voices from personas | books 1, 2 | G4 |
+| Voices from personas | books 1, 2, three more Russian stories | G4, [russian_stories](russian_stories.md) |
 | A supplied reference clip | one speaker of book 2 (Qwen); a line in G2 with each engine | G2, G4 |
 | A voice designed once | book 3 (Qwen) | G3 |
 | A Qwen preset, all 9 | one sentence each in both languages; book 4 (Aiden) | G3 |
@@ -36,7 +37,8 @@ other GPUs and LLMs, voice design with PyTorch.
 ## Speaker corrections
 
 The words of the script were those of the book. The LLM gave some words to the wrong speaker; they were corrected in the Editor
-before the render ([G4](G4.md)). The app's text check does not see speakers.
+before the render ([G4](G4.md)). The app's text check does not see speakers. In three more stories 9 of 293 lines were wrong and
+left so ([russian_stories](russian_stories.md)).
 
 | Book | Wrong words | Corrections |
 |---|---|---|
@@ -56,7 +58,8 @@ Whisper large-v3-turbo on the CPU.
 
 1. The clip check hears words only. Loud distortion passed every time, a repeated clip or ending often passed ([G6](G6.md)).
 2. The books are short (900 to 2,100 words). A long book was not rendered.
-3. An upload of another book keeps the M4B cover of the one before (read in the code, not run; [G1](G1.md)).
+3. Voices designed with a speaker's excited lines can be too high for their description ([russian_stories](russian_stories.md)).
+4. An upload of another book keeps the M4B cover of the one before (read in the code, not run; [G1](G1.md)).
 
 ## Open points for the user
 
