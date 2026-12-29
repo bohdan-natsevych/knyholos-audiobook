@@ -139,7 +139,10 @@ class Runner:
     def state(self, choice, book_sha256=None):
         """stage_plan.project_state of the project of the app."""
         config, status = self.get("/api/config"), self.get("/api/project/status")
-        if status["interrupted_open"]:
+        if interrupted := status["interrupted_open"]:
+            if interrupted["upload"]:
+                raise Stopped(f"replacing the book by {interrupted['upload']} was interrupted. In the browser, 2. Script: "
+                              "open the backup it names, then run this step again.")
             raise Stopped("opening a project was interrupted. In the browser, 2. Script: open one of the projects it names.")
         if status["error"]:
             raise Stopped(status["error"])

@@ -720,12 +720,19 @@ def _unknown_open_message(error: OSError) -> str:
             f"cannot be read ({error}). Try again.")
 
 
+def _interrupted_upload_message(journal: dict) -> str:
+    return (f"Replacing the book by {journal['upload']} was interrupted: open the backup {journal['backup']} and then "
+            "upload again.")
+
+
 def _require_project_ready():
-    """409 while the working project is a mix of two, left by an interrupted open."""
+    """409 while the working project is a mix of two, left by an interrupted open or upload."""
     journal = _interrupted_open()
     if journal is None:
         return
-    if not journal["revision"]:
+    if journal["upload"]:
+        detail = _interrupted_upload_message(journal)
+    elif not journal["revision"]:
         detail = "Opening a project was interrupted: open a saved project."
     else:
         backup = f", or open the backup {journal['backup']}" if journal["backup"] else ""
@@ -1504,50 +1511,59 @@ async def upload_file(file: UploadFile = File(...)):
         raise HTTPException(status_code=400,
                             detail=f'The file name "{name}" cannot be used: {problem}. Rename the file.')
     backup = None
+    journalled = False      # from the first change of the project until the new book is the current one
 
     incoming_dir = os.path.join(UPLOADS_DIR, ".incoming")
-    os.makedirs(incoming_dir, exist_ok=True)
     upload_stem = os.path.join(incoming_dir, uuid.uuid4().hex)
     upload_path = upload_stem + ext
     try:
-        async with aiofiles.open(upload_path, 'wb') as out_file:
-            await out_file.write(await file.read())
-        # CLAUDE CODE: Other requests were served while the file was read.
-        _require_project_ready()
-        _require_project_idle()
-        uploaded_sha256 = file_sha256(upload_path)      # _convert_upload can write over the file
-        converted_path = _convert_upload(upload_path)
-        book_id = source_id(converted_path)
-        state, current = _read_state(), _current_source()
-        # CLAUDE CODE: The same book can be uploaded again, also when its file is gone: its folder names it.
-        another_book = book_id not in (os.path.basename(os.path.dirname(state.get("input_file_path") or "")),
-                                       current and current[1])
-        if another_book:    # what _clear_voices reads: 409 before anything changes
-            read_voices(VOICE_CONFIG_PATH)
-        if current is None or current[1] != book_id:
-            backup = _backup_before(f"before uploading {name}")
-        # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
-        # even under the same name.
-        book_dir = os.path.join(UPLOADS_DIR, book_id)
-        os.makedirs(book_dir, exist_ok=True)
-        file_path = os.path.join(book_dir, stored_name)
-        os.replace(converted_path, file_path)
-    finally:
-        # The .txt is what _convert_upload writes for an EPUB, also when it fails part way.
-        for path in (upload_path, upload_stem + ".txt"):
-            if os.path.exists(path):
-                os.remove(path)
+        os.makedirs(incoming_dir, exist_ok=True)
+        try:
+            async with aiofiles.open(upload_path, 'wb') as out_file:
+                await out_file.write(await file.read())
+            # CLAUDE CODE: Other requests were served while the file was read.
+            _require_project_ready()
+            _require_project_idle()
+            uploaded_sha256 = file_sha256(upload_path)      # _convert_upload can write over the file
+            converted_path = _convert_upload(upload_path)
+            book_id = source_id(converted_path)
+            state, current = _read_state(), _current_source()
+            # CLAUDE CODE: The same book can be uploaded again, also when its file is gone: its folder names it.
+            another_book = book_id not in (os.path.basename(os.path.dirname(state.get("input_file_path") or "")),
+                                           current and current[1])
+            if another_book:    # what _clear_voices reads: 409 before anything changes
+                read_voices(VOICE_CONFIG_PATH)
+            if current is None or current[1] != book_id:
+                backup = _backup_before(f"before uploading {name}")
+            # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
+            # even under the same name.
+            book_dir = os.path.join(UPLOADS_DIR, book_id)
+            os.makedirs(book_dir, exist_ok=True)
+            file_path = os.path.join(book_dir, stored_name)
+            os.replace(converted_path, file_path)
+        finally:
+            # The .txt is what _convert_upload writes for an EPUB, also when it fails part way.
+            for path in (upload_path, upload_stem + ".txt"):
+                if os.path.exists(path):
+                    os.remove(path)
 
-    # CLAUDE CODE: The narration mode and the voices belong to the book's script. The voices go first: after a
-    # stop in between, the next upload of the new book is still that of another one.
-    if another_book:
-        state.pop("narration", None)
-        _clear_voices()
-        project_manager.forget_confirmed_hearings()
-        project_manager.exports.forget()
-    # The book becomes current only once its text is in place.
-    state.update(input_file_path=file_path, uploaded_sha256=uploaded_sha256)
-    atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
+        # CLAUDE CODE: The narration mode and the voices belong to the book's script. The voices go first: after a
+        # stop in between, the next upload of the new book is still that of another one.
+        if another_book:
+            journalled = backup is not None and project_store.begin_upload(DATA_DIR, backup, name)
+            state.pop("narration", None)
+            _clear_voices()
+            project_manager.forget_confirmed_hearings()
+            project_manager.exports.forget()
+        # The book becomes current only once its text is in place.
+        state.update(input_file_path=file_path, uploaded_sha256=uploaded_sha256)
+        atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
+        if journalled:
+            project_store.end_upload(DATA_DIR)
+    except OSError as e:    # a file in use, a full disk
+        detail = (_interrupted_upload_message({"upload": name, "backup": backup}) if journalled
+                  else f"The book {name} was not made the current one: upload it again.")
+        raise HTTPException(status_code=500, detail=f"{detail} Cause: {e}") from e
 
     return {"filename": stored_name, "path": file_path, "source_id": book_id, "backup": backup,
             "voice_revision": project_manager.voices_revision() if another_book else None}   # None: the voices stay
@@ -2580,11 +2596,13 @@ async def open_project(name: str):
 
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):
-    """Delete a saved project, unless an interrupted open needs it."""
+    """Delete a saved project, unless an interrupted open or upload needs it."""
     journal = _interrupted_open()
     if journal and (not journal["revision"] or name in (journal["revision"], journal["backup"])):
-        raise HTTPException(status_code=409, detail=f"Opening a project was interrupted and may need {name}: "
-                                                    "open a saved project first.")
+        detail = (f"Replacing the book by {journal['upload']} was interrupted and may need {name}: open the backup "
+                  f"{journal['backup']} first." if journal["upload"] else
+                  f"Opening a project was interrupted and may need {name}: open a saved project first.")
+        raise HTTPException(status_code=409, detail=detail)
     try:
         project_store.delete_revision(DATA_DIR, name)
     except FileNotFoundError as e:
@@ -2608,7 +2626,7 @@ async def get_project_status():
     try:
         interrupted = project_store.interrupted_open(DATA_DIR)
     except OSError as e:
-        interrupted = {"revision": None, "backup": None, "started_at": None}
+        interrupted = {"revision": None, "backup": None, "upload": None, "started_at": None}
         errors.append(_unknown_open_message(e))
     try:
         lines = len(load_speaker_lines(DATA_DIR))

@@ -3029,7 +3029,7 @@ def test_interrupted_open_blocks_work():
     try:
         r = get("/api/project/status")
         assert_status(r, 200)
-        if r.json().get("interrupted_open") != journal:
+        if r.json().get("interrupted_open") != {**journal, "upload": None}:
             raise TestFailure(f"The status does not show the interrupted open: {r.json()}")
         expected = "Opening project r was interrupted: open it again, or open the backup b."
         for endpoint, body in work:
@@ -3051,6 +3051,43 @@ def test_interrupted_open_blocks_work():
         os.remove(path)
     if current_source_id() != source:
         raise TestFailure("A refused upload changed the current book")
+
+
+def test_interrupted_upload_blocks_work():
+    require_chunks()
+    require_local()
+    path = os.path.join(shared["data_dir"], ".project_open.json")
+    name = f"{TEST_PREFIX}before_upload"
+    assert_status(save_project(name), 200)
+    journal = {"revision": name, "backup": name, "upload": "new.txt", "started_at": "x"}
+    interrupted = f"Replacing the book by new.txt was interrupted: open the backup {name} and then upload again."
+    chunks = get("/api/chunks").json()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(journal, f)
+    try:
+        r = get("/api/project/status")
+        assert_status(r, 200)
+        if r.json().get("interrupted_open") != journal or r.json()["stages"] is not None:
+            raise TestFailure(f"The status does not show the interrupted upload: {r.json()}")
+        for r in (post("/api/upload", files={"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}),
+                  post("/api/generate_batch", json=with_lines([])), post("/api/merge"),
+                  post(line_url(0), json={"text": f"{TEST_PREFIX}edited"}), save_project(f"{TEST_PREFIX}mixed")):
+            assert_status(r, 409)
+            if r.json()["detail"] != interrupted:
+                raise TestFailure(f"{r.request.url}: {r.json()['detail']!r}")
+        r = delete(f"/api/projects/{name}")
+        assert_status(r, 409, "the backup of the interrupted upload")
+        if r.json()["detail"] != (f"Replacing the book by new.txt was interrupted and may need {name}: "
+                                  f"open the backup {name} first."):
+            raise TestFailure(f"Unexpected refusal: {r.json()['detail']!r}")
+        assert_status(post(f"/api/projects/{name}/open"), 200)
+        if os.path.exists(path) or get("/api/project/status").json()["interrupted_open"] is not None:
+            raise TestFailure("Opening the backup did not remove the journal")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    if get("/api/chunks").json() != chunks:
+        raise TestFailure("The backup gave other lines back")
 
 
 def test_open_recovers_from_unreadable_chunks():
@@ -3911,6 +3948,7 @@ def run_all_tests():
     run_test("project_open_resets_editor_versions", test_project_open_resets_editor_versions)
     run_test("open_after_a_stopped_player", test_open_after_a_stopped_player)
     run_test("interrupted_open_blocks_work", test_interrupted_open_blocks_work)
+    run_test("interrupted_upload_blocks_work", test_interrupted_upload_blocks_work)
     run_test("open_recovers_from_unreadable_chunks", test_open_recovers_from_unreadable_chunks)
     run_test("open_recovers_from_damaged_settings", test_open_recovers_from_damaged_settings)
     run_test("project_survives_another_project_and_a_restart", test_project_survives_another_project_and_a_restart)

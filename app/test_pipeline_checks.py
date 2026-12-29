@@ -421,8 +421,11 @@ class UploadTests(unittest.TestCase):
             return f
 
         with mock.patch.object(app_module, "open", open_on_full_disk, create=True):
-            with self.assertRaises(OSError):
+            with self.assertRaises(app_module.HTTPException) as caught:
                 self.upload("book.epub", _epub_bytes("Some text."))
+        self.assertEqual((caught.exception.status_code, caught.exception.detail),
+                         (500, "The book book.epub was not made the current one: upload it again. "
+                               "Cause: [Errno 28] No space left on device"))
         self.assertEqual(os.listdir(os.path.join(app_module.UPLOADS_DIR, ".incoming")), [])
 
     def test_name_that_is_only_an_extension_is_still_converted(self):
@@ -15031,23 +15034,105 @@ class ProjectApiTests(ProjectAppCase):
         self.upload()
         self.assertFalse(os.path.exists(self.pm.voice_config_path))
 
-    def test_a_stop_in_an_upload_never_leaves_the_new_book_with_the_old_voices(self):
-        real = self.app.atomic_json_write
-        for name in ("voice_config.json", "state.json"):
-            with self.subTest(name):
-                utils.atomic_json_write(self.ALIASED, self.pm.voice_config_path)
-                before = self.app._current_source()
+    def give_voices_hearings_and_an_export(self):
+        """What an upload of another book takes away."""
+        utils.atomic_json_write(self.ALIASED, self.pm.voice_config_path)
+        utils.atomic_json_write({"KR-7": ["care seven"]}, self.pm.confirmed_path)
+        rel = f"exports/mp3/{'a' * 32}-{'b' * 8}.mp3"
+        os.makedirs(os.path.dirname(os.path.join(self.root, rel)))
+        with open(os.path.join(self.root, rel), "wb") as f:
+            f.write(b"an export")
+        utils.atomic_json_write({"final": {"mp3": {"path": rel, "timeline": "a" * 32, "complete": True, "created_at": "x",
+                                                   "duration_s": 1.0, "format": "mp3", "size": 9}}, "preview": {}},
+                                self.pm.exports.list_path)
 
-                def write(data, path, *args, **kwargs):
-                    if os.path.basename(path) == name:
-                        raise PermissionError(13, "in use")
-                    return real(data, path, *args, **kwargs)
-                content = f"A book for {name}.".encode()
-                with mock.patch.object(self.app, "atomic_json_write", write), self.assertRaises(PermissionError):
-                    self.upload(content)
-                self.assertEqual(self.app._current_source(), before)
-                self.assertEqual(self.upload(content)["source_id"], self.app._current_source()[1])
-                self.assertEqual(self.voices(), {})
+    def assert_project_as(self, before):
+        """The files of the data root are those of `before`; only the text of a book that was not uploaded stays."""
+        now = project_files_of(self.root)
+        self.assertEqual({rel: now.get(rel) for rel in before}, before)
+        self.assertEqual([rel for rel in now.keys() - before.keys() if not rel.startswith("uploads/")], [])
+
+    def failing_write(self, file):
+        """The app cannot write its `file`."""
+        real = self.app.atomic_json_write
+
+        def write(data, path, *args, **kwargs):
+            if os.path.basename(path) == file:
+                raise PermissionError(13, "in use")
+            return real(data, path, *args, **kwargs)
+        return mock.patch.object(self.app, "atomic_json_write", write)
+
+    def test_a_failed_upload_names_the_backup_that_holds_the_project(self):
+        error = PermissionError(13, "in use")
+        failures = {
+            "voice_config.json": lambda: self.failing_write("voice_config.json"),
+            "recognition_variants.json": lambda: mock.patch.object(self.pm, "forget_confirmed_hearings", side_effect=error),
+            "exports/exports.json": lambda: mock.patch.object(self.pm.exports, "forget", side_effect=error),
+            "state.json": lambda: self.failing_write("state.json"),
+            project_store.OPEN_JOURNAL: lambda: mock.patch.object(project_store, "end_upload", side_effect=error)}
+        self.give_voices_hearings_and_an_export()
+        for file, failure in failures.items():
+            with self.subTest(file):
+                before = project_files_of(self.root)
+                with failure():
+                    detail = self.refused(500, self.upload)
+                journal = project_store.interrupted_open(self.root)
+                backup = journal["backup"]
+                self.assertIn(backup, self.revisions())
+                self.assertEqual(journal, {"revision": backup, "backup": backup, "upload": "new.txt",
+                                           "started_at": mock.ANY})
+                interrupted = (f"Replacing the book by new.txt was interrupted: open the backup {backup} and then "
+                               "upload again.")
+                self.assertEqual(detail, f"{interrupted} Cause: [Errno 13] in use")
+                status = asyncio.run(self.app.get_project_status())
+                self.assertEqual((status["interrupted_open"], status["stages"]), (journal, None))
+                self.assertEqual(self.refused(409, self.upload), interrupted)
+                self.assertEqual(self.refused(409, self.generate), interrupted)
+                self.assertEqual(self.refused(409, lambda: asyncio.run(self.app.delete_project(backup))),
+                                 f"Replacing the book by new.txt was interrupted and may need {backup}: "
+                                 f"open the backup {backup} first.")
+                with mock.patch.object(project_store, "AUTO_KEPT", 0):
+                    self.assertNotIn(backup, project_store.prune_auto_revisions(self.root, keep=0))
+                self.open(backup)
+                self.assertIsNone(project_store.interrupted_open(self.root))
+                self.assert_project_as(before)
+        self.assertEqual(self.upload()["source_id"], self.app._current_source()[1])
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual(self.voices(), {})
+
+    def test_a_killed_upload_leaves_the_journal_of_its_backup(self):
+        """A kill: nothing of the upload runs after the step where it stopped."""
+        self.give_voices_hearings_and_an_export()
+        before = project_files_of(self.root)
+        with mock.patch.object(self.pm.exports, "forget", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.upload()
+        journal = project_store.interrupted_open(self.root)
+        self.assertEqual(journal["upload"], "new.txt")
+        self.assertNotEqual(self.voices(), self.ALIASED)
+        self.open(journal["backup"])
+        self.assert_project_as(before)
+
+    def test_a_failed_upload_without_a_backup_says_to_upload_again(self):
+        for name in ("state.json", "annotated_script.json", "voice_config.json", "chunks.json"):
+            os.remove(os.path.join(self.root, name))
+        shutil.rmtree(os.path.join(self.root, "uploads"))
+        with self.failing_write("state.json"):
+            detail = self.refused(500, self.upload)
+        self.assertEqual(detail, "The book new.txt was not made the current one: upload it again. "
+                                 "Cause: [Errno 13] in use")
+        self.assertEqual((project_store.interrupted_open(self.root), self.revisions()), (None, []))
+        self.assertIsNone(self.upload()["backup"])
+
+    def test_a_failed_upload_over_a_project_that_cannot_be_opened_blocks_nothing(self):
+        """The upload is a way out of a damaged file: its backup holds that file and cannot be opened."""
+        self.damage("chunks.json")
+        with self.failing_write("state.json"):
+            detail = self.refused(500, self.upload)
+        self.assertEqual(detail, "The book new.txt was not made the current one: upload it again. "
+                                 "Cause: [Errno 13] in use")
+        self.assertIsNone(project_store.interrupted_open(self.root))
+        self.assertEqual(self.upload()["source_id"], self.app._current_source()[1])
 
     def test_damaged_voices_refuse_another_book_and_stay(self):
         self.damage("voice_config.json")
@@ -15230,7 +15315,8 @@ class ProjectApiTests(ProjectAppCase):
             self.assertIn(project_store.OPEN_JOURNAL,
                           self.refused(409, lambda: asyncio.run(self.app.delete_project("a"))))
             status = asyncio.run(self.app.get_project_status())
-        self.assertEqual(status["interrupted_open"], {"revision": None, "backup": None, "started_at": None})
+        self.assertEqual(status["interrupted_open"],
+                         {"revision": None, "backup": None, "upload": None, "started_at": None})
         self.assertEqual(status["lines"], 2)
         self.assertIn(project_store.OPEN_JOURNAL, status["error"])
         self.assertEqual(self.revisions(), ["a"])
@@ -20088,11 +20174,12 @@ class ProjectRevisionTests(unittest.TestCase):
             os.makedirs(self._path(f"projects/auto-20000101-000000-{n:06d}"))
         saved = set(os.listdir(self._path("projects")))
         before = self._snapshot()
-        for content in (b"{", b"[]", b'{"revision": ["a"], "backup": 5}', b'{"revision": "a", "backup": 5}'):
+        for content in (b"{", b"[]", b'{"revision": ["a"], "backup": 5}', b'{"revision": "a", "backup": 5}',
+                        b'{"revision": "a", "backup": "a", "upload": 5}'):
             with self.subTest(content=content):
                 self._write(project_store.OPEN_JOURNAL, content)
                 self.assertEqual(project_store.interrupted_open(self.root),
-                                 {"revision": None, "backup": None, "started_at": None})
+                                 {"revision": None, "backup": None, "upload": None, "started_at": None})
                 # Which backups that open needs is unknown, so none is deleted.
                 self.assertEqual(project_store.prune_auto_revisions(self.root), [])
                 self._open(backup=project_store.save_auto_revision(self.root, self.config, "x"))
@@ -22632,6 +22719,22 @@ class StageRunnerTests(unittest.TestCase):
 
     def llm(self):
         self.app.events.append("start llm")
+
+    def test_an_interrupted_open_or_upload_stops_the_run(self):
+        for upload, told in ((None, "opening a project was interrupted. In the browser, 2. Script: open one of the "
+                                    "projects it names."),
+                             ("new.txt", "replacing the book by new.txt was interrupted. In the browser, 2. Script: "
+                                         "open the backup it names, then run this step again.")):
+            journal = {"revision": "auto-1", "backup": "auto-1", "upload": upload, "started_at": "x"}
+            reply = self.app.reply
+
+            def interrupted(method, path, data, reply=reply, journal=journal):
+                found = reply(method, path, data)
+                return {**found, "interrupted_open": journal} if path == "/api/project/status" else found
+            with self.subTest(upload=upload), mock.patch.object(self.app, "reply", interrupted), \
+                    self.assertRaises(stage_runner.Stopped) as caught:
+                self.runner().state({"narration": "multi"})
+            self.assertEqual(str(caught.exception), told)
 
     def runner(self):
         """One of a new kernel."""

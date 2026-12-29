@@ -1782,6 +1782,13 @@
                 currentSourceId = res.source_id;
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
             } catch (e) {
+                // CLAUDE CODE: An upload that stopped part way has taken the voices and exports already.
+                showProjectStatus().then(status => {
+                    if (!status.interrupted_open) return;
+                    clearDesignAlias();
+                    loadVoices(false);
+                    loadExports();
+                });
                 if (upload !== uploadCount) return;
                 if (selection === selectionCount) fileInput.value = '';  // so that selecting the same file again uploads it
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed to load file: ${escapeHtml(e.message)}</span>`;
@@ -4226,7 +4233,7 @@
             showProjectStatus();
         }
 
-        // CLAUDE CODE: Shows on the Script tab whether the last open was interrupted, and which
+        // CLAUDE CODE: Shows on the Script tab whether the last open or upload was interrupted, and which
         // project file cannot be read, and on the Script and Voices tabs what is for the book's
         // narration mode. Returns the status.
         async function showProjectStatus() {
@@ -4241,10 +4248,12 @@
             document.body.classList.toggle('single-narrator', narration?.mode === 'single');
             document.getElementById('project-open-interrupted').classList.toggle('d-none', !open);
             if (open) {
-                document.getElementById('project-open-interrupted-text').textContent = open.revision
+                document.getElementById('project-open-interrupted-text').textContent = open.upload
+                    ? `Replacing the book by "${open.upload}" was interrupted. Open the backup ${open.backup} and then upload the book again.`
+                    : open.revision
                     ? `Opening "${open.revision}" was interrupted, so the current project is a mix of two. Open one of them:`
                     : 'The last opened project may be incomplete. Open a saved project from the list below.';
-                [['btn-open-again', open.revision, `Open ${open.revision} again`],
+                [['btn-open-again', !open.upload && open.revision, `Open ${open.revision} again`],
                  ['btn-open-backup', open.backup, `Open backup ${open.backup}`]].forEach(([id, name, label]) => {
                     const btn = document.getElementById(id);
                     btn.classList.toggle('d-none', !name);

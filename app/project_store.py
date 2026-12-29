@@ -28,7 +28,8 @@ FORMAT = 1
 REVISIONS_DIR = "projects"
 AUTO_PREFIX = "auto-"
 AUTO_KEPT = 10
-# CLAUDE CODE: In the data root while a revision is being opened: the working project is incomplete.
+# CLAUDE CODE: In the data root while a revision is being opened, or the book is being replaced by another: the working
+# project is incomplete.
 OPEN_JOURNAL = ".project_open.json"
 
 TEXT_CHECK = "text_check.json"
@@ -668,11 +669,34 @@ def _file_problem(data_dir, folder, rel, entry, saved_damaged):
     return None
 
 
+def _write_journal(data_dir, revision, backup, upload=None):
+    utils.atomic_json_write({"revision": revision, "backup": backup, "upload": upload,
+                             "started_at": datetime.now().isoformat(timespec="seconds")},
+                            os.path.join(data_dir, OPEN_JOURNAL))
+
+
+def begin_upload(data_dir: str, backup: str, name: str) -> bool:
+    """Call before the first change of an upload of the book `name` that replaces the book of the working project by
+    another one. Until end_upload the project then counts as incomplete (interrupted_open), and `backup`, which holds it
+    as it was, is the one to open. False, with nothing written, when that backup cannot be opened because a project
+    file was damaged when it was saved: the upload is then the way out of that damage."""
+    if set(_read_manifest(_revision_folder(data_dir, backup))["damaged"]) - {CONFIG_COPY}:
+        return False
+    _write_journal(data_dir, backup, backup, name)
+    return True
+
+
+def end_upload(data_dir: str) -> None:
+    """The upload that begin_upload announced has made its book the current one."""
+    os.remove(os.path.join(data_dir, OPEN_JOURNAL))
+
+
 def interrupted_open(data_dir: str) -> dict | None:
-    """{"revision", "backup", "started_at"} of an open that did not finish, else None. The
-    working project is then a mix of two: open one of the named revisions. "backup" may be
-    None; all three are None when the journal's content is invalid. Raises OSError when the
-    journal cannot be read."""
+    """{"revision", "backup", "upload", "started_at"} of an open, or of an upload of another book, that did not finish,
+    else None. The working project is then a mix of two: open one of the named revisions. "upload" is the name of the
+    uploaded file, None for an open; "revision" and "backup" of an upload are both the backup of the project before it.
+    "backup" may be None; all four are None when the journal's content is invalid. Raises OSError when the journal
+    cannot be read."""
     try:
         journal = utils.read_json(os.path.join(data_dir, OPEN_JOURNAL))
     except FileNotFoundError:
@@ -680,9 +704,9 @@ def interrupted_open(data_dir: str) -> dict | None:
     except ValueError:
         journal = None
     if not (isinstance(journal, dict) and isinstance(journal.get("revision"), str)
-            and isinstance(journal.get("backup"), (str, type(None)))):
+            and all(isinstance(journal.get(key), (str, type(None))) for key in ("backup", "upload"))):
         journal = {}
-    return {key: journal.get(key) for key in ("revision", "backup", "started_at")}
+    return {key: journal.get(key) for key in ("revision", "backup", "upload", "started_at")}
 
 
 def open_revision(data_dir: str, config_file: str, name: str, backup: str | None = None) -> dict:
@@ -704,9 +728,7 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     # CLAUDE CODE: After an interrupted open the working project is a mix, so its own
     # backup stays the one to go back to, whatever was saved since.
     backup = (interrupted_open(data_dir) or {}).get("backup") or backup
-    journal = os.path.join(data_dir, OPEN_JOURNAL)
-    utils.atomic_json_write({"revision": name, "backup": backup,
-                             "started_at": datetime.now().isoformat(timespec="seconds")}, journal)
+    _write_journal(data_dir, name, backup)
 
     for rel in (*COPIED_FILES, STATE_FILE):
         if rel not in files and (rel != STATE_FILE or manifest["state"] is None):
@@ -748,7 +770,7 @@ def open_revision(data_dir: str, config_file: str, name: str, backup: str | None
     config_damaged = CONFIG_COPY in manifest["damaged"]
     if manifest["config"] and not config_damaged:
         utils.atomic_copy(os.path.join(os.path.dirname(saved), CONFIG_COPY), config_file)
-    os.remove(journal)
+    os.remove(os.path.join(data_dir, OPEN_JOURNAL))
     return {**manifest, "left_files": left_files, "skipped_outputs": skipped_outputs,
             "config_damaged": config_damaged, "changed_clips": changed_clips}
 
