@@ -2270,7 +2270,7 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
         logger.error(f"Error in {job.kind}: {e}")
         error = str(e) or type(e).__name__
         job.log(f"Error: {error}")
-    results["stopped"] |= not project_manager.wait_for_checks(results["checks"], job.cancel.is_set)
+    results["stopped"] |= not project_manager.wait_for_checks(results["checks"], job.cancel.is_set, job.log)
     outputs = project_manager.line_counts(requested, skipped, results, error)
     reasons, unchecked = outputs["reasons"], results["unchecked"]
     uncertain = results["uncertain"]
@@ -2418,7 +2418,7 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
 
     def work(job):
         job.log("Checking rendered clips with speech recognition...")
-        result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set)
+        result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set, log=job.log)
         checked, failed, uncertain, unchecked, gone = (
             result[key] for key in ("checked", "failed", "uncertain", "unchecked", "invalidated"))
         outputs = {"checked": checked, "failed": len(failed), "uncertain": len(uncertain), "unchecked": len(unchecked),

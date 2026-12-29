@@ -17024,6 +17024,52 @@ class RenderByUidTests(ProjectAppCase):
                     pass
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done"] * 4 + ["pending"])
 
+    def test_a_job_that_waits_for_clip_checks_says_that_they_go_on(self):
+        """The notebook takes a job for one that hangs when its log gets no line for half an hour."""
+        passed, quiet = 0, []       # the seconds that the checks took, those without a line before each of them
+        clock = types.SimpleNamespace(**{**vars(time), "time": lambda: time.time() + passed,
+                                         "monotonic": lambda: time.monotonic() + passed})
+
+        def check(text):
+            nonlocal passed
+            time.sleep(0.05)        # who waits for the clip before sees that it is heard
+            quiet.append(self.pm.jobs.latest(task).summary()["quiet_seconds"])
+            passed += takes
+            if takes > 60:
+                time.sleep(0.7)     # who waits looks again
+                quiet.append(self.pm.jobs.latest(task).summary()["quiet_seconds"])
+            return True, text, None
+
+        def switch(on):
+            with mock.patch.object(self.pm, "reset_engine", lambda save: save()):      # the fake engine stays
+                self.assertEqual(self.request("POST", "/api/config", {"tts": {"check_clips": on}}).status_code, 200)
+        uids = [f"u{n}" for n in range(12)]
+        for name, task, takes in (("Check Clips", "audio", 40), ("the queue", "clip_check", 40), ("a render", "audio", 40),
+                                  ("a check that hangs", "audio", 3600)):
+            with (self.subTest(name), contextlib.redirect_stdout(io.StringIO()),
+                  mock.patch.object(project, "time", clock), mock.patch.object(jobs, "time", clock)):
+                self.whisper(check)
+                self.pm.clip_checker._on_busy = self.pm._checks_busy    # the job of the queue, as in the app
+                self.new_lines([f"This is line number {n}." for n in range(12)])
+                quiet.clear()
+                if name == "a render":
+                    self.render_job("/api/generate_batch_fast", uids)
+                else:
+                    switch(False)
+                    self.pm.generate_chunks_batch(uids, 12)
+                    if name == "the queue":
+                        switch(True)
+                    else:
+                        self.request("POST", "/api/check_clips", {"uids": uids[:1] if takes > 60 else uids})
+                self.pm.clip_checker.wait()
+                self.assertEqual(len(quiet), 2 if takes > 60 else 12)
+                said = [line for line in self.logs(task) if "still wait" in line]
+                if takes > 60:
+                    self.assertEqual((said, quiet[-1] >= takes), ([], True))
+                else:
+                    self.assertLess(max(quiet), 125, quiet)
+                    self.assertTrue(3 <= len(said) <= 8, said)
+
     def test_check_clips_does_not_fail_for_a_line_that_is_gone(self):
         def missing(text):
             raise RuntimeError("no such file")
@@ -22636,13 +22682,21 @@ class StageRunnerTests(unittest.TestCase):
     def test_a_job_that_has_been_quiet_for_too_long(self):
         self.app.polls["script"] = 10 ** 9
         real = self.app.reply
-        for quiet, stops in ((14 * 60, False), (31 * 60, True)):
-            self.app.reply = lambda method, path, data: {**real(method, path, data), "quiet_seconds": quiet} \
+
+        def quiet_for(minutes):
+            self.app.reply = lambda method, path, data: {**real(method, path, data), "quiet_seconds": minutes * 60} \
                 if path.startswith("/api/jobs/") else real(method, path, data)
-            with self.subTest(quiet), mock.patch.object(
-                    self, "sleep", side_effect=None if stops else [None, None, KeyboardInterrupt]):
-                done, output = self.run_choice(self.MULTI)
-                self.assertEqual((done, "written nothing for 31 minutes" in output), (False, stops))
+        quiet_for(14)
+        with mock.patch.object(self, "sleep", side_effect=[None, None, KeyboardInterrupt]):
+            done, output = self.run_choice(self.MULTI)
+        self.assertEqual((done, "written nothing" in output), (False, False))
+        # To run the cell again is to go on waiting, however long the job was quiet before.
+        quiet_for(31)
+        for _ in range(3):
+            started = self.now
+            done, output = self.run_choice(self.MULTI)
+            self.assertEqual((done, "written nothing for 31 minutes" in output), (False, True))
+            self.assertTrue(1800 < self.now - started < 1810, self.now - started)
         self.assertEqual(self.app.jobs["script1"]["state"], "running")
         self.assertEqual(self.requests().count("generate_script"), 1)
 

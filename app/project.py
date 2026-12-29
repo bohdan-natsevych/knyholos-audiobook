@@ -78,6 +78,9 @@ def _is_structural_text(text):
 HEARD_WRONG = ("failed", "uncertain")
 CHECKS_OFF = "the clip checks are off"
 NOT_CHECKED = "its check did not end"
+# What the log of a job says while its clips are heard, and at most how often.
+CHECKS_GO_ON = "The clip checks go on: {} clip(s) still wait"
+CHECKS_LOG_SECONDS = 60
 
 
 def new_check(state, take, reason=None, **fields):
@@ -769,12 +772,20 @@ class ProjectManager:
         for job in jobs:
             self._apply_check_result(job, None, "", None)
 
+    def _say_checks_go_on(self):
+        """A clip was heard: a line of the job of the queue (clip_check), when its last one is CHECKS_LOG_SECONDS old."""
+        job, left = self._check_job_running, len(self.clip_checker.jobs()) - 1
+        if job and left and time.time() - job.last_sign >= CHECKS_LOG_SECONDS:
+            job.log(CHECKS_GO_ON.format(left))
+
     def _apply_check_result(self, job, ok, heard, error, result=None, hearings=1):
         """Store a check result on the take that it heard, while the line still has that take (an edit does not end
         it); `ok` None without an error is a check that was dropped, `result` the CheckResult of a clip that is not ok,
         `hearings` how many times Whisper heard it (clip_check.ClipChecker).
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
+        if ok is not None or error is not None:
+            self._say_checks_go_on()
         with self._chunks_lock.in_process():
             if job.batch:
                 if error is not None:
@@ -1224,14 +1235,22 @@ class ProjectManager:
         # CLAUDE CODE: The opened project has its own config.json.
         self.reset_engine()
 
-    def wait_for_checks(self, batch, cancel_check=None):
+    def wait_for_checks(self, batch, cancel_check=None, log=print):
         """Wait for the clip checks of this _Batch and no others; on cancel drop those that have not begun. False when
         cancelled, here or by the cancel of the checks' own job. Once the checks are switched off a render does not wait
-        for them any more, and Check Clips is cancelled."""
+        for them any more, and Check Clips is cancelled.
+        CLAUDE CODE: While clips are heard, `log` gets a line every CHECKS_LOG_SECONDS: a job that writes nothing for long
+        counts as one that hangs (stage_runner.QUIET_WAIT)."""
         def mine(job):
             return job.batch is batch
+        said_at, said = time.monotonic(), len(batch.pending())
 
         def stop():
+            nonlocal said_at, said
+            left = len(batch.pending())
+            if 0 < left < said and time.monotonic() - said_at >= CHECKS_LOG_SECONDS:
+                said_at, said = time.monotonic(), left
+                log(CHECKS_GO_ON.format(left))
             return batch.switched_off or bool(cancel_check and cancel_check())
         checks = self._check_job_running
         cancelled_before = checks is None or checks.cancel.is_set()
@@ -1585,7 +1604,7 @@ class ProjectManager:
             changed = after - before if passed else before - after
             return [c["uid"] for c in chunks if c["uid"] in changed]
 
-    def check_existing_clips(self, uids=None, cancel_check=None):
+    def check_existing_clips(self, uids=None, cancel_check=None, log=print):
         """Check up-to-date clips that nobody has heard (all, or those of the lines `uids`): "pending", "checking" and
         "unverified" takes, whatever made them so.
 
@@ -1632,7 +1651,7 @@ class ProjectManager:
             self._submit_checks(jobs, config, batch)
         print(f"Checking {len(jobs)} clip(s) with speech recognition..."
               + (f" {queued} more wait in the queue already." if queued else ""))
-        stopped = not self.wait_for_checks(batch, cancel_check)
+        stopped = not self.wait_for_checks(batch, cancel_check, log)
         clips = {job.uid: job.path for job in jobs}
         unchecked, gone = self._why_unheard(clips, batch)
         passed = set()
@@ -3078,7 +3097,7 @@ class ProjectManager:
         last_defect, stopped = {}, set()
         for n in range(1, passes + 2):
             log("Waiting for clip checks...")
-            if not self.wait_for_checks(results["checks"], cancel_check):
+            if not self.wait_for_checks(results["checks"], cancel_check, log):
                 log("[CANCEL] Clip checks stopped; unchecked lines stay done")
                 results["stopped"] = True
                 break

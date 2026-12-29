@@ -20,7 +20,8 @@ from pathlib import Path
 import stage_plan
 
 STARTUP_WAIT = 180      # seconds in which the app has to answer (again)
-QUIET_WAIT = 30 * 60    # seconds without a new line in the log of a job; the LLM can read a whole book for 15 minutes
+# Seconds without a new line in the log of a job, while somebody watches it; the LLM can read a whole book for 15 minutes.
+QUIET_WAIT = 30 * 60
 POLL = 2
 READY_WAIT = 3700       # for a test clip whose model Alexandria downloads first (readiness.CLIP_SECONDS)
 # How often a stage runs in one run. The second time asks the LLM only for the parts that failed.
@@ -182,7 +183,7 @@ class Runner:
     def follow(self, job_id):
         """Print the log of a job until it ends, and return the job; None when the app does not know it (any more).
         Raises Stopped, and leaves the job running, when the app stops answering or the job has been quiet for too long."""
-        seen, silent_since = [], None
+        seen, silent_since, began = [], None, time.monotonic()
         while True:
             try:
                 job = self.get(f"/api/jobs/{job_id}", timeout=10)
@@ -203,7 +204,7 @@ class Runner:
             seen = job["logs"]
             if job["state"] not in ("queued", "running"):
                 return job
-            if job["quiet_seconds"] > QUIET_WAIT:
+            if min(job["quiet_seconds"], time.monotonic() - began) > QUIET_WAIT:
                 raise Stopped(f"The task has written nothing for {job['quiet_seconds'] / 60:.0f} minutes. It still runs: look "
                               "at the log of its server (the last cells of this notebook). Run this cell again to go on "
                               "waiting, or cancel the task in the browser.")
