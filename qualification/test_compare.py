@@ -76,7 +76,7 @@ class CompareTests(unittest.TestCase):
         code, result = self.run_compare(script)
         self.assertEqual(1, code)
         self.assertEqual((5, 1), (result["wrong_words"], result["wrong_runs"]))
-        self.assertEqual({"line": 2, "uid": None, "expected": "JIM", "found": "DELLA", "words": "where is your hair della",
+        self.assertEqual({"line": 2, "uid": None, "at": 3, "expected": "JIM", "found": "DELLA", "words": "where is your hair della",
                           "count": 5}, result["speaker_runs"][0])
 
     def test_a_label_by_another_name(self):
