@@ -1769,6 +1769,8 @@ class ChapterNumeralTests(unittest.TestCase):
                 (("-", "VII", "-", "VIII", "-"), ["VII", "VIII"]),
                 (("-", "V", "-", "VII", "-", "VIII"), ["VII", "VIII"]),
                 (("-", "XLIX", "-", "L", "-"), ["XLIX", "L"]),
+                # A novel in letters, each signed "M."
+                (("I", "-", "M.", "II", "-", "M.", "III", "-", "M."), ["I", "II", "III"]),
                 (("-", "XCIX", "-", "C", "-"), ["XCIX", "C"])):
             with self.subTest(parts):
                 self.assertEqual(self.chapters(*parts), chapters)
@@ -1781,8 +1783,7 @@ class ChapterNumeralTests(unittest.TestCase):
     def test_signatures_and_lettered_sections_are_no_chapters(self):
         for parts, chapters in ((("-", "M.", "-"), []), (("-", "X.", "-"), []), (("-", "C", "-", "D", "-"), []),
                                 (("-", "L", "-"), []), (("-", "MIX", "-", "CIV", "-"), []),
-                                # "II" goes on from no numeral heading beside it here: "M." and "D." are beside it.
-                                (("I", "-", "M.", "-", "II", "-", "D.", "-"), ["I"]),
+                                (("I", "-", "M.", "-", "II", "-", "D.", "-"), ["I", "II"]),
                                 (("I", "-", "II", "-", "M.", "-"), ["I", "II"])):
             with self.subTest(parts):
                 self.assertEqual(self.chapters(*parts), chapters)
@@ -24106,7 +24107,6 @@ class RealAppStageTests(ProjectAppCase):
                         self.assertEqual("--new-only" in command, resume and stage["name"] in ("compile", "design"))
 
 
-@unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
 def _with_folders(cell, root):
     """The first code cell of the notebook with its folders in `root`, whatever its settings say: the user edits the
     notebook of the checkout, and tests write to the places that it names, over the server programs too."""
@@ -24135,6 +24135,7 @@ def _require_inside(namespace, root):
         raise AssertionError(f"The notebook names places outside the folder of the test: {'; '.join(outside)}")
 
 
+@unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
 class NotebookTests(unittest.TestCase):
     """alexandria_local_steps_run.ipynb: the functions of its first code cell with an app and servers that only answer."""
     PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(stage_plan.__file__))), "alexandria_local_steps_run.ipynb")

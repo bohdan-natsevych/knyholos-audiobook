@@ -124,14 +124,17 @@ def split_book(text, language):
 def chapter_numerals(parts):
     """The positions in `parts` ((kind, value) of split_book, its "text" parts whole or cut) of the headings that are
     only a Roman numeral and are chapter numbers of the book: a signature "M.", sections lettered C and D or a "MIX"
-    are none. Such a numeral is 1, or one more than the numeral heading before it, or one less than the one after it,
-    or only headings stand before it (a text can begin with its chapter III)."""
+    are none. Such a numeral is 1, or one more than the chapter number before it (whatever stands between them), or one
+    less than the numeral heading after it, or only headings stand before it (a text can begin with its chapter III)."""
     numerals = [(n, value) for n, (kind, heading) in enumerate(parts)
                 if kind == HEADING and (value := numeral_value(heading)) is not None]
-    values = [value for _, value in numerals]
     start = next((n for n, (kind, _) in enumerate(parts) if kind != HEADING), len(parts))
-    return {n for k, (n, value) in enumerate(numerals)
-            if n < start or value == 1 or values[k - 1:k] == [value - 1] or values[k + 1:k + 2] == [value + 1]}
+    found, last = set(), None
+    for (n, value), (_, following) in zip(numerals, numerals[1:] + [(None, None)]):
+        if n < start or value == 1 or value - 1 == last or value + 1 == following:
+            found.add(n)
+            last = value
+    return found
 
 
 def structure_entry(kind, text=None, speaker="NARRATOR", chapter_numeral=False):
