@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "app")]
@@ -85,11 +86,22 @@ class CompareTests(unittest.TestCase):
         self.assertEqual("DELLA", result["labels"]["THE WIFE"])
 
     def test_an_alias_is_followed(self):
-        script = [*STORY, ]
-        script[3] = ("MRS YOUNG", script[3][1])
-        script.insert(4, ("DELLA", ""))
+        script = [*STORY]
+        script[3:4] = [("DELLA", "I sold it to buy you "), ("MRS YOUNG", "a chain for Christmas. ")]
         code, result = self.run_compare(script, voices={"MRS YOUNG": {"alias_of": "DELLA"}})
         self.assertEqual((0, 0), (code, result["wrong_words"]))
+
+    def test_two_speakers_swapped_completely(self):
+        other = {"JIM": "DELLA", "DELLA": "JIM"}
+        code, result = self.run_compare([(other.get(s, s), t) for s, t in STORY])
+        self.assertEqual((1, 15, 2), (code, result["wrong_words"], result["wrong_runs"]))
+        self.assertEqual({"DELLA": "DELLA", "JIM": "JIM", N: N}, result["labels"])
+
+    def test_a_name_of_a_speaker_stands_for_that_speaker_whatever_its_words(self):
+        other = {"JIM": "Della", "DELLA": "THE WIFE"}
+        code, result = self.run_compare([(other.get(s, s), t) for s, t in STORY])
+        self.assertEqual((1, 15), (code, result["wrong_words"]))
+        self.assertEqual({"Della": "DELLA", N: N}, result["labels"])
 
     def test_two_speakers_under_one_label(self):
         script = [(s.replace("JIM", "DELLA"), t) for s, t in STORY]
@@ -148,8 +160,7 @@ class BookTests(unittest.TestCase):
                 expected = json.loads((HERE / "expected" / f"book{number}.json").read_text(encoding="utf-8"))
                 found = next(path for path in books.iterdir() if path.name.startswith(f"book{number}"))
                 if found.suffix == ".epub":
-                    with tempfile.TemporaryDirectory() as data:
-                        os.environ["ALEXANDRIA_DATA_DIR"] = data
+                    with tempfile.TemporaryDirectory() as data, mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": data}):
                         import app
                         text = script_check.strip_markup("\n\n".join(t for _, t in app.epub_chapters(str(found))))
                 else:

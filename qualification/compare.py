@@ -5,8 +5,9 @@ voice_config.json followed. EXPECTED is [{"speaker", "text", "also": [speakers]}
 speakers that count as right too where the book leaves the speaker open. Prints every word difference and every run of words
 with another speaker, then the counts, and exits 1 on either.
 
-A label of the script stands for the one expected speaker whose words it covers most, each speaker for one label. The
-narrator's label "NARRATOR" stands for the narrator only, unless the book has one speaker."""
+A label of the script that is the name of an expected speaker (in any case) stands for that speaker only. Every other label
+stands for the one expected speaker whose words it covers most among those that no such label has, each speaker for one label.
+The narrator's label "NARRATOR" stands for the narrator only, unless the book has one speaker."""
 import argparse
 import json
 import sys
@@ -47,18 +48,30 @@ def lines_of(root):
 
 
 def stands_for(votes, speakers):
-    """{label: expected speaker} from {label: Counter of the expected speakers of its words}. The pairs with the most words
-    first; a label without a speaker of its own has none."""
+    """{label: expected speaker} from {label: Counter of the expected speakers of its words}. First the labels that are the
+    name of a speaker, then the pairs with the most words; a label without a speaker of its own has none."""
+    named = named_speakers(votes, speakers)
     means, taken = {}, set()
+    # Of two labels with one name in different cases, the one with more words of the speaker stands for it.
+    for label in sorted(named, key=lambda label: (-votes[label][named[label]], label)):
+        if named[label] not in taken:
+            means[label] = named[label]
+            taken.add(named[label])
     one_speaker = len(speakers) == 1
     for count, label, speaker in sorted(
             ((count, label, speaker) for label, found in votes.items() for speaker, count in found.items()),
             key=lambda vote: (-vote[0], vote[1], vote[2])):
         narrators = label.upper() == NARRATOR, speaker.upper() == NARRATOR
-        if label not in means and speaker not in taken and (one_speaker or narrators[0] == narrators[1]):
+        if label not in named and label not in means and speaker not in taken and (one_speaker or narrators[0] == narrators[1]):
             means[label] = speaker
             taken.add(speaker)
     return means
+
+
+def named_speakers(labels, speakers):
+    """{label: expected speaker} of the labels that are a speaker's name."""
+    names = {speaker.casefold(): speaker for speaker in speakers}
+    return {label: names[label.casefold()] for label in labels if label.casefold() in names}
 
 
 def compare(root, expected):
@@ -76,7 +89,7 @@ def compare(root, expected):
         line_of += [number] * len(words)
 
     def place(number):
-        return {"line": number + 1, "uid": lines[number][2]} if lines else {"line": None, "uid": None}
+        return {"line": number + 1, "uid": lines[number][2]}
 
     differences, matched = [], {}
     for tag, a1, a2, b1, b2 in SequenceMatcher(None, book, found, autojunk=False).get_opcodes():
@@ -92,6 +105,7 @@ def compare(root, expected):
     means = stands_for(votes, set(truth))
     # What a label covers most, also a speaker that another label stands for: for the rows that the book leaves open.
     mostly = {label: count.most_common(1)[0][0] for label, count in votes.items()}
+    mostly.update(named_speakers(votes, set(truth)))
 
     runs, previous = [], None
     for i in sorted(matched):

@@ -1,5 +1,7 @@
 """Step file of notebook_run.py: makes the supplied references of qualification/voices with the voice design server and hears
-each with Whisper as the app does (CPU). A voice that is not 20-30 s long or that the app would refuse fails the step."""
+each with Whisper as the app does (CPU). A voice that is not 20-30 s long or that the app would refuse fails the step.
+It writes into qualification/voices beside this file, in the checkout that it is started from and not in the run's WORK, and
+replaces the committed references there."""
 import hashlib
 import json
 import shutil
