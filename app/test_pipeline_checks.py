@@ -17246,8 +17246,8 @@ class RenderByUidTests(ProjectAppCase):
                         utils.atomic_json_write({**self.voices, "A": {"type": "custom", "voice": chance.choice(["Ryan", "Aiden"])}},
                                                 self.app.VOICE_CONFIG_PATH)
                     else:
-                        chunk, after, _ = self.pm.delete_chunk(f"u{n}")
-                        self.pm.restore_chunk(after, chunk)
+                        chunk, after, left = self.pm.delete_chunk(f"u{n}")
+                        self.pm.restore_chunk(after, chunk, left[0]["uid"])
                     time.sleep(.003)
                 stop.set()
                 for thread in threads:
@@ -21322,10 +21322,10 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_line_comes_back_only_when_the_settings_can_be_read(self):
         pm, (deleted, after, before) = self._deleted_while_checked()
         repair = self._damage("config.json")
-        self.assertRaises(utils.ProjectFileError, pm.restore_chunk, after, deleted)
+        self.assertRaises(utils.ProjectFileError, pm.restore_chunk, after, deleted, before[0]["uid"])
         self.assertEqual(pm.load_chunks(), before)
         repair()
-        pm.restore_chunk(after, deleted)
+        pm.restore_chunk(after, deleted, before[0]["uid"])
         pm.clip_checker.wait()
         self._assert_all_done(pm)
 
@@ -21382,9 +21382,9 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual([project.check_state(c) for c in pm.load_chunks()], ["checking"] * 3)
         self.assertRaises(utils.ProjectFileError, pm.refresh_stale)
         pm.update_chunk(uid_at(pm, 2), {"pause_after": 5})   # still waits
-        deleted, after, _ = pm.delete_chunk(uid_at(pm, 0))
+        deleted, after, left = pm.delete_chunk(uid_at(pm, 0))
         with contextlib.redirect_stdout(io.StringIO()):
-            pm.restore_chunk(after, deleted)
+            pm.restore_chunk(after, deleted, left[0]["uid"])
         self.assertEqual((project.check_state(pm.load_chunks()[0]), len(pm.clip_checker.jobs()), self.wholes),
                          ("checking", 0, []))
         repair()
@@ -21423,8 +21423,8 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_line_deleted_while_it_is_checked_is_checked_when_it_comes_back(self):
         for enabled, checks in ((True, 2), (False, 0)):
             with self.subTest(enabled=enabled):
-                pm, (deleted, after, _) = self._deleted_while_checked(enabled)
-                pm.restore_chunk(after, deleted)
+                pm, (deleted, after, left) = self._deleted_while_checked(enabled)
+                pm.restore_chunk(after, deleted, left[0]["uid"])
                 pm.clip_checker.wait()
                 self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * 3)
                 self.assertEqual(len(self.wholes), checks)
@@ -21439,10 +21439,10 @@ class ClipCheckRenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             pm.resume_interrupted_checks()
         hearing.wait(20)
-        deleted, after, _ = pm.delete_chunk(uid_at(pm, 0))
+        deleted, after, left = pm.delete_chunk(uid_at(pm, 0))
         release.set()
         pm.clip_checker.wait()
-        pm.restore_chunk(after, deleted)
+        pm.restore_chunk(after, deleted, left[0]["uid"])
         self.assertEqual((project.check_state(pm.load_chunks()[0]), len(self.wholes), pm.clip_checker.jobs()),
                          ("passed", 1, []))
 
