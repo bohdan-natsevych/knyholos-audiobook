@@ -15929,6 +15929,16 @@ class ExportTests(ProjectAppCase):
                                          ["1. One.", "2. Two."])
         self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["One.", "—", "* * *", "«…»", "Two."])
 
+    def test_audacity_labels_have_one_line_each_whatever_the_text_has(self):
+        """A label file has one label per line and its columns between tabs; a line's text can have both."""
+        first = self.pm.load_chunks()[0]["uid"]
+        self.pm.update_chunk(first, {"text": "\u2014\nOne.\r\n\t\u2014"})
+        self.render(0)
+        self.exported("audacity")
+        with zipfile.ZipFile(io.BytesIO(self.content("audacity"))) as z:
+            labels = z.read("labels.txt").decode("utf-8").splitlines()
+        self.assertEqual([label.split("\t")[2] for label in labels], ["[A] \u2014 One. \u2014", "[B] Two."])
+
     def test_preview_never_replaces_the_final(self):
         for kind in self.POST:
             with self.subTest(kind):

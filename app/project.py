@@ -2551,8 +2551,9 @@ class ProjectManager:
         """Export the book as a zip for Audacity with one FLAC track per speaker, a LOF file that opens them all, a
         label for each line and in tracks.json the speaker of each track (_export)."""
         def encode(tmp, book_path, timeline, tracks):
-            labels = "".join(f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{chunk['speaker']}] {chunk.get('text', '')[:80]}\n"
-                             for chunk, start, end in timeline)
+            # CLAUDE CODE: A label is one line of the file and tabs part its columns: the text's become spaces.
+            labels = "".join(f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{chunk['speaker']}] "
+                             f"{' '.join(chunk.get('text', '').split())[:80]}\n" for chunk, start, end in timeline)
             files = {speaker: f"{name}.flac" for speaker, name in exports.track_names(tracks).items()}
             zip_path = os.path.join(tmp, "book.zip")
             with zipfile.ZipFile(zip_path, "w") as zf:
