@@ -32,7 +32,7 @@ class Profile:
     `count_words`: words after a number that say how many times (COUNT: "two times", «два раза»);
     `range_words`: a word between two numbers that makes them a pair ("ten to twelve"; "from" before it is a word of
     its own); `pair_words`: other words that may stand between the two numbers of a pair written in digits ("2-3":
-    "two or three"); `time_words`: words that may follow the hour of a time; `point_words`: words between the whole
+    "two or three"); `time_words`, `minute_words`: words that may follow the hour and the minutes of a time; `point_words`: words between the whole
     part and the decimals of a decimal said by its digits ("six point seventy"); `fraction_joiners`: a word between a
     whole number and a fraction below one that add up («два и пять десятых»); `article`: the
     words around an ordinal said with them ("the fourth of July"); `denominators`: {word: n} of fractions ("half",
@@ -55,6 +55,7 @@ class Profile:
     range_words: tuple
     pair_words: tuple
     time_words: tuple
+    minute_words: tuple
     point_words: tuple
     fraction_joiners: tuple
     article: tuple
@@ -128,9 +129,9 @@ PROFILES = {
                ("£", ("pound",)), ("₽", ("ruble",)), ("₽", ("rouble",)), ("am", ("a", "m")), ("am", ("am",)),
                ("pm", ("p", "m")), ("pm", ("pm",)), ("¢", ("cent",)), ("p", ("penny",)), ("p", ("pence",)),
                ("kop", ("kopeck",)), ("kop", ("kopek",)), ("kop", ("copeck",))),
-        number_sign=("number", "numbers"), sign_words=("minus",), mark_abbreviations={},
+        number_sign=("number", "numbers"), sign_words=("minus", "negative"), mark_abbreviations={},
         minor_units={"$": "¢", "€": "¢", "£": "p", "₽": "kop"}, count_words=("time", "times"), range_words=("to", "through"), pair_words=("or",),
-        time_words=("oclock", "hours"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
+        time_words=("oclock", "hours"), minute_words=("minute", "minutes"), point_words=("point", "dot"), fraction_joiners=("and",), article=("the", "of"),
         denominators={"half": 2, "halves": 2, "quarter": 4, "quarters": 4},
         decimal_comma=False, roman_letter=False, stem_marks=False, foreign_letters="", foreign_sounds=(),
         chapter="Chapter", chapter_number={}, titled_number=True),
@@ -155,7 +156,7 @@ PROFILES = {
         number_sign=("номер",), sign_words=("минус",),
         mark_abbreviations={"руб.": "₽", "р.": "₽", "проц.": "%", "коп.": "коп"},
         minor_units={"₽": "коп", "$": "¢", "€": "¢", "£": "p"}, count_words=("раз", "раза"), range_words=("до",), pair_words=("или",),
-        time_words=("час", "часа", "часов"), point_words=("запятая", "точка", "целых", "целая"),
+        time_words=("час", "часа", "часов"), minute_words=("минута", "минуты", "минут"), point_words=("запятая", "точка", "целых", "целая"),
         fraction_joiners=("и",), article=(),
         denominators={**dict.fromkeys(("половина", "половины", "половине", "половину", "половиной"), 2),
                       **dict.fromkeys(("треть", "трети", "третью", "третей"), 3),
@@ -576,7 +577,8 @@ _NUMBER_WORDS = {
         + [(w, NumberWord(150, "hundreds")) for w in ("полтораста", "полутораста")]
         + [(w, NumberWord(v, _kind(v))) for v, forms_ in _RU_COLLECTIVE.items() for w in forms_.split()]
         + [(w, NumberWord(v, "mult")) for v, forms_ in _RU_SCALE_WORDS.items() for w in forms_.split()]),
-    "en": _lexicon(_EN_CARDINALS, _EN_ORDINALS, [("hundred", NumberWord(100, "hundred"))] + _EN_PLURALS),
+    "en": _lexicon(_EN_CARDINALS, _EN_ORDINALS, [("hundred", NumberWord(100, "hundred")),
+                                                     ("hundredth", NumberWord(100, "hundred", ordinal=True))] + _EN_PLURALS),
 }
 # Counting adverbs: how many times ("twice", «дважды», mark COUNT, as "two times", «два раза») and how many together
 # («вдвоём», mark TOGETHER); a number of their own, no other kind of number.
@@ -882,9 +884,10 @@ class _Reader:
                 return value + Fraction(1, 2), i + len(phrase)
         if word(i) in _DECIMAL_POINT.get(lang, ()):
             digits, j = "", i + 1
-            while self.joined(j) and word(j) and (number_word(word(j), lang) or NumberWord(0, "")).kind in (
-                    "unit", "zero"):
-                digits += str(number_word(word(j), lang).value)
+            while self.joined(j) and word(j) and (
+                    self.weak and word(j) in self.prof.weak_zero
+                    or (number_word(word(j), lang) or NumberWord(0, "")).kind in ("unit", "zero")):
+                digits += str((number_word(word(j), lang) or NumberWord(0, "zero")).value)
                 j += 1
             if digits:
                 return value + Fraction(Decimal(f"0.{digits}")), j
@@ -1036,6 +1039,29 @@ def _heard_pieces(num):
     return out
 
 
+# "double oh seven": how many of the next digit a word says.
+_REPEATED_DIGIT = {"en": {"double": 2, "triple": 3}}
+
+
+def repeated_digit(word, lang):
+    """How many digits more than the next number has a word before it says ("double": 1), 0 for any other word."""
+    return _REPEATED_DIGIT.get(lang, {}).get(word, 1) - 1
+
+
+def _undoubled(heard, prof):
+    """`heard` (says_number) with each digit after "double" or "triple" as often as they say."""
+    out, times = [], 1
+    for x in heard:
+        if isinstance(x, str) and repeated_digit(x, prof.code) and times == 1:
+            times += repeated_digit(x, prof.code)
+            continue
+        if times > 1 and not (isinstance(x, Num) and x.kind == "num" and heard_digits(x) == 1):
+            return heard
+        out += [x] * times
+        times = 1
+    return heard if times > 1 else tuple(out)
+
+
 @functools.lru_cache(maxsize=1 << 16)
 def says_number(num, heard, lang):
     """Whether the heard stretch `heard` (normalized words and Nums, in order; a tuple) says the number `num` of the line: the
@@ -1060,6 +1086,10 @@ def says_number(num, heard, lang):
     if marks != {num.mark} - {""} and not (money and not marks):
         return False
     timed = num.kind == "time" or num.time
+    if timed and len(heard) > 2 and heard[-1] in prof.minute_words and heard[1] in prof.time_words:
+        heard = heard[:-1]      # «четырнадцать часов тридцать минут»
+    if num.digits:
+        heard = _undoubled(heard, prof)
     stretches = [[]]
     for x in heard:
         if isinstance(x, Num):
@@ -1095,6 +1125,7 @@ def joins_digits(word, lang):
     point or joining word."""
     prof = PROFILES.get(lang)
     return prof is not None and (word in prof.range_words or word in prof.pair_words or word in prof.time_words
+                                 or word in prof.minute_words or repeated_digit(word, lang)
                                  or word in prof.point_words or word in prof.fraction_joiners)
 
 

@@ -8484,6 +8484,49 @@ class NumberUnitTests(unittest.TestCase):
             ("English", "They flew on a B-747 to the south.", "They flew on a B-748 to the south.", "uncertain"),
         ])
 
+    def test_other_readings_of_numbers(self):
+        phone = "Позвоните по номеру 8 916 123-45-67 завтра утром."
+        self.check([
+            ("English", "It was the 100th day of the war.", "It was the one hundredth day of the war.", "pass"),
+            ("English", "It was the 200th day of the war.", "It was the two hundredth day of the war.", "pass"),
+            ("English", "It was the 200th day of the war.", "It was the one hundredth day of the war.", "not pass"),
+            ("English", "Agent 007 came back to the house.", "Agent double oh seven came back to the house.", "pass"),
+            ("English", "Agent 007 came back to the house.", "Agent double oh eight came back to the house.", "not pass"),
+            ("English", "Agent 007 came back to the house.", "Agent oh seven came back to the house.", "not pass"),
+            ("English", "He threw a double six and laughed.", "He threw a double six and laughed.", "pass"),
+            ("English", "It was -15 degrees that night.", "It was negative fifteen degrees that night.", "pass"),
+            ("English", "It was 15 degrees that night.", "It was negative fifteen degrees that night.", "not pass"),
+            ("English", "They installed version 2.0 last week.", "They installed version two point oh last week.", "pass"),
+            ("English", "They installed version 2.5 last week.", "They installed version two point oh last week.", "not pass"),
+            ("Russian", "Поезд отходит в 14:30 с пути.", "Поезд отходит в четырнадцать часов тридцать минут с пути.", "pass"),
+            ("Russian", "Поезд отходит в 14:30 с пути.", "Поезд отходит в четырнадцать часов тринадцать минут с пути.",
+             "not pass"),
+            ("Russian", "Поезд отходит в 14:30 с пути.", "Поезд отходит в четырнадцать минут тридцать часов с пути.",
+             "not pass"),
+            ("Russian", phone, "Позвоните по номеру 8-916-123-45-67 завтра утром.", "pass"),
+            ("Russian", phone, "Позвоните по номеру 8 916 123 45 67 завтра утром.", "pass"),
+            ("Russian", phone, "Позвоните по номеру 89161234567 завтра утром.", "pass"),
+            ("Russian", phone, "Позвоните по номеру восемь девятьсот шестнадцать сто двадцать три сорок пять шестьдесят "
+             "семь завтра утром.", "pass"),
+            ("Russian", phone, "Позвоните по номеру восемь девятьсот шестнадцать сто двадцать три сорок пять шестьдесят "
+             "восемь завтра утром.", "not pass"),
+            ("Russian", phone, "Позвоните по номеру 8 916 123 45 завтра утром.", "not pass"),
+            ("English", "Call (212) 555-0134 before noon.", "Call 212-555-0134 before noon.", "pass"),
+            ("Russian", "В 1941 году 120-150 человек ушли на фронт.", "В 1941 году 120-150 человек ушли на фронт.", "pass"),
+        ])
+
+    def test_latin_word_with_a_silent_ending_at_the_end(self):
+        self.check([
+            ("Russian", "Во дворе стоял старый Peugeot.", "Во дворе стоял старый Пежо.", "pass"),
+            ("Russian", "Он купил новый Renault.", "Он купил новый Рено.", "pass"),
+            ("Russian", "Мы сидели в кафе Bordeaux.", "Мы сидели в кафе Бордо.", "pass"),
+            ("Russian", "Она ездит на красном Chevrolet.", "Она ездит на красном Шевроле.", "pass"),
+            ("Russian", "Во дворе стоял старый Peugeot.", "Во дворе стоял старый Пе.", "not pass"),
+            ("Russian", "Мы сидели в кафе Bordeaux.", "Мы сидели в кафе Бор.", "not pass"),
+            ("Russian", "Мы сидели в кафе Bordeaux.", "Мы сидели в кафе.", "not pass"),
+            ("Russian", "Она ездит на красном Chevrolet.", "Она ездит на красном Шев.", "not pass"),
+        ])
+
     def test_identifier_with_an_extra_letter_or_digit_is_uncertain(self):
         # Finding 4: the stretch heard for an identifier covers whole words of the transcript.
         self.check([

@@ -15,6 +15,7 @@ import collections
 import difflib
 import functools
 import re
+import string
 import threading
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -67,6 +68,8 @@ RESPLIT_LETTERS = 2
 # letters (fewer: words of them were dropped) and at most the second plus the third ("Skype": «скайпу», "x": «икс»;
 # more: other words were added).
 FOREIGN_LETTERS = (0.5, 1.5, 3)
+# How like its French reading (_without_silent_ending) a foreign word is heard to count as heard.
+FRENCH_MATCH = 0.7
 # Units of a line (_units): an identifier joins letters and digits ("KRRJ-1211", "Альфа-Ро-25", "MP3", three digit
 # groups or more: "8-800-555-35-35"); two digit groups are a pair of numbers, a code when they are no range ("12-12").
 # Whisper cannot write an invented code reliably: it groups the digits its own way or loops on them. So an identifier
@@ -77,6 +80,9 @@ FOREIGN_LETTERS = (0.5, 1.5, 3)
 # is a protected word.
 _ID_TOKEN = re.compile(r"\(?[^\W_]+\)?(?:[-\u2010\u2011\u2013/.]\(?[^\W_]+\)?)*")
 _ID_SEPARATOR = re.compile(r"[-\u2010\u2011\u2013/.]")
+# A telephone number written with spaces: «8 916 123-45-67», "(212) 555-0134".
+_PHONE = re.compile(r"(?<![\w.,-])(?:\+?\d{1,2}[ \u00a0-])?(?:\(\d{3,5}\)|\d{3,5})[ \u00a0](?:\d{2,3}-\d{2}-\d{2}|\d{3}-\d{4})"
+                    r"(?![\w-])")
 _DIGIT_PAIR = re.compile(r"\d+[-\u2010\u2011\u2013]\d+")
 # Protected words (M10): a negation that the transcript lost or added, or a number that it says with another meaning,
 # reverses or changes the sense of a line whose other words are all heard. Whisper cannot always tell such a word
@@ -549,6 +555,8 @@ def _span_saying(unit, units, a, b, lang, starts, ends):
                 digits += spoken_forms.heard_digits(last.num)
             elif window and not (last.kind == "word" and spoken_forms.joins_digits(last.token, lang)):
                 break   # no reading of digits has this word
+            elif window:
+                digits += spoken_forms.repeated_digit(last.token, lang)
             if ends[end] and (window is None or window[0] <= digits <= window[1]
                               or end - start == 1 and nums == 1 and last.num.key == unit.num.key) \
                     and _says(unit, units[start:end], lang):
@@ -664,11 +672,15 @@ def find_identifiers(text):
     """The character spans (start, end) of the identifiers of `text`, in order: a part of letters joined to digits
     that is no ending of the number ("MP3", "42B", «28Б»), a part of letters with a capital or of one or two letters
     beside a number part ("KR-12", «Альфа-Ро-25», «28-б»), three digit groups or more ("8-800-555-35-35"), or two
-    that are no range ("12-12", "05-12"). A word beside a number ("mid-1980s", "10-year-old", «5-летний»), an ending
+    that are no range ("12-12", "05-12"), and a telephone number written with spaces (_PHONE). A word beside a number ("mid-1980s", "10-year-old", «5-летний»), an ending
     ("21st", «5-ти») or a word glued to it («23РАССВЕТ») is no identifier."""
-    spans = []
-    for m in _ID_TOKEN.finditer(str(text or "")):
+    text = str(text or "")
+    phones = [m.span() for m in _PHONE.finditer(text)]
+    spans = list(phones)
+    for m in _ID_TOKEN.finditer(text):
         token, start, end = m.group(), m.start(), m.end()
+        if any(s < end and start < e for s, e in phones):
+            continue
         if not any(c.isdigit() for c in token) or not _is_identifier(token, text[end:end + 1] == "."):
             continue
         if token.startswith("(") and token.count("(") > token.count(")"):
@@ -676,7 +688,7 @@ def find_identifiers(text):
         if token.endswith(")") and token.count(")") > token.count("("):
             end -= 1
         spans.append((start, end))
-    return spans
+    return sorted(spans)
 
 
 def _is_identifier(token, dot=False):
@@ -872,10 +884,12 @@ def _judged(compared, problem):
     (_without_foreign) have no problem; a problem that they have is the result."""
     found = problem(compared) if compared.exp else None
     rest, left_out = _without_foreign(compared) if found and found["outcome"] == "failed" else (None, [])
-    if not left_out:
+    if rest is None or len(rest.exp) == len(compared.exp):
         return found
+    if (left := problem(rest) if rest.exp else None) or not left_out:
+        return left
     at = next((t for t in left_out if found["at"] is not None and t >= found["at"]), left_out[0])
-    return (problem(rest) if rest.exp else None) or check_result("uncertain", "latin word", at)
+    return check_result("uncertain", "latin word", at)
 
 
 def _uncertain(problems):
@@ -1051,7 +1065,7 @@ def _is_protected(word, lang):
 
 def _without_foreign(compared):
     """(`compared` without the line's foreign words that were heard otherwise and without what was heard in their place,
-    the line tokens of these words). Foreign words are written in letters that the language's transcripts write in its
+    the line tokens of these words, without a word heard as French says it (_without_silent_ending)). Foreign words are written in letters that the language's transcripts write in its
     own alphabet (spoken_forms.Profile.foreign_letters: the Latin words of a Russian line): Whisper's spelling of them
     cannot be told from other words.
     What was heard in their place: the words of the same differing stretch between the line words around them that were
@@ -1061,7 +1075,7 @@ def _without_foreign(compared):
     if prof is None or not prof.foreign_letters:
         return c, []
     least, most, slack = FOREIGN_LETTERS
-    exp_out, got_out = set(), set()
+    exp_out, got_out, known = set(), set(), set()
 
     def leave_out(words, a, b):
         line, heard, places = "".join(c.exp[i] for i in words), "", []
@@ -1070,10 +1084,16 @@ def _without_foreign(compared):
                 if len(heard + c.got[j]) > most * len(line) + slack:
                     break
                 heard, places = heard + c.got[j], [*places, j]
-        if len(heard) > least * len(line) and (words[-1] < len(c.exp) - 1 or _ends_alike(
-                line, c.exp[words[-1]], heard, prof)):
+        last = c.exp[words[-1]]
+        spoken = _without_silent_ending(" ".join(c.raw_line[t] for t in sorted(c.exp_owners[words[-1]])))
+        if len(heard) > least * len(line) and (words[-1] < len(c.exp) - 1 or _ends_alike(line, last, heard, prof)
+                                               or spoken and _ends_alike(line.removesuffix(last) + spoken, spoken, heard,
+                                                                         prof)):
             exp_out.update(words)
             got_out.update(places)
+            if spoken and len(words) == 1 and _ends_alike(spoken, spoken, heard, prof) \
+                    and _ratio(spoken, heard) >= FRENCH_MATCH:
+                known.update(words)
 
     for op, i1, i2, j1, j2 in _alignment(c.exp, c.got):
         words, a = [], j1
@@ -1096,7 +1116,17 @@ def _without_foreign(compared):
                    got_owners=kept(c.got_owners, got_out), misheard=kept(c.misheard, got_out),
                    placed=[replace(pl, index=pl.index - sum(i < pl.index for i in exp_out)) for pl in c.placed],
                    most_words=c.most_words - len(exp_out), heard_units=c.heard_units - len(got_out)), \
-        [min(c.exp_owners[i]) for i in sorted(exp_out)]
+        [min(c.exp_owners[i]) for i in sorted(exp_out - known)]
+
+
+def _without_silent_ending(word):
+    """The Latin `word` in Cyrillic (ref_check.latin_to_cyrillic) as French says it, when it ends in consonants that are
+    not said there ("Peugeot", "Renault", "Bordeaux"); "" for any other word."""
+    word = word.strip(string.punctuation + "«»“”„…").lower()
+    said = re.sub(r"(?<=[aeiouy])t$|(?<=eau)x$|(?<=au)(?:lt|x)$", "", word)
+    if said == word:
+        return ""
+    return ref_check.latin_to_cyrillic(re.sub(r"g(?=[ei])", "j", re.sub(r"e?au", "o", said)))
 
 
 def _ends_alike(line, last_word, heard, prof):
