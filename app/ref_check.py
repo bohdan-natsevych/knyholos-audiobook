@@ -73,12 +73,14 @@ def _get_asr():
     with _asr_lock:
         if _asr is None:
             import torch
-            from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-            print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE.torch_name}) to check clips...")
-            processor = WhisperProcessor.from_pretrained(ASR_MODEL)
-            model = WhisperForConditionalGeneration.from_pretrained(
-                ASR_MODEL, dtype=getattr(torch, devices.precision(ASR_DEVICE)))
+            with devices.loading_a_model:
+                from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+                print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE.torch_name}) to check clips...")
+                processor = WhisperProcessor.from_pretrained(ASR_MODEL)
+                model = WhisperForConditionalGeneration.from_pretrained(
+                    ASR_MODEL, dtype=getattr(torch, devices.precision(ASR_DEVICE)))
             # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
             default = sorted(set(model.generation_config.suppress_tokens or []))
             _asr = (processor, model.to(ASR_DEVICE.torch_name).eval(), {"suppress_tokens": default},

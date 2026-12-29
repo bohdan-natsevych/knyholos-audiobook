@@ -220,7 +220,7 @@ def end_check(check, what, app, orphans=()):
     lines that a new script or review replaced, which are kept for an Undo."""
     check(f"{what}, end: jobs active before the next start", active_jobs(app), [])
     app.restart()
-    until("the jobs of the start", lambda: not active_jobs(app), 60)
+    until("the jobs of the start", lambda: not active_jobs(app), 300)      # Whisper may hear clips again, on the CPU
     lines = app.lines()
     until("no check waits", lambda: not {"pending", "checking"} & set(check_states(app.lines())), 30)
     lines = app.lines()

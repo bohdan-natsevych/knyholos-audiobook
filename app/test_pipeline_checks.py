@@ -7125,6 +7125,35 @@ class DeviceTests(unittest.TestCase):
             before._init_local_custom()
             self.assertEqual((now._local_custom_model, tts.placements()), (None, [before.placement]))
 
+    def test_no_two_models_load_at_the_same_time(self):
+        """After a restart Whisper loads for the clips left unchecked while a render loads its model."""
+        self.torch(_card(0))
+        loading, together = [], []
+
+        def load(*args, **kwargs):
+            loading.append(1)
+            time.sleep(0.02)
+            together.append(len(loading))
+            loading.pop()
+            return mock.MagicMock()
+
+        class Library:
+            def __getattr__(self, name):
+                if name.startswith("__"):
+                    raise AttributeError(name)
+                load()      # these libraries import a class when it is asked for
+                return types.SimpleNamespace(from_pretrained=load)
+        engine = tts.TTSEngine(_settings())
+        with (mock.patch.dict(sys.modules, {"qwen_tts": Library(), "transformers": Library()}),
+              mock.patch.object(ref_check, "_asr", None), mock.patch.object(ref_check, "spelled_numbers"),
+              contextlib.redirect_stdout(io.StringIO())):
+            threads = [threading.Thread(target=work) for work in (ref_check._get_asr, engine._init_local_clone)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(together, [1] * 6)
+
     def test_only_a_device_of_this_release_can_be_saved(self):
         for setting in ("auto", "cuda:0", "cuda:1"):
             self.assertEqual(_settings(device=setting)["tts"]["device"], setting)

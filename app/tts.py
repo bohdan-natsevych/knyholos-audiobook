@@ -349,13 +349,15 @@ class TTSEngine:
         self._enable_rocm_optimizations()
 
         import torch
-        from qwen_tts import Qwen3TTSModel
 
         self._unload_qwen_models()
         precision = devices.precision(device)
-        print(f"Loading {title} on {device.torch_name} ({device.name}, {precision})...")
-        model = self._load_model(Qwen3TTSModel, model_id,
-                                 {"dtype": getattr(torch, precision), "device_map": device.torch_name})
+        with devices.loading_a_model:
+            from qwen_tts import Qwen3TTSModel
+
+            print(f"Loading {title} on {device.torch_name} ({device.name}, {precision})...")
+            model = self._load_model(Qwen3TTSModel, model_id,
+                                     {"dtype": getattr(torch, precision), "device_map": device.torch_name})
         self.placement = Placement(model_id, device, precision)
         return model
 

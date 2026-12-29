@@ -6,6 +6,7 @@ its own, and nvidia-smi all of them: only the UUID names the same card in both. 
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,6 +30,11 @@ class Device:
 
 CPU = Device(None, "cpu", "CPU", None, None)
 NUMBER_BYTES = {"bfloat16": 2, "float32": 4}      # of each precision()
+
+# CLAUDE CODE: Held by every load of a model in this process, the import of its library included. While transformers loads
+# a model it changes torch for all threads: of two loads at a time one fails ("cannot import name ...", "Cannot copy out
+# of meta tensor").
+loading_a_model = threading.Lock()
 
 
 def _cards() -> list[tuple[Device, str | None]]:
