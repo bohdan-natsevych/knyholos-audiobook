@@ -8,6 +8,32 @@
 
 利用 AI 驱动的脚本标注和文本转语音技术，将任何书籍或小说转化为全配音有声书。内置 Qwen3-TTS 引擎，支持批量处理，并提供浏览器端编辑器，可逐行精调后导出。
 
+## 本版本支持的功能
+
+以下内容都在一台电脑上运行过（见[系统要求](#系统要求)）。**已测试**指：用真实模型运行，台词的文字与原书比对，音频片段经语音识别检查，成品文件由程序与台词比对。它并不表示有人完整听过：测试书籍中只有片段检查拿不准的几行被人听过。所有结果见 [qualification/results/](qualification/results/README.md)。
+
+| 项目 | 选项 | 测试情况 |
+|------|------|---------|
+| 书籍语言 | 俄语、英语 | 每种语言两本短篇 |
+| 旁白方式 | 单一旁白，或每个角色一个声音 | 各两本 |
+| 克隆声音引擎 | Fish Audio Drama 3、Qwen3-TTS Base | Qwen 测过两种语言；**Drama 3 真实引擎只测过俄语**，且未用于单一旁白 |
+| 声音来源 | 角色生成、自己提供的参考音频、只设计一次的声音、Qwen 预置声音 | 各至少一次 |
+| 预置声音 | Aiden、Dylan、Eric、Ono_anna、Ryan、Serena、Sohee、Uncle_fu、Vivian | 每个声音两种语言各一句；Aiden 读了一本书 |
+| 脚本审校 | 不审校、普通审校、上下文审校 | 普通审校用于一本英文书，上下文审校用于一本俄文书 |
+| 书籍文件 | TXT、Markdown、EPUB | 每种至少一本 |
+| 成品文件 | MP3、带章节的 M4B、Audacity ZIP | 与台词比对过；ZIP 未在 Audacity 中打开过 |
+| 电脑 | Windows 10/11（在 11 上测试）、一块 12 GB NVIDIA GPU（RTX 3060）、48 GB 内存，由本地 notebook 启动 | |
+
+### 本版本不提供的功能
+
+- 英语和俄语以外的语言（包括中文和自动检测）、外部 Gradio TTS 服务器、LoRA 声音及其训练、逐行重新设计的声音（`design`）、数据集工具。页面不显示这些选项，API 会拒绝它们
+- 不能在 AMD（ROCm）、Apple（MPS）或仅 CPU 上渲染
+- 磁盘上已有的数据集和适配器会保留
+
+### 本版本未测试
+
+Pinokio、Google Colab、Docker、Linux、macOS、其他显卡、其他 LLM 和 LLM 服务器，以及应用内的声音设计（PyTorch）。
+
 ## 示例音频：[sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
 ## 截图
@@ -45,7 +71,7 @@
 - **合并有声书** — 包含所有声音和自然停顿的单个 MP3 文件
 - **单独语音行** — 每行一个 WAV 文件，方便在 DAW 中编辑
 - **Audacity 导出** — 一键导出 ZIP，包含按说话人分轨的 FLAC 文件、LOF 项目文件和标签
-- **M4B 有声书** — 带章节标记的 M4B 格式（AAC），支持自动检测章节或逐块章节，适用于 Audiobookshelf、Apple Books、VLC 等播放器
+- **M4B 有声书** — 带章节标记的 M4B 格式（AAC），支持自动检测章节或逐块章节，适用于有声书播放器（本版本未测试任何播放器）
 
 ---
 
@@ -80,7 +106,7 @@
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 ```
 
-在 VS Code 中用 Python 3.10 内核打开 `alexandria_local_steps_run.ipynb`。运行 Step 1，首次运行 Step 2（安装应用）。在 Step 3 中选择书籍，然后运行 Step 4 和 Step 5。notebook 会安装并启动所需的 LLM 服务器（llama.cpp）、audio.cpp 服务器和应用。
+在 VS Code 中用 Python 3.10-3.12 内核打开 `alexandria_local_steps_run.ipynb`。运行 Step 1，首次运行 Step 2（安装应用）。在 Step 3 中选择书籍，然后运行 Step 4 和 Step 5。notebook 会安装并启动所需的 LLM 服务器（llama.cpp）、audio.cpp 服务器和应用。
 
 ### 方式 B：Pinokio（本版本未测试）
 

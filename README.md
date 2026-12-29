@@ -22,6 +22,36 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
 - **Local notebook** - `alexandria_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
 
+## What This Release Supports
+
+Everything here was run on one PC (see [Requirements](#requirements)). **Tested** means: run with real models, the words of the lines compared with the book, the clips checked by speech recognition, and the finished files compared with the lines by a program. It does not mean that a person listened: of the test books only the lines that the clip check was unsure of were heard. All results are in [qualification/results/](qualification/results/README.md).
+
+| What | Choices | What was run |
+|------|---------|--------------|
+| Language of the book | Russian, English | Two short books in each ([one narrator](qualification/results/G3.md), [a voice per character](qualification/results/G4.md)) |
+| Narration | One narrator, or a voice for each character | Two books each ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
+| Engine for clone voices | Fish Audio Drama 3, Qwen3-TTS Base | Qwen in both languages. **Drama 3 with the real engine in Russian only**, and not with one narrator ([G2](qualification/results/G2.md), [G4](qualification/results/G4.md)) |
+| Where a voice comes from | Personas, a clip you give, a voice designed once, a Qwen preset | Each at least once ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
+| Preset voices | Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian | One sentence each, in both languages ([G3](qualification/results/G3.md)); one book with Aiden |
+| Review of the script | None, ordinary, contextual | Ordinary on an English book, contextual on a Russian one ([G4](qualification/results/G4.md)); a book with one narrator has no review |
+| Book files | TXT, Markdown, EPUB | One book or more of each ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
+| Finished files | MP3, M4B with chapters, Audacity zip | Compared with the lines ([G6](qualification/results/G6.md)). The zip was not opened in Audacity |
+| Saving, cancelling, resuming | Projects, cancel, a restart after a crash | Mostly with fake model servers ([G1](qualification/results/G1.md), [G2](qualification/results/G2.md), [G5](qualification/results/G5.md)) |
+| PC | Windows 10/11 (tested on 11), one NVIDIA GPU with 12 GB (RTX 3060), 48 GB of RAM, started by the local notebook | |
+
+### Not Available in This Release
+
+Other languages than English and Russian (Auto included), an external Gradio TTS server, LoRA voices and their training, voices designed anew for every line (`design`), the dataset builder and the dataset preparer. The page does not offer them, and the API refuses them.
+
+- A `config.json` that names one of them is reported as invalid; check the settings and click **Save Configuration**
+- A voice of such a type stays in the project and its card says so, until you choose another type or an alias, or **Generate Personas** gives its speaker a new voice (the log names it, and the backup made before has the old one). Until then its lines are not rendered
+- Datasets and adapters that are already on disk are kept
+- Rendering on AMD (ROCm), Apple (MPS) or the CPU alone is not available either
+
+### Not Tested in This Release
+
+Pinokio, Google Colab, Docker, Linux, macOS, other graphics cards, other LLMs and LLM servers, and voice design inside the app (PyTorch).
+
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
 
@@ -51,12 +81,6 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Non-verbal Sounds** - LLM writes natural vocalizations ("Ahh!", "Mmm...", "Haha!") with context-aware instruct directions
 - **Natural Pauses** - Configurable silence between speakers (default 500ms), same-speaker segments (default 250ms) and scene breaks (default 1500ms)
 
-### Not Available in This Release
-Other languages (Auto included), an external Gradio TTS server, LoRA voices and their training, voices designed anew for every line (`design`), the dataset builder and the dataset preparer. The page does not offer them, and the API refuses them:
-- A `config.json` that names one of them is reported as invalid; check the settings and click **Save Configuration**
-- A voice of such a type stays in the project and its card says so, until you choose another type or an alias, or **Generate Personas** gives its speaker a new voice (the log names it, and the backup made before has the old one). Until then its lines are not rendered
-- Datasets and adapters that are already on disk are kept
-
 ### Web UI Editor
 - **Streamlined Interface** - 5-step core pipeline (Setup, Script, Voices, Editor, Result) plus the Voice Designer
 - **Chunk Editor** - Edit speaker, text, and instruct for any line
@@ -70,7 +94,7 @@ Other languages (Auto included), an external Gradio TTS server, LoRA voices and 
 - **Combined Audiobook** - Single MP3 with all voices and natural pauses
 - **Individual Voicelines** - Separate WAV per line for DAW editing (Audacity, etc.)
 - **Audacity Export** - One-click zip with per-speaker FLAC tracks, LOF project file, and labels for automatic multi-track import into Audacity
-- **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
+- **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players
 
 ## Requirements
 
@@ -103,7 +127,7 @@ This is the tested way.
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 ```
 
-Open `alexandria_local_steps_run.ipynb` in VS Code with a Python 3.10 kernel. Run Step 1, and Step 2 once (it installs the app). Choose your book in Step 3, then run Step 4 and Step 5.
+Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Choose your book in Step 3, then run Step 4 and Step 5.
 
 The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. Before it starts one, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Models are kept in `alexandria_local_models/` next to the repo.
 
@@ -371,7 +395,7 @@ Lists every export with its date and length: finals and partial previews, and wh
 - **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
 - **Export to Audacity** - Zip with per-speaker FLAC tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
-> **Note:** Some Linux audiobook players (e.g. Cozy) have limited M4B support and may not detect the file. The M4B output has been tested with VLC, Haruna, and Audiobookshelf.
+> **Note:** No player was tried with this release. The original project reports that the M4B works in VLC, Haruna and Audiobookshelf, and that some Linux players (e.g. Cozy) may not detect it.
 
 ## Performance
 
@@ -417,7 +441,7 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 - `exports/m4b/<name>.m4b` - The same with chapters (see below)
 - `exports/audacity/<name>.zip` - One track per speaker (see below)
 
-There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared, since the app does not store them: after a change of these, export again too.
+There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared: after a change of these, export again too.
 
 The next export of its kind deletes the last one. To keep it, copy or rename it: Alexandria deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
 
@@ -455,7 +479,7 @@ Characters that a file name cannot have become `_`, and speakers whose names wou
 **M4B Audiobook (chaptered):**
 - `exports/m4b/<name>.m4b` - AAC audiobook with embedded chapter markers
 - Chapters auto-detected from script headings, or per-chunk when toggled
-- Compatible with Audiobookshelf, Apple Books, VLC, Haruna, and most audiobook players
+- A standard M4B for audiobook players (see the note under [Result Tab](#result-tab))
 
 ## API Reference
 

@@ -1,0 +1,66 @@
+# Results of the qualification
+
+2026-12-28 and 2026-12-29, one PC. The details of each check are in [G1](G1.md), [G2](G2.md), [G3](G3.md), [G4](G4.md),
+[G5](G5.md) and [G6](G6.md); how to run them is in [../README.md](../README.md). "Passed" is what the automatic checks found.
+Of the books only the uncertain lines were heard by a person ([G3](G3.md), [G4](G4.md)).
+
+## Options that passed
+
+Books: 1 «Пиковая дама» chapter I (Russian, TXT), 2 "The Gift of the Magi" (English, EPUB), 3 «Пиковая дама» chapter III
+(Russian, Markdown, one narrator), 4 "The Gift of the Magi" (English, TXT, one narrator).
+
+| Option | Run with the real models | Checks |
+|---|---|---|
+| Russian; English | books 1, 3; books 2, 4 | G3, G4 |
+| One narrator; a voice for each character | books 3, 4; books 1, 2 | G3, G4 |
+| Drama 3 | book 1 and one Russian line; English only with a fake server | G2, G4, G5 |
+| Qwen3-TTS Base | books 2, 3 and one English line | G2, G3, G4, G5 |
+| Voices from personas | books 1, 2 | G4 |
+| A supplied reference clip | one speaker of book 2 (Qwen); a line in G2 with each engine | G2, G4 |
+| A voice designed once | book 3 (Qwen) | G3 |
+| A Qwen preset, all 9 | one sentence each in both languages; book 4 (Aiden) | G3 |
+| Review: none | books 3, 4 (one narrator has no review); multi-voice with fake servers | G3, G5 |
+| Review: ordinary; contextual | book 2; book 1 | G4 |
+| TXT; Markdown; EPUB | books 1, 4; book 3; book 2 | G3, G4 |
+| MP3, M4B | all four books | G6 |
+| Audacity zip | all four books, compared with the lines; not opened in Audacity | G6 |
+| State, settings, cancel, kill and resume | fake servers; kills during a render with the real engines | G1, G2, G5 |
+
+## Removed
+
+Nothing: no option of `config_store.CAPABILITIES` failed. Never offered, so not tested: other languages, the external TTS server,
+LoRA and its tools, voices designed anew for every line, AMD, Apple, CPU only. Not tested: Pinokio, Google Colab, Docker, Linux,
+other GPUs and LLMs, voice design with PyTorch.
+
+## Speaker corrections
+
+The words of the script were those of the book. The LLM gave some words to the wrong speaker; they were corrected in the Editor
+before the render ([G4](G4.md)). The app's text check does not see speakers.
+
+| Book | Wrong words | Corrections |
+|---|---|---|
+| 1 | 14 runs, 97 of 926 words (10.5 %) | 14 speakers given, 1 line split |
+| 2 | 2 runs, 42 of 2,117 words (2.0 %) | 2 speakers given, 2 lines split |
+
+## Versions that were tested
+
+Not pinned and not required: what was on the PC.
+
+Windows 11, RTX 3060 12 GB (driver 621.47), 48 GB of RAM. Python 3.12.16, PyTorch 2.7.0+cu128, transformers 4.57.3,
+qwen-tts 0.1.1, FastAPI 0.128.0, soundfile 0.13.1, ffmpeg 9.1. llama.cpp b13559 with Qwen4-35B-A3B (Unsloth UD-Q4_K_M);
+audio.cpp v0.9.8 with Drama 3 (Q4_K_S) and Qwen3-TTS 1.7B VoiceDesign (bf16); Qwen3-TTS 1.7B Base and CustomVoice in the app;
+Whisper large-v3-turbo on the CPU.
+
+## Limits found
+
+1. The clip check hears words only. Loud distortion passed every time, a repeated clip or ending often passed ([G6](G6.md)).
+2. The books are short (900 to 2,100 words). A long book was not rendered.
+3. An upload of another book keeps the M4B cover of the one before (read in the code, not run; [G1](G1.md)).
+
+## Open points for the user
+
+1. Listen to the four books as a whole (names, stress, one voice per speaker), the new chapter headings and the 18 preset
+   auditions.
+2. Import one Audacity zip into Audacity.
+3. Decide: should a new book drop the M4B cover; may "$1.87" said without its currency pass the check; keep or render again the
+   three accepted clips that do not say all of their text (book 4 #5 and #7, book 2 #8); plan a check of the sound itself.
