@@ -1,6 +1,6 @@
 """The real part of G5 (g5_recovery.py --real runs it): on copies of finished projects of the four books, Gen of one line,
 Render Pending, one speaker again, a fast and a parallel batch, book 2's supplied and persona voices together, and an app
-killed in the middle of a render and resumed, with Drama 3 on the card and with Qwen3-TTS in the app. Whisper checks the
+killed in the middle of a render and resumed, with Drama 3 on the card and with Qwen3-TTS in the app. TinyASR checks the
 clips. The results go to WORK/g5_real.json.
 
   <python> -B qualification/g5_recovery.py --real WORK --books DIR --kernel PYTHON --models DIR
@@ -135,7 +135,7 @@ class Project:
     def end(self):
         stages = self.app.get("/api/runtime")["stages"]
         self.note("runtime", **{stage: ((stages[stage]["device"] or {}).get("name"), stages[stage]["precision"])
-                                for stage in ("tts", "whisper", "drama3")})
+                                for stage in ("tts", "tinyasr", "drama3")})
         end_check(self.check, f"book {self.book}", self.app, self.orphans)
         self.app.kill()
 

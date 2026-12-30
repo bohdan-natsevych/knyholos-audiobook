@@ -246,7 +246,7 @@ def _passages(texts):
     return found
 
 
-# CLAUDE CODE: Whisper mishears digits and codes («KRRJ-1211 (F)», «AL-141-0-CVI-55») and Latin
+# CLAUDE CODE: TinyASR mishears digits and codes («KRRJ-1211 (F)», «AL-141-0-CVI-55») and Latin
 # words in a Russian book, so a reference holding them scores low in the take check
 # (ref_check.text_match) although the take is fine. Such passages are offered last.
 _DIGIT = re.compile(r"[0-9]")
@@ -756,7 +756,7 @@ def shorten_ref_text(text, max_chars):
 
 # CLAUDE CODE: A take matching ref_text this well is used without trying more.
 REF_MATCH_GOOD = 0.97
-# Below this the clip may say something other than ref_text, or Whisper did not
+# Below this the clip may say something other than ref_text, or TinyASR did not
 # understand it (an accent or a lisp spelled out in the book). The best take is
 # still used, and the Voices tab asks the user to choose take and text (Fix).
 REF_MATCH_MIN = 0.8
@@ -832,7 +832,7 @@ def _design_reference(engine, description, ref_text, route, takes=1):
         rejected += [c["path"] for c in candidates[1:]]
     else:
         check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
-        print(f"The best take matches its text only {best['match']:.0%} (Whisper may not understand this voice). "
+        print(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
               "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
     _remove_files(rejected)
     return best["path"], best["text"], check
@@ -861,7 +861,7 @@ def _put_in_library(root, speaker, clip, **fields):
 def resolve_ref_check(root, voice_config, speaker, take, use, save):
     """Apply the choice made in the Fix window: take (index into the check's takes)
     becomes the speaker's reference clip, with its script text (use="script") or
-    what Whisper heard (use="heard") as the reference text. Other voices with the old
+    what TinyASR heard (use="heard") as the reference text. Other voices with the old
     clip keep it, with their text and their check. save() writes voice_config. Raises
     ValueError when the speaker has no open check, its clip changed since, or the
     choice is invalid."""

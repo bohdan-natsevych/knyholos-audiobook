@@ -14,6 +14,7 @@ import dataclasses
 import decimal
 import errno
 import functools
+import gzip
 import hashlib
 import http.server
 import inspect
@@ -81,6 +82,7 @@ import server_process
 import stage_plan
 import stage_runner
 import text_integrity
+import tinyasr
 import tts
 import utils
 import voice_assets
@@ -5584,7 +5586,7 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(config_store.load(self.path), saved)
 
     def test_invalid_settings_are_not_saved(self):
-        for content in ({"tts": {"check_threads": 3}}, self.OLD):
+        for content in ({"tts": {"check_retry_passes": 2}}, self.OLD):
             self._write(content)
             for partial, name in (({"tts": None}, "tts"), ({"generation": None}, "generation"),
                                   ({"tts": {"language": "Russian"}}, "tts.language"), ({"current_file": "x"}, "current_file"),
@@ -5603,7 +5605,7 @@ class ConfigStoreTests(unittest.TestCase):
                     self.assertIn(error.problems[0], str(error))
 
     def test_save_is_atomic(self):
-        self._write({"tts": {"check_threads": 3}})
+        self._write({"tts": {"check_retry_passes": 2}})
         before = self._bytes()
         with mock.patch.object(utils.os, "replace", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
@@ -5979,7 +5981,7 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("fearful", voice_config["ANNA"]["description"])
 
     def _design(self, heard_texts, max_seconds=30.0, ref_text="Зъясьте, мама! Укъяю козю.", chars_per_second=None):
-        """Run _design_reference with at most one fake take per item of heard_texts, what Whisper
+        """Run _design_reference with at most one fake take per item of heard_texts, what speech recognition
         hears in the takes it gets, for a route whose reference limit is max_seconds. A take lasts
         1 s, or as long as its text at chars_per_second. Returns ((wav_path, ref_text, check),
         paths of the takes made); self.design_texts gets the text of each take."""
@@ -7195,8 +7197,7 @@ class DeviceTests(unittest.TestCase):
             self.assertEqual((now._local_custom_model, tts.placements()), (None, [before.placement]))
 
     def test_no_two_models_load_at_the_same_time(self):
-        """After a restart Whisper loads for the clips left unchecked while a render loads its model, and readiness,
-        which imports the same libraries, is asked for."""
+        """Two engines load their models while readiness, which imports the same libraries, is asked for."""
         self.torch(_card(0))
         loading, together = [], []
 
@@ -7213,21 +7214,20 @@ class DeviceTests(unittest.TestCase):
                     raise AttributeError(name)
                 load()      # these libraries import a class when it is asked for
                 return types.SimpleNamespace(from_pretrained=load)
-        engine, found = tts.TTSEngine(_settings()), []
+        engines, found = [tts.TTSEngine(_settings()) for _ in range(2)], []
         imports = types.SimpleNamespace(import_module=lambda name: load())
 
         def readiness_imports():
             readiness._check_imports(lambda *result: found.append(result), "qwen_base", ("torch", "qwen_tts"))
-        with (mock.patch.dict(sys.modules, {"qwen_tts": Library(), "transformers": Library()}),
-              mock.patch.object(ref_check, "_asr", None), mock.patch.object(ref_check, "spelled_numbers"),
+        with (mock.patch.dict(sys.modules, {"qwen_tts": Library()}),
               mock.patch.object(readiness, "importlib", imports), contextlib.redirect_stdout(io.StringIO())):
             threads = [threading.Thread(target=work)
-                       for work in (ref_check._get_asr, engine._init_local_clone, readiness_imports)]
+                       for work in (engines[0]._init_local_clone, engines[1]._init_local_custom, readiness_imports)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
-        self.assertEqual((together, len(found)), ([1] * 8, 1))
+        self.assertEqual((together, len(found)), ([1] * 6, 1))
 
     def test_only_a_device_of_this_release_can_be_saved(self):
         for setting in ("auto", "cuda:0", "cuda:1"):
@@ -7485,22 +7485,21 @@ class ClipCheckTests(unittest.TestCase):
 
     def test_the_second_hearing_is_part_of_the_check_and_ends_with_its_cancel(self):
         # M08: a clip heard wrong is heard again before its result; a drop of its job before that leaves it unheard.
-        results, hearing, release = [], threading.Event(), threading.Event()
+        results, begun, release = [], threading.Event(), threading.Event()
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
-            hearing.set()
+        def check(path, text, language, whole, hearing="first", **kwargs):
+            begun.set()
             release.wait(5)
             return False, "heard", clip_check.check_result("failed", "misses words", 1)
         checker = clip_check.ClipChecker(lambda job, *result: results.append(result), check_fn=check)
-        job = clip_check.CheckJob("u", "a.wav", "t", "drama3", "English", "whole_line", None, "A line of words.",
-                                  second_hearing=True)
+        job = clip_check.CheckJob("u", "a.wav", "t", "drama3", "English", "whole_line", None, "A line of words.")
         for drop in (False, True):
             with self.subTest(drop=drop):
                 results.clear()
-                hearing.clear()
+                begun.clear()
                 release.clear()
                 checker.submit(job)
-                self.assertTrue(hearing.wait(5))
+                self.assertTrue(begun.wait(5))
                 if drop:
                     self.assertEqual(checker.drop_pending(), [])     # the job being heard is not taken off the queue
                 release.set()
@@ -7508,24 +7507,38 @@ class ClipCheckTests(unittest.TestCase):
                 self.assertEqual(results, [(None, "", None, None, 1)] if drop else
                                  [(False, "heard", None, clip_check.check_result("failed", "misses words", 1), 2)])
 
-    def test_second_decoding_settings_reach_whisper(self):
+    def _hear(self, audio, rate, **how):
+        """(transcript, the pieces of audio given to TinyASR) of a clip, by a TinyASR that hears "one", "two", ..."""
         path = os.path.join(tempfile.mkdtemp(), "a.wav")
         self.addCleanup(shutil.rmtree, os.path.dirname(path))
-        sf.write(path, np.full(16000, 1000, dtype=np.int16), 16000)
-        calls = []
-        model = types.SimpleNamespace(generate=lambda features, **kwargs: calls.append(kwargs) or [[0]])
-        processor = types.SimpleNamespace(feature_extractor=types.SimpleNamespace(sampling_rate=16000),
-                                          batch_decode=lambda ids, skip_special_tokens: ["words"])
-        processor_call = lambda audio, sampling_rate, return_tensors: types.SimpleNamespace(input_features=mock.Mock())
-        asr = (mock.Mock(side_effect=processor_call, feature_extractor=processor.feature_extractor,
-                         batch_decode=processor.batch_decode), model, {"suppress_tokens": [1]}, {"suppress_tokens": [1, 2]})
-        with mock.patch.object(ref_check, "_get_asr", return_value=asr):
-            self.assertEqual(ref_check.transcribe(path, "en"), "words")
-            self.assertEqual(ref_check.transcribe(path, "en", decoding="second"), "words")
-        self.assertEqual([kwargs["suppress_tokens"] for kwargs in calls], [[1, 2], [1, 2]])
-        extra = [{k: v for k, v in kwargs.items() if k not in ("language", "task", "suppress_tokens")} for kwargs in calls]
-        self.assertEqual(extra, [ref_check.DECODINGS["default"], ref_check.DECODINGS["second"]])
-        self.assertNotEqual(ref_check.DECODINGS["default"], ref_check.DECODINGS["second"])
+        sf.write(path, audio, rate, subtype="FLOAT")
+        pieces, words = [], iter(("one", "", "three"))
+
+        def hear(audio, language):
+            self.assertEqual((language, audio.dtype, audio.ndim), ("en", np.float32, 1))
+            pieces.append(audio)
+            return next(words)
+        with mock.patch.object(tinyasr, "hear", hear):
+            return ref_check.transcribe(path, "en", **how), pieces
+
+    def test_only_the_first_hearing_adds_silence_at_the_ends_of_each_piece(self):
+        audio = np.full(16000 * 60, 0.1, dtype=np.float32)
+        audio[16000 * 22:16000 * 22 + 800] = audio[16000 * 45:16000 * 45 + 800] = 0
+        for how, silence in (({}, 8000), ({"hearing": "first"}, 8000), ({"hearing": "second"}, 0)):
+            with self.subTest(how):
+                heard, pieces = self._hear(audio, 16000, **how)
+                self.assertEqual((heard, len(pieces)), ("one three", 3))
+                for piece in pieces if silence else ():
+                    self.assertFalse(piece[:silence].any() or piece[-silence:].any())
+                np.testing.assert_array_equal(np.concatenate([p[silence:len(p) - silence] for p in pieces]), audio)
+
+    def test_tinyasr_gets_one_channel_with_its_sample_rate_of_the_last_seconds(self):
+        time_ = np.arange(48000 * 3) / 48000
+        tone = np.where(time_ < 2, 0, np.sin(2 * np.pi * 440 * time_)).astype(np.float32)
+        _, [piece] = self._hear(np.stack([tone, np.zeros_like(tone)], axis=1), 48000, last_seconds=1, hearing="second")
+        self.assertEqual(len(piece), 16000)
+        np.testing.assert_allclose(piece[1000:-1000], np.sin(2 * np.pi * 440 * np.arange(16000) / 16000)[1000:-1000] / 2,
+                                   atol=0.01)
 
     def test_apostrophe_inside_a_word_does_not_split_it(self):
         # Real render of chunk 13 of example1.txt: an invented name written with a stress apostrophe.
@@ -7553,55 +7566,8 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(line, [["Их", "same"], ["было", "same"], ["5-ти.", "same"]])   # the same number
         self.assertEqual([s for _, s in heard], ["same", "same", "same", "extra", "extra"])
 
-    def test_number_tokens_are_suppressed(self):
-        # Whisper writes "в 426-й раз" for a line that spells the number out; with its digits taken away but not its
-        # signs it writes "$ate dollars" for "$8", "$one and eighty-seven cents" for "$1.87", or loops on "$.". Its
-        # tokens are bytes, so a sign that has a token of its own can be written by the tokens of its bytes too.
-        from transformers.models.whisper.tokenization_whisper import bytes_to_unicode
-
-        table = bytes_to_unicode()
-        back = {char: byte for byte, char in table.items()}
-        longer = [" 426".encode(), " раз".encode(), b" $", b"%.", "°".encode(), " °".encode(), " £".encode(),
-                  "£1".encode(), b" #", "€".encode(), " €".encode(), "€".encode()[:2], "€".encode()[1:]]
-        vocab = {"".join(table[byte] for byte in token): n
-                 for n, token in enumerate([bytes([byte]) for byte in range(256)] + longer)}
-        raw = {n: bytes(back[char] for char in token) for token, n in vocab.items()}
-
-        class Tokenizer:
-            def get_vocab(self):
-                return vocab
-
-            def convert_tokens_to_string(self, tokens):
-                return b"".join(raw[vocab[token]] for token in tokens).decode("utf-8", "replace")
-
-        spelled = ref_check.spelled_numbers(Tokenizer(), [256])
-        unwanted, forbidden = set(spelled["suppress_tokens"]), spelled["bad_words_ids"]
-        signs = spoken_forms.NUMBER_SIGNS
-        self.assertEqual(unwanted, {256} | {n for n, token in raw.items()
-                                            if any(c.isdigit() or c in signs for c in token.decode("utf-8", "replace"))})
-
-        def ways(text):
-            """Every way to write the bytes `text` with tokens."""
-            if not text:
-                yield []
-            for n, token in raw.items():
-                if text.startswith(token):
-                    yield from ([n, *rest] for rest in ways(text[len(token):]))
-
-        written = {(space + sign).encode() for sign in signs for space in ("", " ")}
-        for text in sorted(written):
-            for way in ways(text):
-                with self.subTest(text=text, way=way):
-                    self.assertTrue(unwanted & set(way) or any(
-                        way[i:i + len(bad)] == bad for bad in forbidden for i in range(len(way))))
-        # Nothing but a sign is forbidden, so the other characters that share its bytes stay.
-        for bad in forbidden:
-            with self.subTest(bad=bad):
-                self.assertIn(b"".join(raw[n] for n in bad), written)
-                self.assertFalse(unwanted & set(bad))
-
     def test_digits_in_the_line_match_spelled_numbers(self):
-        # Whisper spells numbers out, so a line written with digits must still pass.
+        # A line written with digits passes also when its numbers are heard in words.
         self.assertTrue(_ending_heard(
             "В этом году луна будет светить в 426-й раз.",
             "В этом году Луна будет светить в четыреста двадцать шестой раз.", "Russian"))
@@ -7625,7 +7591,7 @@ class ClipCheckTests(unittest.TestCase):
                          "ал сто сорок один ноль кви пятьдесят пять ноль ноль двадцать три")
 
     def test_latin_words_match_their_cyrillic_transcript(self):
-        # Real accepted renders of example1.txt: Whisper writes Latin words in Cyrillic.
+        # Real accepted renders of example1.txt: a Russian transcript has Latin words in Cyrillic.
         problem = _problem_kind
         self.assertEqual(problem("Император покорил всех и Pax Imperialis поднялся из руин.",
                                  "Император покорил всех, и Пакс Империалис поднялся из руин.", 5.0, "Russian"), None)
@@ -7638,21 +7604,8 @@ class ClipCheckTests(unittest.TestCase):
                                  "Император покорил всех, и Пакс Империалис Чарли поднялся из руин.", 5.0, "Russian"),
                          "extra words")
 
-    def test_lines_with_codes_are_heard_with_digits(self):
-        self.assertEqual([clip_check.has_code(t) for t in (
-            "KRRJ-1211 (F) приказал", "Альфа-Ро-25 видел", "о проходе HG-245-12-12?", "в 426-й раз",
-            "Глава 24СМЕРТЬ МЕЧТЫ", "не больше 5-ти", "Warhammer 40,000")],
-            [True, True, True, False, False, False, False])
-        out = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, out)
-        path = os.path.join(out, "clip.wav")
-        sf.write(path, np.zeros(16000 * 5, dtype=np.float32), 16000)
-        line = "KRRJ-1211 (F) приказал остановиться."
-        with mock.patch.object(ref_check, "transcribe", return_value="KRRJ-1211 (F) приказал остановиться") as hear:
-            self.assertTrue(clip_check.check_clip(path, line, "Russian", whole=True)[0])
-            clip_check.check_clip(path, "Он приказал всем остановиться.", "Russian")
-        self.assertEqual([c.kwargs["digits"] for c in hear.call_args_list], [True, False])
-        # Real renders of example1.txt: Whisper groups a code's digits its own way, which passes while its digits
+    def test_codes_are_compared_by_their_digits(self):
+        # Real renders of example1.txt: a transcript groups a code's digits its own way, which passes while its digits
         # are the same; a code heard with other digits makes the clip uncertain.
         problem = _problem_kind
         self.assertEqual(problem("– произнесла AL-141-0-CVI-55-(0023).", "Произнесла АЛ-10410CVI-55-0023.",
@@ -7669,7 +7622,7 @@ class ClipCheckTests(unittest.TestCase):
                          "ends early")
 
     def test_text_match_scores_a_long_reference_text_by_its_differences(self):
-        # A child's lisp spelled out in the book; Whisper writes the words it hears in normal spelling.
+        # A child's lisp spelled out in the book; a transcript has the words in normal spelling.
         expected = ("Зъясьте, мама! Укъяю козю, И ты? Ага… а баяська? Сьо такое взюсенний? Сьо, спьясиваю! Хм! "
                     "Яя спит. Мама сисяс пьиет. Я озьна бить тут. Селий ень спи. Я тозе спая и не укьяя козек. "
                     "Они убизяли. Йозовие. Хацю козю, Яя боеет? Я… я хацю укьясть козю сицяс! "
@@ -7722,7 +7675,7 @@ class ClipCheckTests(unittest.TestCase):
 
     def test_small_transcript_differences_pass(self):
         problem = _problem_kind
-        # Whisper adds a preposition, hears a child's lisp as other words, or appends a sign-off.
+        # A transcript adds a preposition, hears a child's lisp as other words, or appends a sign-off.
         self.assertEqual(problem("Это было лучшим сравнением, которое пришло Кеннету в голову.",
                                  "Это было лучшим сравнением, которое пришло к Кеннету в голову.", 5.0, "Russian"), None)
         self.assertEqual(problem("Яя спит. Мама сисяс пьиет. Я озьна бить тут.",
@@ -7730,7 +7683,7 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(problem(self.LINE, self.LINE + " Спасибо.", 14.0, "Russian"), None)
 
     # Real Drama 3 render of chunk 911 of example1.txt, cut by the server after "мягким": the clip
-    # reads the first sentence twice, Whisper writes it once, so only the two dropped words show.
+    # reads the first sentence twice, the transcript has it once, so only the two dropped words show.
     DROP_LINE = 'Черноволосый мужчина, представленный как Баленн-дит-Варес, отозвался мягким тихим голосом. Но улыбка была как у злого пса.'
     DROP_HEARD = 'Черноволосый мужчина, представленный как Бален Дит Варес, отозвался мягким. Но улыбка была как у злого пса.'
 
@@ -7739,7 +7692,7 @@ class ClipCheckTests(unittest.TestCase):
                          "misses words")
 
     def test_unwritten_laughter_and_joined_name_pass(self):
-        # Real passing renders (chunks 784 and 489): Whisper writes no laughter and hears a
+        # Real passing renders (chunks 784 and 489): a transcript has no laughter and hears a
         # hyphenated invented name as one word.
         problem = _problem_kind
         self.assertEqual(problem(
@@ -7820,7 +7773,7 @@ class SpokenFormTests(unittest.TestCase):
                 self.assertFalse(_ending_heard(line, cut, language))
 
     def test_line_joined_from_two_halves_passes_when_its_ending_is_heard(self):
-        # The last retry renders a line in two halves joined with a pause; Whisper hears the pause as a sentence end.
+        # The last retry renders a line in two halves joined with a pause; a transcript has a sentence end there.
         for language, line in (
                 ("Russian", "Утром мы вышли из деревни по старой дороге, а к вечеру добрались до реки и нашлиброд."),
                 ("English", "We left the village by the old road in the morning, and by evening we reached the "
@@ -7864,7 +7817,7 @@ class SpokenFormTests(unittest.TestCase):
             for heard in heards:
                 with self.subTest(heard=heard):
                     self.assert_passes(line, heard, language)
-            with self.subTest(heard=wrong):     # another number: uncertain, as Whisper may have misheard it
+            with self.subTest(heard=wrong):     # another number: uncertain, as it may be misheard
                 self.assert_fails(line, wrong, language, "protected word")
 
     def test_ordinals_and_percents_read_as_spoken(self):
@@ -7897,7 +7850,7 @@ class SpokenFormTests(unittest.TestCase):
         for language, line, heard in (
                 ("English", "Dr. Brown met Mr. Grey on Maple St. at noon.",
                  "Doctor Brown met Mister Grey on Maple Street at noon."),
-                ("English", "Doctor Brown met Mister Grey on Maple Street at noon.",    # Whisper writes the abbreviation
+                ("English", "Doctor Brown met Mister Grey on Maple Street at noon.",    # a transcript has the abbreviation
                  "Dr. Brown met Mr. Grey on Maple St. at noon."),
                 ("Russian", "В 1812 г. армия вошла в г. Москву, т. е. в столицу.",
                  "В тысяча восемьсот двенадцатом году армия вошла в город Москву, то есть в столицу."),
@@ -7942,18 +7895,86 @@ class ClipSampleTests(unittest.TestCase):
                                                           whole=whole)
                     self.assertEqual((ok, _kind(result)), (True, None) if kind == "full" else (False, "ends early"))
 
-    def test_full_clip_passes_and_cut_clip_fails_by_whisper(self):
+    def test_full_clip_passes_and_cut_clip_fails_by_tinyasr(self):
         import huggingface_hub
-        if not isinstance(huggingface_hub.try_to_load_from_cache(ref_check.ASR_MODEL, "config.json"), str):
-            self.skipTest(f"{ref_check.ASR_MODEL} is not in the Hugging Face cache; this test downloads nothing")
-        with mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), \
-                mock.patch.object(huggingface_hub.constants, "HF_HUB_OFFLINE", True):
-            for (language, kind) in self.HEARD:
-                with self.subTest(language=language, kind=kind):
-                    ok, heard, result = clip_check.check_clip(self.clip(language, kind), self.LINES[language],
-                                                              language, whole=True)
-                    self.assertEqual((ok, _kind(result)), (True, None) if kind == "full" else (False, "ends early"),
-                                     heard)
+        if not isinstance(huggingface_hub.try_to_load_from_cache(
+                tinyasr.MODEL_REPO, tinyasr.MODEL_FILE, revision=tinyasr.MODEL_REVISION), str):
+            self.skipTest(f"{tinyasr.MODEL_REPO} is not in the Hugging Face cache; this test downloads nothing")
+        for (language, kind) in self.HEARD:
+            for hearing in ("first", "second"):
+                for whole in (True, False):
+                    with self.subTest(language=language, kind=kind, hearing=hearing, whole=whole):
+                        ok, heard, result = clip_check.check_clip(self.clip(language, kind), self.LINES[language], language,
+                                                                  whole=whole, hearing=hearing)
+                        self.assertEqual((ok, _kind(result)), (True, None) if kind == "full" else (False, "ends early"),
+                                         heard)
+        self.assertTrue(tinyasr.is_loaded())
+
+
+class TinyAsrTests(unittest.TestCase):
+    """tinyasr: its WebAssembly module, and one recognizer for the whole process."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        model = os.path.join(folder, "model.gz")
+        with gzip.open(model, "wb") as f:
+            f.write(b"the model")
+        self.loads = []
+        for patch in (mock.patch.object(tinyasr, "_recognizer", None),
+                      mock.patch("huggingface_hub.hf_hub_download", lambda repo, file, revision: self.loads.append(
+                          (repo, file, revision)) or model)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_module_refuses_a_file_that_is_no_model(self):
+        for data in (b"", b"no model", bytes(100_000)):
+            with self.subTest(size=len(data)), self.assertRaisesRegex(RuntimeError, r"model cannot be used: \w+"):
+                tinyasr.Recognizer(data)
+
+    def test_the_module_loads_nothing_else(self):
+        import wasmtime
+        self.assertEqual(list(wasmtime.Module.from_file(wasmtime.Engine(), tinyasr.MODULE).imports), [])
+
+    def test_the_model_is_loaded_once_and_hears_one_piece_at_a_time(self):
+        hearing, together = [], []
+
+        class Recognizer:
+            def __init__(self, model):
+                assert model == b"the model"
+
+            def hear(self, audio, language):
+                hearing.append(1)
+                time.sleep(0.02)
+                together.append(len(hearing))
+                hearing.pop()
+                return language
+        with mock.patch.object(tinyasr, "Recognizer", Recognizer), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(tinyasr.is_loaded())
+            threads = [threading.Thread(target=tinyasr.hear, args=(np.zeros(1, dtype=np.float32), "en")) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(together, [1, 1, 1])
+        self.assertEqual(self.loads, [(tinyasr.MODEL_REPO, tinyasr.MODEL_FILE, tinyasr.MODEL_REVISION)])
+
+    def test_a_hearing_that_breaks_off_leaves_no_broken_recognizer(self):
+        broken = [True]
+
+        class Recognizer:
+            def __init__(self, model):
+                self.broken = broken.pop() if broken else False
+
+            def hear(self, audio, language):
+                if self.broken:
+                    raise RuntimeError("unreachable")
+                return "words"
+        with mock.patch.object(tinyasr, "Recognizer", Recognizer), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "unreachable"):
+                tinyasr.hear(np.zeros(1, dtype=np.float32), "en")
+            self.assertFalse(tinyasr.is_loaded())
+            self.assertEqual(tinyasr.hear(np.zeros(1, dtype=np.float32), "en"), "words")
 
 
 class IdentifierCheckTests(unittest.TestCase):
@@ -7982,7 +8003,6 @@ class IdentifierCheckTests(unittest.TestCase):
         for text, expected in texts.items():
             with self.subTest(text=text):
                 self.assertEqual([text[s:e] for s, e in clip_check.find_identifiers(text)], expected)
-                self.assertEqual(clip_check.has_code(text), bool(expected))
 
     def test_identifier_matches_in_any_spoken_form(self):
         for language, identifier, heards, wrong in (
@@ -8084,7 +8104,7 @@ class IdentifierCheckTests(unittest.TestCase):
                 result = self.assert_result(line, heard, language, "uncertain", "identifier")
                 self.assertEqual(result["at"], 2)
 
-    def test_whisper_loop_inside_identifier_is_uncertain(self):
+    def test_a_loop_inside_an_identifier_is_uncertain(self):
         for language, line, heard in (
                 ("Russian", self.RU, "Она назвала AL-141-0-CVI-55-55-55-55-55-55-55-55-55-55-55-55 и молча ушла к воротам."),
                 ("Russian", self.RU, "Она назвала АЛ пять пять пять пять пять пять пять пять пять пять пять пять пять "
@@ -8093,6 +8113,15 @@ class IdentifierCheckTests(unittest.TestCase):
                                      "the gate.")):
             with self.subTest(heard=heard):
                 self.assert_result(line, heard, language, "uncertain", "identifier")
+
+    def test_a_code_of_two_digit_groups_may_be_heard_as_one_number(self):
+        for language, line, heard, wrong in (
+                ("English", "Call 555-0142 before noon.", "Call 5550142 before noon.", "Call 5550143 before noon."),
+                ("Russian", "Позвони по 555-0142 утром.", "Позвони по 5550142 утром.", "Позвони по 555142 утром."),
+                ("English", "The code is 12-12 today.", "The code is 1212 today.", "The code is 1221 today.")):
+            with self.subTest(line=line):
+                self.assert_result(line, heard, language)
+                self.assert_result(line, wrong, language, "uncertain", "identifier")
 
     def test_dropped_sentence_outside_identifier_fails(self):
         for language, line, heard, kind in (
@@ -8123,7 +8152,7 @@ class IdentifierCheckTests(unittest.TestCase):
                                  "twelve.", "English", "uncertain", "identifier")
 
     def test_latin_word_heard_otherwise_is_uncertain(self):
-        # M08: Whisper writes a Latin word of a Russian line in Cyrillic, in a way nobody can foretell: words heard in
+        # M08: a transcript has a Latin word of a Russian line in Cyrillic, in a way nobody can foretell: words heard in
         # its place that do not match it make the clip uncertain, not failed; words dropped there still fail.
         line = "Над воротами горела надпись Pax Imperialis, и все остановились."
         self.assert_result(line, "Над воротами горела надпись Пэкс Империя Лис Ус, и все остановились.", "Russian",
@@ -8207,10 +8236,9 @@ class IdentifierCheckTests(unittest.TestCase):
         path = os.path.join(out, "clip.wav")
         sf.write(path, np.zeros(16000 * 5, dtype=np.float32), 16000)
         heard = "Она назвала AL-1410-CVI-56-0023 и молча ушла к воротам."
-        with mock.patch.object(ref_check, "transcribe", return_value=heard) as hear:
+        with mock.patch.object(ref_check, "transcribe", return_value=heard):
             self.assertEqual(clip_check.check_clip(path, self.RU, "Russian", whole=True),
                              (False, heard, {"outcome": "uncertain", "kind": "identifier", "at": 2}))
-        self.assertTrue(hear.call_args.kwargs["digits"])
         with mock.patch.object(ref_check, "transcribe", return_value="Она назвала"):
             self.assertEqual(clip_check.check_clip(path, self.RU, "Russian"),
                              (False, "Она назвала", {"outcome": "failed", "kind": "ends early", "at": 2}))
@@ -8226,7 +8254,7 @@ class IdentifierCheckTests(unittest.TestCase):
 
 class ProtectedWordTests(unittest.TestCase):
     """A lost or added negation and a number with another meaning make a clip uncertain (M10), in every line checked
-    as a whole and inside the heard part of a line checked by its ending; Whisper's own ways of writing the same words
+    as a whole and inside the heard part of a line checked by its ending; a transcript's own ways of writing the same words
     (digits or words, «не» glued to its word, "do not" for "don't") do not."""
     def result(self, line, heard, language):
         return clip_check.whole_line_problem(line, heard, 1.0, language)
@@ -8249,7 +8277,7 @@ class ProtectedWordTests(unittest.TestCase):
                               "Никто разу не видел его в городе после той долгой и холодной зимы.", "Russian", 1)
         self.assert_protected("She never told anyone about the letter she found in the old desk.",
                               "She ever told anyone about the letter she found in the old desk.", "English", 1)
-        # Whisper's own ways of writing the same negation pass.
+        # A transcript's own ways of writing the same negation pass.
         self.assert_passes(contracted, "He did not know what to say to her that cold evening.", "English")
         self.assert_passes(en, "He didn't know what to say to her that cold evening.", "English")
         self.assert_passes("I can't tell you where he went after the storm last night.",
@@ -8601,7 +8629,7 @@ class NumberUnitTests(unittest.TestCase):
         self.check([("English", *case) for case in cases])
 
     def test_identifier_glued_or_looped_by_the_transcript(self):
-        # The transcript glues the word after a code to it; a loop on a code that Whisper cannot write is uncertain,
+        # The transcript glues the word after a code to it; a loop on a code is uncertain,
         # a loop on a number is a repeat. From the replays of the 2026-12-10 book (fae63919e5c7, 877630329276).
         self.check([
             ("Russian", "Их призвали сражаться, да, но KRRJ-1211 (F) просто не собирался объяснять, где бой.",
@@ -9329,12 +9357,11 @@ class NumberUnitTests(unittest.TestCase):
         for transcript, hearings in ((heard, 1), (clip_check.WholeClipTranscript(heard), 2)):
             results = []
 
-            def check(path, text, language, whole, decoding="default"):
+            def check(path, text, language, whole, hearing="first"):
                 return False, transcript, clip_check.check_result("uncertain", "identifier", 3)
             checker = clip_check.ClipChecker(lambda job, *result: results.append(result), check_fn=check,
                                              confirmed_fn=lambda: confirmed)
-            checker.submit(clip_check.CheckJob("u", "a.wav", "t", "qwen_base", "English", "ending", None, line,
-                                               second_hearing=True))
+            checker.submit(clip_check.CheckJob("u", "a.wav", "t", "qwen_base", "English", "ending", None, line))
             self.assertTrue(checker.wait())
             self.assertEqual(results[0][-1], hearings)
 
@@ -9416,7 +9443,7 @@ class GeneratedCheckTests(unittest.TestCase):
         return sorted(v for v in out if v and v != written and any(c.isdigit() for c in v))
 
     def spoken(self, written, language):
-        """A number in words as Whisper writes it, None for other forms."""
+        """A number in words as a transcript has it, None for other forms."""
         from num2words import num2words
         if not written.isdigit():
             return None
@@ -9639,7 +9666,7 @@ class GeneratedCheckTests(unittest.TestCase):
             for letter in letters:
                 code = f"{rng.choice(self.LETTERS[language])}{rng.choice(self.LETTERS[language])}-{rng.randint(2, 999)}"
                 line = frame.format(code)
-                # English "I" apart from the code is the word "I", as Whisper writes it.
+                # English "I" apart from the code is the word "I", as a transcript has it.
                 for heard in (f"{code}{letter}", f"{code}-{letter}") + (() if letter == "I" else (f"{code} {letter}",)):
                     if self.outcome(line, frame.format(heard), language) == "pass":
                         missed.append((line, heard))
@@ -9965,8 +9992,8 @@ def _heard_alike(check):
     """A check_fn of check(path, text, language, whole) whose second hearing of a clip says what its first said."""
     first = {}
 
-    def hear(path, text, language, whole, decoding="default", **kwargs):
-        if decoding != "second":
+    def hear(path, text, language, whole, hearing="first", **kwargs):
+        if hearing != "second":
             first[path] = check(path, text, language, whole)
         return first[path]
     return hear
@@ -10225,7 +10252,7 @@ class RoutingTests(unittest.TestCase):
                 pm = self.project(clone_engine=clone_engine)
                 heard = {}
 
-                def check(path, text, language, whole, decoding="default", **kwargs):
+                def check(path, text, language, whole, hearing="first", **kwargs):
                     heard[["CUSTOM", "CLONE"][int(text.rstrip(".")[-1])]] = whole
                     return True, text, None
                 pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=check)
@@ -10261,7 +10288,7 @@ class RoutingTests(unittest.TestCase):
         utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
         heard = []
         pm.clip_checker = clip_check.ClipChecker(
-            pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (heard.append(text), (True, text, None))[1])
+            pm._apply_check_result, check_fn=lambda path, text, language, whole, hearing="first", **kwargs: (heard.append(text), (True, text, None))[1])
         with mock.patch("project.atomic_json_write", side_effect=PermissionError("locked")):
             with self.assertRaises(PermissionError):
                 pm.resume_interrupted_checks()
@@ -10995,7 +11022,7 @@ class HeadingCheckTests(unittest.TestCase):
                           "audio_path": None, "heading": True, "chapter_numeral": True}])
         return pm
 
-    def check(self, path, text, language, whole, decoding="default"):
+    def check(self, path, text, language, whole, hearing="first"):
         self.asked.append(text)
         result = (clip_check.whole_line_problem(text, self.hears, 1.0, language) if whole
                   else clip_check.ending_problem(text, self.hears, language))
@@ -11017,7 +11044,8 @@ class HeadingCheckTests(unittest.TestCase):
                 self.hears, self.asked = heard, []
                 pm = self.project()
                 line = self.render(pm)
-                self.assertEqual((line["check"]["state"], line["text"], self.asked), (state, "III", ["Глава третья"]))
+                hearings = 1 if state == "passed" else 2
+                self.assertEqual((line["check"]["state"], line["text"], self.asked), (state, "III", ["Глава третья"] * hearings))
         for heard, state in (("Chapter 1", "passed"), ("Chapter I.", "passed"), ("I", "failed")):
             with self.subTest(heard):
                 self.hears = heard
@@ -11030,7 +11058,7 @@ class HeadingCheckTests(unittest.TestCase):
         utils.atomic_json_write({"language": "Russian", "tts": {}}, self.config)
         with contextlib.redirect_stdout(io.StringIO()):
             outputs = pm.check_existing_clips(log=lambda text: None)
-        self.assertEqual((self.asked, list(outputs["uncertain"])), (["Глава третья"], ["u0"]))
+        self.assertEqual((self.asked, list(outputs["uncertain"])), (["Глава третья"] * 2, ["u0"]))
         review, error = pm.clip_review("u0")
         self.assertIsNone(error)
         self.assertEqual([word for word, _ in review["line"]], ["Глава", "третья"])
@@ -11049,7 +11077,7 @@ class HeadingCheckTests(unittest.TestCase):
         self.assertEqual(self.render(self.project(engine="qwen"))["check"]["state"], "exempt")
         self.hears = "Глава двадцать."
         line = self.render(self.project("XXI", engine="qwen"))
-        self.assertEqual((line["check"]["state"], self.asked), ("uncertain", ["Глава двадцать первая"]))
+        self.assertEqual((line["check"]["state"], self.asked), ("uncertain", ["Глава двадцать первая"] * 2))
 
 
 class CurrentClipTests(unittest.TestCase):
@@ -11461,12 +11489,12 @@ class LanguageProfileTests(unittest.TestCase):
             config_store.save(self.config, body)
             self.assertEqual([text.strip() for text in self.saved_prompts().values()], ["Mine. {chunk}"])
 
-    def test_whisper_gets_the_language_code(self):
+    def test_tinyasr_gets_the_language_code(self):
         path = self.path("take.wav")
         sf.write(path, np.full(48000, 1000, dtype=np.int16), 24000)
         heard = []
 
-        def transcribe(wav_path, language=None, **kwargs):
+        def transcribe(wav_path, language, **kwargs):
             heard.append(language)
             return "This is line number one."
         engine = types.SimpleNamespace(generate_voice_design=lambda description, sample_text: (path, 24000))
@@ -11911,7 +11939,7 @@ class ProjectTests(unittest.TestCase):
     def test_lines_made_stale_by_repairing_the_settings(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
-        utils.atomic_json_write({"language": "English", "tts": {"check_threads": 99}}, self.pm.config_path)
+        utils.atomic_json_write({"language": "English", "tts": {"check_retry_passes": 99}}, self.pm.config_path)
         # Nothing tells which clips are current, so each counts.
         self.assertEqual(self.pm.lines_made_stale(_settings()), {"rendered_lines": 3, "stale_lines": 0})
         self.assertEqual(self.pm.lines_made_stale(_settings("English")), {"rendered_lines": 3, "stale_lines": 3})
@@ -13304,7 +13332,7 @@ class ProjectApiTests(ProjectAppCase):
 
     def test_runtime_names_process_device_and_precision(self):
         stages = self.runtime([(8080, 11), (8035, 12)], apps=["11, GPU-00000000-aaaa", "99, GPU-00000001-aaaa"])
-        self.assertEqual(list(stages), ["tts", "whisper", "llm", "drama3", "design"])
+        self.assertEqual(list(stages), ["tts", "tinyasr", "llm", "drama3", "design"])
         for stage in stages.values():
             self.assertEqual(list(stage), ["process", "device", "precision", "detail"])
         card = {"kind": "cuda", "name": "Card 0", "uuid": "GPU-00000000-aaaa", "total_bytes": 12288 * 1024 ** 2}
@@ -13317,8 +13345,8 @@ class ProjectApiTests(ProjectAppCase):
         self.assertIn("nvidia-smi", drama3["detail"])
         self.assertEqual((design["process"], design["device"], design["precision"]), (None, None, None))
         self.assertIn("not running", design["detail"])
-        self.assertEqual((stages["whisper"]["process"]["pid"], stages["whisper"]["device"]["kind"], stages["whisper"]["precision"]),
-                         (os.getpid(), "cpu", "float32"))
+        self.assertEqual((stages["tinyasr"]["process"]["pid"], stages["tinyasr"]["device"]["kind"], stages["tinyasr"]["precision"]),
+                         (os.getpid(), "cpu", "int4"))
         local = stages["tts"]
         self.assertEqual((local["process"]["pid"], local["device"]["index"], local["precision"]), (os.getpid(), 0, None))
         self.assertIn("No model is loaded", local["detail"])
@@ -13478,8 +13506,8 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done"])
                 self.assertEqual(self.pm.jobs.latest("line").state, "succeeded")
 
-    def slow_whisper(self):
-        """Five lines whose clips are checked, by a Whisper that hears nothing before the returned event is set."""
+    def slow_hearing(self):
+        """Five lines whose clips are checked, by a TinyASR that hears nothing before the returned event is set."""
         utils.atomic_json_write({"tts": {"mode": "local", "check_clips": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         texts = [f"This is line number {n}." for n in range(5)]
         write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": "A", "text": text, "instruct": "", "status": "pending"}
@@ -13488,7 +13516,7 @@ class ProjectApiTests(ProjectAppCase):
             f.write(" ".join(texts))
         hear = threading.Event()
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             hear.wait(10)
             return True, text, None
         self.pm.clip_checker = checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check,
@@ -13507,7 +13535,7 @@ class ProjectApiTests(ProjectAppCase):
         for name in ("generate_batch_endpoint", "generate_batch_fast_endpoint", "check_clips_endpoint"):
             for locked in (False, True):
                 with self.subTest(name, locked=locked), contextlib.redirect_stdout(io.StringIO()):
-                    hear, tasks = self.slow_whisper(), self.app.BackgroundTasks()
+                    hear, tasks = self.slow_hearing(), self.app.BackgroundTasks()
                     request = self.batch([0, 1, 2])
                     if name == "check_clips_endpoint":
                         self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
@@ -13516,7 +13544,7 @@ class ProjectApiTests(ProjectAppCase):
                         hear.clear()
                         change_lines(self.pm, {f"u{n}": {"check": None} for n in range(3)})
                         request = self.app.CheckClipsRequest(uids=["u0", "u1", "u2"])
-                    self.pm.generate_chunk_audio("u3")     # Whisper is at this one
+                    self.pm.generate_chunk_audio("u3")     # TinyASR is at this one
                     self.pm.generate_chunk_audio("u4")
                     job = self.pm.jobs.get(asyncio.run(getattr(self.app, name)(request, tasks))["job_id"])
                     work = threading.Thread(target=lambda: asyncio.run(tasks()))
@@ -13542,7 +13570,7 @@ class ProjectApiTests(ProjectAppCase):
                     self.assertEqual([c["status"] for c in json.loads(self.read("chunks.json"))], ["done"] * 5)
 
     def test_clips_whose_check_was_dropped_can_be_checked_at_once(self):
-        hear = self.slow_whisper()
+        hear = self.slow_hearing()
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunks_batch(uids_at(self.pm, range(5)), 5)
             while self.pm.clip_checker._hearing is None:
@@ -13565,10 +13593,10 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.checked(), [("done", "passed")] * 5)
 
     def test_cancelled_clip_checks_release_the_line_of_a_batch_that_still_renders(self):
-        hear = self.slow_whisper()
+        hear = self.slow_hearing()
 
         def after_item(uid):
-            if uid == "u1":     # Whisper is at line 0; the fields of both lines wait for the end of the batch
+            if uid == "u1":     # TinyASR is at line 0; the fields of both lines wait for the end of the batch
                 asyncio.run(self.app.cancel_job(self.pm.jobs.latest("clip_check").id))
                 hear.set()
         self.pm.engine.line_by_line, self.pm.engine.after_item = True, after_item
@@ -14895,7 +14923,7 @@ class ProjectApiTests(ProjectAppCase):
                 ("tts_modes", "local", "tts.mode", {"tts": {"mode": "remote"}})):
             left = ["remote"] if value == "local" else [v for v in config_store.CAPABILITIES[capability] if v != value]
             problem = f"{setting}: {value} is not available in this release"
-            for stored in (None, {}, {"generation": {"top_k": 7}}, {"tts": {"check_threads": 3}}):
+            for stored in (None, {}, {"generation": {"top_k": 7}}, {"tts": {"check_retry_passes": 2}}):
                 with self.subTest(default=value, stored=stored), \
                         mock.patch.dict(config_store.CAPABILITIES, {capability: left}):
                     with contextlib.suppress(FileNotFoundError):
@@ -14906,19 +14934,19 @@ class ProjectApiTests(ProjectAppCase):
                     shown = json.loads(reply.body)
                     self.assertEqual((reply.status_code, shown["problems"]), (409, [problem]))
                     # The form shows the other settings; no save goes through until this one is chosen.
-                    self.assertEqual(shown["config"]["tts"]["check_threads"], (stored or {}).get("tts", {}).get("check_threads", 0))
+                    self.assertEqual(shown["config"]["tts"]["check_retry_passes"], (stored or {}).get("tts", {}).get("check_retry_passes", 3))
                     with self.assertRaises(config_store.InvalidSettings) as caught:
                         asyncio.run(app.save_config({"tts": {"check_clips": False}}))
                     self.assertEqual(caught.exception.problems, [problem])
                     self.assertEqual(os.path.exists(self.config), stored is not None)
                     asyncio.run(app.save_config(other))
-                    self.assertEqual(config_store.effective(self.config)["tts"]["check_threads"],
-                                     shown["config"]["tts"]["check_threads"])
+                    self.assertEqual(config_store.effective(self.config)["tts"]["check_retry_passes"],
+                                     shown["config"]["tts"]["check_retry_passes"])
         with mock.patch.dict(config_store.CAPABILITIES, languages=["English"]):
-            utils.atomic_json_write({"language": "French", "tts": {"check_threads": 99}}, self.config)
+            utils.atomic_json_write({"language": "French", "tts": {"check_retry_passes": 99}}, self.config)
             self.assertEqual(json.loads(asyncio.run(app.get_config()).body)["problems"],
                              ["language: French is not available in this release",
-                              "tts.check_threads: Input should be less than or equal to 64 (value: 99)"])
+                              "tts.check_retry_passes: Input should be less than or equal to 3 (value: 99)"])
         with mock.patch.dict(config_store.CAPABILITIES, voice_types=["custom"]):
             with self.assertRaisesRegex(ValueError, "clone is not available in this release"):
                 app.VoiceConfigItem(type="clone")
@@ -17038,7 +17066,7 @@ class RenderByUidTests(ProjectAppCase):
                     self.assertEqual((results["completed"], results["invalidated"]), ([], {"u1": project.LINE_EDITED}))
 
     def test_a_check_that_ends_when_the_end_could_not_be_written(self):
-        self.whisper(lambda text: (heard.wait(20), (True, text, None))[1])
+        self.hears(lambda text: (heard.wait(20), (True, text, None))[1])
         heard = threading.Event()
 
         def other():
@@ -17236,9 +17264,9 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(self.pm.load_chunks(), rows)
         self.assert_clips_belong_to_their_rows()
 
-    def whisper(self, check):
-        """Clips are checked by check(text), with second hearings; the second one of a clip hears what its first did."""
-        utils.atomic_json_write({"tts": {"check_clips": True, "check_second_hearing": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
+    def hears(self, check):
+        """Clips are checked by check(text), and the second hearing of a clip hears what its first did."""
+        utils.atomic_json_write({"tts": {"check_clips": True, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         self.new_lines([f"This is line number {n}." for n in range(3)])
         self.pm.clip_checker = clip_check.ClipChecker(
             self.pm._apply_check_result, check_fn=_heard_alike(lambda path, text, language, whole: check(text)))
@@ -17250,7 +17278,7 @@ class RenderByUidTests(ProjectAppCase):
                 "text": lambda: self.pm.update_chunk("u0", {"text": "Something else than this."})}.items():
             for ok in (True, False):
                 with self.subTest(name, ok=ok), contextlib.redirect_stdout(io.StringIO()):
-                    self.whisper(lambda text: (change(), (ok, "Something.", None if ok else _failed("ends early")))[1])
+                    self.hears(lambda text: (change(), (ok, "Something.", None if ok else _failed("ends early")))[1])
                     self.pm.generate_chunk_audio("u0")
                     self.pm.clip_checker.wait()
                     row = self.pm.refresh_stale()[0]
@@ -17259,7 +17287,7 @@ class RenderByUidTests(ProjectAppCase):
 
     def test_a_line_that_gets_a_newer_clip_beside_its_batch_is_checked(self):
         """The batch has rendered the line and goes on; the check of the newer clip ends before the batch does."""
-        self.whisper(lambda text: (True, text, None))
+        self.hears(lambda text: (True, text, None))
 
         def again(uid):
             if uid == "u0":
@@ -17297,7 +17325,7 @@ class RenderByUidTests(ProjectAppCase):
                     if during:
                         self.engine.during[during] = edit
                     return False, f"heard {len(heard)}", _failed("ends early", len(heard))
-                self.whisper(check)
+                self.hears(check)
                 self.pm.update_chunk("u1", {"speaker": "B"})
                 utils.atomic_json_write({"tts": {"check_clips": True, "check_retry_passes": 2}}, self.config)
                 results = self.pm.render_with_checks(
@@ -17319,7 +17347,7 @@ class RenderByUidTests(ProjectAppCase):
             with self.subTest(name, left=left), contextlib.redirect_stdout(io.StringIO()):
                 empty = lambda: self.pm.update_chunk("u1", {"text": left})
                 if name == "retry":
-                    self.whisper(lambda spoken: (spoken != text, spoken, _failed("ends early")))
+                    self.hears(lambda spoken: (spoken != text, spoken, _failed("ends early")))
                     real, passes = self.pm.generate_chunks_batch, []
 
                     def render(*args, **kwargs):
@@ -17391,7 +17419,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual([c["text"] for c in self.pm.load_chunks()], list(texts))    # the rows stay as they are
 
     def test_a_cancel_before_the_first_line_of_a_retry_cancels_the_render(self):
-        self.whisper(lambda text: (False, "x", _failed("ends early")))
+        self.hears(lambda text: (False, "x", _failed("ends early")))
         cancelled, passes, real = threading.Event(), [], self.pm.generate_chunks_batch
 
         def render(*args, **kwargs):
@@ -17499,7 +17527,7 @@ class RenderByUidTests(ProjectAppCase):
                     if n == 2:
                         return False, "the same words", _failed("misses words")              # a repeated transcript
                     return n != 3, f"take {sum(heard.values())}", _failed("repeats words", sum(heard.values()))  # in halves too
-                self.whisper(check)
+                self.hears(check)
                 texts = [f"This is line number {n}." for n in range(6)]
                 self.new_lines([*texts, "", "Lost its speaker."])
                 change_lines(self.pm, {"u7": {"speaker": "NARRATOR", "fallback": True}})
@@ -17539,14 +17567,14 @@ class RenderByUidTests(ProjectAppCase):
     def test_identical_failures_have_their_own_ids(self):
         for url in self.BATCHES:
             with self.subTest(url):
-                self.whisper(lambda text: (False, "the same words", _failed("ends early")))
+                self.hears(lambda text: (False, "the same words", _failed("ends early")))
                 self.new_lines(["This is the same line."] * 2)
                 self.assert_ended(self.render_job(url, ["u0", "u1"]), "failed", "2 of 2 line(s) failed: ends early",
                                   requested=2, failed=2, second_hearings=4, attempts=4,
                                   reasons={"u0": "ends early", "u1": "ends early"})
 
     def test_a_line_whose_retry_could_not_be_rendered_fails_with_both_reasons(self):
-        self.whisper(lambda text: (False, "x", _failed("ends early")))
+        self.hears(lambda text: (False, "x", _failed("ends early")))
         real, calls = self.engine.generate_batch, []
 
         def generate_batch(chunks, *args, **kwargs):
@@ -17576,7 +17604,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.assert_ended(job, "cancelled", requested=3, done=2, cancelled=1, attempts=2)
                 self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "done", "pending"])
             with self.subTest(url, when="while a retry renders"):
-                self.whisper(lambda text: (text.endswith("2.") or text.endswith("0.") and len(self.engine.texts) > 3,
+                self.hears(lambda text: (text.endswith("2.") or text.endswith("0.") and len(self.engine.texts) > 3,
                                            f"take {len(self.engine.texts)}", _failed("ends early")))
 
                 def cancel():
@@ -17661,7 +17689,7 @@ class RenderByUidTests(ProjectAppCase):
     def test_check_clips_says_what_it_heard(self):
         def broken(text):
             if text.endswith("1."):
-                raise RuntimeError("no Whisper")
+                raise RuntimeError("no TinyASR")
             return True, text, None
         for name, check, end in (
                 ("one fails", lambda text: (not text.endswith("1."), text, _failed("ends early")),
@@ -17670,10 +17698,10 @@ class RenderByUidTests(ProjectAppCase):
                                                    clip_check.check_result("uncertain", "identifier", 1)),
                  ("succeeded", None, {"checked": 3, "failed": 0, "uncertain": 1, "unchecked": 0, "invalidated": 0,
                                       "waiting": 0, "reasons": {"u1": "its check is uncertain: identifier"}})),
-                ("one is not heard", broken, ("failed", "1 of 3 clip(s) could not be checked: no Whisper", {
-                    "checked": 2, "failed": 0, "uncertain": 0, "unchecked": 1, "invalidated": 0, "waiting": 0, "reasons": {"u1": "no Whisper"}}))):
+                ("one is not heard", broken, ("failed", "1 of 3 clip(s) could not be checked: no TinyASR", {
+                    "checked": 2, "failed": 0, "uncertain": 0, "unchecked": 1, "invalidated": 0, "waiting": 0, "reasons": {"u1": "no TinyASR"}}))):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
-                self.whisper(check)
+                self.hears(check)
                 utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
                 self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
                 utils.atomic_json_write({"tts": {"check_clips": True}}, self.config)
@@ -17684,12 +17712,12 @@ class RenderByUidTests(ProjectAppCase):
 
     def test_a_render_says_which_of_its_clips_could_not_be_checked(self):
         def broken(text):
-            raise RuntimeError("no Whisper")
-        self.whisper(broken)
+            raise RuntimeError("no TinyASR")
+        self.hears(broken)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1"])
-        why = "its clip was not checked: no Whisper"
+        why = "its clip was not checked: no TinyASR"
         self.assert_ended(job, "succeeded", requested=2, done=2, unverified=2, attempts=2, reasons={"u0": why, "u1": why})
-        self.assertIn("  2 line(s) are done, but unchecked (#1, #2): no Whisper", job.logs)
+        self.assertIn("  2 line(s) are done, but unchecked (#1, #2): no TinyASR", job.logs)
 
     def test_a_clip_that_failed_counts_until_the_line_is_changed_or_accepted(self):
         """The first line fails twice with the same words, so it is not rendered again, while the second is."""
@@ -17713,7 +17741,7 @@ class RenderByUidTests(ProjectAppCase):
                         done.append(1)
                         change()    # the third take of the second line is heard
                     return text != second or heard[text] > 2, f"take {heard[text]}", _failed("ends early", heard[text])
-                self.whisper(check)
+                self.hears(check)
                 job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
                 key, why = expected
                 counts = collections.Counter(["done", "done", key])
@@ -17734,7 +17762,7 @@ class RenderByUidTests(ProjectAppCase):
                         takes.append(text)
                         return (ok, "own", _failed("misses words")) if len(takes) == 1 else (False, "other", _failed("ends early"))
                     return True, text, None
-                self.whisper(check)
+                self.hears(check)
 
                 def other():
                     self.pm.clip_checker.wait()     # the clip of the batch was heard
@@ -17785,7 +17813,7 @@ class RenderByUidTests(ProjectAppCase):
                             thread.join(20)
                         threads.append(thread)
                     threads = []
-                    self.whisper(check)
+                    self.hears(check)
 
                     def later():
                         self.engine.during[second] = other
@@ -17809,14 +17837,14 @@ class RenderByUidTests(ProjectAppCase):
                         (False, dict(state="failed", error="ends early", failed=1, second_hearings=1,
                                      reasons={"u0": "ends early"}))):
             with self.subTest(ok=ok):
-                self.whisper(lambda spoken: (ok, spoken, _failed("ends early")))
+                self.hears(lambda spoken: (ok, spoken, _failed("ends early")))
                 job = self.render_job("line", ["u0"])
                 self.assert_ended(job, requested=1, attempts=1, **end)
                 self.assertEqual(self.engine.texts, [text])     # it is not rendered again
                 self.assertEqual(any("fail the clip check" in line for line in job.logs), not ok)
 
     def test_the_job_of_one_line_waits_for_its_own_check_only(self):
-        """A batch has rendered three lines and Whisper is at the first of them."""
+        """A batch has rendered three lines and TinyASR is at the first of them."""
         hear, heard = threading.Semaphore(0), []
 
         def check(text):
@@ -17826,7 +17854,7 @@ class RenderByUidTests(ProjectAppCase):
         for cancel in (False, True):
             with self.subTest(cancel=cancel), contextlib.redirect_stdout(io.StringIO()):
                 heard.clear()
-                self.whisper(check)
+                self.hears(check)
                 self.new_lines([f"This is line number {n}." for n in range(5)])
                 self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
                 tasks = self.app.BackgroundTasks()
@@ -17844,7 +17872,7 @@ class RenderByUidTests(ProjectAppCase):
                                       reasons={"u3": "its clip was not checked: the check was cancelled"})
                     self.assertEqual(len(self.pm.clip_checker.jobs()), 3)
                 else:
-                    hear.release(2)     # the clip that Whisper is at, and this one before those that wait
+                    hear.release(2)     # the clip that TinyASR is at, and this one before those that wait
                     work.join(20)
                     self.assert_ended(job, "succeeded", requested=1, done=1, attempts=1)
                     self.assertEqual(heard, ["This is line number 0.", "This is line number 3."])
@@ -17898,7 +17926,7 @@ class RenderByUidTests(ProjectAppCase):
                                   ("a check that hangs", "audio", 3600)):
             with (self.subTest(name), contextlib.redirect_stdout(io.StringIO()),
                   mock.patch.object(project, "time", clock), mock.patch.object(jobs, "time", clock)):
-                self.whisper(check)
+                self.hears(check)
                 self.pm.clip_checker._on_busy = self.pm._checks_busy    # the job of the queue, as in the app
                 self.pm.clip_checker.wait = told(self.pm.clip_checker.wait)
                 waiter = name != "the queue"
@@ -17936,7 +17964,7 @@ class RenderByUidTests(ProjectAppCase):
                     if text.endswith("0.") and not done:
                         done.append(change())
                     return missing(text) if text.endswith("1.") else (True, text, None)
-                self.whisper(check)
+                self.hears(check)
                 utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
                 self.pm.generate_chunks_batch(["u0", "u1", "u2"], 3)
                 job = self.pm.jobs.get(self.request("POST", "/api/check_clips", {}).json()["job_id"])
@@ -18094,7 +18122,7 @@ class RenderByUidTests(ProjectAppCase):
             "takes": {uid: {"take": take, "state": state} for uid, (take, state) in takes.items()}, "note": note})
 
     def test_a_clip_that_fails_its_check_is_done_with_a_failed_check(self):
-        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.hears(lambda text: (False, "This is", _failed("ends early")))
         job = self.render_job("line", ["u0"])
         row = self.pm.line("u0")[1]
         self.assertEqual(self.state(), ("done", "failed", False))
@@ -18106,7 +18134,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertIn("2 of 3 lines have no up-to-date audio", self.final_export(allow_partial=True))   # nor has a preview any
 
     def test_new_take_does_not_inherit_acceptance(self):
-        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.hears(lambda text: (False, "This is", _failed("ends early")))
         self.render_job("line", ["u0"])
         self.assertEqual(self.accept(["u0"], "the name is misheard").json(), {"accepted": ["u0"], "already": []})
         old = self.pm.line("u0")[1]
@@ -18124,7 +18152,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertTrue(project.check_satisfied({**row, "clip_version": old["clip_version"], "check": old["check"]}))
 
     def test_uncertain_row_is_kept_and_blocks_the_final(self):
-        self.whisper(lambda text: (True, text, None))
+        self.hears(lambda text: (True, text, None))
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         row = self.pm.line("u1")[1]
         change_lines(self.pm, {"u1": {"check": {**row["check"], "state": "uncertain", "reason": "a name may be misheard"}}})
@@ -18147,7 +18175,7 @@ class RenderByUidTests(ProjectAppCase):
             heard = text.replace("1211", "1210")
             result = clip_check.whole_line_problem(text, heard, 1.0, "English")
             return result is None, heard, result
-        self.whisper(check)
+        self.hears(check)
         self.new_lines(["The code KRRJ-1211 opened the gate.", "This is line number one.", "This is line number two."])
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         row = self.pm.line("u0")[1]
@@ -18162,19 +18190,19 @@ class RenderByUidTests(ProjectAppCase):
                          ("uncertain", "identifier", ["KRRJ-1211", "uncertain"], ["KRRJ-1210", "uncertain"]))
         self.assertIn("#1 (identifier)", self.final_export())
 
-    def test_unavailable_whisper_leaves_rows_unverified(self):
+    def test_unavailable_tinyasr_leaves_rows_unverified(self):
         def broken(text):
-            raise RuntimeError("no Whisper")
-        self.whisper(broken)
+            raise RuntimeError("no TinyASR")
+        self.hears(broken)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
-        why = "its clip was not checked: no Whisper"
+        why = "its clip was not checked: no TinyASR"
         self.assert_ended(job, "succeeded", requested=3, done=3, unverified=3, attempts=3,
                           reasons={"u0": why, "u1": why, "u2": why})
         self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], [("done", "unverified", False)] * 3)
-        self.assertEqual(self.pm.line("u0")[1]["check"]["error"], "no Whisper")
+        self.assertEqual(self.pm.line("u0")[1]["check"]["error"], "no TinyASR")
         self.assertEqual(unchecked_uids(self.pm), ["u0", "u1", "u2"])
         refusal = self.final_export()
-        self.assertIn("#1 (not checked: no Whisper)", refusal)
+        self.assertIn("#1 (not checked: no TinyASR)", refusal)
         self.assertIn("Check Clips", refusal)
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u1", "u2"])    # they can be heard
         # A start does not queue them again (they would only fail again), Check Clips does.
@@ -18183,14 +18211,14 @@ class RenderByUidTests(ProjectAppCase):
         started.clip_checker = self.pm.clip_checker
         self.assertEqual(started.resume_interrupted_checks(), 0)
         self.pm.clip_checker = clip_check.ClipChecker(
-            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (True, text, None))
+            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, hearing="first", **kwargs: (True, text, None))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.pm.check_existing_clips()["checked"], 3)
         self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
 
     def test_policy_off_then_on_requeues(self):
         heard = []
-        self.whisper(lambda text: (heard.append(text), (True, text, None))[1])
+        self.hears(lambda text: (heard.append(text), (True, text, None))[1])
         utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         job = self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         self.assert_ended(job, "succeeded", requested=3, done=3, attempts=3)
@@ -18223,9 +18251,9 @@ class RenderByUidTests(ProjectAppCase):
             hearing.set()
             release.wait(20)
             return True, text, None
-        self.whisper(check)
+        self.hears(check)
         self.pm.clip_checker = clip_check.ClipChecker(     # the queue is the job "clip_check", as in the app
-            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: check(text),
+            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, hearing="first", **kwargs: check(text),
             on_busy=self.pm._checks_busy)
         utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
@@ -18259,7 +18287,7 @@ class RenderByUidTests(ProjectAppCase):
                     started.set()
                     release.wait(30)
                     return False, "This is", _failed("ends early")
-                self.whisper(check)
+                self.hears(check)
                 thread = threading.Thread(target=lambda: self.render_job("line", ["u0"]))
                 thread.start()
                 started.wait(30)
@@ -18278,7 +18306,7 @@ class RenderByUidTests(ProjectAppCase):
             raise RuntimeError("no sound")
         for url in self.BATCHES:
             with self.subTest(url):
-                self.whisper(lambda text: (True, text, None))
+                self.hears(lambda text: (True, text, None))
                 self.render_job("line", ["u0"])
                 old = self.pm.line("u0")[1]
                 self.engine.during["This is line number 0."] = broken
@@ -18334,7 +18362,7 @@ class RenderByUidTests(ProjectAppCase):
         self.pm.save_check_results()
         pm = project.ProjectManager(self.root)
         pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result,
-                                                 check_fn=lambda path, text, language, whole, decoding="default", **kwargs: check(text))
+                                                 check_fn=lambda path, text, language, whole, hearing="first", **kwargs: check(text))
         return pm
 
     def test_accept_names_the_take_and_the_state_that_the_user_saw(self):
@@ -18356,7 +18384,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual((accepted["take"], accepted["state"]), (now, "unverified"))
 
     def test_an_acceptance_without_a_hearing_does_not_cover_a_later_failure(self):
-        self.whisper(lambda text: (False, "This is", _failed("ends early")) if "0" in text else (True, text, None))
+        self.hears(lambda text: (False, "This is", _failed("ends early")) if "0" in text else (True, text, None))
         utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         self.assertEqual(self.accept(["u0", "u1", "u2"]).json()["accepted"], ["u0", "u1", "u2"])
@@ -18382,7 +18410,7 @@ class RenderByUidTests(ProjectAppCase):
 
     def test_no_check_stays_checking_without_a_job(self):
         text = "This is line number 0."
-        self.whisper(lambda said: (True, said, None))
+        self.hears(lambda said: (True, said, None))
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         self.pm.save_check_results()
         checking = {uid: {"check": {**self.pm.line(uid)[1]["check"], "state": "checking", "heard": None}}
@@ -18409,11 +18437,11 @@ class RenderByUidTests(ProjectAppCase):
                 chunk, after, _ = pm.delete_chunk("u1")
 
     def test_a_dropped_or_broken_second_check_keeps_the_verdict(self):
-        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.hears(lambda text: (False, "This is", _failed("ends early")))
         self.render_job("line", ["u0"])
         row = self.pm.line("u0")[1]
         job = self.pm._check_job(row, self.pm._lines_now().voice(row)[1])
-        for second in ((None, "", None), (None, "", "no Whisper")):
+        for second in ((None, "", None), (None, "", "no TinyASR")):
             with self.subTest(second):
                 self.pm._apply_check_result(job, False, "This is", None, _failed("ends early"))     # in memory
                 self.pm._apply_check_result(job, *second)
@@ -18426,7 +18454,7 @@ class RenderByUidTests(ProjectAppCase):
     def test_a_render_is_heard_before_the_queue_of_a_start(self):
         go = threading.Event()
         self.addCleanup(go.set)
-        self.whisper(lambda text: (True, text, None))
+        self.hears(lambda text: (True, text, None))
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         change_lines(self.pm, {uid: {"check": None} for uid in ("u0", "u1")})
         order = []
@@ -18452,8 +18480,8 @@ class RenderByUidTests(ProjectAppCase):
             reply = self.request("POST", "/api/config", {"tts": {"check_clips": on}})
         self.assertEqual(reply.status_code, 200, reply.text)
 
-    def held_whisper(self, check):
-        """whisper(check), whose first hearing waits: returns (it has begun, let it go on)."""
+    def held_hearing(self, check):
+        """hears(check), whose first hearing waits: returns (it has begun, let it go on)."""
         hearing, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
@@ -18462,13 +18490,13 @@ class RenderByUidTests(ProjectAppCase):
                 hearing.set()
                 release.wait(20)
             return check(text)
-        self.whisper(held)
+        self.hears(held)
         return hearing, release
 
     def test_with_the_checks_off_every_rendered_clip_goes_into_a_final(self):
         """Clips that nobody heard, that failed and that are uncertain; what they are stays as it is."""
         found = {"This is line number 0.": _failed("ends early"), "This is line number 1.": clip_check.check_result("uncertain", "identifier", 0)}
-        self.whisper(lambda text: (text not in found, "This is", found.get(text)))
+        self.hears(lambda text: (text not in found, "This is", found.get(text)))
         self.render_job("/api/generate_batch_fast", ["u0", "u1"])
         self.render_job("line", ["u0"])
         utils.atomic_json_write({"tts": {"check_clips": False}}, self.config)
@@ -18506,7 +18534,7 @@ class RenderByUidTests(ProjectAppCase):
             self.final_export()
 
     def test_a_final_made_with_the_checks_off_is_outdated_once_they_are_on(self):
-        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.hears(lambda text: (False, "This is", _failed("ends early")))
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         self.switch_checks(False)
         with mock.patch.object(self.app, "_require_text_integrity", lambda: text_integrity.lines_digest(self.pm.load_chunks())), \
@@ -18520,7 +18548,7 @@ class RenderByUidTests(ProjectAppCase):
             self.assertTrue(self.request("GET", "/api/exports").json()["final"]["mp3"]["current"])
 
     def test_the_checks_switched_off_while_a_render_waits_for_them(self):
-        hearing, release = self.held_whisper(lambda text: (False, "This is", _failed("ends early")))
+        hearing, release = self.held_hearing(lambda text: (False, "This is", _failed("ends early")))
         ended = []
         thread = threading.Thread(target=lambda: ended.append(self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -18530,7 +18558,7 @@ class RenderByUidTests(ProjectAppCase):
             while len(self.pm.clip_checker.jobs()) < 3 and time.time() < deadline:
                 time.sleep(.02)
             self.switch_checks(False)
-            thread.join(10)     # not for the clip that Whisper hears
+            thread.join(10)     # not for the clip that TinyASR hears
             self.assertEqual(len(ended), 1)
             self.assert_ended(ended[0], "succeeded", requested=3, done=3, attempts=3)
             self.assertEqual([self.state(uid)[1] for uid in ("u0", "u1", "u2")], ["checking", "unverified", "unverified"])
@@ -18548,7 +18576,7 @@ class RenderByUidTests(ProjectAppCase):
             return False, f"This is {len(self.engine.texts)}", _failed("ends early", len(self.engine.texts))
         for off_at_once in (False, True):
             with self.subTest(off_at_once):
-                self.whisper(check)
+                self.hears(check)
                 self.engine.texts.clear()
                 first = self.pm.generate_chunks_batch
 
@@ -18570,14 +18598,14 @@ class RenderByUidTests(ProjectAppCase):
         def check(text):
             self.engine.during[text] = broken
             return False, "This is", _failed("ends early")
-        self.whisper(check)
+        self.hears(check)
         job = self.render_job("/api/generate_batch_fast", ["u0"])
         self.assertEqual((job.state, job.outputs["done"], job.outputs["failed"]), ("failed", 0, 1))
         self.assertIn("no sound", job.outputs["reasons"]["u0"])
 
     def test_check_clips_hears_also_with_the_checks_off(self):
         """Somebody asked for it; the verdicts block nothing."""
-        self.whisper(lambda text: (False, "This is", _failed("ends early")))
+        self.hears(lambda text: (False, "This is", _failed("ends early")))
         self.switch_checks(False)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         with contextlib.redirect_stdout(io.StringIO()):
@@ -18585,7 +18613,7 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
 
     def test_the_checks_switched_off_cancel_check_clips_and_the_queue(self):
-        hearing, release = self.held_whisper(lambda text: (True, text, None))
+        hearing, release = self.held_hearing(lambda text: (True, text, None))
         self.pm.clip_checker._on_busy = self.pm._checks_busy
         utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
@@ -18621,7 +18649,7 @@ class RenderByUidTests(ProjectAppCase):
         def check(text):
             self.engine.during[text] = broken     # its retry cannot be rendered
             return False, "This is", _failed("ends early")
-        self.whisper(check)
+        self.hears(check)
         job = self.render_job("/api/generate_batch_fast", ["u0"])
         self.assertEqual(self.pm.line("u0")[1]["status"], "error")
         self.assertFalse([line for line in job.logs if "press Accept" in line], job.logs)
@@ -18629,7 +18657,7 @@ class RenderByUidTests(ProjectAppCase):
     def test_check_clips_says_how_many_wait_in_the_queue_already(self):
         go = threading.Event()
         self.addCleanup(go.set)
-        self.whisper(lambda text: (True, text, None))
+        self.hears(lambda text: (True, text, None))
         self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
         change_lines(self.pm, {uid: {"check": None} for uid in ("u0", "u1", "u2")})
         pm = self.started_again(lambda text: (go.wait(20), (True, text, None))[-1])
@@ -18666,8 +18694,8 @@ class ConfirmedHearingTests(ProjectAppCase):
         self.heard = {text: heard for _, text, heard in self.LINES}
         self.hearings, self.while_heard = [], {}
 
-        def check(path, text, language, whole, decoding="default"):
-            self.hearings.append((text, decoding))
+        def check(path, text, language, whole, hearing="first"):
+            self.hearings.append((text, hearing))
             result = clip_check.judge(text, self.heard[text], language, whole)
             if text in self.while_heard:
                 self.while_heard.pop(text)()
@@ -18718,7 +18746,7 @@ class ConfirmedHearingTests(ProjectAppCase):
         self.hearings.clear()
         self.render(["u1"])
         self.assertEqual(self.states()["u1"], ("passed", None))
-        self.assertEqual(self.hearings, [(self.LINES[1][1], "default")])
+        self.assertEqual(self.hearings, [(self.LINES[1][1], "first")])
         review = self.pm.clip_review("u1")[0]
         self.assertEqual((review["confirmable"], review["confirmed"]), (None, [[self.CODE, form[0]]]))
         self.assertNotIn("uncertain", {state for _, state in review["line"]})
@@ -21471,9 +21499,9 @@ class ClipCheckRenderTests(unittest.TestCase):
         with open(self.cfg, "w", encoding="utf-8") as f:
             json.dump({"language": language, "tts": tts}, f)
 
-    def _check(self, path, text, language, whole, decoding="default", **kwargs):
+    def _check(self, path, text, language, whole, hearing="first", **kwargs):
         # The second hearing of a take hears what its first did.
-        if decoding == "second":
+        if hearing == "second":
             return self.first_hearing[path]
         self.first_hearing[path] = self._hear_once(text, whole)
         return self.first_hearing[path]
@@ -21559,7 +21587,7 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_check_results_reach_readers_at_once_and_the_file_in_one_write(self):
         release = threading.Event()
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             release.wait(5)
             return True, text, None
 
@@ -21585,43 +21613,6 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.assertEqual([project.check_state(c) for c in json.load(f)], ["passed"] * 3)
         self.assertEqual((self.pm._unsaved_checks, self.pm._save_timer), ({}, None))
 
-    def test_checks_run_on_the_configured_cpu_threads(self):
-        for threads, expected in ((0, []), (2, [2, 2, 2])):
-            self._config(check_clips=True, check_threads=threads)
-            self.pm.load_chunks()
-            with mock.patch.object(ref_check, "set_cpu_threads") as set_threads:
-                with contextlib.redirect_stdout(io.StringIO()), self.pm._render_pass():
-                    self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
-                    self.pm.clip_checker.wait()
-            self.assertEqual([c.args[0] for c in set_threads.call_args_list], expected)
-
-    def test_checks_use_all_cores_once_nothing_is_rendered(self):
-        self._config(check_clips=True, check_threads=2)
-        self.pm.load_chunks()
-        rendered, uids = threading.Event(), uids_at(self.pm, [0, 1, 2])
-        self.assertEqual(project.ProjectManager(self.pm.root_dir).clip_checker._rendering_fn.__name__, "renders_lines")
-        self.pm.clip_checker._rendering_fn = self.pm.renders_lines
-        hear = self.pm.clip_checker._check_fn
-
-        def slow(*args, **kwargs):      # the last clips are heard after the render
-            if len(set_threads.call_args_list) == 1:
-                rendered.wait(10)
-            return hear(*args, **kwargs)
-        self.pm.clip_checker._check_fn = slow
-
-        def first_pass(uids):
-            results = self.pm.generate_chunks_batch(uids, 3)
-            time.sleep(0.2)     # between two groups of lines: the pass goes on
-            self.assertEqual([c.args[0] for c in set_threads.call_args_list], [2])
-            return results
-
-        def log(text):
-            if "Waiting" in text:
-                rendered.set()
-        with mock.patch.object(ref_check, "set_cpu_threads") as set_threads, contextlib.redirect_stdout(io.StringIO()):
-            self.pm.render_with_checks(uids, first_pass, 3, log=log)
-        self.assertEqual([c.args[0] for c in set_threads.call_args_list], [2, 0, 0])
-
     def test_line_heard_the_same_way_twice_is_not_rendered_again(self):
         self.bad_checks_left, self.same_heard = 4, True
         logs = []
@@ -21632,19 +21623,19 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(list(result["check_failed"]), uids_at(self.pm, [1]))
         self.assertTrue(any("failed the same way twice" in line and "#2" in line for line in logs))
 
-    def _hearings_of_line_two(self, *answers, second=True):
+    def _hearings_of_line_two(self, *answers):
         """Line 2's hearings answer `answers` in order ((ok, heard, CheckResult) each; then they pass), every other line
-        passes; `second`: tts.check_second_hearing. Returns the decodings that line 2 was heard with, in order."""
-        self._config(check_clips=True, check_second_hearing=second)
-        left, decodings = list(answers), []
+        passes. Returns the hearings of line 2 ("first" or "second"), in order."""
+        self._config(check_clips=True)
+        left, hearings = list(answers), []
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             if text != self.LINES[1]:
                 return True, text, None
-            decodings.append(decoding)
+            hearings.append(hearing)
             return left.pop(0) if left else (True, text, None)
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
-        return decodings
+        return hearings
 
     def _render_logged(self):
         logs = []
@@ -21653,26 +21644,12 @@ class ClipCheckRenderTests(unittest.TestCase):
                                                 lambda idx: self.pm.generate_chunks_batch(idx, 3), 3, log=logs.append)
         return result, logs
 
-    def test_one_hearing_decides_unless_the_setting_asks_for_a_second(self):
-        self.assertIs(config_store.AppConfig().tts.check_second_hearing, False)
-        for state, kind, renders in (("failed", "misses words", 2), ("uncertain", "identifier", 1)):
-            with self.subTest(state=state):
-                change_lines(self.pm, {c["uid"]: {"status": "pending"} for c in self.pm.load_chunks()})
-                self.pm.engine = _RecordingEngine()
-                decodings = self._hearings_of_line_two(
-                    (False, "Second line ends early.", clip_check.check_result(state, kind, 4)), second=False)
-                result, _ = self._render_logged()
-                self.assertEqual((decodings, len(self.pm.engine.calls)), (["default"] * renders, renders))
-                self.assertEqual((result["check_failed"], len(result["uncertain"])), ({}, renders % 2))
-                self.assertEqual(result["checks"].heard_twice, set())
-                self.assertEqual(project.take_check(self.pm.load_chunks()[1])["hearings"], 1)
-
     def test_unconfirmed_miss_passes_without_rerender(self):
         # M08: a failed hearing is heard again with the second settings; the second hearing passes the take.
         miss = (False, "Second line ends early.", clip_check.check_result("failed", "misses words", 4))
-        decodings = self._hearings_of_line_two(miss)
+        hearings = self._hearings_of_line_two(miss)
         result, _ = self._render_logged()
-        self.assertEqual(decodings, ["default", "second"])
+        self.assertEqual(hearings, ["first", "second"])
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES])
         self.assertEqual((result["check_failed"], result["uncertain"]), ({}, {}))
         check = project.take_check(self.pm.load_chunks()[1])
@@ -21681,22 +21658,22 @@ class ClipCheckRenderTests(unittest.TestCase):
 
     def test_confirmed_drop_is_rerendered(self):
         miss = clip_check.check_result("failed", "misses words", 4)
-        decodings = self._hearings_of_line_two((False, "Second line ends early.", miss),
+        hearings = self._hearings_of_line_two((False, "Second line ends early.", miss),
                                                (False, "Second line ends early, it.", miss))
         result, _ = self._render_logged()
-        self.assertEqual(decodings, ["default", "second", "default"])
+        self.assertEqual(hearings, ["first", "second", "first"])
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES, [self.LINES[1]]])
         self.assertEqual(result["check_failed"], {})
         check = project.take_check(self.pm.load_chunks()[1])
         self.assertEqual((check["state"], check["hearings"]), ("passed", 1))
 
     def test_a_second_hearing_of_another_kind_is_uncertain_and_not_rendered_again(self):
-        decodings = self._hearings_of_line_two(
+        hearings = self._hearings_of_line_two(
             (False, "Second line ends early.", clip_check.check_result("failed", "misses words", 4)),
             (False, "Second line ends early. It loses this sentence, sentence, sentence.",
              clip_check.check_result("failed", "repeats words", 7)))
         result, _ = self._render_logged()
-        self.assertEqual(decodings, ["default", "second"])
+        self.assertEqual(hearings, ["first", "second"])
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES])
         check = project.take_check(self.pm.load_chunks()[1])
         self.assertEqual((check["state"], check["reason"], check["at"], check["hearings"]),
@@ -21743,10 +21720,10 @@ class ClipCheckRenderTests(unittest.TestCase):
 
     def test_uncertain_identifier_gets_no_retry(self):
         unsure = clip_check.check_result("uncertain", "identifier", 2)
-        decodings = self._hearings_of_line_two((False, "Second line ends early.", unsure),
+        hearings = self._hearings_of_line_two((False, "Second line ends early.", unsure),
                                                (False, "Second line ends early!", unsure))
         result, _ = self._render_logged()
-        self.assertEqual(decodings, ["default", "second"])
+        self.assertEqual(hearings, ["first", "second"])
         self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES])
         self.assertEqual(result["check_failed"], {})
         self.assertEqual(result["uncertain"], {uids_at(self.pm, [1])[0]: "identifier"})
@@ -21756,7 +21733,7 @@ class ClipCheckRenderTests(unittest.TestCase):
     def test_the_setting_says_how_often_a_line_is_rendered_again(self):
         heard = iter(range(100))
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             if text != self.LINES[1]:
                 return True, text, None
             return False, f"Second line {next(heard)}.", clip_check.check_result("failed", "ends early", next(heard))
@@ -21791,21 +21768,21 @@ class ClipCheckRenderTests(unittest.TestCase):
                          (3, {uids[0]: "ends early"}, {uids[1]: "protected word"}))
 
     def test_a_kind_not_heard_from_the_words_is_not_heard_again(self):
-        decodings = self._hearings_of_line_two(
+        hearings = self._hearings_of_line_two(
             (False, self.LINES[1], clip_check.check_result("failed", "too long")),
             (False, self.LINES[1], clip_check.check_result("failed", "too long")))
         self._render_logged()
-        self.assertEqual(decodings, ["default", "default"])
+        self.assertEqual(hearings, ["first", "first"])
         self.assertEqual(len(self.pm.engine.calls), 2)
 
     def test_totals_count_second_hearings_and_uncertain(self):
-        self._config(check_clips=True, check_second_hearing=True)
+        self._config(check_clips=True)
         unsure = clip_check.check_result("uncertain", "identifier", 1)
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             if text == self.LINES[0]:
                 return False, "The first line.", unsure
-            if text == self.LINES[1] and decoding == "default":
+            if text == self.LINES[1] and hearing == "first":
                 return False, "Second line ends early.", clip_check.check_result("failed", "misses words", 4)
             return True, text, None
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
@@ -21945,7 +21922,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         utils.atomic_json_write({**_custom_voices("A", "C"), "B": {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}},
                                 self.pm.voice_config_path)
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=lambda path, text, language,
-                                                      whole, decoding="default", **kwargs: (True, " ".join(text.split()[2:]), None))
+                                                      whole, hearing="first", **kwargs: (True, " ".join(text.split()[2:]), None))
         self._render()
         ending, whole = (self.pm.clip_review(uid_at(self.pm, n))[0] for n in (0, 1))
         self.assertEqual(ending["line"][1], ["first", "before"])
@@ -21979,7 +21956,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         the same render_sig, leaves the check of the new take as it is."""
         release = threading.Event()
 
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             release.wait(5)
             return False, "Something else.", _failed("ends early")
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
@@ -22022,7 +21999,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(self.wholes, [])
 
     def test_reason_of_a_failed_check_is_kept(self):
-        def check(path, text, language, whole, decoding="default", **kwargs):
+        def check(path, text, language, whole, hearing="first", **kwargs):
             return (False, text, _failed("repeats words")) if text == self.LINES[1] else (True, text, None)
 
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
@@ -22465,10 +22442,10 @@ class StagePlanTests(unittest.TestCase):
              "to_render": [], "clips": 3, "unheard": 0}
     LLM = (["app", "llm"], ["design", "drama3", "app models"], ["llama.cpp", "llm"])
     DESIGN = (["app", "design"], ["llm", "drama3", "app models"], ["audio.cpp", "design"])
-    DRAMA3 = (["app", "drama3"], ["llm", "design", "app models"], ["audio.cpp", "drama3", "whisper"])
+    DRAMA3 = (["app", "drama3"], ["llm", "design", "app models"], ["audio.cpp", "drama3", "tinyasr"])
     APP = (["app"], [], [])
-    CHECKS = (["app"], [], ["whisper"])
-    QWEN = {name: (["app"], ["llm", "design", "drama3"], [f"qwen {name}", "whisper"]) for name in ("custom", "base")}
+    CHECKS = (["app"], [], ["tinyasr"])
+    QWEN = {name: (["app"], ["llm", "design", "drama3"], [f"qwen {name}", "tinyasr"]) for name in ("custom", "base")}
 
     def plan(self, choice, *args, **kwargs):
         return [(s["name"], (s["services"], s["stops"], s["downloads"]))
@@ -22487,7 +22464,7 @@ class StagePlanTests(unittest.TestCase):
     def test_every_kind_of_run_has_its_stages_and_servers(self):
         script = [("import", self.APP), ("script", self.APP)]
         end = [("checks", self.CHECKS), ("export", self.APP)]
-        design = (self.DESIGN[0], self.DESIGN[1], [*self.DESIGN[2], "whisper"])
+        design = (self.DESIGN[0], self.DESIGN[1], [*self.DESIGN[2], "tinyasr"])
         rows = [
             ({"voice_source": "preset"}, [*script, ("voice", self.APP), ("render", self.QWEN["custom"]), *end]),
             ({"voice_source": "manual_clone"}, [*script, ("voice", self.APP), ("render", self.DRAMA3), *end]),
@@ -22584,7 +22561,7 @@ class StagePlanTests(unittest.TestCase):
                 plan = stage_plan.plan_stages(choice, state)
                 self.assertEqual([s["name"] for s in plan], stages)
                 if stages:      # by the engine of the voice that the narrator gets
-                    self.assertEqual(plan[1]["downloads"], ["qwen custom", "whisper"])
+                    self.assertEqual(plan[1]["downloads"], ["qwen custom", "tinyasr"])
                 self.assertEqual(bool(stage_plan.voice_conflict(choice, state)), asks)
                 # A new script of the same book keeps the voices, another book has none of them.
                 anew = {**choice, "resume": False}
@@ -22625,7 +22602,7 @@ class StagePlanTests(unittest.TestCase):
                 self.assertEqual(stage_plan.voice_state(choice, saved, usable, record, clip), expected)
 
     def test_voice_design_inside_the_app_needs_no_server(self):
-        for choice, more in ((self.CHOICE, ["whisper"]), ({**self.ONE, "voice_source": "designed_once"}, [])):
+        for choice, more in ((self.CHOICE, ["tinyasr"]), ({**self.ONE, "voice_source": "designed_once"}, [])):
             stages = stage_plan.plan_stages(choice, {**self.STATE, "lines": 0, "design_engine": "pytorch"})
             self.assertEqual(next((s["services"], s["stops"], s["downloads"]) for s in stages if s["name"] == "design"),
                              (["app"], ["llm", "design", "drama3", "app models"], ["qwen design", *more]))
@@ -22637,7 +22614,7 @@ class StagePlanTests(unittest.TestCase):
             return next((s["services"], s["stops"], s["downloads"]) for s in stages if s["name"] == "render")
         self.assertEqual(render(A="qwen_custom"), self.QWEN["custom"])
         self.assertEqual(render(A="qwen_base"), self.QWEN["base"])
-        both = (["app", "drama3"], ["llm", "design"], ["audio.cpp", "drama3", "qwen custom", "whisper"])
+        both = (["app", "drama3"], ["llm", "design"], ["audio.cpp", "drama3", "qwen custom", "tinyasr"])
         self.assertEqual(render(A="qwen_custom", B="drama3"), both)
         self.assertEqual(render(A="qwen_custom", B=None), both)
 
@@ -22667,10 +22644,10 @@ class StagePlanTests(unittest.TestCase):
 
     def test_the_plan_as_text(self):
         stages = stage_plan.plan_stages(self.CHOICE)
-        text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "whisper"]))
+        text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "tinyasr"]))
         self.assertIn("2. script  runs Alexandria + LLM; stops voice design, Drama 3, models in Alexandria", text)
         self.assertTrue(text.endswith("Downloads: llm 35.2 GB, design 4.2 GB"), text)
-        there = dict.fromkeys(("llama.cpp", "audio.cpp", "drama3", "whisper"), 100)
+        there = dict.fromkeys(("llama.cpp", "audio.cpp", "drama3", "tinyasr"), 100)
         self.assertAlmostEqual(stage_plan.download_gb(stages, there), 39.4)
         self.assertAlmostEqual(stage_plan.download_gb(stages, {**there, "llm": 30.0, "audio.cpp": 0}), 11.4)   # 2.0 with its files
         self.assertEqual(stage_plan.describe([], [])[-1], "Downloads: none")
@@ -23106,10 +23083,10 @@ class ReadinessTests(ProjectAppCase):
         self.configure(clone_engine="qwen")
 
         def broken(name):
-            if name in ("qwen_tts", "transformers"):
+            if name in ("qwen_tts", "wasmtime"):
                 raise OSError("[WinError 126] a DLL is missing")
         with mock.patch.object(readiness.importlib, "import_module", broken):
-            for feature, module in (("qwen_base", "qwen_tts"), ("whisper", "transformers")):
+            for feature, module in (("qwen_base", "qwen_tts"), ("tinyasr", "wasmtime")):
                 ready, failed, _ = self.ready(feature)
                 self.assertEqual((ready, list(failed)), (False, [f"{feature}: imports"]))
                 self.assertRegex(failed[f"{feature}: imports"], rf"{module}.*DLL is missing")
@@ -23134,8 +23111,8 @@ class ReadinessTests(ProjectAppCase):
             seen |= {name for names in features.values() for name in names}
             if choice is StagePlanTests.CHOICE:
                 self.assertEqual(features, {
-                    "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "whisper"],
-                    "render": ["drama3", "whisper"], "checks": ["whisper"], "export": ["export"]})
+                    "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "tinyasr"],
+                    "render": ["drama3", "tinyasr"], "checks": ["tinyasr"], "export": ["export"]})
         self.assertEqual(seen, set(readiness.FEATURES))
 
 
@@ -23444,10 +23421,10 @@ class StageRunnerTests(unittest.TestCase):
         self.assertTrue(self.run_choice(self.MULTI)[0])
         events = self.did("ready", "start", "/api/generate", "/api/review", "/api/check", "/api/merge")
         self.assertEqual(events, [
-            "ready installed llm qwen_design whisper drama3 export", "start llm", "ready llm", "/api/generate_script",
+            "ready installed llm qwen_design tinyasr drama3 export", "start llm", "ready llm", "/api/generate_script",
             "start llm", "ready llm", "/api/review_script_contextual", "start llm", "ready llm", "/api/generate_personas",
-            "start design", "ready qwen_design whisper", "/api/generate_personas",
-            "start drama3", "ready drama3 whisper", "/api/generate_batch_fast", "ready whisper", "/api/check_clips",
+            "start design", "ready qwen_design tinyasr", "/api/generate_personas",
+            "start drama3", "ready drama3 tinyasr", "/api/generate_batch_fast", "ready tinyasr", "/api/check_clips",
             "ready export", "/api/merge"])
         for broken, started in (("installed export", []), ("drama3", ["start llm"] * 3 + ["start design", "start drama3"])):
             os.remove(os.path.join(self.folder, "run.json"))
@@ -23475,7 +23452,7 @@ class StageRunnerTests(unittest.TestCase):
         events = [e for e in self.did("room", "stop", "start", "download", "/") if e != "/api/unload"]
         for stage, ready in (("/api/generate_script", ["stop design", "stop drama3", "room for llm", "download llama.cpp", "download llm", "start llm"]),
                              ("/api/generate_batch_fast", ["stop llm", "stop design", "room for drama3", "download audio.cpp", "download drama3",
-                                                           "download whisper", "start drama3"])):
+                                                           "download tinyasr", "start drama3"])):
             end = events.index(stage)
             self.assertEqual(events[end - len(ready):end], ready)
         os.remove(os.path.join(self.folder, "run.json"))
@@ -23647,10 +23624,10 @@ class StageRunnerTests(unittest.TestCase):
         self.app.stages.update(edited=True, to_render=["b"])
         self.app.final = False
         self.assertTrue(self.run_choice(self.MULTI)[0])
-        self.assertEqual(self.did(""), ["ready installed drama3 whisper export", "stop llm", "stop design", "/api/unload",
-                                        "room for drama3", "download audio.cpp", "download drama3", "download whisper",
-                                        "start drama3", "ready drama3 whisper", "/api/generate_batch_fast",
-                                        "room for nothing", "download whisper", "ready whisper", "/api/check_clips",
+        self.assertEqual(self.did(""), ["ready installed drama3 tinyasr export", "stop llm", "stop design", "/api/unload",
+                                        "room for drama3", "download audio.cpp", "download drama3", "download tinyasr",
+                                        "start drama3", "ready drama3 tinyasr", "/api/generate_batch_fast",
+                                        "room for nothing", "download tinyasr", "ready tinyasr", "/api/check_clips",
                                         "room for nothing", "ready export", "/api/merge"])
         self.assertEqual(self.app.latest["audio"]["kind"], "export")
         self.assertEqual(next(j["body"] for j in reversed(self.app.jobs.values()) if j["kind"] == "render"),
@@ -24020,7 +23997,7 @@ class RealAppStageTests(ProjectAppCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.pm.clip_checker = clip_check.ClipChecker(
-            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, decoding="default", **kwargs: (True, text, None))
+            self.pm._apply_check_result, check_fn=lambda path, text, language, whole, hearing="first", **kwargs: (True, text, None))
         utils.atomic_json_write({"language": "English", "generation": {"character_guide_section_chars": 0}}, self.config)
         self.book = os.path.join(self.root, "Моя книга.txt")        # "&amp;": not kept as it is sent
         with open(self.book, "w", encoding="utf-8") as f:
@@ -24342,21 +24319,21 @@ class NotebookTests(unittest.TestCase):
             exec(choice, self.nb)
         self.assertEqual(output.getvalue(), "NEXT: the cell below.\n")
         text = self.call("show_plan", self.nb["CHOICE"])
-        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 70 GB for the downloads and up to 5 GB of audio"):
+        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 68 GB for the downloads and up to 5 GB of audio"):
             self.assertIn(words, text)
         for wrong, words in ((None, "Step 3"), ({**self.nb["CHOICE"], "review": "all"}, "review is 'all'")):
             self.assertRegex(self.call("show_plan", wrong), "^This choice cannot run now: .*" + words)
         self.files("Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-bf16.gguf",
-                   "huggingface/hub/models--openai--whisper-large-v3-turbo/snapshots/1/model.safetensors")
-        self.assertNotIn("whisper", self.call("show_plan", self.nb["CHOICE"]).partition("Downloads")[2])
+                   "huggingface/hub/models--TelegramMessenger--TinyASR/snapshots/1/models/en-ru-uk.tzf.gz")
+        self.assertNotIn("tinyasr", self.call("show_plan", self.nb["CHOICE"]).partition("Downloads")[2])
 
     def test_a_first_start_saves_the_settings_and_no_later_one_does(self):
         self.nb["CHOICE"] = {**self.CHOICE, "clone_engine": "qwen"}
         text = self.call("start_app")
         self.assertIn("tts.clone_engine: 'drama3' -> 'qwen'", text)
         config = config_store.effective(self.config_path)
-        self.assertEqual((config["language"], config["tts"]["clone_engine"], config["tts"]["check_threads"],
-                          config["generation"]["review_parallel"]), ("English", "qwen", 2, 2))
+        self.assertEqual((config["language"], config["tts"]["clone_engine"], config["generation"]["review_parallel"]),
+                         ("English", "qwen", 2))
         self.assertEqual(len(self.posted), 1)
         # The user changes settings; the app is started again, and is running the second time.
         config_store.save(self.config_path, {"language": "Russian", "llm": {"api_key": "secret", "model_name": "mine"},

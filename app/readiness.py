@@ -18,13 +18,13 @@ import routing
 
 # The engines of routing.Route, the LLM, the clip checks and the encoders of the finished files. stage_plan names those of
 # each stage of the local notebook.
-FEATURES = ("llm", "qwen_design", "drama3", "qwen_base", "qwen_custom", "whisper", "export")
+FEATURES = ("llm", "qwen_design", "drama3", "qwen_base", "qwen_custom", "tinyasr", "export")
 ENCODERS = ("libmp3lame", "aac")        # of an MP3 and of an M4B
 REPLY_SECONDS = 5       # for a server to say that it is there
 # How long a test clip may take; a model in this process may have to be downloaded first.
 CLIP_SECONDS = {"server": 300, "local": 3600}
 
-_IMPORTS = {"llm": ("openai",), "local": ("torch", "qwen_tts", "soundfile"), "whisper": ("torch", "transformers")}
+_IMPORTS = {"llm": ("openai",), "local": ("torch", "qwen_tts", "soundfile"), "tinyasr": ("wasmtime", "soxr")}
 
 _clip_lock = threading.Lock()
 _clip = None    # (engine, thread, result) of the last test clip, which goes on also after nobody waits for it any more
@@ -44,8 +44,8 @@ def checks(project_manager, features, installed_only=False) -> list[dict]:
     for feature in features:
         if feature == "export":
             check("export: ffmpeg", _ffmpeg_problem(), f"It has the encoders {' and '.join(ENCODERS)}.")
-        elif feature == "whisper":
-            _check_imports(check, feature, _IMPORTS["whisper"])
+        elif feature == "tinyasr":
+            _check_imports(check, feature, _IMPORTS["tinyasr"])
         elif feature == "llm":
             llm = config["llm"]
             if not _check_imports(check, feature, _IMPORTS["llm"]):

@@ -2,7 +2,7 @@
 and abbreviations; and what is said for a line (spoken_text), which is what is written except for a chapter heading
 that is only a Roman numeral.
 
-The clip checks (clip_check) compare a line with what Whisper heard. A number is one unit (Num), read from digits
+The clip checks (clip_check) compare a line with what speech recognition heard. A number is one unit (Num), read from digits
 (digit_numbers) and from words (numbers) alike, with the signs that are spoken with it ("%", "$", "№", minus); one
 function says whether heard words and numbers say it (says_number): the same meaning, or, for a number written in
 digits, its digits one by one, in pairs, as a year, a time or a range. Titles and abbreviations have readings (forms);
@@ -592,7 +592,7 @@ for _lang, _words in _ADVERBS.items():
     _NUMBER_WORDS[_lang].update({w: NumberWord(v, "adverb", mark=mark) for w, (v, mark) in _words.items()})
 # Plurals of scale words at the start of a number say many of them ("thousands", «миллионы людей», «десятки»): the
 # scale's value with the mark "s"; after a number they multiply it («две тысячи»). «тысячи» and «сотни» are also the
-# singular («около тысячи»), which Whisper writes for «тысяча» too: they are no plural here.
+# singular («около тысячи»), which a transcript has for «тысяча» too: they are no plural here.
 _SCALE_PLURALS = {"en": {"dozens", "hundreds", "thousands", "millions", "billions", "trillions"},
                   "ru": set("десятки десятков десяткам десятками десятках сотен сотням сотнями сотнях тысяч "
                             "тысячам тысячами тысячах миллионы миллионов миллионам миллионами миллионах миллиарды "
@@ -909,11 +909,13 @@ def _says_pieces(num, pieces):
     fourteen"; a pair with a leading zero is said digit by digit, "nineteen oh five"); a time as its hour and minutes
     ("seven oh five", nothing for ":00", "fourteen hundred" for "14:00"); a pair, or two numbers joined by a slash
     ("24/7"), as both numbers, its second year also in full ("1914-18": "1914 to 1918"), with or without a word between
-    them; groups one after another; leading zeros and then the rest ("0600": "oh six hundred"); a decimal as its whole
+    them, a code of two digit groups also as one number ("555-0142": "5550142"); groups one after another; leading zeros and then the rest ("0600": "oh six hundred"); a decimal as its whole
     part, the point word (POINT) and its decimals, or without the point when it has two decimals or more ("six
     seventy" for "6.70")."""
     if num.kind == "pair":
         lo, hi = num.parts
+        if num.code and pieces == (lo.digits + hi.digits,):
+            return True
         his = [hi]
         if lo.digits.isdigit() and hi.digits.isdigit() and len(hi.digits) < len(lo.digits):
             full = lo.digits[:len(lo.digits) - len(hi.digits)] + hi.digits

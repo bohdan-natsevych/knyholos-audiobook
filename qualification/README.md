@@ -6,7 +6,7 @@ Checks that the app does what this release says, on one PC. Results: [results/RE
 |---|---|
 | `books/`, `expected/` | the test books and, for books 1 and 2, the words and speakers that a script must have |
 | `choices/`, `steps/`, `voices/` | the choices of the notebook per book, extra steps, two supplied reference clips |
-| `harness.py`, `fake_whisper/` | apps on scratch data roots with fake model servers |
+| `harness.py`, `fake_hearing/` | apps on scratch data roots with fake model servers |
 | `notebook_run.py` | runs the cells of the local notebook on a copy of the committed tree |
 | `compare.py`, `correct_speakers.py` | the lines against the expected file; the corrections as a person makes them |
 | `make_books.py`, `test_*.py` | how the books were made; unit tests of the tools |
@@ -42,7 +42,7 @@ scratch folder. ffmpeg and ffprobe must be on PATH. Run one GPU program at a tim
 <python> -B qualification/g5_recovery.py [--work DIR] [CASE...]
 <python> -B qualification/g5_recovery.py --real WORK --books <books> --kernel <kernel> --models <models>
 
-# G6, quality and exports: under 2 minutes; `spoiled` (real Whisper on the CPU) about 30 minutes
+# G6, quality and exports: under 2 minutes; `spoiled` (real TinyASR on the CPU) a few minutes
 <python> -B qualification/g6_exports.py [--books <books>] [book1 book2 book3 book4]
 <python> -B qualification/g6_exports.py --books <books> --models <models> spoiled
 ```

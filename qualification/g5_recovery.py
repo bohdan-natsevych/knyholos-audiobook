@@ -220,7 +220,7 @@ def end_check(check, what, app, orphans=()):
     lines that a new script or review replaced, which are kept for an Undo."""
     check(f"{what}, end: jobs active before the next start", active_jobs(app), [])
     app.restart()
-    until("the jobs of the start", lambda: not active_jobs(app), 300)      # Whisper may hear clips again, on the CPU
+    until("the jobs of the start", lambda: not active_jobs(app), 300)      # clips may be heard again, on the CPU
     lines = app.lines()
     until("no check waits", lambda: not {"pending", "checking"} & set(check_states(app.lines())), 30)
     lines = app.lines()
@@ -329,16 +329,16 @@ def retries(check, fakes, work):
     heard_of = Counter()
 
     def change(server, body, reply):
-        """Whisper: A is heard without its last words, fewer at each take, B without the same ones every time, both only as
-        a whole line; C ends early in any part that has its end."""
-        if server != "whisper":
+        """A is heard without its last words, fewer at each take, B without the same ones every time, both only as a whole
+        line; C ends early in any part that has its end. The second hearing of a take hears what the first did."""
+        if server != "hearing":
             return reply
         status_, kind, data = reply
         text = json.loads(data)["text"] or said(fakes, body["frames"]) or ""
         for name, line in (("a", a), ("b", b), ("c", c)):
             whole = words(text) == words(line["text"])
             if whole or (name == "c" and words(text)[-3:] == words(line["text"])[-3:]):
-                heard_of[name] += 1
+                heard_of[name] += body["hearing"] == "first"
                 cut = {"a": 5 - heard_of["a"], "b": 4, "c": 5 - heard_of["c"]}[name]
                 if name != "a" or heard_of["a"] <= 3:
                     text = " ".join(words(text)[:-max(cut, 1) - (name == "c")])
@@ -772,12 +772,12 @@ def stopped_retries(app, check, fakes):
     takes = Counter()
 
     def change(server, body, reply):
-        """Whisper hears the two lines without their last words, fewer at each take: every take fails in another way, so
-        the render would make all its retries."""
+        """The two lines are heard without their last words, fewer at each take: every take fails in another way, so the
+        render would make all its retries. The second hearing of a take hears what the first did."""
         status_, kind, data = reply
-        if server != "whisper" or (heard := words(json.loads(data)["text"])) not in texts:
+        if server != "hearing" or (heard := words(json.loads(data)["text"])) not in texts:
             return reply
-        takes[n := texts.index(heard)] += 1
+        takes[n := texts.index(heard)] += body["hearing"] == "first"
         return status_, kind, json.dumps({"text": " ".join(heard[:-max(7 - takes[n], 3)])}).encode()
 
     def failed_lines():
@@ -847,7 +847,7 @@ def checks(book, check, fakes, work):
 
     # Cancel
     unheard()
-    with held_at(fakes, "whisper", skip=2) as (arrived, go):
+    with held_at(fakes, "hearing", skip=2) as (arrived, go):
         set_tts(app, check_clips=True)
         job_id = check_job()
         held(check, "cancel", arrived, app, job_id)
@@ -866,7 +866,7 @@ def checks(book, check, fakes, work):
 
     # Kill and resume
     unheard()
-    with held_at(fakes, "whisper", skip=4) as (arrived, go):
+    with held_at(fakes, "hearing", skip=4) as (arrived, go):
         set_tts(app, check_clips=True)
         job_id = check_job()
         held(check, "kill", arrived, app, job_id)
@@ -883,7 +883,7 @@ def checks(book, check, fakes, work):
     # The results wait for chunks.json.
     unheard()
     since = len(fakes.heard)
-    with held_at(fakes, "whisper") as (arrived, go):
+    with held_at(fakes, "hearing") as (arrived, go):
         set_tts(app, check_clips=True)
         job_id = check_job()
         held(check, "delayed write", arrived, app, job_id)
@@ -905,12 +905,13 @@ def checks(book, check, fakes, work):
     original = fakes._answer
 
     def answer(server, body):
-        if server != "whisper" or len(heard) > 1:
+        if server != "hearing" or len(heard) > 1:
             return original(server, body)
-        n = len(heard)
-        heard.append(body)
-        arrived[n].set()
-        go[n].wait(WAIT_SECONDS)
+        n = len(heard) if body["hearing"] == "first" else 0     # only the first take is heard twice: it has other words
+        if n == len(heard):
+            heard.append(body)
+            arrived[n].set()
+            go[n].wait(WAIT_SECONDS)
         status_, kind, data = original(server, body)
         return status_, kind, data if n else json.dumps({"text": "Something else."}).encode()
 

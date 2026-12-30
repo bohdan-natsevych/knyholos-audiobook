@@ -11,6 +11,8 @@ gradio==6.5.1
 soundfile==0.13.1
 numpy==2.2.6
 librosa==0.11.0
+soxr==1.1.0
+wasmtime==51.0.0
 transformers==4.57.3
 peft==0.18.1
 python-multipart==0.0.27

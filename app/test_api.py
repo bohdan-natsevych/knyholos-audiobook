@@ -534,15 +534,14 @@ def test_save_tts_render_settings_roundtrip():
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
                                                       "max_chunk_chars": 350, "max_new_tokens": 1536,
                                                       "check_clips": False, "check_retry_passes": 2,
-                                                      "check_second_hearing": True,
                                                       "clone_engine": "drama3",
                                                       "drama3_url": "http://127.0.0.1:8099"}})
         assert_status(r, 200)
         saved = get("/api/config").json().get("tts", {})
         got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"),
-               saved.get("check_clips"), saved.get("check_retry_passes"), saved.get("check_second_hearing"),
+               saved.get("check_clips"), saved.get("check_retry_passes"),
                saved.get("clone_engine"), saved.get("drama3_url"))
-        if got != ("reference_only", 350, 1536, False, 2, True, "drama3", "http://127.0.0.1:8099"):
+        if got != ("reference_only", 350, 1536, False, 2, "drama3", "http://127.0.0.1:8099"):
             raise TestFailure(f"TTS render settings not persisted: {got}")
         r = post("/api/config", json={**base, "tts": {**tts, "clone_engine": "_bad_"}})
         assert_status(r, 422, "an unknown clone_engine must be rejected")
@@ -748,7 +747,7 @@ def refused_settings(name, bodies):
 
 
 def test_auto_ukrainian_and_unknown_languages_are_rejected():
-    refused_settings("language", {language: {"language": language, "tts": {"check_threads": 3}}
+    refused_settings("language", {language: {"language": language, "tts": {"check_retry_passes": 2}}
                                   for language in ("Auto", "Ukrainian", "Chinese", "_test_language")})
     r = post("/api/voice_design/preview", json={"description": "x", "sample_text": "x", "language": "Ukrainian"})
     assert_status(r, 422)
@@ -850,7 +849,7 @@ def test_runtime():
                 "drama3_url", "voice_design_engine", "voice_design_url")}}), 200)
     assert_status(r, 200)
     stages = r.json()["stages"]
-    if list(stages) != ["tts", "whisper", "llm", "drama3", "design"]:
+    if list(stages) != ["tts", "tinyasr", "llm", "drama3", "design"]:
         raise TestFailure(f"Unexpected stages: {stages}")
     for name, stage in stages.items():
         if list(stage) != ["process", "device", "precision", "detail"]:
@@ -861,7 +860,7 @@ def test_runtime():
         raise TestFailure(f"A server that does not run has a process: {stages['design']}")
     if (stages["drama3"]["process"] or {}).get("pid") != os.getpid() or asked:
         raise TestFailure(f"Expected this process, asked nothing: {stages['drama3']}, asked for {asked}")
-    if stages["whisper"]["device"]["kind"] != "cpu" or stages["tts"]["precision"] is not None:
+    if (stages["tinyasr"]["device"]["kind"], stages["tinyasr"]["precision"]) != ("cpu", "int4") or stages["tts"]["precision"] is not None:
         raise TestFailure(f"Unexpected device or precision: {stages}")
     if took > 6:
         raise TestFailure(f"The reply took {took:.1f} s")

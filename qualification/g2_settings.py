@@ -217,7 +217,7 @@ CHANGES = {
     "tts.max_chunk_chars": (200, none),                     # of the next lines that are made from a script
     "tts.drama3_max_input_chars": (120, lambda line: line["clone"] and line["chars"] > 120),    # cut into passes elsewhere
     "tts.max_new_tokens": (1024, none), "tts.check_clips": (False, none), "tts.check_retry_passes": (0, none),
-    "tts.check_second_hearing": (True, none), "tts.check_threads": (2, none), "tts.batch_group_by_type": (False, none),
+    "tts.batch_group_by_type": (False, none),
     "tts.pause_between_speakers_ms": (900, none), "tts.pause_same_speaker_ms": (900, none), "tts.pause_scene_break_ms": (900, none),
     "generation.chunk_size": (2000, none), "generation.max_tokens": (4096, none), "generation.character_guide_section_chars": (5000, none),
     "generation.narrator_voice_description": ("Low.", none), "generation.persona_voice_takes": (1, none),
@@ -325,11 +325,11 @@ def made_again(check, fakes, work):
           [(line["text"], line["spoken"]) for line in app.lines() if line.get("spoken")], [("I", "Глава первая")])
 
     def said():
-        """{uid: what an engine gets and Whisper hears of the line}"""
+        """{uid: what an engine gets and the clip check hears of the line}"""
         return {line["uid"]: line.get("spoken") or line["text"] for line in app.lines()}
 
     def render(what, uids, language="Russian", **sent):
-        """Render Pending: Drama 3 gets exactly these lines, and Whisper hears them in this language."""
+        """Render Pending: Drama 3 gets exactly these lines, and the clip check hears them in this language."""
         asked, heard = len(fakes.asked), len(fakes.heard)
         page, texts = app.lists(), said()
         page["uids"] = [line["uid"] for line in app.lines() if line["status"] == "pending"]
@@ -355,7 +355,7 @@ def made_again(check, fakes, work):
     app.post("/api/config", {"tts": {"check_clips": False, "clone_instruct_mode": "reference_only"}})
     directed = [uid for uid, line in kinds.items() if line["clone"] and line["direction"]]
     app.render([n for n, line in enumerate(app.lines()) if line["status"] == "pending"])
-    check("the checks off: clips that were not heard, and requests to Whisper",
+    check("the checks off: clips that were not heard, and hearings",
           ({line["uid"] for line in app.lines() if line["check"]["state"] == "unverified"} == set(directed), len(fakes.heard) - heard),
           (True, 0))
     texts = said()

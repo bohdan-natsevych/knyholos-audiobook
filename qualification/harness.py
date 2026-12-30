@@ -41,17 +41,17 @@ PROBE = drama3_tts._PROBE_TEXT
 # --- Fake model servers ----------------------------------------------------------------------------------------------
 
 class Fakes:
-    """One server that plays the LLM, Drama 3, voice design and Whisper, each under a path of its own.
+    """One server that plays the LLM, Drama 3, voice design and speech recognition, each under a path of its own.
 
     `asked`: every request, as {"server", "body", "text"}; `text` is what is to be spoken. Each clip has a length of its
-    own, so that `said` tells the fake Whisper (fake_whisper/) what was spoken in it. `delay` {server: seconds} makes the
+    own, so that `said` tells the fake hearing (fake_hearing/) what was spoken in it. `delay` {server: seconds} makes the
     answers slow, hold(server) keeps them back, and `status` {server: HTTP code} makes a server refuse. With `long` every
     clip has LONG_BYTES, so that writing it takes a while."""
     LONG_BYTES = 200_000_044
 
     def __init__(self):
         self.asked, self.said, self.heard, self.delay, self.status = [], {}, [], {}, {}
-        self.wrong = {}         # {a text: what the fake Whisper hears in its place}
+        self.wrong = {}         # {a text: what the fake hearing hears in its place}
         self.long = False
         self._held, self._lock = {}, threading.Lock()
         self._books = [_parts(json.loads((HERE / "expected" / f"book{n}.json").read_text(encoding="utf-8"))) for n in (1, 2)]
@@ -83,7 +83,7 @@ class Fakes:
         self._server.handle_error = lambda *args: None      # a connection of an app that was killed
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        os.environ["FAKE_WHISPER_URL"] = f"{self.url}/whisper"
+        os.environ["FAKE_HEARING_URL"] = f"{self.url}/hearing"
 
     def close(self):
         for held in list(self._held.values()):
@@ -108,7 +108,7 @@ class Fakes:
             text = re.sub(r"^\[[^\]]*\] ", "", body["input"])
         elif server == "design":
             text = body["input"]
-        if server == "whisper":
+        if server == "hearing":
             text = self.said.get(body["frames"], "")
             self.heard.append({**body, "text": text})
         else:
@@ -122,7 +122,7 @@ class Fakes:
         time.sleep(self.delay.get(server, 0))
         if server in self.status:
             return self.status[server], "application/json", b'{"error": "refused by the fake server"}'
-        if server == "whisper":
+        if server == "hearing":
             return 200, "application/json", json.dumps({"text": self.wrong.get(text, text)}).encode()
         if server == "llm":
             return 200, "application/json", self._completion(body)
@@ -404,8 +404,8 @@ def run_cases(cases):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if not shutil.which("ffmpeg"):
         parser.error("ffmpeg is not on PATH")
-    # The apps and their stages: no GPU, no download, the fake Whisper, no .pyc in the checkout.
-    os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", PYTHONPATH=str(HERE / "fake_whisper"), PYTHONDONTWRITEBYTECODE="1")
+    # The apps and their stages: no GPU, no download, the fake hearing, no .pyc in the checkout.
+    os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", PYTHONPATH=str(HERE / "fake_hearing"), PYTHONDONTWRITEBYTECODE="1")
     work = args.work or Path(tempfile.mkdtemp(prefix="alexandria-qualification-"))
     results = {}
     for name in args.cases or cases:

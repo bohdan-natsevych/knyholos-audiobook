@@ -239,27 +239,14 @@
                                 <label class="form-label">Check Clip Endings</label>
                                 <div class="form-check mt-1">
                                     <input class="form-check-input" type="checkbox" id="check-clips">
-                                    <label class="form-check-label" for="check-clips">Whisper check</label>
+                                    <label class="form-check-label" for="check-clips">Clip check</label>
                                 </div>
-                                <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). Off renders faster, nothing is re-rendered, and every rendered clip counts as checked.</div>
+                                <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). A clip that fails is heard once more, and only a defect heard twice counts. Off renders faster, nothing is re-rendered, and every rendered clip counts as checked.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Retry Passes</label>
                                 <input type="number" class="form-control" id="check-retry-passes" min="0" max="3" step="1">
                                 <div class="form-text">Times (0-3) lines that fail the check are re-rendered after the others; the last time in halves.</div>
-                            </div>
-                            <div class="col-md-2">
-                                <label class="form-label">Second Hearing</label>
-                                <div class="form-check mt-1">
-                                    <input class="form-check-input" type="checkbox" id="check-second-hearing">
-                                    <label class="form-check-label" for="check-second-hearing">Hear failed clips twice</label>
-                                </div>
-                                <div class="form-text">Off by default. A clip that failed the check, or that it is uncertain about, is heard once more with other settings (about 15-25 s of CPU each): a pass counts, and only a defect heard twice is re-rendered.</div>
-                            </div>
-                            <div class="col-md-2">
-                                <label class="form-label">Check CPU Threads</label>
-                                <input type="number" class="form-control" id="check-threads" min="0" max="64" step="1">
-                                <div class="form-text">While lines are rendered: 0 = one per CPU core. Fewer leave the CPU to a TTS server that keeps part of its model in RAM (Drama 3 with CPU expert layers). Once nothing is rendered, the checks use one per core. Applies to the whole app, including local TTS on the CPU.</div>
                             </div>
                         </div>
                         <div class="row mb-3">
@@ -1232,7 +1219,7 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
-                    <p class="small text-muted">What Whisper heard matched the script text below 80% in every take. Either the take says something else, or Whisper does not understand this voice (an accent or a lisp written out in the book). Listen, choose the take to use and the text that matches what it says, then click Approve.</p>
+                    <p class="small text-muted">What speech recognition heard matched the script text below 80% in every take. Either the take says something else, or speech recognition does not understand this voice (an accent or a lisp written out in the book). Listen, choose the take to use and the text that matches what it says, then click Approve.</p>
                     <div id="refCheckTakes"></div>
                     <div class="mt-2">
                         <span class="fw-semibold small me-3">Reference text:</span>
@@ -1242,7 +1229,7 @@
                         </div>
                         <div class="form-check form-check-inline">
                             <input class="form-check-input" type="radio" name="refCheckUse" id="refCheckUseHeard" value="heard">
-                            <label class="form-check-label" for="refCheckUseHeard">What Whisper heard</label>
+                            <label class="form-check-label" for="refCheckUseHeard">What was heard</label>
                         </div>
                     </div>
                 </div>
@@ -1527,7 +1514,7 @@
                 sub_batch_min_size: 'sub-batch-min-size', sub_batch_ratio: 'sub-batch-ratio',
                 sub_batch_max_items: 'sub-batch-max-items', clone_instruct_mode: 'clone-instruct-mode',
                 max_chunk_chars: 'max-chunk-chars', max_new_tokens: 'max-new-tokens', check_clips: 'check-clips',
-                check_retry_passes: 'check-retry-passes', check_second_hearing: 'check-second-hearing', check_threads: 'check-threads',
+                check_retry_passes: 'check-retry-passes',
                 pause_between_speakers_ms: 'pause-between-speakers', pause_same_speaker_ms: 'pause-same-speaker',
                 pause_scene_break_ms: 'pause-scene-break'
             },
@@ -2033,7 +2020,7 @@
                         <div class="row">
                             <div class="col-md-3">
                                 <h5 class="card-title"><input class="form-check-input persona-pick multi-voice-only me-2" type="checkbox" title="Select for Generate Selected"${(window._personaPicks || new Set()).has(voice.name) ? ' checked' : ''}>${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
-                                ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What Whisper heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
+                                ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What speech recognition heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
                                     ${aliasOptions(voice.name, config.alias_of)}
@@ -2579,7 +2566,7 @@
 
         // CLAUDE CODE: One badge for what became of the render (status) and of the check of its take, plus why the
         // render failed or the check blocks: a clip that was heard gets a Review button that compares the line
-        // with what Whisper heard, one that nobody heard an Accept button. A failed or uncertain check that does not
+        // with what was heard, one that nobody heard an Accept button. A failed or uncertain check that does not
         // block (the checks are off) is shown as information.
         function statusCellHtml(chunk) {
             if (!chunk.has_word) {
@@ -4779,7 +4766,7 @@
                     <audio controls preload="none" class="w-100 my-2" src="/${escapeHtml(t.audio)}"></audio>
                     <div class="row g-2 small">
                         <div class="col-md-6"><div class="fw-semibold mb-1">Script text</div><div class="border rounded p-2">${escapeHtml(t.text)}</div></div>
-                        <div class="col-md-6"><div class="fw-semibold mb-1">What Whisper heard</div><div class="border rounded p-2">${escapeHtml(t.heard)}</div></div>
+                        <div class="col-md-6"><div class="fw-semibold mb-1">What was heard</div><div class="border rounded p-2">${escapeHtml(t.heard)}</div></div>
                     </div>
                 </div>`).join('');
             document.getElementById('refCheckUseScript').checked = true;
@@ -4792,7 +4779,7 @@
                 try {
                     await API.post(`/api/voices/${encodeURIComponent(speaker)}/ref_check`, { take, use, ref_audio });
                     modal.hide();
-                    showToast(`${speaker}: take ${take + 1} with the ${use === 'script' ? 'script text' : "text Whisper heard"} is now the reference.`, 'success');
+                    showToast(`${speaker}: take ${take + 1} with the ${use === 'script' ? 'script text' : "text that was heard"} is now the reference.`, 'success');
                     await loadVoices();
                 } catch (e) {
                     showToast(`Could not apply the choice: ${e.message}`, 'error');

@@ -1,4 +1,4 @@
-"""On PYTHONPATH, it gives the app and its stage processes the Whisper of harness.Fakes in place of ref_check.transcribe,
+"""On PYTHONPATH, it gives the app and its stage processes the hearing of harness.Fakes in place of ref_check.transcribe,
 and lets a case hold an export: while the file <data root>.gate exists, the encode by ffmpeg waits, and says so by the
 file <data root>.gate-arrived."""
 import importlib.util
@@ -9,11 +9,11 @@ import time
 import urllib.request
 
 
-def transcribe(wav_path, language=None, last_seconds=None, digits=False, decoding="default"):
+def transcribe(wav_path, language, last_seconds=None, hearing="first"):
     import soundfile as sf
     body = json.dumps({"frames": sf.info(wav_path).frames, "language": language, "last_seconds": last_seconds,
-                       "digits": digits}).encode()
-    with urllib.request.urlopen(urllib.request.Request(os.environ["FAKE_WHISPER_URL"], data=body), timeout=120) as reply:
+                       "hearing": hearing}).encode()
+    with urllib.request.urlopen(urllib.request.Request(os.environ["FAKE_HEARING_URL"], data=body), timeout=120) as reply:
         return json.loads(reply.read())["text"]
 
 

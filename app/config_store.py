@@ -26,7 +26,7 @@ CAPABILITIES = {
     "voice_types": ["custom", "clone"],
     "tts_modes": ["local"],
 }
-# The codes of the languages, as Whisper and num2words take them.
+# The codes of the languages, as TinyASR and num2words take them.
 LANGUAGE_CODES = {"English": "en", "Russian": "ru"}
 MAX_SEED = 2**31 - 1    # of a batch and of a voice; the smallest is -1: a new seed for each render
 
@@ -126,16 +126,10 @@ class TTSConfig(_Settings):
     # lines over 350 characters failed their clip check 8-11% of the time, against about 2% up to 300.
     drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)
     max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
-    # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
+    # CLAUDE CODE: TinyASR (on the CPU) checks that each rendered line is spoken to its end. Lines that end
     # early are re-rendered after the others, up to check_retry_passes times (the last time in halves).
     check_clips: bool = True
     check_retry_passes: int = Field(default=3, ge=0, le=3)
-    # CLAUDE CODE: Whether a take that fails its check, or that the check is uncertain about, is heard a second time with
-    # other decoding settings before that counts (clip_check.ClipChecker). It takes about as long as rendering a line.
-    check_second_hearing: bool = False
-    # CLAUDE CODE: CPU threads for the checks while lines are rendered (0 = PyTorch's default, one per physical core).
-    # Fewer leave the CPU to a TTS server that keeps part of its model in RAM; with no render the checks use the default.
-    check_threads: int = Field(default=0, ge=0, le=64)
     batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = Field(default=500, ge=0)  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = Field(default=250, ge=0)  # silence (ms) when same speaker continues during merge
@@ -287,7 +281,7 @@ def _merge(current: dict, partial: dict) -> dict:
 
 
 def _problems(error: ValidationError) -> list[str]:
-    """One line for each invalid setting: `tts.check_threads: <reason> (value: 99)`.
+    """One line for each invalid setting: `tts.check_retry_passes: <reason> (value: 99)`.
 
     CLAUDE CODE: Problems go to the log files and to every client, so a value that can be or hold an
     API key is left out: that of an unknown setting, of an LLM setting, and an object or a list."""

@@ -387,7 +387,7 @@ class _Batch:
         self.switched_off = False   # the checks were switched off while one of them waited (drop_checks)
 
     def unheard(self):
-        """The clips that Whisper has not heard (yet): their check could not run, was dropped or still goes on."""
+        """The clips that TinyASR has not heard (yet): their check could not run, was dropped or still goes on."""
         return self.submitted - self.passed - self.failed.keys()
 
     def pending(self):
@@ -596,7 +596,6 @@ class ProjectManager:
         # CLAUDE CODE: The RowSnapshot of each line that a render works on, once per render; and the numbers
         # that say which take of a line began last (guarded by _chunks_lock).
         self._rendering = set()
-        self._passes = 0        # the passes of batch renders under way (_render_pass), also between their groups of lines
         self._orders = itertools.count(1)
         # CLAUDE CODE: {uid: (clip_version, order of its take)} of the clips recorded since the app started.
         self._clip_orders = {}
@@ -628,11 +627,10 @@ class ProjectManager:
         # chunk_list_changes saw last, oldest first.
         self._sent_chunk_lists = {}
         self._sent_chunk_lists_lock = threading.Lock()
-        # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
+        # CLAUDE CODE: The checks of rendered clips (clip_check.py), on a background thread.
         self._check_job_running = None   # the job of the clips that wait for their check
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy,
-                                                   confirmed_fn=lambda: self._readable_hearings() or {},
-                                                   rendering_fn=self.renders_lines)
+                                                   confirmed_fn=lambda: self._readable_hearings() or {})
 
     def engine_and_settings(self):
         """(the shared TTS engine, the settings it was made from), made anew when config.json has
@@ -715,7 +713,7 @@ class ProjectManager:
         return config_store.effective(self.config_path)
 
     # --- Clip checks --------------------------------------------------------
-    # CLAUDE CODE: A rendered clip is "done" with the check of its take (see above new_check): "checking" until Whisper
+    # CLAUDE CODE: A rendered clip is "done" with the check of its take (see above new_check): "checking" until TinyASR
     # has heard it (its ending or the whole line: Route.check), "exempt" when the route does not check such a line, and
     # "unverified" while tts.check_clips (default on) is off, which then blocks nothing (check_blocks).
 
@@ -751,7 +749,7 @@ class ProjectManager:
                                    route=route.engine, language=route.language, policy=route.check,
                                    render_sig=chunk.get("render_sig"), text=spoken_text(chunk, route.language))
 
-    def _submit_checks(self, jobs, config, batch=None, rank=clip_check.BATCH_RANK):
+    def _submit_checks(self, jobs, batch=None, rank=clip_check.BATCH_RANK):
         """Queue clips (_check_job) for the clip check. `batch` is the _Batch that they belong to; `rank`: see
         clip_check.LINE_RANK. Call it in the hold of _chunks_lock in which their lines got "checking", so that
         no read finds such a check without its job (_settle_checks). None is queued when the checks were switched off
@@ -761,9 +759,7 @@ class ProjectManager:
         for job in jobs:
             if batch:
                 batch.submitted.add(job.path)
-            self.clip_checker.submit(replace(job, batch=batch, threads=config["tts"]["check_threads"],
-                                              second_hearing=config["tts"]["check_second_hearing"],
-                                              file=os.path.join(self.root_dir, job.path)), rank)
+            self.clip_checker.submit(replace(job, batch=batch, file=os.path.join(self.root_dir, job.path)), rank)
 
     def _checks_busy(self, busy):
         """The clips that wait for their check are one job, from the first until none is left."""
@@ -804,7 +800,7 @@ class ProjectManager:
     def _apply_check_result(self, job, ok, heard, error, result=None, hearings=1):
         """Store a check result on the take that it heard, while the line still has that take (an edit does not end
         it); `ok` None without an error is a check that was dropped, `result` the CheckResult of a clip that is not ok,
-        `hearings` how many times Whisper heard it (clip_check.ClipChecker).
+        `hearings` how many times TinyASR heard it (clip_check.ClipChecker).
         A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
         any other in _unsaved_checks."""
         if ok is not None or error is not None:
@@ -1122,7 +1118,7 @@ class ProjectManager:
         if ok is None and check["state"] in ("passed", "failed", "uncertain", "exempt"):
             return
         if error is not None:
-            # A check that cannot run (e.g. Whisper fails to load) leaves the clip unverified.
+            # A check that cannot run (e.g. the model cannot be downloaded) leaves the clip unverified.
             if report:
                 print(f"Clip check could not run for {line}: {error}")
             found = {"state": "unverified", "reason": error, "error": error}
@@ -1193,7 +1189,7 @@ class ProjectManager:
                 except OSError:
                     self._waiting_checks = waiting
                     raise
-            self._submit_checks(jobs, config, rank=clip_check.QUEUE_RANK)
+            self._submit_checks(jobs, rank=clip_check.QUEUE_RANK)
         if jobs and (job := self._check_job_running):
             job.log(f"{len(jobs)} clip(s) wait for their check: clips that nobody heard yet")
         return len(jobs)
@@ -1289,7 +1285,7 @@ class ProjectManager:
 
     def _why_unheard(self, clips, batch):
         """({uid: why it was not heard}, {uid: LINE_DELETED or NEWER_CLIP}) of those of the `clips` {uid: audio_path}
-        that Whisper did not hear; the second are clips that their lines do not have any more."""
+        that TinyASR did not hear; the second are clips that their lines do not have any more."""
         unheard = batch.unheard()
         clips = {uid: clip for uid, clip in clips.items() if clip in unheard}
         gone = {}
@@ -1679,7 +1675,7 @@ class ProjectManager:
                 chunk["check"] = self._with_state(chunk, "checking")
             if changed:
                 self._write_lines(chunks)
-            self._submit_checks(jobs, config, batch)
+            self._submit_checks(jobs, batch)
         print(f"Checking {len(jobs)} clip(s) with speech recognition..."
               + (f" {queued} more wait in the queue already." if queued else ""))
         stopped = not self.wait_for_checks(batch, cancel_check, log)
@@ -1932,7 +1928,7 @@ class ProjectManager:
                 chunk["id"] = i
 
             self._write_lines(chunks)
-            self._submit_checks(jobs, config)
+            self._submit_checks(jobs)
         return chunks
 
     def spoken_notes(self, chunks):
@@ -2331,7 +2327,7 @@ class ProjectManager:
         finally:
             rank = clip_check.LINE_RANK if expected is None else clip_check.BATCH_RANK
             why = self._end_renders([end], lambda outdated: check and uid not in outdated and self._submit_checks(
-                [check], config, results["checks"], rank)).get(uid)
+                [check], results["checks"], rank)).get(uid)
         if dropped:
             return None
         if why:
@@ -2748,7 +2744,7 @@ class ProjectManager:
         how many are "requested", "done", "failed", "uncertain" (its clip's check cannot tell: the user listens),
         "cancelled", "skipped" and "invalidated" (the last six make up the first), "unverified" (those of "done" whose
         clip nobody heard: its check did not end or could not run; none while the checks are off), "second_hearings"
-        (clips of this render that Whisper heard twice), "attempts", and "reasons" {uid: why it is failed, uncertain,
+        (clips of this render that TinyASR heard twice), "attempts", and "reasons" {uid: why it is failed, uncertain,
         skipped, invalidated or done with a clip that was not heard}. A line is counted by what this render (`results`)
         did with it, whatever another one did meanwhile.
         `error`: what broke the render off; the lines that it did not come to have failed for that."""
@@ -3061,7 +3057,7 @@ class ProjectManager:
 
         def submit(outdated):
             """The checks of the clips stored at the end of the call, which their lines got."""
-            self._submit_checks([job for job in checks if job and job.uid not in outdated], config, results["checks"])
+            self._submit_checks([job for job in checks if job and job.uid not in outdated], results["checks"])
 
         def store(uid):
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
@@ -3087,7 +3083,7 @@ class ProjectManager:
             with self._chunks_lock.in_process():
                 self._unsaved_clips[uid] = ends[uid]
             if check:
-                self._submit_checks([check], config, results["checks"])
+                self._submit_checks([check], results["checks"])
 
         try:
             if requests:
@@ -3119,32 +3115,17 @@ class ProjectManager:
                 _remove_unless_in_use(self._temp_batch_path(key))
         self._end_and_count(list(ends.values()), results, submit)
 
-    def renders_lines(self):
-        """Whether lines are rendered now; not while a batch render only waits for its clip checks."""
-        return bool(self._passes or self._rendering)
-
-    @contextlib.contextmanager
-    def _render_pass(self):
-        with self._chunks_lock:
-            self._passes += 1
-        try:
-            yield
-        finally:
-            with self._chunks_lock:
-                self._passes -= 1
-
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
-        """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (with
-        tts.check_second_hearing: both hearings found the same kind, clip_check.ClipChecker), after every other line, up to tts.check_retry_passes times. Each
-        retry uses a new random seed; the last one renders the lines in shorter parts joined into one clip
+        """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (both
+        hearings found the same kind, clip_check.ClipChecker), after every other line, up to tts.check_retry_passes
+        times. Each retry uses a new random seed; the last one renders the lines in shorter parts joined into one clip
         (_LineRoutes.requests). Lines whose check is uncertain are never rendered again.
 
         Returns first_pass's results (new_results) with what the checks and the retries changed in them.
         """
         config = self._load_config()
-        with self._render_pass():
-            results = first_pass(uids)
+        results = first_pass(uids)
         results["stopped"] = bool(results["cancelled"])
         if self.checks_on():
             self._retry_failed_clips(results, config, batch_size, progress_callback, cancel_check, log)
@@ -3192,9 +3173,8 @@ class ProjectManager:
                 + (", rendering them in halves" if n == passes else ""))
             again = self.new_results(results["checks"])
             try:
-                with self._render_pass():
-                    self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check, attempt=n,
-                                               split_parts=n == passes, results=again, retry_of=retry)
+                self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check, attempt=n,
+                                           split_parts=n == passes, results=again, retry_of=retry)
             finally:
                 # A line that got no new clip counts by the one that failed, also when another render gave it a newer one.
                 results["clips"].update(again["clips"])

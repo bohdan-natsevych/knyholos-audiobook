@@ -148,7 +148,7 @@ Alexandria **不包含** LLM — 它通过 API 连接到外部 LLM。多角色�
 
 模型**不包含在安装中**：
 
-- 应用内的 Qwen3-TTS 模型和 Whisper（片段检查）首次使用时从 Hugging Face 下载，每个 Qwen 模型约 4 GB，Whisper 约 1.6 GB
+- 应用内的 Qwen3-TTS 模型和 TinyASR（片段检查）首次使用时从 Hugging Face 下载，每个 Qwen 模型约 4 GB，TinyASR 约 33 MB
 - 本地 notebook 在某一阶段需要时下载 LLM（约 35 GB）、Drama 3（约 25 GB）和声音设计模型（约 4 GB）
 - 克隆声音默认使用 Fish Audio Drama 3，声音设计默认也在 audio.cpp 服务器上运行。**Alexandria 本身不安装也不启动这些服务器。** 本地 notebook 会做到
 - 下载进度显示在应用控制台中（notebook：`.local_run/alexandria_server.log`）

@@ -43,9 +43,9 @@ import paths
 import persona_stages
 import project_store
 import readiness
-import ref_check
 import routing
 import text_integrity
+import tinyasr
 import tts
 import voice_assets
 from character_guide import load_for
@@ -405,7 +405,7 @@ RUNTIME_WAIT_SECONDS = 3     # for PyTorch, whose first import takes longer
 @app.get("/api/runtime")
 async def get_runtime():
     """Where each stage computes: {stage: {"process": {"pid", "name"}, "device", "precision", "detail"}} for the TTS models
-    in this process, Whisper of the clip checks, and the servers of the LLM, Drama 3 and voice design. What the app cannot
+    in this process, TinyASR of the clip checks, and the servers of the LLM, Drama 3 and voice design. What the app cannot
     know is null, and `detail` says why. It loads no model and asks no server, so it answers also while they work."""
     config = config_store.effective(CONFIG_PATH)
     here = {"pid": os.getpid(), "name": os.path.basename(sys.executable)}
@@ -441,9 +441,9 @@ async def get_runtime():
                          runtime_stage(here, device, detail=detail))
     if designs_elsewhere:
         stages["design"] = await asyncio.to_thread(lambda: persona_stage(jobs.stage_pid(DATA_DIR, "persona")))
-    stages["whisper"] = runtime_stage(here, ref_check.ASR_DEVICE, devices.precision(ref_check.ASR_DEVICE), None if
-                                       ref_check.is_loaded() else "Not loaded yet: the first clip check loads it.")
-    return {"stages": {stage: stages[stage] for stage in ("tts", "whisper", "llm", "drama3", "design")}}
+    stages["tinyasr"] = runtime_stage(here, devices.CPU, "int4", None if tinyasr.is_loaded() else
+                                      "Not loaded yet: the first clip check loads it.")
+    return {"stages": {stage: stages[stage] for stage in ("tts", "tinyasr", "llm", "drama3", "design")}}
 
 @app.get("/api/readiness")
 async def get_readiness(features: Annotated[List[Literal[readiness.FEATURES]], Query(min_length=1)], installed_only: bool = False):
@@ -1912,7 +1912,7 @@ def _change_voices(current_config: dict, config_data: Dict[str, VoiceConfigItem]
 
 class RefCheckChoice(BaseModel):
     take: int = 0                      # index into the voice's ref_check.takes (best first)
-    use: Literal["script", "heard"]    # reference text: the script text or what Whisper heard
+    use: Literal["script", "heard"]    # reference text: the script text or what speech recognition heard
     ref_audio: str                     # that of the check (ref_check.ref_audio) whose takes the user was shown
 
 
@@ -2089,7 +2089,7 @@ class AcceptRequest(BaseModel):
 @app.post("/api/chunks/accept")
 async def accept_clips(request: AcceptRequest):
     """CLAUDE CODE: Let the current takes of these lines go into a final as they are, with a note: clips whose check
-    failed, is uncertain or nobody heard (e.g. Whisper misheard a name, or the checks were off). Each acceptance holds
+    failed, is uncertain or nobody heard (e.g. a name was misheard, or the checks were off). Each acceptance holds
     for the take that the request names, and only while the line has it with the check state named. `accepted`: the
     uids accepted now, `already`: those whose check was satisfied already. 409 with `refused` {uid: why}, and nothing
     changed, while one of them has another take or check state now or a take that cannot be accepted."""
@@ -2480,7 +2480,7 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
 
 @app.get("/api/chunks/{uid}/check_review")
 async def chunk_check_review(uid: str):
-    """CLAUDE CODE: A line's clip check result, word by word against what Whisper heard."""
+    """CLAUDE CODE: A line's clip check result, word by word against what speech recognition heard."""
     review, error = project_manager.clip_review(uid)
     if review is None:
         raise HTTPException(status_code=400, detail=error)

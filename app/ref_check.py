@@ -10,110 +10,16 @@ import difflib
 import functools
 import os
 import re
-import threading
 
 import config_store
-import devices
-import spoken_forms
-
-ASR_MODEL = "openai/whisper-large-v3-turbo"
-# On CPU, because during persona generation the GPU already holds the
-# VoiceDesign model and part of the LLM, and during rendering the TTS model.
-ASR_DEVICE = devices.CPU
+import tinyasr
 
 # CLAUDE CODE: The stress marks of a Cyrillic word, which are no letters of it, and the letters that a grave
 # accent makes of "е" and "и" in composed text.
 STRESS = "\u0300\u0301"
 WITHOUT_STRESS = str.maketrans("\u0450\u045d", "еи", STRESS)
 
-_asr = None  # (processor, model, settings of model.generate that allow digits, those that spell numbers out)
-_asr_lock = threading.Lock()
-
-
-def spelled_numbers(tokenizer, default):
-    """The settings of model.generate that make Whisper spell numbers out; `default`: the token ids it suppresses anyway.
-
-    CLAUDE CODE: Whisper writes spoken numbers as digits ("426-й"), while script
-    text spells them out ("четыреста двадцать шестой"). Suppressing every token
-    with a digit makes it spell numbers out too (WhisperX's suppress_numerals
-    does the same). The signs of numbers (spoken_forms.NUMBER_SIGNS) go with the
-    digits: left with the sign alone, Whisper writes "$ate dollars" for "$8" or
-    loops on "$.". The tokens are bytes (in the characters of bytes_to_unicode),
-    so a sign can be written by the tokens of its bytes, with or without the
-    space before it: those are parts of other characters too, so only each such
-    sequence is forbidden.
-    """
-    from transformers.models.whisper.tokenization_whisper import bytes_to_unicode
-
-    vocab, table = tokenizer.get_vocab(), bytes_to_unicode()
-    unwanted = set(default)
-    for token, i in vocab.items():
-        if any(ch.isdigit() or ch in spoken_forms.NUMBER_SIGNS for ch in tokenizer.convert_tokens_to_string([token])):
-            unwanted.add(i)
-
-    def ways(text):
-        """Every sequence of tokens that writes `text` without one of the unwanted."""
-        if not text:
-            yield []
-        for end in range(1, len(text) + 1):
-            i = vocab.get(text[:end])
-            if i is not None and i not in unwanted:
-                yield from ([i, *rest] for rest in ways(text[end:]))
-
-    signs = ("".join(table[byte] for byte in (space + sign).encode("utf-8"))
-             for sign in sorted(spoken_forms.NUMBER_SIGNS) for space in ("", " "))
-    return {"suppress_tokens": sorted(unwanted), "bad_words_ids": [ids for text in signs for ids in ways(text)]}
-
-
-def _get_asr():
-    # CLAUDE CODE: The model is called directly rather than through a
-    # transformers pipeline, whose audio preprocessing imports torchcodec, and
-    # torchcodec builds that do not match the installed torch fail to load.
-    global _asr
-    with _asr_lock:
-        if _asr is None:
-            import torch
-
-            with devices.loading_a_model:
-                from transformers import WhisperForConditionalGeneration, WhisperProcessor
-
-                print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE.torch_name}) to check clips...")
-                processor = WhisperProcessor.from_pretrained(ASR_MODEL)
-                model = WhisperForConditionalGeneration.from_pretrained(
-                    ASR_MODEL, dtype=getattr(torch, devices.precision(ASR_DEVICE)))
-            # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
-            default = sorted(set(model.generation_config.suppress_tokens or []))
-            _asr = (processor, model.to(ASR_DEVICE.torch_name).eval(), {"suppress_tokens": default},
-                    spelled_numbers(processor.tokenizer, default))
-    return _asr
-
-
-def is_loaded():
-    """Whether this process has loaded Whisper."""
-    return _asr is not None
-
-
-_default_threads = None     # PyTorch's own number, before set_cpu_threads changed it
-
-
-def set_cpu_threads(threads):
-    """Set PyTorch's CPU threads for the following transcriptions (0: PyTorch's default, one per physical core);
-    PyTorch also applies it to threads started later.
-
-    CLAUDE CODE: Measured 2026-12-10 on 40 lines with Drama 3 keeping 30 expert layers
-    in RAM (6-core CPU): Whisper on PyTorch's default 6 threads slowed the render 25%;
-    on 2 threads 7%, and the checks still kept up, so the lines were done 13% sooner."""
-    import torch
-
-    global _default_threads
-    if _default_threads is None:
-        _default_threads = torch.get_num_threads()
-    threads = threads or _default_threads
-    if torch.get_num_threads() != threads:
-        torch.set_num_threads(threads)
-
-
-# CLAUDE CODE: Whisper hears at most 30 s at a time, so a longer clip is heard in
+# CLAUDE CODE: TinyASR hears a piece of audio as a whole, so a longer clip is heard in
 # windows cut at the quietest 50 ms frame (a pause between words) of each span.
 _WINDOW_FRAME_SECONDS = 0.05
 
@@ -137,48 +43,35 @@ def speech_windows(audio, sr, max_seconds=28.0, min_seconds=18.0):
     return windows
 
 
-# CLAUDE CODE: The decoding settings of a hearing (model.generate): "default" for the first hearing of a clip, "second"
-# for the hearing of a clip that the first one heard wrong (clip_check.ClipChecker). The second ones were chosen by
-# measurement on the clips accepted by hand on 2026-12-10 (production/evidence/clip_checks/README.md).
-DECODINGS = {"default": {}, "second": {"num_beams": 5}}
+# CLAUDE CODE: The seconds of silence added at both ends of a window, for the "first" hearing of a clip and for the
+# "second" one of a clip that the first heard wrong (clip_check.ClipChecker). The two mishear different words: of 343
+# good clips the first alone passes 313, both together 320.
+EDGE_SILENCE = {"first": 0.5, "second": 0.0}
 
 
-def transcribe(wav_path, language=None, last_seconds=None, digits=False, decoding="default"):
-    """What Whisper hears in the clip: the whole clip (heard in windows, see
-    speech_windows), or only its last `last_seconds`. `language` is the language's
-    code (config_store.LANGUAGE_CODES); without it Whisper detects the language.
-    Numbers come out spelled as words, unless `digits` lets Whisper write them as digits.
-    `decoding`: a key of DECODINGS.
-
-    CLAUDE CODE: Made to spell out a code such as "KRRJ-1211" or "AL-141-0-CVI-55",
-    Whisper loops on it ("ПЯТЬ-ПЯТЬ-ПЯТЬ..."); with digits allowed it writes the code."""
+def transcribe(wav_path, language, last_seconds=None, hearing="first"):
+    """What TinyASR hears in the clip: the whole clip (heard in windows, see speech_windows), or only its last
+    `last_seconds`. `language` is the language's code (config_store.LANGUAGE_CODES), `hearing` a key of EDGE_SILENCE.
+    Numbers come as digits or as words."""
+    import numpy as np
     import soundfile as sf
-    import torch
-    import torchaudio
+    import soxr
 
-    processor, model, with_digits, spelled = _get_asr()
-    numbers = with_digits if digits else spelled
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     if last_seconds:
         audio = audio[-int(last_seconds * sr):]
-    rate = processor.feature_extractor.sampling_rate
-    texts = []
-    for start, end in speech_windows(audio, sr):
-        waveform = torch.from_numpy(audio[start:end].copy())
-        if sr != rate:
-            waveform = torchaudio.functional.resample(waveform, sr, rate)
-        features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
-        with torch.inference_mode():
-            ids = model.generate(features.to(ASR_DEVICE.torch_name), language=language, task="transcribe",
-                                 **numbers, **DECODINGS[decoding])
-        texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
+    if sr != tinyasr.SAMPLE_RATE:
+        audio = soxr.resample(audio, sr, tinyasr.SAMPLE_RATE)
+    silence = int(EDGE_SILENCE[hearing] * tinyasr.SAMPLE_RATE)
+    texts = [tinyasr.hear(np.pad(audio[start:end], silence), language)
+             for start, end in speech_windows(audio, tinyasr.SAMPLE_RATE)]
     return " ".join(t for t in texts if t)
 
 
-# CLAUDE CODE: Whisper spells numbers out (see spelled_numbers), so digits in the
-# text are spelled out too before the two are compared.
+# CLAUDE CODE: A transcript has a number as digits or as words, so the digits of both texts are spelled out before the
+# two are compared.
 # A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st".
 NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
 # A number written in groups of three digits ("40,000", "200 000"); it is read as one number.
@@ -237,7 +130,7 @@ def spell_numbers(text, language):
     return NUMBER.sub(spell_or_keep, text)
 
 
-# CLAUDE CODE: Whisper writes the Latin words of a Russian clip in Cyrillic ("Pax Imperialis" ->
+# CLAUDE CODE: A transcript has the Latin words of a Russian clip in Cyrillic ("Pax Imperialis" ->
 # "пакс империалис"), so Latin letters in Russian text are compared as Russian usually reads
 # them. The comparisons are fuzzy, so a close reading is enough.
 _LATIN_SOUNDS = {"sch": "ш", "tch": "ч", "sh": "ш", "ch": "х", "ph": "ф", "th": "т", "qu": "кв", "ck": "к",
@@ -271,7 +164,7 @@ def _normalize(text, language=None, spell=True):
     text = spell_numbers(text, language) if language and spell else str(text or "")
     text = text.lower().replace("\u0451", "\u0435").replace("+", "").translate(WITHOUT_STRESS)
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
-    # "Винде'канна") joins it; Whisper writes such a word as one.
+    # "Винде'канна") joins it; a transcript has such a word as one.
     text = re.sub(r"(?<=\w)['\u2019\u02bc](?=\w)", "", text)
     if language == "Russian":
         text = latin_to_cyrillic(text)

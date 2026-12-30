@@ -4,7 +4,7 @@ this file rebuilds from chunks.json, the clip files and the pause settings, with
 <python> -B qualification/g6_exports.py [--books DIR] [--models DIR] [--work DIR] [CASE...]
 
 Without --books (finished projects in DIR/book1..book4/alexandria, which are only read) the cases run on a book of their
-own with fake model servers; `spoiled` also needs --models (Whisper in DIR/huggingface) and ffmpeg.
+own with fake model servers; `spoiled` also needs --models (TinyASR in DIR/huggingface) and ffmpeg.
 
 The rules of the timeline:
   1. A line without a letter or digit gives no audio and no pause; a scene break behind it stands behind the line before.
@@ -408,7 +408,7 @@ def case_gates(check, fakes, work):
     app = make_project(fakes, work / "root", "headings", {2: "Томский"}, checks=True)
     app.wait(app.start_render())
     bad = line_with(app, paragraph(2))
-    check("the fake Whisper fails the clip of one line", [r["check"]["state"] for r in app.lines()
+    check("the fake hearing fails the clip of one line", [r["check"]["state"] for r in app.lines()
                                                            if r["check"]["state"] not in ("passed", "exempt")], ["failed"])
 
     print("  -- a failed clip and a preview", flush=True)
@@ -488,11 +488,11 @@ def case_gates(check, fakes, work):
     check("an old take and state cannot be accepted for it", accept(app, bad).status_code, 409)
 
 
-# --- Without Whisper ---------------------------------------------------------------------------------------------------
+# --- Without TinyASR ---------------------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def real_whisper(hub):
-    """Apps started within take Whisper from the Hugging Face folder `hub` instead of the fake of the runner."""
+def real_hearing(hub):
+    """Apps started within hear with TinyASR from the Hugging Face folder `hub`, not with the fake of the runner."""
     before = {name: os.environ.get(name) for name in ("PYTHONPATH", "HF_HOME")}
     os.environ.pop("PYTHONPATH", None)
     os.environ["HF_HOME"] = str(hub)
@@ -515,10 +515,10 @@ def settled(app, seconds=900):
 
 
 @speaking
-def case_whisper_down(check, fakes, work):
-    """The app's own Whisper finds no model: nothing that nobody heard goes into a final."""
+def case_hearing_down(check, fakes, work):
+    """The app's own TinyASR finds no model: nothing that nobody heard goes into a final."""
     (work / "no-models").mkdir()
-    with real_whisper(work / "no-models"):
+    with real_hearing(work / "no-models"):
         app = make_project(fakes, work / "root", "plain", checks=True)
         job = app.wait(app.start_render())
         rows = settled(app, 120)
@@ -606,7 +606,7 @@ def finals_of(name):
     return case
 
 
-# --- Spoiled clips, judged by the real Whisper ------------------------------------------------------------------------
+# --- Spoiled clips, judged by the real TinyASR ------------------------------------------------------------------------
 
 def ffmpeg(*args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
@@ -672,15 +672,15 @@ SPOILED = [("book1", "render", "whole line", "Russian", {}),
            ("book3", "place", "ending", "Russian", {}),
            ("book2", "place", "ending", "English", {}),
            ("book4", "place", "ending", "English", {})]
-# What the app says it finds. A repeated phrase is often written once by Whisper, and nothing claims to find clipping.
+# What the app says it finds. A repeated phrase may be written once by speech recognition, and nothing claims to find clipping.
 MUST_NOT_PASS = ("cut short", "silent", "other words")
 
 
 @speaking
 def case_spoiled(check, fakes, work):
-    """Clipped, repeated, cut short, silent and wrong clips made from good ones, heard by the real Whisper on the CPU."""
+    """Clipped, repeated, cut short, silent and wrong clips made from good ones, heard by the real TinyASR on the CPU."""
     table = []
-    with real_whisper(MODELS / "huggingface"):
+    with real_hearing(MODELS / "huggingface"):
         for number, (name, way, policy, language, tts) in enumerate(SPOILED):
             print(f"  -- {name}, {language}, {policy} check", flush=True)
             folder = work / f"{number}-{name}"
@@ -753,7 +753,7 @@ def main():
     given, rest = parser.parse_known_args()
     sys.argv[1:] = rest
     BOOKS, MODELS = given.books and given.books.resolve(), given.models and given.models.resolve()
-    cases = {"timeline": case_timeline, "gates": case_gates, "whisper_down": case_whisper_down}
+    cases = {"timeline": case_timeline, "gates": case_gates, "hearing_down": case_hearing_down}
     if BOOKS:
         cases.update({name: finals_of(name) for name in NAMES})
         if MODELS:

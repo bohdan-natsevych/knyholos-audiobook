@@ -54,9 +54,13 @@ qwen-tts 0.1.1, FastAPI 0.128.0, soundfile 0.13.1, ffmpeg 9.1. llama.cpp b13559 
 audio.cpp v0.9.8 with Drama 3 (Q4_K_S) and Qwen3-TTS 1.7B VoiceDesign (bf16); Qwen3-TTS 1.7B Base and CustomVoice in the app;
 Whisper large-v3-turbo on the CPU.
 
+Since 2026-12-30 TinyASR hears the clips in place of Whisper (model `en-ru-uk`, wasmtime 51.0.0, soxr 1.1.0). Run again with it: G1,
+G2 and G5 with fake servers, G6 without the four books, and 601 clips with the real TinyASR
+([G6](G6.md#the-clip-check-with-tinyasr)). Not run again: the books, and the parts of G2 and G5 with real engines.
+
 ## Limits found
 
-1. The clip check hears words only. Loud distortion passed every time, a repeated clip or ending often passed ([G6](G6.md)).
+1. The clip check hears words only. Loud distortion mostly passes, a repeated ending sometimes ([G6](G6.md#the-clip-check-with-tinyasr)).
 2. The books are short (900 to 2,100 words). A long book was not rendered.
 3. Voices designed with a speaker's excited lines can be too high for their description ([russian_stories](russian_stories.md)).
 4. An upload of another book keeps the M4B cover of the one before (read in the code, not run; [G1](G1.md)).

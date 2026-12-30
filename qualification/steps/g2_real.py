@@ -1,7 +1,7 @@
 """Step file of notebook_run.py, the real part of G2 (g2_settings.py --real runs it): one Russian line by Drama 3 and one
 English line by Qwen3-TTS Base, both with the supplied references, each after a cold start of its model and after a reload.
 Capabilities, settings, routes, /api/runtime, the check of the clip and the logs must name the same language, engine and
-device, and Whisper must hear the words of the line. A stopped Drama 3 must fail the render by name. Needs Step 1 and Step 3.
+device, and TinyASR must hear the words of the line. A stopped Drama 3 must fail the render by name. Needs Step 1 and Step 3.
 The results go to WORK/g2_real.json; it fails when a check failed."""
 import hashlib
 import re
@@ -56,7 +56,7 @@ def check_line(what, language, engine, policy):
     check(f"{what}: its check", [verdict.get(key) for key in ("state", "language", "policy")], ["passed", language, policy])
     said, heard = words(line["text"]), words(verdict.get("heard") or "")
     missing = [word for word in said if word not in heard]
-    check(f"{what}: Whisper heard the words of the line, but for one at most ({missing})", len(missing) <= 1)
+    check(f"{what}: TinyASR heard the words of the line, but for one at most ({missing})", len(missing) <= 1)
     if line.get("audio_path"):
         clip = (ROOT / line["audio_path"]).read_bytes()
         kept = ROOT.parent / "g2_real" / f"{len(clips)}_{language}_{engine}.wav"

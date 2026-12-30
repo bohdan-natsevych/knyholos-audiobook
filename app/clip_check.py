@@ -1,12 +1,12 @@
 """CLAUDE CODE: Check that a rendered clip speaks its line, to the end.
 
 A TTS model can end a clip before the end of its line (sampling can emit the
-end-of-speech token early, more often on long lines). Whisper transcribes the
+end-of-speech token early, more often on long lines). TinyASR transcribes the
 last seconds of each clip on the CPU while the GPU keeps rendering; a clip
 whose last words are not heard fails its check, so the render retries it and
 a final export refuses it until a new take passes or this one is accepted in the Editor.
 
-Drama 3 clips get the whole-line check instead (whole=True, policy "whole_line"): Whisper hears the
+Drama 3 clips get the whole-line check instead (whole=True, policy "whole_line"): TinyASR hears the
 whole clip, which also catches skipped words, repeated phrases and drawn-out
 sounds or silences that keep the line's ending (whole_line_problem).
 """
@@ -26,19 +26,19 @@ import ref_check
 import spoken_forms
 
 # Under the ending policy, lines with fewer words are not checked: they practically
-# never end early, and Whisper is unreliable on sub-second clips. The whole-line
+# never end early, and speech recognition is unreliable on sub-second clips. The whole-line
 # policy checks every line with a word.
 MIN_WORDS = 3
-# The line's ending is its last TAIL_WORDS words. Whisper writes numbers as
-# digits and mishears invented names, so words are compared fuzzily.
+# The line's ending is its last TAIL_WORDS words. A transcript has numbers as
+# digits and invented names misheard, so words are compared fuzzily.
 TAIL_WORDS = 4
 TAIL_MATCH = 0.7
 LAST_WORD_MATCH = 0.6
-# Whisper sometimes returns only the last phrase of a window, so a clip that ends early in the first window is heard
+# A transcript sometimes lacks a part of a window, so a clip that ends early in the first window is heard
 # again in the second before it fails; any other result of the first window is final.
 TAIL_WINDOWS_SECONDS = (20, 12)
 # Whole-line check: share of the line's words that must be heard; most words
-# heard (times the line's words, plus a few Whisper may add); and the slowest
+# heard (times the line's words, plus a few that a transcript may add); and the slowest
 # speech that is not drawn out (characters per second, plus slack for pauses).
 WHOLE_MIN_COVERAGE = 0.85
 MAX_EXTRA_WORDS = (1.25, 2)
@@ -47,14 +47,14 @@ SLACK_SECONDS = 3.0
 # Words heard in one place that are not in the line: Drama 3 loops back to an
 # earlier phrase or speaks a junk word (e.g. before an invented name). A run of
 # REPEAT_RUN_WORDS such words fails the clip; inside the line, so does a single
-# one of at least JUNK_WORD_LETTERS letters (Whisper's own slips are short
+# one of at least JUNK_WORD_LETTERS letters (the slips of a transcript are short
 # function words, or a sign-off after the end of the clip). A single added number or negation is a protected word.
 REPEAT_RUN_WORDS = 3
 JUNK_WORD_LETTERS = 3
 # Line words not heard in one place inside the line: a dropped phrase fails the
 # clip even when coverage stays above WHOLE_MIN_COVERAGE (e.g. Drama 3 re-reads
-# the text before a mid-sentence cut instead of the words after it, and Whisper
-# writes the repeat once). Laughter ("ха-ха") that Whisper does not write and a
+# the text before a mid-sentence cut instead of the words after it, and the
+# transcript has the repeat once). Laughter ("ха-ха") that a transcript leaves out and a
 # hyphenated name heard as one word stay below DROPPED_RUN_LETTERS or match.
 DROPPED_RUN_WORDS = 2
 DROPPED_RUN_LETTERS = 8
@@ -72,10 +72,9 @@ FOREIGN_LETTERS = (0.5, 1.5, 3)
 FRENCH_MATCH = 0.7
 # Units of a line (_units): an identifier joins letters and digits ("KRRJ-1211", "Альфа-Ро-25", "MP3", three digit
 # groups or more: "8-800-555-35-35"); two digit groups are a pair of numbers, a code when they are no range ("12-12").
-# Whisper cannot write an invented code reliably: it groups the digits its own way or loops on them. So an identifier
+# A transcript is not reliable on an invented code: it groups the digits its own way or loops on them. So an identifier
 # is one unit, said by its letters and digits in order however they are grouped (_letters_span); one that was not
-# heard as written makes the clip uncertain, not failed. Lines with one are heard with digits allowed
-# (ref_check.transcribe); made to spell them, Whisper loops. A number is one unit too (spoken_forms.Num), said by its
+# heard as written makes the clip uncertain, not failed. A number is one unit too (spoken_forms.Num), said by its
 # meaning or by its digits (spoken_forms.says_number); one with another meaning, or a number the line does not have,
 # is a protected word.
 _ID_TOKEN = re.compile(r"\(?[^\W_]+\)?(?:[-\u2010\u2011\u2013/.]\(?[^\W_]+\)?)*")
@@ -85,7 +84,7 @@ _PHONE = re.compile(r"(?<![\w.,-])(?:\+?\d{1,2}[ \u00a0-])?(?:\(\d{3,5}\)|\d{3,5
                     r"(?![\w-])")
 _DIGIT_PAIR = re.compile(r"\d+[-\u2010\u2011\u2013]\d+")
 # Protected words (M10): a negation that the transcript lost or added, or a number that it says with another meaning,
-# reverses or changes the sense of a line whose other words are all heard. Whisper cannot always tell such a word
+# reverses or changes the sense of a line whose other words are all heard. Speech recognition cannot always tell such a word
 # from its neighbours, so the clip is uncertain, not failed. English "n't" and "cannot" stand for "not".
 NEGATIONS = {
     "ru": set("не ни нет нету без безо нельзя никто никого никому никем ником ничто ничего ничему ничем никогда нигде "
@@ -95,7 +94,7 @@ NEGATIONS = {
 _NOT_CONTRACTION = {"en": re.compile(r"n['\u2019]t\b|\bcannot\b", re.IGNORECASE)}
 # The negation that a word stands for: unstressed «ни» sounds as «не» (books mix them up: «кто бы не»), «нету» is «нет».
 _NEGATION_FORMS = {"ru": {"ни": "не", "нету": "нет", "безо": "без"}}
-# A negation glued to the word after it, as Russian writes «не» before many words and Whisper often does, or a
+# A negation glued to the word after it, as Russian writes «не» before many words and a transcript often does, or a
 # negating prefix ("impossible", «безопасный»): it counts where the other text has that word without it
 # (_NEGATION_REST_MATCH alike, a rest under _NEGATION_FUZZY_LETTERS letters the same) and at least
 # _NEGATION_REST_LETTERS letters remain. {prefix: the negation it is}.
@@ -439,7 +438,7 @@ def _compared(expected, heard, language, confirmed=None):
 
     got, got_owners, misheard = _resplit(exp, got, got_owners, exp_letters, got_letters, keeps_meaning)
     # Each unit is one compared word; the heard words in its place count, except in the place of an identifier not
-    # heard: Whisper loops on a code that it cannot write.
+    # heard: speech recognition may loop on a code.
     heard_more = sum(b - a - 1 for p, (a, b, ok) in spans.items()
                      if b > a and (ok or not _is_code(line[p])))
     return _Compared(exp, exp_owners, got, got_owners, misheard, placed, raw_line, raw_heard, lang,
@@ -589,7 +588,7 @@ def _says(unit, stretch, lang):
 
 def _read_again(num, stretch, lang):
     """Whether the words of a heard stretch, read again as one text of the line, are the number `num` in words:
-    Whisper's comma inside a number («сто, двадцать») or a number that the transcript reads otherwise ("point five")."""
+    the transcript's comma inside a number («сто, двадцать») or a number that the transcript reads otherwise ("point five")."""
     return _words_say(num.key, tuple(w for u in stretch for w in u.surface), lang)
 
 
@@ -830,11 +829,6 @@ def needs_check(text, policy):
     return len(_words(text)) >= (MIN_WORDS if policy == "ending" else 1)
 
 
-def has_code(text):
-    """Whether the line has an identifier (find_identifiers): it is heard with digits allowed."""
-    return bool(find_identifiers(text))
-
-
 def _ends_early(compared):
     """The CheckResult "ends early" when the transcript does not end with the line's last words (_ending_heard), None
     else. A unit of the line of which nothing was heard is no heard word: a clip cut before the number at the end of
@@ -909,7 +903,7 @@ def _first_unheard_at_end(exp, got):
 
 def _ending_heard(exp, got):
     """Whether the compared transcript `got` ends with the last words of the compared line `exp`: the line's last word
-    among the last three heard words (Whisper may add a word or two at the end), and its last TAIL_WORDS words like a
+    among the last three heard words (a transcript may add a word or two at the end), and its last TAIL_WORDS words like a
     run of the last heard words."""
     if not exp:
         return True
@@ -1066,7 +1060,7 @@ def _is_protected(word, lang):
 def _without_foreign(compared):
     """(`compared` without the line's foreign words that were heard otherwise and without what was heard in their place,
     the line tokens of these words, without a word heard as French says it (_without_silent_ending)). Foreign words are written in letters that the language's transcripts write in its
-    own alphabet (spoken_forms.Profile.foreign_letters: the Latin words of a Russian line): Whisper's spelling of them
+    own alphabet (spoken_forms.Profile.foreign_letters: the Latin words of a Russian line): the transcript's spelling of them
     cannot be told from other words.
     What was heard in their place: the words of the same differing stretch between the line words around them that were
     heard, no number and no negation, as many as they can be by their letters (FOREIGN_LETTERS); at the end of the line
@@ -1301,20 +1295,20 @@ class WholeClipTranscript(str):
     than the window. Keep that with a stored transcript (chunk["check"]["all_heard"])."""
 
 
-def check_clip(path, text, language, whole=False, decoding="default"):
+def check_clip(path, text, language, whole=False, hearing="first"):
     """(ok, transcript heard, CheckResult or None when ok) for a clip of `text`, spoken in
     `language` (a name in config_store.LANGUAGE_CODES).
 
     whole=False hears the clip's last seconds and checks only its ending (ending_problem); a clip that ends early in
     the first window is heard again in the second (TAIL_WINDOWS_SECONDS), and any other result is final. The transcript
     of a window that covers the clip is a WholeClipTranscript.
-    whole=True hears the whole clip (whole_line_problem). `decoding`: ref_check.DECODINGS."""
+    whole=True hears the whole clip (whole_line_problem). `hearing`: a key of ref_check.EDGE_SILENCE."""
     import soundfile as sf
 
     seconds = sf.info(path).duration
-    digits, code = has_code(text), config_store.LANGUAGE_CODES[language]
+    code = config_store.LANGUAGE_CODES[language]
     if whole:
-        heard = ref_check.transcribe(path, language=code, last_seconds=None, digits=digits, decoding=decoding)
+        heard = ref_check.transcribe(path, language=code, hearing=hearing)
         result = whole_line_problem(text, heard, seconds, language)
         return result is None, heard, result
     heard, result, all_heard = "", None, False
@@ -1322,7 +1316,7 @@ def check_clip(path, text, language, whole=False, decoding="default"):
         if n and seconds <= window:
             break  # this window would hear the same audio again
         all_heard = seconds <= window
-        heard = ref_check.transcribe(path, language=code, last_seconds=window, digits=digits, decoding=decoding)
+        heard = ref_check.transcribe(path, language=code, last_seconds=window, hearing=hearing)
         result = ending_problem(text, heard, language, all_heard)
         if result is None or result["kind"] != "ends early":
             break
@@ -1335,9 +1329,7 @@ class CheckJob:
     chunk["audio_path"]), the `take` (the line's clip_version), the engine of the `route` that rendered it with
     `render_sig`, the `language` it is heard in and the `policy` of that route (routing.Route.check: "ending" or
     "whole_line"). Its result, failure or cancel applies only to a line that still has this take, path and render_sig.
-    `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads while lines are rendered;
-    `second_hearing`: tts.check_second_hearing;
-    `rank`: its place in the queue (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
+    `file`: where the checker reads the clip; `rank`: its place in the queue (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
     uid: str
     path: str
     take: str
@@ -1347,8 +1339,6 @@ class CheckJob:
     render_sig: str | None
     text: str
     file: str = ""
-    threads: int = 0
-    second_hearing: bool = False
     rank: int = 1
     batch: object = field(default=None, compare=False, repr=False)
 
@@ -1365,23 +1355,19 @@ class ClipChecker:
     receives each result (result: the CheckResult of a clip that is not ok), with error set (and ok None) when the
     check itself could not run. on_busy(True) is called when the first clip is submitted, on_busy(False)
     when none is left without a result.
-    CLAUDE CODE: The first hearing decides, unless its job has `second_hearing`: then a take that it finds wrong
-    (hears_again) is heard a second time with the second decoding settings right away, as part of the same check
-    (second_verdict; `hearings` 2), and only a defect heard twice is rendered again. A drop of such a job before the
-    second hearing leaves the take unheard (ok None), since its first hearing alone is no verdict.
+    CLAUDE CODE: A take that the first hearing finds wrong (hears_again) is heard a second time in another way
+    (ref_check.EDGE_SILENCE) right away, as part of the same check (second_verdict; `hearings` 2), and only a defect
+    heard twice is rendered again. A drop of such a job before the second hearing leaves the take unheard (ok None),
+    since its first hearing alone is no verdict.
     confirmed_fn() gives the hearings of identifiers confirmed for the book: a take that passes with them (settled_check)
     is not heard a second time. Its result stays the one without them.
-    rendering_fn(): whether lines are rendered now. Only then a job is limited to its `threads`: with nothing beside it
-    a check may use all cores.
     """
 
-    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None, confirmed_fn=dict,
-                 rendering_fn=lambda: True):
+    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None, confirmed_fn=dict):
         self._on_result = on_result
         self._on_busy = on_busy
         self._check_fn = check_fn
         self._confirmed_fn = confirmed_fn
-        self._rendering_fn = rendering_fn
         self._cond = threading.Condition()
         self._queue = []        # the jobs not begun, guarded by _cond
         self._hearing = None    # the job being checked
@@ -1414,8 +1400,6 @@ class ClipChecker:
                 self._dropped = False
             try:
                 try:
-                    if job.threads:
-                        ref_check.set_cpu_threads(job.threads if self._rendering_fn() else 0)
                     ok, heard, result, hearings = self._hear(job)
                     error = None
                 except Exception as e:
@@ -1432,8 +1416,8 @@ class ClipChecker:
     def _hear(self, job):
         """(ok, heard, CheckResult, hearings) of the take of `job`: one hearing, or two (second_verdict)."""
         whole = job.policy == "whole_line"
-        ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, decoding="default")
-        if ok or not job.second_hearing or not hears_again(result):
+        ok, heard, result = self._check_fn(job.file, job.text, job.language, whole, hearing="first")
+        if ok or not hears_again(result):
             return ok, heard, result, 1
         if result["kind"] == "identifier" and judge(job.text, heard, job.language, whole, self._confirmed_fn(),
                                                     isinstance(heard, WholeClipTranscript)) is None:
@@ -1441,7 +1425,7 @@ class ClipChecker:
         with self._cond:
             if self._dropped:
                 return None, "", None, 1
-        again = self._check_fn(job.file, job.text, job.language, whole, decoding="second")
+        again = self._check_fn(job.file, job.text, job.language, whole, hearing="second")
         return (*second_verdict(result, *again), 2)
 
     def wait(self, cancel_check=None, mine=lambda job: True):

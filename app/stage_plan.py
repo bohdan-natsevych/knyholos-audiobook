@@ -28,7 +28,7 @@ GPU_SERVERS = ("llm", "design", "drama3")
 _SERVER_DOWNLOADS = {"llm": ("llama.cpp", "llm"), "design": ("audio.cpp", "design"), "drama3": ("audio.cpp", "drama3")}
 _ENGINE_DOWNLOADS = {"drama3": _SERVER_DOWNLOADS["drama3"], "qwen_base": ("qwen base",), "qwen_custom": ("qwen custom",)}
 SIZES_GB = {"llama.cpp": 0.8, "llm": 35.2, "audio.cpp": 0.9, "drama3": 24.6, "design": 4.2,
-            "qwen base": 4.3, "qwen custom": 4.3, "qwen design": 4.3, "whisper": 1.6}
+            "qwen base": 4.3, "qwen custom": 4.3, "qwen design": 4.3, "tinyasr": 0.03}
 _UNPACKED_GB = {"llama.cpp": 1.4, "audio.cpp": 1.1}     # beside the zip files, which stay
 
 # The PC that the numbers were measured on: names, not limits. `per_stage`: the most that was in use on it, by what a
@@ -128,12 +128,12 @@ def _stage(name, path, body=None, *, server=None, models=False, unloads=None, do
             "api": {"method": "POST", "path": path, "body": body or {}}}
 
 
-def _design_stage(state, path, body, whisper=()):
-    """`whisper`: ("whisper",) when it hears the clips, which is the name of a download and of a feature."""
-    features = ("qwen_design", *whisper)
+def _design_stage(state, path, body, tinyasr=()):
+    """`tinyasr`: ("tinyasr",) when it hears the clips, which is the name of a download and of a feature."""
+    features = ("qwen_design", *tinyasr)
     if (state or {}).get("design_engine") == "pytorch":     # a model of the app designs
-        return _stage("design", path, body, models=True, unloads=True, downloads=("qwen design", *whisper), features=features)
-    return _stage("design", path, body, server="design", downloads=whisper, features=features)
+        return _stage("design", path, body, models=True, unloads=True, downloads=("qwen design", *tinyasr), features=features)
+    return _stage("design", path, body, server="design", downloads=tinyasr, features=features)
 
 
 def _render_engines(choice, state) -> set[str]:
@@ -170,7 +170,7 @@ def _stages(choice, state, anew, retry) -> dict:
             stages.append(_stage("review", "/api/review_script" + ("_contextual" if contextual else ""),
                                  {"window_size": REVIEW_WINDOW} if contextual else {}, server="llm"))
         stages += [_stage("compile", "/api/generate_personas", personas("compile"), server="llm"),
-                   _design_stage(state, "/api/generate_personas", personas("design"), ("whisper",))]
+                   _design_stage(state, "/api/generate_personas", personas("design"), ("tinyasr",))]
     elif choice["voice_source"] == "designed_once":
         stages.append(_design_stage(state, "/api/voice_design/preview", {
             "description": choice.get("description"), "sample_text": choice.get("sample"), "language": choice["language"]}))
@@ -179,12 +179,12 @@ def _stages(choice, state, anew, retry) -> dict:
     else:
         stages.append(_stage("voice", "/api/save_voice_config", {
             "voices": {narrator: {"type": "custom", "voice": choice.get("preset_voice")}}}))
-    whisper = ("whisper",) if checks else ()
+    tinyasr = ("tinyasr",) if checks else ()
     stages += [_stage("render", "/api/generate_batch_fast", server="drama3" if "drama3" in engines else None,
                       models=bool(engines - {"drama3"}),
-                      downloads=[name for engine in sorted(engines) for name in _ENGINE_DOWNLOADS[engine]] + [*whisper],
-                      features=(*sorted(engines), *whisper)),
-               *([_stage("checks", "/api/check_clips", downloads=whisper, features=whisper)] if checks else []),
+                      downloads=[name for engine in sorted(engines) for name in _ENGINE_DOWNLOADS[engine]] + [*tinyasr],
+                      features=(*sorted(engines), *tinyasr)),
+               *([_stage("checks", "/api/check_clips", downloads=tinyasr, features=tinyasr)] if checks else []),
                _stage("export", "/api/merge", features=("export",))]
     return {stage["name"]: stage for stage in stages}
 
