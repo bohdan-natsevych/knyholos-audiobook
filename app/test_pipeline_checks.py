@@ -23128,6 +23128,14 @@ class ServerProcessTests(unittest.TestCase):
         self.said = process.stdout.readline().strip()
         return process, server_process.identity(process.pid)
 
+    def refused(self, refused_pid, right):
+        """Windows does not open this process with this right, as one that runs as administrator or one of its own."""
+        real = server_process._opened
+
+        def opened(pid, rights):
+            return contextlib.nullcontext() if pid == refused_pid and rights & right else real(pid, rights)
+        return mock.patch.object(server_process, "_opened", opened)
+
     def test_reused_pid_is_not_stopped(self):
         process, record = self.start()
         self.assertEqual(record["pid"], process.pid)
@@ -23169,21 +23177,30 @@ class ServerProcessTests(unittest.TestCase):
 
     def test_a_child_that_cannot_be_ended_is_named(self):
         child = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True); input()"
-        with mock.patch.object(subprocess, "Popen", functools.partial(subprocess.Popen, stdin=subprocess.PIPE)):
-            process, record = self.start(child)
-        self.addCleanup(process.stdin.close)
-        grandchild = server_process.identity(int(self.said))
-        self.addCleanup(server_process.stop, grandchild)
-        real = server_process._opened
+        for refused in ("_TERMINATE", "_QUERY"):        # Windows says when it was started, or not even that
+            with self.subTest(refused):
+                with mock.patch.object(subprocess, "Popen", functools.partial(subprocess.Popen, stdin=subprocess.PIPE)):
+                    process, record = self.start(child)
+                self.addCleanup(process.stdin.close)
+                grandchild = server_process.identity(int(self.said))
+                self.addCleanup(server_process.stop, grandchild)
+                with self.refused(grandchild["pid"], getattr(server_process, refused)):
+                    with self.assertRaisesRegex(PermissionError, rf"PID {grandchild['pid']} \(python"):
+                        server_process.stop(record)
+                self.assertIsNotNone(process.wait(5))       # the rest ended
+                self.assertEqual(server_process.identity(grandchild["pid"]), grandchild)
 
-        def refuses(pid, rights):     # as for a process that runs as administrator
-            refused = pid == grandchild["pid"] and rights & server_process._TERMINATE
-            return contextlib.nullcontext() if refused else real(pid, rights)
-        with mock.patch.object(server_process, "_opened", refuses):
-            with self.assertRaisesRegex(PermissionError, rf"PID {grandchild['pid']} \(python"):
-                server_process.stop(record)
-        self.assertIsNotNone(process.wait(5))       # the rest ended
-        self.assertEqual(server_process.identity(grandchild["pid"]), grandchild)
+    def test_an_older_process_that_cannot_be_opened_is_no_child(self):
+        older, _ = self.start()
+        process, record = self.start()
+        real = server_process.processes
+
+        def reused():       # the parent of `older` ended, and `process` got its PID
+            return [(pid, process.pid if pid == older.pid else parent, name) for pid, parent, name in real()]
+        with self.refused(older.pid, server_process._QUERY), mock.patch.object(server_process, "processes", reused):
+            self.assertTrue(server_process.stop(record))
+        self.assertIsNotNone(process.wait(5))
+        self.assertIsNone(older.poll())
 
     def test_who_listens(self):
         with socket.socket() as server:

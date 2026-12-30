@@ -12,12 +12,20 @@ STOP_WAIT = 30      # seconds that a process gets to end after it was stopped
 
 _QUERY, _SYNCHRONIZE, _TERMINATE = 0x1000, 0x00100000, 0x0001     # access rights
 _STILL_RUNS = 0x102     # WAIT_TIMEOUT
+_ALL_PROCESSES, _TOO_SMALL = 5, 0xC0000004      # SystemProcessInformation, STATUS_INFO_LENGTH_MISMATCH
 
 
 class _ProcessEntry(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
                 ("module", wintypes.DWORD), ("threads", wintypes.DWORD), ("parent", wintypes.DWORD),
                 ("priority", wintypes.LONG), ("flags", wintypes.DWORD), ("name", wintypes.WCHAR * 260)]
+
+
+class _SystemProcess(ctypes.Structure):
+    """The start of SYSTEM_PROCESS_INFORMATION; `next` is the distance to the next one, 0 in the last."""
+    _fields_ = [("next", wintypes.ULONG), ("threads", wintypes.ULONG), ("counts", ctypes.c_ulonglong * 3),
+                ("created", ctypes.c_ulonglong), ("times", ctypes.c_ulonglong * 2), ("name_length", wintypes.ULONG),
+                ("name", ctypes.c_void_p), ("priority", wintypes.LONG), ("pid", ctypes.c_size_t)]
 
 
 @functools.lru_cache(maxsize=None)
@@ -57,6 +65,24 @@ def _runs(handle):
 def _created(handle):
     times = [ctypes.c_ulonglong() for _ in range(4)]
     return times[0].value if _windows().GetProcessTimes(handle, *map(ctypes.byref, times)) else None
+
+
+def _created_unopened(pid):
+    """_created of a process that Windows does not let us open; None when none has the PID or Windows does not say."""
+    query, needed = ctypes.WinDLL("ntdll").NtQuerySystemInformation, wintypes.ULONG(0)
+    query.restype, query.argtypes = wintypes.ULONG, [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    status = _TOO_SMALL
+    while status == _TOO_SMALL:
+        found = ctypes.create_string_buffer(needed.value + 65536)       # others may start between two calls
+        status = query(_ALL_PROCESSES, found, len(found), ctypes.byref(needed))
+    if status:
+        return None
+    at = 0
+    while (process := _SystemProcess.from_buffer(found, at)).pid != pid:
+        if not process.next:
+            return None
+        at += process.next
+    return process.created
 
 
 def _identity(pid, handle):
@@ -133,10 +159,8 @@ def _children(tree, opened, refused):
             if handle:
                 if _created(handle) >= _created(tree[parent]):
                     found[child] = handle
-                continue
-            with _opened(child, _QUERY) as seen:
-                if not seen or _created(seen) >= _created(tree[parent]):
-                    refused[child] = name
+            elif (created := _created_unopened(child)) is None or created >= _created(tree[parent]):
+                refused[child] = name
     return found
 
 
