@@ -133,8 +133,8 @@ class TTSConfig(_Settings):
     # CLAUDE CODE: Whether a take that fails its check, or that the check is uncertain about, is heard a second time with
     # other decoding settings before that counts (clip_check.ClipChecker). It takes about as long as rendering a line.
     check_second_hearing: bool = False
-    # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
-    # the CPU to a TTS server that keeps part of its model in RAM.
+    # CLAUDE CODE: CPU threads for the checks while lines are rendered (0 = PyTorch's default, one per physical core).
+    # Fewer leave the CPU to a TTS server that keeps part of its model in RAM; with no render the checks use the default.
     check_threads: int = Field(default=0, ge=0, le=64)
     batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = Field(default=500, ge=0)  # silence (ms) between different speakers during merge

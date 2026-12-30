@@ -93,16 +93,23 @@ def is_loaded():
     return _asr is not None
 
 
+_default_threads = None     # PyTorch's own number, before set_cpu_threads changed it
+
+
 def set_cpu_threads(threads):
-    """Set PyTorch's CPU threads for the following transcriptions; PyTorch also applies
-    it to threads started later.
+    """Set PyTorch's CPU threads for the following transcriptions (0: PyTorch's default, one per physical core);
+    PyTorch also applies it to threads started later.
 
     CLAUDE CODE: Measured 2026-12-10 on 40 lines with Drama 3 keeping 30 expert layers
     in RAM (6-core CPU): Whisper on PyTorch's default 6 threads slowed the render 25%;
     on 2 threads 7%, and the checks still kept up, so the lines were done 13% sooner."""
     import torch
 
-    if threads and torch.get_num_threads() != threads:
+    global _default_threads
+    if _default_threads is None:
+        _default_threads = torch.get_num_threads()
+    threads = threads or _default_threads
+    if torch.get_num_threads() != threads:
         torch.set_num_threads(threads)
 
 

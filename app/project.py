@@ -596,6 +596,7 @@ class ProjectManager:
         # CLAUDE CODE: The RowSnapshot of each line that a render works on, once per render; and the numbers
         # that say which take of a line began last (guarded by _chunks_lock).
         self._rendering = set()
+        self._passes = 0        # the passes of batch renders under way (_render_pass), also between their groups of lines
         self._orders = itertools.count(1)
         # CLAUDE CODE: {uid: (clip_version, order of its take)} of the clips recorded since the app started.
         self._clip_orders = {}
@@ -630,7 +631,8 @@ class ProjectManager:
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self._check_job_running = None   # the job of the clips that wait for their check
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result, on_busy=self._checks_busy,
-                                                   confirmed_fn=lambda: self._readable_hearings() or {})
+                                                   confirmed_fn=lambda: self._readable_hearings() or {},
+                                                   rendering_fn=self.renders_lines)
 
     def engine_and_settings(self):
         """(the shared TTS engine, the settings it was made from), made anew when config.json has
@@ -3117,6 +3119,20 @@ class ProjectManager:
                 _remove_unless_in_use(self._temp_batch_path(key))
         self._end_and_count(list(ends.values()), results, submit)
 
+    def renders_lines(self):
+        """Whether lines are rendered now; not while a batch render only waits for its clip checks."""
+        return bool(self._passes or self._rendering)
+
+    @contextlib.contextmanager
+    def _render_pass(self):
+        with self._chunks_lock:
+            self._passes += 1
+        try:
+            yield
+        finally:
+            with self._chunks_lock:
+                self._passes -= 1
+
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
         """Render the lines `uids` with first_pass(uids), then re-render those whose clip check failed (with
@@ -3127,7 +3143,8 @@ class ProjectManager:
         Returns first_pass's results (new_results) with what the checks and the retries changed in them.
         """
         config = self._load_config()
-        results = first_pass(uids)
+        with self._render_pass():
+            results = first_pass(uids)
         results["stopped"] = bool(results["cancelled"])
         if self.checks_on():
             self._retry_failed_clips(results, config, batch_size, progress_callback, cancel_check, log)
@@ -3175,8 +3192,9 @@ class ProjectManager:
                 + (", rendering them in halves" if n == passes else ""))
             again = self.new_results(results["checks"])
             try:
-                self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check, attempt=n,
-                                           split_parts=n == passes, results=again, retry_of=retry)
+                with self._render_pass():
+                    self.generate_chunks_batch(failed, batch_size, progress_callback, cancel_check=cancel_check, attempt=n,
+                                               split_parts=n == passes, results=again, retry_of=retry)
             finally:
                 # A line that got no new clip counts by the one that failed, also when another render gave it a newer one.
                 results["clips"].update(again["clips"])

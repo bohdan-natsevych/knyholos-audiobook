@@ -259,7 +259,7 @@
                             <div class="col-md-2">
                                 <label class="form-label">Check CPU Threads</label>
                                 <input type="number" class="form-control" id="check-threads" min="0" max="64" step="1">
-                                <div class="form-text">0 = one per CPU core. Fewer leave the CPU to a TTS server that keeps part of its model in RAM (Drama 3 with CPU expert layers). Applies to the whole app, including local TTS on the CPU.</div>
+                                <div class="form-text">While lines are rendered: 0 = one per CPU core. Fewer leave the CPU to a TTS server that keeps part of its model in RAM (Drama 3 with CPU expert layers). Once nothing is rendered, the checks use one per core. Applies to the whole app, including local TTS on the CPU.</div>
                             </div>
                         </div>
                         <div class="row mb-3">

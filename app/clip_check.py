@@ -1335,7 +1335,7 @@ class CheckJob:
     chunk["audio_path"]), the `take` (the line's clip_version), the engine of the `route` that rendered it with
     `render_sig`, the `language` it is heard in and the `policy` of that route (routing.Route.check: "ending" or
     "whole_line"). Its result, failure or cancel applies only to a line that still has this take, path and render_sig.
-    `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads (0 leaves PyTorch's setting);
+    `file`: where the checker reads the clip; `threads`: ref_check.set_cpu_threads while lines are rendered;
     `second_hearing`: tts.check_second_hearing;
     `rank`: its place in the queue (ClipChecker.submit); `batch`: the render's _Batch (project.py), or None."""
     uid: str
@@ -1371,13 +1371,17 @@ class ClipChecker:
     second hearing leaves the take unheard (ok None), since its first hearing alone is no verdict.
     confirmed_fn() gives the hearings of identifiers confirmed for the book: a take that passes with them (settled_check)
     is not heard a second time. Its result stays the one without them.
+    rendering_fn(): whether lines are rendered now. Only then a job is limited to its `threads`: with nothing beside it
+    a check may use all cores.
     """
 
-    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None, confirmed_fn=dict):
+    def __init__(self, on_result, check_fn=check_clip, on_busy=lambda busy: None, confirmed_fn=dict,
+                 rendering_fn=lambda: True):
         self._on_result = on_result
         self._on_busy = on_busy
         self._check_fn = check_fn
         self._confirmed_fn = confirmed_fn
+        self._rendering_fn = rendering_fn
         self._cond = threading.Condition()
         self._queue = []        # the jobs not begun, guarded by _cond
         self._hearing = None    # the job being checked
@@ -1411,7 +1415,7 @@ class ClipChecker:
             try:
                 try:
                     if job.threads:
-                        ref_check.set_cpu_threads(job.threads)
+                        ref_check.set_cpu_threads(job.threads if self._rendering_fn() else 0)
                     ok, heard, result, hearings = self._hear(job)
                     error = None
                 except Exception as e:
