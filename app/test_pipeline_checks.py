@@ -8826,8 +8826,9 @@ class NumberUnitTests(unittest.TestCase):
             ("English", "It cost him $5.75 to send the letter home.",
              "It cost him five dollars and seventy-five cents to send the letter home.", "pass"),
             ("English", "It cost him $5.75 to send the letter home.", "It cost him five seventy-five to send the letter home.",
-             "pass"),
-            ("English", "The book cost $5.50 at the station shop.", "The book cost five fifty at the station shop.", "pass"),
+             "uncertain"),
+            ("English", "The book cost $5.50 at the station shop.", "The book cost five fifty at the station shop.",
+             "uncertain"),
             ("Russian", "Хлеб стоил 12,50 ₽ в том году.", "Хлеб стоил двенадцать рублей пятьдесят копеек в том году.", "pass"),
             ("English", "It cost him $5.75 to send the letter home.",
              "It cost him five dollars and seventy cents to send the letter home.", "uncertain"),
@@ -9480,10 +9481,9 @@ class GeneratedCheckTests(unittest.TestCase):
 
     def test_money_heard_in_words_and_changed(self):
         """An amount with each sign of money that the check knows, heard in words: as itself it passes; another amount,
-        another currency, the currency or the amount left out never does. An amount with hundredths also passes as its
-        two numbers without any currency ("one eighty-seven" for "$1.87"), as people read it, whatever its sign, unless
-        the two make one number together ("eight hundred ninety-one" for "$800.91" is 891); one without hundredths never
-        does ("$8" heard "eight"). On both kinds of routes."""
+        another currency, the currency or the amount left out never does. An amount with hundredths passes with its
+        currency, also without the name of the hundredth part ("one dollar eighty-seven" for "$1.87"), and never as
+        numbers alone ("one eighty-seven", "one point eight seven"). On both kinds of routes."""
         rng = random.Random(self.SEED)
         frames = {"English": ("She paid {} for the coat at the old market.", "He offered her {} for the watch and left."),
                   "Russian": ("Она отдала {} за пальто на старом рынке.", "Он предложил ей {} за часы и ушёл.")}
@@ -9515,19 +9515,17 @@ class GeneratedCheckTests(unittest.TestCase):
                     bare = amount.rsplit(" ", 1)[0]
                     changed = (said(language, m, whole_names), said(language, n, other[0]), bare,
                                amount.rsplit(" ", 1)[1], "")
-                    numbers_alone = f"{bare} {num2words(cents, lang=config_store.LANGUAGE_CODES[language])}"
-                    # After a number of whole hundreds the hundredths go on as its tens and ones.
-                    readings, merged = (((numbers_alone,), ()) if n % 100 else ((), (numbers_alone,)))
+                    cents_number = num2words(cents, lang=config_store.LANGUAGE_CODES[language])
                     cases = (
                         (f"{sign}{n}", (amount,), changed), (f"{n}{sign}", (amount,), changed),
                         (f"{cents}¢", (said(language, cents, signs["$"][1]),),
                          (said(language, other_cents, signs["$"][1]), said(language, cents, whole_names),
                           said(language, cents, signs["£"][1]), str(cents), "")),
-                        (f"{sign}{n}{point}{cents}", (amount + joiner + part, *readings),
+                        (f"{sign}{n}{point}{cents}", (amount + joiner + part, f"{amount} {cents_number}"),
                          (said(language, m, whole_names) + joiner + part, amount, part, bare + joiner + part,
                           amount + joiner + said(language, other_cents, part_names),
                           amount + joiner + said(language, cents, other_part),
-                          said(language, n, other[0]) + joiner + part, bare, "", *merged)))
+                          said(language, n, other[0]) + joiner + part, bare, "", f"{bare} {cents_number}")))
                     for written, right, changed in cases:
                         line = frame.format(written)
                         for whole in (True, False):
@@ -9541,15 +9539,17 @@ class GeneratedCheckTests(unittest.TestCase):
         self.assertEqual(wrong, [], "amounts heard as themselves that do not pass")
         self.assertEqual(missed, [], "changed amounts that pass")
         for whole in (True, False):
-            for language, frame, written, heard in (("English", "She paid {} for it.", "$8", "eight"),
-                                                    ("Russian", "Она отдала {} за это.", "$8", "восемь")):
-                with self.subTest(language=language, whole=whole):
+            for language, frame, written, heard in (
+                    ("English", "She paid {} for it.", "$8", "eight"),
+                    ("Russian", "Она отдала {} за это.", "$8", "восемь"),
+                    ("English", "She paid {} for it.", "$1.87", "one eighty-seven"),
+                    ("English", "She paid {} for it.", "$1.87", "one point eight seven"),
+                    ("English", "She paid {} for it.", "$1.87", "1.87"),
+                    ("English", "She paid {} for it.", "€1.87", "one eighty-seven"),
+                    ("Russian", "Она отдала {} за это.", "$1,87", "один восемьдесят семь")):
+                with self.subTest(written=written, heard=heard, whole=whole):
                     self.assertEqual(_kind(clip_check.judge(frame.format(written), frame.format(heard), language,
                                                             whole)), "protected word")
-            for heard in ("one eighty-seven", "one point eight seven"):
-                with self.subTest(heard=heard, whole=whole):
-                    self.assertIsNone(clip_check.judge("She paid $1.87 for it.", f"She paid {heard} for it.",
-                                                       "English", whole))
 
     def test_dotted_and_slashed_identifiers_heard_as_themselves_and_changed(self):
         """Dates, versions and codes joined by a dot or a slash, on both kinds of routes, also as a hearing confirmed

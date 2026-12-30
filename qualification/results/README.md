@@ -70,5 +70,5 @@ G2 and G5 with fake servers, G6 without the four books, and 601 clips with the r
 1. Listen to the four books as a whole (names, stress, one voice per speaker), the new chapter headings and the 18 preset
    auditions.
 2. Import one Audacity zip into Audacity.
-3. Decide: should a new book drop the M4B cover; may "$1.87" said without its currency pass the check; keep or render again the
-   three accepted clips that do not say all of their text (book 4 #5 and #7, book 2 #8); plan a check of the sound itself.
+3. Decide: should a new book drop the M4B cover; keep or render again the three accepted clips that do not say all of their
+   text (book 4 #5 and #7, book 2 #8); plan a check of the sound itself.

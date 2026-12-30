@@ -1069,8 +1069,8 @@ def says_number(num, heard, lang):
     """Whether the heard stretch `heard` (normalized words and Nums, in order; a tuple) says the number `num` of the line: the
     same number (key), or, for a number written in digits, its digits in one of their readings (_says_pieces), the
     sign and the marks the same; money with two decimals also by its whole part, its sign and its hundredths with
-    their sign ("five dollars and seventy-five cents"), or by its digits without the sign ("five seventy-five"). A
-    number in words must be heard as the same number (clip_check._says reads its words again)."""
+    their sign ("five dollars and seventy-five cents"). A number in words must be heard as the same number
+    (clip_check._says reads its words again)."""
     prof = PROFILES.get(lang)
     if prof is None:
         return len(heard) == 1 and isinstance(heard[0], Num) and heard[0].key == num.key
@@ -1085,7 +1085,7 @@ def says_number(num, heard, lang):
     money = num.mark in prof.minor_units and re.fullmatch(r"\d+[.,]\d\d", num.digits)
     if money and _says_money(num, heard, prof):
         return True
-    if marks != {num.mark} - {""} and not (money and not marks):
+    if marks != {num.mark} - {""}:
         return False
     timed = num.kind == "time" or num.time
     if timed and len(heard) > 2 and heard[-1] in prof.minute_words and heard[1] in prof.time_words:
