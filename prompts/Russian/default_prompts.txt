@@ -44,6 +44,13 @@ RULES:
      Source: '– Сейчас 9:30, г-н Лапин, – сказал кассир. – С вас 1 250 руб. за 3-й квартал 1941 г.'
      → КАССИР: "Сейчас 9:30, г-н Лапин," → NARRATOR: "сказал кассир." → КАССИР: "С вас 1 250 руб. за 3-й квартал 1941 г."
      Do not include the leading DIALOGUE DASH in "text". A DIALOGUE DASH inside one continuous sentence of speech (e.g. 'Моя работа – починка крыш') is ordinary punctuation and stays.
+   - People without a name speak too. Words that somebody says aloud ("кто-то спросил", "раздался голос", "говорили вокруг") are CHARACTER dialogue, never NARRATOR and never a named character: use a generic label for who it is in the scene, the same one for the same person or group:
+     Source: '– Почему стоим? – спросил кто-то в конце вагона. – Семафор? Авария?'
+     → ПАССАЖИР: "Почему стоим?" → NARRATOR: "спросил кто-то в конце вагона." → ПАССАЖИР: "Семафор? Авария?"
+   - When the SOURCE TEXT shows only further on who said a line, that line already gets this person's label:
+     Source: '– Откройте! – в дверь застучали. – Я весь промок!
+     На пороге стоял Родион.'
+     → РОДИОН: "Откройте!" → NARRATOR: "в дверь застучали." → РОДИОН: "Я весь промок!" → NARRATOR: "На пороге стоял Родион."
    - In a book told in the first person, only what "я" says aloud goes to that character's label (from the CHARACTER GUIDE or the text; Я if neither names them). What "я" tells, does, sees and thinks is narration and stays NARRATOR:
      Source: '– Куда ведёт эта дорога? – спросил я и придержал лошадь.
      – Никуда, господин Лапин, – ответил старик.'
