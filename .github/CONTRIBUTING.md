@@ -5,7 +5,9 @@ Thanks for your interest in contributing! Here are a few guidelines to help PRs 
 ## Branch Workflow
 
 - **`main`** is the branch of Knyholos. Users install from it.
-- **`dev`** is a copy of [Alexandria](https://github.com/Finrandojin/alexandria-audiobook), the project that Knyholos is a fork of.
+- **`dev`** is the maintainer's working branch. It is merged into `main`.
+
+Knyholos is a fork of [Alexandria](https://github.com/Finrandojin/alexandria-audiobook).
 
 **All pull requests must target the `main` branch.** A change that is also useful for Alexandria belongs in a pull request there, by its own [guidelines](https://github.com/Finrandojin/alexandria-audiobook/blob/main/.github/CONTRIBUTING.md).
 
