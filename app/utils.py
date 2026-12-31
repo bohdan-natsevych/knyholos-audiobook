@@ -8,6 +8,7 @@ import sys
 import time
 import tempfile
 import unicodedata
+from urllib.parse import urlsplit
 
 import paths
 
@@ -16,6 +17,23 @@ def is_gemini_model(model_name):
     # CLAUDE CODE: Gemini's OpenAI-compatible API rejects non-OpenAI sampling
     # fields (top_k, min_p, banned_tokens) in extra_body, even when zero.
     return "gemini" in str(model_name or "").lower()
+
+
+def chat_request(client, **request):
+    """The arguments of client.chat.completions.create for this request, without what the client's server rejects.
+    OpenAI and Gemini know only the sampling fields of OpenAI's API; any other server gets the request as it is."""
+    host = urlsplit(str(client.base_url)).hostname or ""
+    openai = host == "api.openai.com" or host.endswith(".api.openai.com")     # the second: a region's, as eu.
+    if "extra_body" in request and (openai or is_gemini_model(request["model"])):
+        request["extra_body"] = {name: value for name, value in request["extra_body"].items()
+                                 if name not in ("top_k", "min_p", "banned_tokens")}
+    if openai:
+        request["max_completion_tokens"] = request.pop("max_tokens")
+        # CLAUDE CODE: The reasoning models (o1, o3-mini, gpt-5, gpt-5-mini...) take no sampling settings.
+        if re.match(r"o\d|gpt-[5-9]", request["model"].lower()):
+            for name in ("temperature", "top_p", "presence_penalty"):
+                request.pop(name, None)
+    return request
 
 
 def file_sha256(path: str) -> str:

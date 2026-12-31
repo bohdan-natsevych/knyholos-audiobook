@@ -17,7 +17,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           corrected_places, count_restored_runs, entry_origins, entry_problems, locate_in_chunks,
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_differences, word_spans, words, words_beyond)
-from utils import (atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker, is_gemini_model,
+from utils import (atomic_json_write, chat_request, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker,
                    lines_lock, multi_voice_or_exit, read_or_exit, read_voices, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
@@ -143,21 +143,22 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
         if attempt:
             stats["retries"] += 1
         try:
-            response = client.chat.completions.create(
+            response = client.chat.completions.create(**chat_request(
+                client,
                 model=model_name,
                 messages=attempt_messages(sys_prompt, user_prompt, rejected_reply, problems),
                 temperature=temperature,
                 top_p=top_p,
                 presence_penalty=presence_penalty,
                 max_tokens=max_tokens,
-                extra_body={} if is_gemini_model(model_name) else {
+                extra_body={
                     k: v for k, v in {
                         "top_k": top_k if top_k else None,
                         "min_p": min_p if min_p else None,
                         "banned_tokens": banned_tokens if banned_tokens else None,
                     }.items() if v is not None
                 }
-            )
+            ))
         except openai.APIError as e:
             _say(f"  Batch {name}: error calling LLM API (attempt {attempt + 1}): {e}")
             # CLAUDE CODE: The rejected reply may have made the prompt too long for

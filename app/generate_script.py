@@ -19,8 +19,8 @@ from paths import config_path, data_dir, data_path
 from script_stages import SCRIPT_SOURCES
 from speaker_checks import undecided_note
 from speaker_names import label_text
-from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, clear_lines_or_exit, fix_mixed_script_speakers,
-                   get_speaker, is_gemini_model, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
+from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, chat_request, clear_lines_or_exit,
+                   fix_mixed_script_speakers, get_speaker, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
                    source_id, without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -382,21 +382,22 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         if attempt:
             stats["retries"] += 1
         try:
-            response = client.chat.completions.create(
+            response = client.chat.completions.create(**chat_request(
+                client,
                 model=model_name,
                 messages=attempt_messages(sys_prompt, user_prompt, rejected_reply, last_problems),
                 temperature=temperature,
                 top_p=top_p,
                 presence_penalty=presence_penalty,
                 max_tokens=max_tokens,
-                extra_body={} if is_gemini_model(model_name) else {
+                extra_body={
                     k: v for k, v in {
                         "top_k": top_k if top_k else None,
                         "min_p": min_p if min_p else None,
                         "banned_tokens": banned_tokens if banned_tokens else None,
                     }.items() if v is not None
                 }
-            )
+            ))
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
             # CLAUDE CODE: The rejected reply may have made the prompt too long for

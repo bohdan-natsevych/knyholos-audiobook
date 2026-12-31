@@ -24,7 +24,7 @@ import re
 from paths import data_path
 from script_check import located_words, words
 from speaker_names import label_text, same_spelling, spelling_key
-from utils import ProjectFileError, atomic_json_write, read_json_object, without_thinking
+from utils import ProjectFileError, atomic_json_write, chat_request, read_json_object, without_thinking
 
 GUIDE_PATH = data_path("character_guide.json")
 
@@ -336,13 +336,14 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
         reply, cut_off = None, False
         for attempt in range(max_retries + 1):
             try:
-                response = client.chat.completions.create(
+                response = client.chat.completions.create(**chat_request(
+                    client,
                     model=model_name,
                     messages=[{"role": "system", "content": "You produce concise JSON only."},
                               {"role": "user", "content": prompt}],
                     temperature=0.2, top_p=0.8, max_tokens=max_tokens,
                     extra_body={"top_k": 20},
-                )
+                ))
             except openai.BadRequestError as e:
                 print(f"  ERROR: the LLM server rejected the section ({e}).")
                 print("  The section is probably larger than the server's context window. Raise the "

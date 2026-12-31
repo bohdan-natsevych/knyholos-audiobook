@@ -97,6 +97,7 @@ class FakeClient:
 
     def __init__(self, reply):
         self.reply = reply
+        self.base_url = "http://llm/v1"
         self.calls = 0
         self.max_tokens = []    # of each request
         self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
@@ -1789,6 +1790,43 @@ class ChapterNumeralTests(unittest.TestCase):
                                 (("I", "-", "II", "-", "M.", "-"), ["I", "II"])):
             with self.subTest(parts):
                 self.assertEqual(self.chapters(*parts), chapters)
+
+
+class ChatRequestTests(unittest.TestCase):
+    """utils.chat_request: what each LLM server gets."""
+    OPENAI = "https://api.openai.com/v1"
+    GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    MESSAGES = [{"role": "user", "content": "Hi"}]
+
+    def request(self, base_url, model, **fields):
+        client = openai.OpenAI(base_url=base_url, api_key="k")
+        self.addCleanup(client.close)
+        return utils.chat_request(client, model=model, messages=self.MESSAGES, max_tokens=100, temperature=0.6, **fields)
+
+    def test_other_servers_get_the_request_as_it_is(self):
+        fields = {"top_p": 0.8, "presence_penalty": 0.0, "extra_body": {"top_k": 20, "min_p": 0.1, "banned_tokens": ["x"]}}
+        for base_url, model in (("http://127.0.0.1:8080/v1", "qwen4-35b-a3b"), ("http://localhost:11434/v1", "gpt-5"),
+                                ("https://openrouter.ai/api/v1", "openai/gpt-5")):
+            with self.subTest(base_url=base_url):
+                self.assertEqual(self.request(base_url, model, **fields), {
+                    "model": model, "messages": self.MESSAGES, "max_tokens": 100, "temperature": 0.6, **fields})
+
+    def test_gemini_gets_no_other_sampling_fields(self):
+        self.assertEqual(self.request(self.GEMINI, "gemini-3-pro", top_p=0.8, extra_body={"top_k": 20}), {
+            "model": "gemini-3-pro", "messages": self.MESSAGES, "max_tokens": 100, "temperature": 0.6, "top_p": 0.8, "extra_body": {}})
+
+    def test_openai_gets_its_own_fields(self):
+        sampling = {"top_p": 0.8, "presence_penalty": 0.0}
+        for base_url in (self.OPENAI, "https://eu.api.openai.com/v1"):
+            for model, kept in (("gpt-4o", {"temperature": 0.6, **sampling}), ("gpt-4.1-mini", {"temperature": 0.6, **sampling}),
+                                ("o3-mini", {}), ("gpt-5", {}), ("gpt-5.4-mini", {})):
+                with self.subTest(base_url=base_url, model=model):
+                    self.assertEqual(self.request(base_url, model, **sampling, extra_body={"top_k": 20, "min_p": 0.1}), {
+                        "model": model, "messages": self.MESSAGES, "max_completion_tokens": 100, "extra_body": {}, **kept})
+
+    def test_a_request_with_few_fields(self):
+        self.assertEqual(self.request(self.OPENAI, "gpt-5"),
+                         {"model": "gpt-5", "messages": self.MESSAGES, "max_completion_tokens": 100})
 
 
 class ScriptGenerationTests(unittest.TestCase):
@@ -3973,7 +4011,7 @@ class ReviewTests(unittest.TestCase):
             return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
                 finish_reason="stop", message=types.SimpleNamespace(content=json.dumps(reply)))])
 
-        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        client = types.SimpleNamespace(base_url="http://llm/v1", chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         state_paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
                  for name in ("REVIEW_PROGRESS_PATH", "REVIEW_RESULT_PATH", "SCRIPT_SOURCES_PATH")}
         elsewhere = tempfile.mkdtemp()
@@ -4733,7 +4771,7 @@ class ReviewRunTests(unittest.TestCase):
         self.write("config.json", {"llm": {"model_name": model}, "language": language,
                                    "generation": {"review_batch_size": 2, "review_parallel": parallel,
                                                   **generation}})
-        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        client = types.SimpleNamespace(base_url="http://llm/v1", chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         out, code = io.StringIO(), 0
         with contextlib.ExitStack() as stack:
             for name, file in (("REVIEW_PROGRESS_PATH", "review_progress.json"),
@@ -5934,7 +5972,7 @@ class PersonaTests(unittest.TestCase):
             return types.SimpleNamespace(choices=[types.SimpleNamespace(
                 message=types.SimpleNamespace(content=content))])
 
-        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        client = types.SimpleNamespace(base_url="http://llm/v1", chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
         script = [{"speaker": "NARRATOR", "text": f"Line {i}."} for i in range(40)] + [
             {"speaker": "NARRATOR", "text": "Filler."},
             {"speaker": "A", "text": "Hello there."},
@@ -20289,6 +20327,30 @@ class PersonaStageTests(ProjectAppCase):
         run = self.run_personas(self.ADVANCED)
         self.assertEqual((run.llm, run.designs), (["ANNA"], self.voice_of("ANNA")))
 
+    def test_the_sample_text_is_what_the_llm_copied(self):
+        """Also a short one, and one with narration after the speaker's own line."""
+        texts = {"ANNA": "Good evening, everyone. She came in.", "BORIS": "You are late again.", "NARRATOR": "It was late."}
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode), mock.patch.object(self, "texts", texts):
+                self.write("voice_config.json", {})
+                run = self.run_personas(*mode)
+                self.assertEqual(run.code, 0, run.output)
+                self.assertEqual({s: v["ref_text"] for s, v in self.read("voice_config.json").items()}, texts)
+
+    def test_a_reply_without_a_sample_text_makes_no_voice(self):
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode):
+                self.write("voice_config.json", {})
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.path("persona_progress.json"))
+                with mock.patch.object(self, "texts", {"ANNA": " "}):
+                    run = self.run_personas(*mode)
+                self.assertEqual((run.code, run.designs), (1, self.voice_of("NARRATOR", "BORIS")), run.output)
+                self.assertRegex(run.output, r"did not get a generated voice: ANNA\.")
+                # The next run asks the LLM for this persona only.
+                run = self.run_personas(*mode)
+                self.assertEqual((run.code, run.llm, run.designs), (0, ["ANNA"], self.voice_of("ANNA")), run.output)
+
     def test_discovery_goes_on_where_it_stopped(self):
         discoveries = []
         real = generate_personas._chat
@@ -20327,30 +20389,6 @@ class PersonaStageTests(ProjectAppCase):
         self.run_personas(self.ADVANCED, "--compile-only", "--speakers", "ANNA")
         self.assertFalse(self.status()["compile_current"])
         run = self.run_personas(self.ADVANCED, "--design-only")
-    def test_the_sample_text_is_what_the_llm_copied(self):
-        """Also a short one, and one with narration after the speaker's own line."""
-        texts = {"ANNA": "Good evening, everyone. She came in.", "BORIS": "You are late again.", "NARRATOR": "It was late."}
-        for mode in ((), (self.ADVANCED,)):
-            with self.subTest(mode), mock.patch.object(self, "texts", texts):
-                self.write("voice_config.json", {})
-                run = self.run_personas(*mode)
-                self.assertEqual(run.code, 0, run.output)
-                self.assertEqual({s: v["ref_text"] for s, v in self.read("voice_config.json").items()}, texts)
-
-    def test_a_reply_without_a_sample_text_makes_no_voice(self):
-        for mode in ((), (self.ADVANCED,)):
-            with self.subTest(mode):
-                self.write("voice_config.json", {})
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(self.path("persona_progress.json"))
-                with mock.patch.object(self, "texts", {"ANNA": " "}):
-                    run = self.run_personas(*mode)
-                self.assertEqual((run.code, run.designs), (1, self.voice_of("NARRATOR", "BORIS")), run.output)
-                self.assertRegex(run.output, r"did not get a generated voice: ANNA\.")
-                # The next run asks the LLM for this persona only.
-                run = self.run_personas(*mode)
-                self.assertEqual((run.code, run.llm, run.designs), (0, ["ANNA"], self.voice_of("ANNA")), run.output)
-
         self.assertIn("stale (there is none for NARRATOR, BORIS): compile again", run.output)
         self.assertEqual(self.run_personas(self.ADVANCED, "--design-only", "--speakers", "ANNA").designs,
                          ["The voice of ANNA."])

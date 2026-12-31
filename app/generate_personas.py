@@ -18,7 +18,7 @@ import persona_stages
 import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
-from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, file_lock, get_speaker,
+from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, chat_request, file_lock, get_speaker,
                    multi_voice_or_exit, read_narration, read_or_exit, read_voices)
 from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
@@ -33,7 +33,7 @@ def _chat(client, max_retries=2, **kwargs):
     """chat.completions.create with retries; raises LLMUnavailableError when the API keeps failing."""
     for attempt in range(max_retries + 1):
         try:
-            return client.chat.completions.create(**kwargs)
+            return client.chat.completions.create(**chat_request(client, **kwargs))
         except openai.APIError as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
             if attempt == max_retries:
@@ -154,7 +154,8 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
     )
 
     try:
-        response = client.chat.completions.create(
+        response = client.chat.completions.create(**chat_request(
+            client,
             model=model_name,
             messages=[
                 {"role": "system", "content": "You are a precise casting director. You output ONLY valid JSON."},
@@ -162,7 +163,7 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
             ],
             temperature=0.1,
             max_tokens=max(1500, len(speakers_info) * 80),
-        )
+        ))
         result = extract_json_object(response.choices[0].message.content.strip())
         if isinstance(result, dict):
             # Normalize keys and values to match exact input names casing
