@@ -22,7 +22,7 @@ from utils import ProjectFileError, project_book, read_json_object, read_narrati
 LINES_FILE = "persona_lines.json"
 PROGRESS_FILE = "persona_progress.json"
 # CLAUDE CODE: Raise it when the requests change in a way that no setting shows (their text, temperature or form).
-REQUESTS_VERSION = 1
+REQUESTS_VERSION = 2
 
 
 def _digest(value) -> str:

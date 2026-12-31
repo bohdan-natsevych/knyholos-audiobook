@@ -144,7 +144,8 @@ class Fakes:
             return self._script(prompt.rsplit("SOURCE TEXT:\n", 1)[1])
         if "Allowed speaker labels:" in prompt:
             return {}
-        return {"description": "Male, about 40, low-pitched, calm.", "voice_traits": "Low-pitched.", "ref_choice": 1}
+        return {"description": "Male, about 40, low-pitched, calm.", "voice_traits": "Low-pitched.",
+                "ref_text": "It is good to see all of you here again."}
 
     def _script(self, chunk):
         """The rows of the expected script that this part of a book holds."""

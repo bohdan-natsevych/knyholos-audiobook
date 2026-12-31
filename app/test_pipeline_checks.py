@@ -5893,9 +5893,6 @@ class PersonaTests(unittest.TestCase):
         reply = {name: {"features": [name], "sample_lines": [0, 1, 2, 3]} for name, _ in lines}
         self.assertEqual(self._discover(reply, lines)[0], {name: ([name], [text]) for name, text in lines})
         self.assertEqual(self._discover({"I": {"features": ["x"]}}, lines[3:])[0], {})
-        script = [{"speaker": "Я", "text": "Я пришёл один, и никто меня не встретил на пустой станции. " * 8}]
-        candidates, from_narration = generate_personas.ref_candidates([script[0]["text"]], script, "Я")
-        self.assertTrue(candidates and not from_narration)
 
     def test_the_guide_keeps_people_with_one_surname_apart(self):
         guide = {"MR. HOLMES": {"label": "MR. HOLMES", "also_called": ["Holmes"]},
@@ -5960,10 +5957,24 @@ class PersonaTests(unittest.TestCase):
             {"name": "ANNA", "sample_lines": ["Hello there."]}, None, {"gender": "female", "about": "innkeeper"})
         self.assertIn("innkeeper", prompt)
         self.assertIn("voice_traits", prompt)
-        prompt = generate_personas._compile_character_prompt(
-            {"name": "ANNA"}, persona_prompts.load("Russian")[2], None, "1. A calm passage.")
-        self.assertIn("ref_choice", prompt)
-        self.assertIn("1. A calm passage.", prompt)
+
+    def test_the_llm_is_asked_for_the_sample_text_and_never_for_an_accent(self):
+        ref = {"name": "ANNA", "sample_lines": ["Hello there."]}
+        compiles = {"built in": generate_personas._compile_character_prompt(ref)}
+        for language in config_store.CAPABILITIES["languages"]:
+            _, basic, advanced = persona_prompts.load(language)
+            compiles[f"{language}, basic"] = basic.format(speaker="ANNA", narrator_context="She said.", sample_lines="Hello there.")
+            compiles[f"{language}, advanced"] = generate_personas._compile_character_prompt(ref, advanced)
+        discovery = generate_personas._build_batch_discovery_prompt(0, [{"speaker": "ANNA", "text": "Hello there."}], ["ANNA"])
+        for name, prompt in {**compiles, "discovery": discovery}.items():
+            with self.subTest(name):
+                self.assertIn("Hello there.", prompt)
+                self.assertNotRegex(prompt, "(?i)accent|dialect")
+        for name, prompt in compiles.items():
+            with self.subTest(name):
+                rule = next(line for line in prompt.splitlines() if re.match(r"- '?ref_text'?: ", line))
+                self.assertIn("260-340 characters copied word for word", rule)
+                self.assertNotRegex(rule, "narration|shorter|seconds of speech|original language|translate")
 
     def test_only_stable_traits_become_the_character_style(self):
         root = tempfile.mkdtemp()
@@ -6207,58 +6218,6 @@ class PersonaTests(unittest.TestCase):
         context = generate_personas._collect_narrator_context(script, "ОФИЦЕР", 4)
         self.assertEqual(context, ["произнесла в тревоге одна из младших офицеров.", "Before 3.", "Before 2.",
                                    "У неё не было доступа к карте."])
-
-    def test_reference_passages_come_from_the_book_and_the_llm_chooses_by_number(self):
-        third = generate_personas.REF_TEXT_MIN_CHARS // 3 + 1
-        lines = [f"{n} " + "ж" * (third - 2) for n in "абвгде"]
-        candidates, from_narration = generate_personas.ref_candidates(lines, [], "A")
-        # Neighbouring lines joined into passages that share no line.
-        self.assertFalse(from_narration)
-        self.assertEqual(len(candidates), 2)
-        self.assertTrue(candidates[0].startswith("а ") and candidates[1].startswith("г "))
-        self.assertTrue(all(generate_personas.REF_TEXT_MIN_CHARS <= len(c) <= generate_personas.REF_TEXT_MAX_CHARS
-                            for c in candidates))
-        self.assertIn("2. г ", generate_personas.format_ref_candidates(candidates, from_narration))
-        self.assertEqual(generate_personas.chosen_ref_text({"ref_choice": "2"}, candidates, lines), candidates[1])
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(generate_personas.chosen_ref_text({"ref_choice": 7}, candidates, lines), candidates[0])
-            self.assertEqual(generate_personas.chosen_ref_text(None, candidates, lines), candidates[0])
-        # A prompt that still asks for the text itself: a copied text is kept.
-        self.assertEqual(generate_personas.chosen_ref_text({"ref_text": candidates[1]}, candidates, lines),
-                         candidates[1])
-
-    def test_reference_passages_with_codes_or_digits_are_offered_last(self):
-        fill = "ж" * (generate_personas.REF_TEXT_MIN_CHARS - 5)
-        lines = [f"Код KRRJ-1211 {fill}", f"Первый {fill}", f"Глава 23 {fill}", f"Второй {fill}"]
-        candidates, _ = generate_personas.ref_candidates(lines, [], "A")
-        self.assertEqual([c.split()[0] for c in candidates], ["Первый", "Второй", "Код", "Глава"])
-        # Latin letters alone are a Latin book's text, not a code.
-        self.assertFalse(generate_personas._hard_to_hear("The name of the maker, no doubt."))
-        self.assertFalse(generate_personas._hard_to_hear("A naïve question, no doubt."))
-        self.assertTrue(generate_personas._hard_to_hear("Пакс империалис, pax imperialis."))
-        # Only as many as the limit, the easy ones kept.
-        candidates, _ = generate_personas.ref_candidates(lines, [], "A", limit=3)
-        self.assertEqual([c.split()[0] for c in candidates], ["Первый", "Второй", "Код"])
-
-    def test_a_speaker_of_few_words_gets_narration_passages_from_their_scenes(self):
-        narration = ["Юный голос, услышав который она закрыла глаза. " * 3, "Тени танцевали во мгле. " * 6]
-        script = ([{"speaker": "NARRATOR", "text": "Она не могла разжать их."},
-                   {"speaker": "ПРИЗРАК", "text": "– Джая,"}]
-                  + [{"speaker": "NARRATOR", "text": t} for t in narration]
-                  + [{"speaker": "ДЖАЯ", "text": "Нет."}, {"speaker": "NARRATOR", "text": "Конец сцены. " * 30}])
-        candidates, from_narration = generate_personas.ref_candidates(["– Джая,"], script, "ПРИЗРАК")
-        self.assertTrue(from_narration)
-        # The nearest narration first: the run right after the line, then the one after the next speaker.
-        self.assertEqual(candidates, [" ".join(" ".join(t.split()) for t in narration),
-                                      generate_personas.shorten_ref_text("Конец сцены. " * 30, 340)])
-        self.assertIn("narration passages", generate_personas.format_ref_candidates(candidates, True))
-        self.assertEqual(generate_personas.ref_candidates(["Да."], [{"speaker": "A", "text": "Да."}], "A"), ([], True))
-        self.assertIn("answer 0", generate_personas.format_ref_candidates([], True))
-
-    def test_ref_text_may_span_two_lines(self):
-        half = generate_personas.REF_TEXT_MIN_CHARS // 2
-        a, b = "а" * half + ".", "б" * half + "."
-        self.assertEqual(generate_personas._checked_ref_text(a + " " + b, [a, b, "Нет."]), a + " " + b)
 
 
 class TaskLogTests(unittest.TestCase):
@@ -11376,7 +11335,7 @@ class LanguageProfileTests(unittest.TestCase):
     OWN = {"system_prompt": "Script.", "user_prompt": "{context}\nSOURCE TEXT:\n{chunk}",
            "review_system_prompt": "Review.", "review_user_prompt": "{context}\nENTRIES:\n{batch}",
            "persona_system_prompt": "Persona.", "persona_user_prompt": "Basic.",
-           "persona_advanced_prompt": "Compile {character_ref} {ref_candidates}"}
+           "persona_advanced_prompt": "Compile {character_ref}"}
 
     def setUp(self):
         self.root = _fresh_data_dir(self)
@@ -19781,8 +19740,8 @@ class PersonaStageTests(ProjectAppCase):
             "prompts": prompts or {},
             "generation": {"character_guide_section_chars": 0, "persona_voice_takes": 1, **generation}})
 
-    # What the LLM says of a speaker's voice.
-    descriptions = {}
+    # What the LLM says of a speaker's voice, and the sample text that it copies.
+    descriptions, texts = {}, {}
 
     def run_personas(self, *arguments, llm=True, design=lambda description: None, at_start=lambda: None):
         """A run of generate_personas.py: `code`, `output`, `llm` (what it asked the LLM: "discover" or the
@@ -19802,7 +19761,7 @@ class PersonaStageTests(ProjectAppCase):
             run.llm.append(next(filter(None, re.search(
                 r'"name": "([^"]+)"|by character \'([^\']+)\'|SPEAKER: (\S+)', prompt).groups())))
             description = self.descriptions.get(run.llm[-1], f"The voice of {run.llm[-1]}.")
-            return json.dumps({"description": description, "ref_choice": 1,
+            return json.dumps({"description": description, "ref_text": self.texts.get(run.llm[-1], "Good evening, everyone."),
                                "voice_traits": "Calm."}), "stop"
 
         def take(engine, description, sample_text, **kwargs):
@@ -19883,9 +19842,9 @@ class PersonaStageTests(ProjectAppCase):
         self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
         samples, real = {}, generate_personas.compile_from_samples
 
-        def compile_from_samples(speaker, script, lines, *args, **kwargs):
+        def compile_from_samples(speaker, lines, *args, **kwargs):
             samples[speaker] = [line for line in lines if line]
-            return real(speaker, script, lines, *args, **kwargs)
+            return real(speaker, lines, *args, **kwargs)
         with mock.patch.object(generate_personas, "compile_from_samples", compile_from_samples):
             self.assertEqual(self.run_personas().code, 0)
         self.assertEqual(samples["ANNA"], ["Good evening, everyone."])
@@ -19949,7 +19908,7 @@ class PersonaStageTests(ProjectAppCase):
     def test_each_input_change_redoes_only_its_stage(self):
         own = {"type": "clone", "ref_audio": "clone_voices/mine.wav", "ref_text": "Mine.", "ref_language": "English"}
         _write_tone(self.path("clone_voices/mine.wav"))
-        prompts = {"persona_advanced_prompt": "SPEAKER: ANNA {character_ref}{ref_candidates}"}
+        prompts = {"persona_advanced_prompt": "SPEAKER: ANNA {character_ref}"}
         everything, compiles, designs = ["discover", "ANNA"], ["ANNA"], self.voice_of("ANNA")
         for name, change, llm, designed in (
                 ("nothing", {}, [], []),
@@ -20368,6 +20327,30 @@ class PersonaStageTests(ProjectAppCase):
         self.run_personas(self.ADVANCED, "--compile-only", "--speakers", "ANNA")
         self.assertFalse(self.status()["compile_current"])
         run = self.run_personas(self.ADVANCED, "--design-only")
+    def test_the_sample_text_is_what_the_llm_copied(self):
+        """Also a short one, and one with narration after the speaker's own line."""
+        texts = {"ANNA": "Good evening, everyone. She came in.", "BORIS": "You are late again.", "NARRATOR": "It was late."}
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode), mock.patch.object(self, "texts", texts):
+                self.write("voice_config.json", {})
+                run = self.run_personas(*mode)
+                self.assertEqual(run.code, 0, run.output)
+                self.assertEqual({s: v["ref_text"] for s, v in self.read("voice_config.json").items()}, texts)
+
+    def test_a_reply_without_a_sample_text_makes_no_voice(self):
+        for mode in ((), (self.ADVANCED,)):
+            with self.subTest(mode):
+                self.write("voice_config.json", {})
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.path("persona_progress.json"))
+                with mock.patch.object(self, "texts", {"ANNA": " "}):
+                    run = self.run_personas(*mode)
+                self.assertEqual((run.code, run.designs), (1, self.voice_of("NARRATOR", "BORIS")), run.output)
+                self.assertRegex(run.output, r"did not get a generated voice: ANNA\.")
+                # The next run asks the LLM for this persona only.
+                run = self.run_personas(*mode)
+                self.assertEqual((run.code, run.llm, run.designs), (0, ["ANNA"], self.voice_of("ANNA")), run.output)
+
         self.assertIn("stale (there is none for NARRATOR, BORIS): compile again", run.output)
         self.assertEqual(self.run_personas(self.ADVANCED, "--design-only", "--speakers", "ANNA").designs,
                          ["The voice of ANNA."])

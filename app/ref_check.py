@@ -181,12 +181,6 @@ def text_match(expected, heard, language=None):
                                    autojunk=False).ratio()
 
 
-def contains_text(haystack_lines, text):
-    """True when `text` appears word for word (ignoring punctuation and case) in the lines."""
-    needle = _normalize(text)
-    return bool(needle) and needle in _normalize(" ".join(haystack_lines))
-
-
 def _loud_range(audio, sr, threshold_db=-42.0):
     """(start, end) in samples of what is between the silent edges, None for a clip that is silent."""
     import numpy as np

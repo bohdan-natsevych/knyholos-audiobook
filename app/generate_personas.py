@@ -190,7 +190,8 @@ REF_LENGTH_MARGIN = 0.85
 
 
 def pick_ref_text(lines):
-    """Reference text from a speaker's lines, in order of preference: the first
+    """Reference text for a narrator whose description is set (narrator_voice_description): the LLM, which copies the
+    text of every other persona, is not asked for it. From the narrator's lines, in order of preference: the first
     line of REF_TEXT_MIN_CHARS..REF_TEXT_MAX_CHARS characters; the first run of
     neighbouring lines (joined with spaces) that reaches REF_TEXT_MIN_CHARS
     without passing REF_TEXT_MAX_CHARS; the longest run within REF_TEXT_MAX_CHARS;
@@ -212,153 +213,6 @@ def pick_ref_text(lines):
         if len(run) > len(longest):
             longest = run
     return longest or (cleaned[0] if cleaned else "")
-
-
-# CLAUDE CODE: At most this many reference passages are offered to the LLM.
-REF_CANDIDATES_MAX = 12
-# How many entries from the speaker's lines narration passages for a reference are looked for.
-REF_NARRATION_REACH = 30
-
-
-def _passages(texts):
-    """Passages of REF_TEXT_MIN_CHARS..REF_TEXT_MAX_CHARS characters from `texts` in
-    order, each neighbouring texts joined with spaces and none sharing a text; a text
-    longer than REF_TEXT_MAX_CHARS gives its leading sentences (shorten_ref_text)."""
-    cleaned = [" ".join(str(t).split()) for t in texts if t and str(t).strip()]
-    found, start = [], 0
-    while start < len(cleaned):
-        run, end = "", start
-        for k in range(start, len(cleaned)):
-            joined = f"{run} {cleaned[k]}".strip()
-            if len(joined) > REF_TEXT_MAX_CHARS:
-                if not run:
-                    run, end = shorten_ref_text(joined, REF_TEXT_MAX_CHARS), k + 1
-                break
-            run, end = joined, k + 1
-            if len(run) >= REF_TEXT_MIN_CHARS:
-                break
-        if len(run) >= REF_TEXT_MIN_CHARS:
-            if run not in found:
-                found.append(run)
-            start = end
-        else:
-            start += 1
-    return found
-
-
-# CLAUDE CODE: TinyASR mishears digits and codes («KRRJ-1211 (F)», «AL-141-0-CVI-55») and Latin
-# words in a Russian book, so a reference holding them scores low in the take check
-# (ref_check.text_match) although the take is fine. Such passages are offered last.
-_DIGIT = re.compile(r"[0-9]")
-_LATIN = re.compile(r"[A-Za-z]")
-_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
-
-
-def _hard_to_hear(passage):
-    """True when `passage` holds digits, or both Latin and Cyrillic letters."""
-    return bool(_DIGIT.search(passage)
-                or (_LATIN.search(passage) and _CYRILLIC.search(passage)))
-
-
-def _spread(items, limit):
-    """At most `limit` of `items`, evenly spaced, first and last included."""
-    if limit <= 0:
-        return []
-    if len(items) <= limit:
-        return list(items)
-    if limit == 1:
-        return [items[0]]
-    return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
-
-
-def ref_candidates(lines, script, speaker, limit=REF_CANDIDATES_MAX):
-    """(passages, from_narration): reference texts the LLM chooses from by number.
-
-    The speaker's own lines (_passages), spread over the book; when they are too
-    short for any, passages of the runs of narration that start or end within
-    REF_NARRATION_REACH entries of the speaker's lines, nearest first (a reference
-    of a speaker's few words gives a clip of a second or two). Passages that are
-    _hard_to_hear come after the others. Python copies the chosen passage, so the
-    reference is the book's own text."""
-    own = _passages(lines)
-    if own:
-        easy = _spread([p for p in own if not _hard_to_hear(p)], limit)
-        return easy + _spread([p for p in own if _hard_to_hear(p)], limit - len(easy)), False
-
-    def narration(j):
-        return get_speaker(script[j]).upper() in NARRATOR_LABELS
-
-    found = []
-    for idx, entry in enumerate(script):
-        if get_speaker(entry) != speaker:
-            continue
-        j = max(0, idx - REF_NARRATION_REACH)
-        while j <= min(len(script) - 1, idx + REF_NARRATION_REACH):
-            if not narration(j):
-                j += 1
-                continue
-            end = j
-            while end < len(script) and narration(end):
-                end += 1
-            distance = min(abs(idx - j), abs(idx - (end - 1)))
-            found += [(distance, len(found), p) for p in _passages([_entry_text(e) for e in script[j:end]])]
-            j = end
-    passages = []
-    for _, _, passage in sorted(found):
-        if passage not in passages:
-            passages.append(passage)
-    passages.sort(key=_hard_to_hear)
-    return passages[:limit], True
-
-
-def format_ref_candidates(candidates, from_narration):
-    """The numbered passages for the persona prompts."""
-    if not candidates:
-        return "(none long enough; answer 0)"
-    note = ("The character's own lines are too short for a reference, so these are narration passages "
-            "from the character's scenes; the clip reads one in the character's voice.\n"
-            if from_narration else "")
-    return note + "\n".join(f"{n}. {text}" for n, text in enumerate(candidates, 1))
-
-
-def chosen_ref_text(parsed, candidates, lines):
-    """Reference text for a persona: the passage the LLM chose by number
-    ("ref_choice"), else the first passage, else _checked_ref_text of the LLM's
-    "ref_text" (prompts that still ask for the text itself)."""
-    parsed = parsed if isinstance(parsed, dict) else {}
-    try:
-        choice = int(parsed.get("ref_choice"))
-    except (TypeError, ValueError):
-        choice = 0
-    if candidates:
-        if 1 <= choice <= len(candidates):
-            return candidates[choice - 1]
-        copied = _checked_ref_text(parsed.get("ref_text"), lines, quiet=True)
-        if copied:
-            return copied
-        print(f"The LLM chose no reference passage (ref_choice {parsed.get('ref_choice')!r}); using passage 1.")
-        return candidates[0]
-    return _checked_ref_text(parsed.get("ref_text", ""), lines)
-
-
-def _checked_ref_text(ref_text, lines, quiet=False):
-    """The LLM's ref_text if it is copied from the speaker's lines and at least
-    REF_TEXT_MIN_CHARS long, else pick_ref_text(lines).
-
-    A paraphrased or invented ref_text is still spoken correctly in the clip,
-    but it is not how the character talks in the book. With `quiet`, "" instead
-    of the fallback.
-    """
-    from ref_check import contains_text
-
-    ref_text = " ".join(str(ref_text or "").split())
-    if len(ref_text) >= REF_TEXT_MIN_CHARS and contains_text(lines, ref_text):
-        return ref_text
-    if quiet:
-        return ""
-    if ref_text:
-        print("The LLM's ref_text is too short or not copied from the speaker's lines; using a script line instead.")
-    return pick_ref_text(lines)
 
 
 def parse_alias_decision(text):
@@ -615,7 +469,7 @@ def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=No
         "    \"aliases\": [\"optional alternate names\"],\n"
         "    \"features\": [\"physical/social/role facts supported by this batch\"],\n"
         "    \"personality\": [\"personality traits supported by this batch\"],\n"
-        "    \"voice_clues\": [\"age, gender, accent, timbre, pace, tone, delivery clues\"],\n"
+        "    \"voice_clues\": [\"age, gender, timbre, pace, tone, delivery clues\"],\n"
         "    \"relationships\": [\"relationships to other characters if explicit\"],\n"
         "    \"evidence\": [12, 15],\n"
         "    \"sample_lines\": [12, 15]\n"
@@ -689,7 +543,7 @@ def _copy_batch_entries(character, speaker, batch_start, batch, owners):
                                  if owners.get(get_speaker(entry)) == speaker]
 
 
-def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None, ref_passages=""):
+def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None):
     compact = {
         "name": character_ref.get("name", ""),
         "character_guide": guide_facts or {},
@@ -702,19 +556,19 @@ def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=N
         "observations": character_ref.get("observations", [])[-30:],
     }
     if prompt_template:
-        return prompt_template.format(character_ref=_fit_reference(compact), ref_candidates=ref_passages)
+        return prompt_template.format(character_ref=_fit_reference(compact))
     return (
         "You are compiling an audiobook character reference into a final TTS voice persona.\n"
         "Use only supported observations. The final description should be practical for voice design.\n"
         "Return ONLY one JSON object with keys:\n"
-        "- description: 2-4 sentences covering apparent age/gender if inferable, timbre, accent/dialect, pace, emotional baseline, personality, and delivery guidance.\n"
-        "- voice_traits: one short sentence with only the stable voice: gender, age, pitch, timbre, accent, pace. No emotions or moods.\n"
-        "- ref_choice: the number of the reference passage below in the character's calm, usual tone.\n\n"
-        f"Character reference:\n{_fit_reference(compact)}\n\nReference passages:\n{ref_passages}"
+        "- description: 2-4 sentences covering apparent age/gender if inferable, timbre, pace, emotional baseline, personality, and delivery guidance.\n"
+        "- voice_traits: one short sentence with only the stable voice: gender, age, pitch, timbre, pace. No emotions or moods.\n"
+        "- ref_text: 260-340 characters copied word for word from one or more neighbouring sample lines of the character, in their calm, usual tone.\n\n"
+        f"Character reference:\n{_fit_reference(compact)}"
     )
 
 
-def _fallback_compiled_persona(character_ref):
+def _fallback_description(character_ref):
     name = character_ref.get("name", "Character")
     parts = []
     for key in ("voice_clues", "personality", "features"):
@@ -722,12 +576,10 @@ def _fallback_compiled_persona(character_ref):
     description = f"{name} has a clear, natural audiobook voice."
     if parts:
         description = f"{name} should sound like: " + "; ".join(parts[:10]) + "."
-    ref_text = pick_ref_text(character_ref.get("sample_lines", []))
-    return description, ref_text
+    return description
 
 
-
-# CLAUDE CODE: The reference text of a persona whose speaker has no line with text.
+# CLAUDE CODE: The reference text of a narrator with a set description who has no line with text.
 _LAST_REF_TEXT = {"English": "{speaker} speaks in a clear, natural voice.",
                   "Russian": "{speaker} говорит ясным, естественным голосом."}
 
@@ -1071,44 +923,38 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
     discovery.update(done=[*discovery["done"], *selected_speakers], speakers=[], batches_done=0)
 
 
-def _persona_from_reply(text, speaker, candidates, lines, language, fallback):
-    """{"description", "ref_text", "voice_traits"} from the LLM's reply `text`; `fallback` (a reference file) gives
-    the description when the reply has none."""
-    parsed = extract_json_object(text)
-    description, voice_traits = (str((parsed or {}).get(key, "") or "").strip() for key in ("description", "voice_traits"))
-    persona = {"description": description, "voice_traits": voice_traits,
-               "ref_text": chosen_ref_text(parsed, candidates, lines) or _LAST_REF_TEXT[language].format(speaker=speaker)}
+def _persona_from_reply(text, speaker, fallback):
+    """{"description", "voice_traits", "ref_text"} from the LLM's reply `text`; `fallback` (a reference file) gives
+    the description when the reply has none. The reference text is what the LLM copied from the book, as it is;
+    raises ValueError for a reply without one."""
+    parsed = extract_json_object(text) or {}
+    description, voice_traits, ref_text = (" ".join(str(parsed.get(key) or "").split())
+                                           for key in ("description", "voice_traits", "ref_text"))
+    if not ref_text:
+        raise ValueError(f"the LLM returned no ref_text. Response preview:\n{text[:300]}")
+    persona = {"description": description, "voice_traits": voice_traits, "ref_text": ref_text}
     if not description:
         print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{text[:300]}")
-        persona.update(description=_fallback_compiled_persona(fallback)[0], fallback=True)
+        persona.update(description=_fallback_description(fallback), fallback=True)
     return persona
 
 
-def compile_from_reference(speaker, script, lines, client, model_name, root, max_tokens, system_prompt, advanced_prompt,
-                           language, guide=None):
+def compile_from_reference(speaker, lines, client, model_name, root, max_tokens, system_prompt, advanced_prompt,
+                           guide=None):
     """The persona (_persona_from_reply) that the LLM makes of the speaker's reference file (discover_characters)."""
     ref_dir = os.path.join(root, voice_assets.PERSONA_REFS)
     ref = _load_character_ref(ref_dir, speaker)
     if not ref.get("sample_lines"):
         ref["sample_lines"] = [line for line in lines[:8] if line]
         _atomic_json_write(ref, _character_ref_path(ref_dir, speaker))
-    candidates, from_narration = ref_candidates(lines, script, speaker)
-    text = ""
-    try:
-        text = _reply(client, model_name, system_prompt, _compile_character_prompt(
-            ref, advanced_prompt, _guide_facts(guide, speaker), format_ref_candidates(candidates, from_narration)),
-            0.25, max_tokens)
-    except LLMUnavailableError:
-        raise
-    except Exception as e:
-        print(f"Warning: compile failed for {speaker}: {e}")
-    return _persona_from_reply(text, speaker, candidates, lines, language, ref)
+    text = _reply(client, model_name, system_prompt, _compile_character_prompt(
+        ref, advanced_prompt, _guide_facts(guide, speaker)), 0.25, max_tokens)
+    return _persona_from_reply(text, speaker, ref)
 
 
-def compile_from_samples(speaker, script, lines, narrator_context, client, model_name, max_tokens, system_prompt,
-                         user_prompt, language, guide=None):
+def compile_from_samples(speaker, lines, narrator_context, client, model_name, max_tokens, system_prompt,
+                         user_prompt, guide=None):
     """The persona (_persona_from_reply) that the LLM makes of a few of the speaker's lines and the narration near them."""
-    candidates, from_narration = ref_candidates(lines, script, speaker)
     context = "\n".join(narrator_context) if narrator_context else "(No nearby narrator intro lines found.)"
     facts = _guide_facts(guide, speaker)
     if facts:
@@ -1117,9 +963,8 @@ def compile_from_samples(speaker, script, lines, narrator_context, client, model
         speaker=speaker,
         narrator_context=context,
         sample_lines="\n".join(lines[:8]),
-        ref_candidates=format_ref_candidates(candidates, from_narration),
     ), 0.3, max_tokens)
-    return _persona_from_reply(text, speaker, candidates, lines, language, {"name": speaker, "sample_lines": lines})
+    return _persona_from_reply(text, speaker, {"name": speaker, "sample_lines": lines})
 
 
 def _reply(client, model_name, system_prompt, user_prompt, temperature, max_tokens):
@@ -1375,12 +1220,11 @@ def main():
                 if speaker in to_compile:
                     print(f"Compiling persona for: {speaker} ({len(lines_of_speaker)} lines)")
                     if args.advanced:
-                        persona = compile_from_reference(speaker, script, lines_of_speaker, client, model_name, root,
-                                                         max_tokens, persona_system, persona_advanced, config["language"], guide)
+                        persona = compile_from_reference(speaker, lines_of_speaker, client, model_name, root,
+                                                         max_tokens, persona_system, persona_advanced, guide)
                     else:
-                        persona = compile_from_samples(speaker, script, lines_of_speaker, narrator_context[speaker], client,
-                                                       model_name, max_tokens, persona_system, persona_user,
-                                                       config["language"], guide)
+                        persona = compile_from_samples(speaker, lines_of_speaker, narrator_context[speaker], client,
+                                                       model_name, max_tokens, persona_system, persona_user, guide)
                     progress["compiled"][speaker] = persona
                     checkpoint()
                     time.sleep(0.5)
