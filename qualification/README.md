@@ -12,7 +12,7 @@ Checks that the app does what this release says, on one PC. Results: [results/RE
 | `make_books.py`, `test_*.py` | how the books were made; unit tests of the tools |
 
 `<python>`: the app's Python; `<kernel>`: the Python of the notebook's kernel; `<models>`: the models folder; `<venv>`: the
-app's venv; `<books>`: a folder with the finished projects of G3 and G4 (`<books>/book1/alexandria` to `book4`); `WORK`: a new
+app's venv; `<books>`: a folder with the finished projects of G3 and G4 (`<books>/book1/knyholos` to `book4`); `WORK`: a new
 scratch folder. ffmpeg and ffprobe must be on PATH. Run one GPU program at a time. Nothing is downloaded.
 
 ```
@@ -34,8 +34,8 @@ scratch folder. ffmpeg and ffprobe must be on PATH. Run one GPU program at a tim
 
 # G4, a voice for each character: about 35 minutes a book. Stages one by one, with the corrections between
 <kernel> -B qualification/notebook_run.py run WORK qualification/choices/book1.json "Step 1" qualification/steps/choice.py "Step 3" "py:save_choice(CHOICE)" <steps>
-<python> -B qualification/compare.py WORK/alexandria qualification/expected/book1.json
-<python> -B qualification/correct_speakers.py URL WORK/alexandria qualification/expected/book1.json
+<python> -B qualification/compare.py WORK/knyholos qualification/expected/book1.json
+<python> -B qualification/correct_speakers.py URL WORK/knyholos qualification/expected/book1.json
 <kernel> -B qualification/notebook_run.py stop WORK
 
 # G5, rendering and recovery: fake servers, about 9 minutes; the real engines on copies of <books>, about 25 minutes

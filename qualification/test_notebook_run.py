@@ -137,11 +137,11 @@ class CommandLineTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         work = Path(folder.name)
-        (work / "alexandria").mkdir()
-        (work / "alexandria" / notebook_run.NOTEBOOK).write_text(json.dumps({"cells": []}), encoding="utf-8")
+        (work / "knyholos").mkdir()
+        (work / "knyholos" / notebook_run.NOTEBOOK).write_text(json.dumps({"cells": []}), encoding="utf-8")
         (work / "choice.json").write_text(json.dumps(choice or {}), encoding="utf-8")
         args = [{"WORK": str(work), "CHOICE": str(work / "choice.json")}.get(arg, arg) for arg in args]
-        env = {**os.environ, "ALEXANDRIA_DATA_DIR": str(work), "ALEXANDRIA_CONFIG_PATH": str(work / "c.json")}
+        env = {**os.environ, "KNYHOLOS_DATA_DIR": str(work), "KNYHOLOS_CONFIG_PATH": str(work / "c.json")}
         done = subprocess.run([sys.executable, "-B", str(HERE / "notebook_run.py"), *args], capture_output=True,
                               text=True, encoding="utf-8", errors="replace", env=env)
         return done.returncode, done.stdout + done.stderr
@@ -160,7 +160,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_the_caller_s_data_root_and_config_stay_outside(self):
         code, output = self.drive("run", "WORK", "CHOICE", "py:import os; assert not "
-                                  "{'ALEXANDRIA_DATA_DIR', 'ALEXANDRIA_CONFIG_PATH'} & set(os.environ)")
+                                  "{'KNYHOLOS_DATA_DIR', 'KNYHOLOS_CONFIG_PATH'} & set(os.environ)")
         self.assertEqual(0, code, output)
 
     def test_a_wrong_command_line_is_not_a_stopped_run(self):

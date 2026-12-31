@@ -241,7 +241,7 @@ def _fresh_data_dir(test) -> str:
     """Point the data root at a new temp folder for this test and return it."""
     tmp = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, tmp)
-    patcher = mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": tmp})
+    patcher = mock.patch.dict(os.environ, {"KNYHOLOS_DATA_DIR": tmp})
     patcher.start()
     test.addCleanup(patcher.stop)
     return tmp
@@ -256,27 +256,27 @@ class DataRootTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_data_dir_comes_from_the_environment(self):
-        os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
+        os.environ["KNYHOLOS_DATA_DIR"] = self.tmp
         self.assertEqual(paths.data_dir(), os.path.abspath(self.tmp))
         self.assertEqual(paths.data_path("chunks.json"), os.path.join(os.path.abspath(self.tmp), "chunks.json"))
 
     def test_default_data_dir_is_the_repository(self):
-        os.environ.pop("ALEXANDRIA_DATA_DIR", None)
-        os.environ.pop("ALEXANDRIA_CONFIG_PATH", None)
+        os.environ.pop("KNYHOLOS_DATA_DIR", None)
+        os.environ.pop("KNYHOLOS_CONFIG_PATH", None)
         self.assertEqual(paths.data_dir(), paths.REPO_DIR)
         self.assertEqual(paths.config_path(), os.path.join(paths.APP_DIR, "config.json"))
 
     def test_missing_data_dir_is_an_error(self):
-        os.environ["ALEXANDRIA_DATA_DIR"] = os.path.join(self.tmp, "missing")
+        os.environ["KNYHOLOS_DATA_DIR"] = os.path.join(self.tmp, "missing")
         with self.assertRaises(RuntimeError):
             paths.data_dir()
 
     def test_children_get_the_resolved_paths(self):
-        os.environ.pop("ALEXANDRIA_DATA_DIR", None)
-        os.environ.pop("ALEXANDRIA_CONFIG_PATH", None)
+        os.environ.pop("KNYHOLOS_DATA_DIR", None)
+        os.environ.pop("KNYHOLOS_CONFIG_PATH", None)
         env = paths.child_env()
-        self.assertEqual(env["ALEXANDRIA_DATA_DIR"], paths.REPO_DIR)
-        self.assertEqual(env["ALEXANDRIA_CONFIG_PATH"], os.path.join(paths.APP_DIR, "config.json"))
+        self.assertEqual(env["KNYHOLOS_DATA_DIR"], paths.REPO_DIR)
+        self.assertEqual(env["KNYHOLOS_CONFIG_PATH"], os.path.join(paths.APP_DIR, "config.json"))
         self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
 
     def test_script_cli_writes_only_into_the_data_dir(self):
@@ -289,8 +289,8 @@ class DataRootTests(unittest.TestCase):
         run = subprocess.run(
             [sys.executable, "-u", os.path.join(paths.APP_DIR, "generate_script.py"), book, "--single-speaker"],
             cwd=cwd, capture_output=True, timeout=120,
-            env={**paths.child_env(), "ALEXANDRIA_DATA_DIR": data,
-                 "ALEXANDRIA_CONFIG_PATH": os.path.join(data, "config.json")})
+            env={**paths.child_env(), "KNYHOLOS_DATA_DIR": data,
+                 "KNYHOLOS_CONFIG_PATH": os.path.join(data, "config.json")})
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
         with open(os.path.join(data, "annotated_script.json"), encoding="utf-8") as f:
             self.assertIn("Он шёл.", [entry["text"] for entry in json.load(f)])
@@ -299,7 +299,7 @@ class DataRootTests(unittest.TestCase):
                          [jobs.STAGE_RUN_FILE, "annotated_script.json", "script_sources.json", "state.json", "uploads"])
 
     def test_personas_read_lines_from_the_data_dir(self):
-        os.environ["ALEXANDRIA_DATA_DIR"] = self.tmp
+        os.environ["KNYHOLOS_DATA_DIR"] = self.tmp
         seen = []
         with mock.patch.object(project, "load_speaker_lines", side_effect=lambda root: seen.append(root) or []), \
                 mock.patch.object(sys, "argv", ["generate_personas.py"]), \
@@ -360,8 +360,8 @@ class DataRootTests(unittest.TestCase):
                     [sys.executable, "-B", "-u", os.path.join(paths.APP_DIR, command[0]), *command[1:]],
                     capture_output=True, timeout=120,
                     env={**paths.child_env(), "http_proxy": proxy, "HTTP_PROXY": proxy, "no_proxy": "", "NO_PROXY": "",
-                         "ALEXANDRIA_DATA_DIR": self.tmp,
-                         "ALEXANDRIA_CONFIG_PATH": os.path.join(self.tmp, "config.json")})
+                         "KNYHOLOS_DATA_DIR": self.tmp,
+                         "KNYHOLOS_CONFIG_PATH": os.path.join(self.tmp, "config.json")})
                 output = run.stdout.decode("utf-8", "replace")
                 self.assertEqual(run.returncode, 1, output)
                 self.assertRegex(output, f"(?m)^Error: {error}")
@@ -2226,7 +2226,7 @@ class ScriptGenerationTests(unittest.TestCase):
         with mock.patch.multiple(generate_script, SCRIPT_PROGRESS_PATH=self.progress_path,
                                  SCRIPT_SOURCES_PATH=os.path.join(root, "script_sources.json"),
                                  OpenAI=lambda **kwargs: FakeClient(reply)), \
-                mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config}), \
+                mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": config}), \
                 mock.patch.object(sys, "argv", ["generate_script.py", book_path, *arguments]), \
                 contextlib.redirect_stdout(out):
             try:
@@ -2420,7 +2420,7 @@ class ScriptRetryTests(unittest.TestCase):
         self.configure()
         for patcher in (mock.patch.multiple(generate_script, SCRIPT_PROGRESS_PATH=self.checkpoint,
                                             SCRIPT_SOURCES_PATH=os.path.join(self.root, "script_sources.json")),
-                        mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": os.path.join(self.root, "config.json")})):
+                        mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": os.path.join(self.root, "config.json")})):
             patcher.start()
             self.addCleanup(patcher.stop)
         guide_path = mock.patch.object(character_guide, "GUIDE_PATH", os.path.join(self.root, "character_guide.json"))
@@ -3420,7 +3420,7 @@ class CharacterGuideTests(unittest.TestCase):
             return _guide_reply({"label": "ANNA"}) if "SOURCE TEXT:" not in messages[1]["content"] \
                 else json.dumps(_entries(_source(messages))), "stop"
         client = FakeClient(reply)
-        with mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config}), \
+        with mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": config}), \
                 mock.patch.multiple(generate_script, SCRIPT_PROGRESS_PATH=os.path.join(root, "progress.json"),
                                     SCRIPT_SOURCES_PATH=os.path.join(root, "script_sources.json"),
                                     OpenAI=lambda **kw: client), \
@@ -3781,7 +3781,7 @@ class GuideOfTheBookTests(unittest.TestCase):
 
     def setUp(self):
         self.root = _fresh_data_dir(self)
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.path("config.json")})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.path("config.json")})
         env.start()
         self.addCleanup(env.stop)
         self.a, self.b = self.upload("a.txt", self.BOOK_A), self.upload("b.txt", self.BOOK_B)
@@ -4019,9 +4019,9 @@ class ReviewTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name, value in state_paths.items():
                 stack.enter_context(mock.patch.object(review_script, name, value))
-            stack.enter_context(mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": root}))
+            stack.enter_context(mock.patch.dict(os.environ, {"KNYHOLOS_DATA_DIR": root}))
             stack.enter_context(mock.patch.object(review_script, "OpenAI", return_value=client))
-            stack.enter_context(mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config_path}))
+            stack.enter_context(mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": config_path}))
             stack.enter_context(mock.patch.object(sys, "argv", ["review_script.py", "--context-window", "1"]))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.chdir(elsewhere))
@@ -4779,7 +4779,7 @@ class ReviewRunTests(unittest.TestCase):
                                ("SCRIPT_SOURCES_PATH", "script_sources.json")):
                 stack.enter_context(mock.patch.object(review_script, name, os.path.join(self.root, file)))
             stack.enter_context(mock.patch.dict(
-                os.environ, {"ALEXANDRIA_CONFIG_PATH": os.path.join(self.root, "config.json")}))
+                os.environ, {"KNYHOLOS_CONFIG_PATH": os.path.join(self.root, "config.json")}))
             stack.enter_context(mock.patch.object(review_script, "OpenAI", return_value=client))
             stack.enter_context(mock.patch.object(
                 sys, "argv", ["review_script.py", *(["--context-window", str(window)] if window else [])]))
@@ -10059,7 +10059,7 @@ class RoutingTests(unittest.TestCase):
     def setUp(self):
         self.root = _fresh_data_dir(self)
         self.config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.config})
         env.start()
         self.addCleanup(env.stop)
         with open(os.path.join(self.root, "ref.wav"), "wb") as f:
@@ -10630,7 +10630,7 @@ class RenderRequestTests(unittest.TestCase):
     def setUp(self):
         self.root = _fresh_data_dir(self)
         self.config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.config})
         env.start()
         self.addCleanup(env.stop)
         _write_tone(os.path.join(self.root, "ref.wav"))
@@ -11002,7 +11002,7 @@ class HeadingCheckTests(unittest.TestCase):
     def setUp(self):
         self.root = _fresh_data_dir(self)
         self.config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.config})
         env.start()
         self.addCleanup(env.stop)
         _write_tone(os.path.join(self.root, "ref.wav"))
@@ -11083,7 +11083,7 @@ class CurrentClipTests(unittest.TestCase):
     def setUp(self):
         self.root = _fresh_data_dir(self)
         self.config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.config})
         env.start()
         self.addCleanup(env.stop)
         for n, name in enumerate(("a.wav", "b.wav")):
@@ -11378,7 +11378,7 @@ class LanguageProfileTests(unittest.TestCase):
     def setUp(self):
         self.root = _fresh_data_dir(self)
         self.config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.config})
         env.start()
         self.addCleanup(env.stop)
 
@@ -11645,7 +11645,7 @@ class ProjectTests(unittest.TestCase):
         cfg = os.path.join(self.root, "config.json")
         with open(cfg, "w", encoding="utf-8") as f:
             json.dump({"tts": {"mode": "local"}}, f)
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": cfg, "ALEXANDRIA_DATA_DIR": self.root})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": cfg, "KNYHOLOS_DATA_DIR": self.root})
         env.start()
         self.addCleanup(env.stop)
         utils.atomic_json_write(_custom_voices("NARRATOR", "A"), os.path.join(self.root, "voice_config.json"))
@@ -11795,7 +11795,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_drama3_lines_are_built_to_fit_one_generation_pass(self):
         sentence = "Это довольно длинное предложение для проверки. "
-        with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
+        with open(os.environ["KNYHOLOS_CONFIG_PATH"], "w", encoding="utf-8") as f:
             json.dump({"language": "Russian", "tts": {
                 "clone_engine": "drama3", "clone_instruct_mode": "line_and_traits",
                 "drama3_max_input_chars": 200}}, f)
@@ -11832,7 +11832,7 @@ class ProjectTests(unittest.TestCase):
         self.assertGreater(limit("ONE", ""), 200)   # a circle of aliases has no voice
 
     def test_max_chunk_chars_comes_from_config(self):
-        with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
+        with open(os.environ["KNYHOLOS_CONFIG_PATH"], "w", encoding="utf-8") as f:
             json.dump({"tts": {"mode": "local", "max_chunk_chars": 60}}, f)
         with open(self.pm.script_path, "w", encoding="utf-8") as f:
             json.dump(_entries("A sentence of some length here. " * 6), f)
@@ -12063,7 +12063,7 @@ class ProjectTests(unittest.TestCase):
         for change in (lambda: self.pm.update_chunk(uid_at(self.pm, 0), {"text": "Changed."}),
                        lambda: os.utime(ref, ns=(10 ** 18, 10 ** 18)),
                        lambda: write(voices_path, {"A": {"type": "clone", "ref_audio": "ref.wav", "seed": 1}}),
-                       lambda: write(os.environ["ALEXANDRIA_CONFIG_PATH"], {"language": "English"})):
+                       lambda: write(os.environ["KNYHOLOS_CONFIG_PATH"], {"language": "English"})):
             change()
             tags.append(self.pm.chunks_tag())
         self.assertEqual(len(set(tags)), len(tags))
@@ -12412,7 +12412,7 @@ class TextIntegrityTests(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root)
         config = os.path.join(self.root, "config.json")
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": config})
         env.start()
         self.addCleanup(env.stop)
         self.write("config.json", {"language": "Russian", "tts": {"clone_engine": "qwen"}})
@@ -12816,7 +12816,7 @@ class ProjectAppCase(unittest.TestCase):
                                 os.path.join(self.root, "annotated_script.json"))
         utils.atomic_json_write(_custom_voices("A", "B"), os.path.join(self.root, "voice_config.json"))
         for patcher in (
-                mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": self.root, "ALEXANDRIA_CONFIG_PATH": self.config}),
+                mock.patch.dict(os.environ, {"KNYHOLOS_DATA_DIR": self.root, "KNYHOLOS_CONFIG_PATH": self.config}),
                 mock.patch.multiple(
                     app_module, DATA_DIR=self.root, CONFIG_PATH=self.config,
                     UPLOADS_DIR=os.path.join(self.root, "uploads"),
@@ -13276,7 +13276,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual(self.request("GET", "/api/status/script").json(), none)
 
     def test_a_device_that_is_not_there_is_refused_before_a_render(self):
-        """For lines that Alexandria renders itself; those of Drama 3 need no device of the settings."""
+        """For lines that Knyholos renders itself; those of Drama 3 need no device of the settings."""
         utils.atomic_json_write({"tts": {"device": "cuda:1", "check_clips": False}}, self.config)
         before = self.read("chunks.json")
         requests = ((f"/api/chunks/{uid_at(self.pm, 0)}/generate", self.render_request()),
@@ -13781,7 +13781,7 @@ class ProjectApiTests(ProjectAppCase):
         path = os.path.join(folder, "app.log")
         with open(path, "wb") as log:
             process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, stdin=subprocess.DEVNULL,
-                                       env={**paths.child_env(), "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port)},
+                                       env={**paths.child_env(), "KNYHOLOS_HOST": "127.0.0.1", "KNYHOLOS_PORT": str(port)},
                                        stdout=log, stderr=subprocess.STDOUT)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
@@ -13813,7 +13813,7 @@ class ProjectApiTests(ProjectAppCase):
         with open(log, encoding="utf-8") as f:
             said = f.read()
         self.assertEqual(project_files_of(self.root), before, said)
-        self.assertIn(f"Alexandria already runs on the data root {self.root}", said)
+        self.assertIn(f"Knyholos already runs on the data root {self.root}", said)
         self.assertNotIn("Traceback", said)
         self.assertIsNone(first.poll())
 
@@ -14889,7 +14889,7 @@ class ProjectApiTests(ProjectAppCase):
         self.assertNotIn("/api/features", [route.path for route in self.app.app.routes])
 
     def test_the_scripts_of_deferred_features_do_not_run(self):
-        for script, feature in (("train_lora.py", "LoRA training"), ("alexandria_preparer.py", "The dataset preparer")):
+        for script, feature in (("train_lora.py", "LoRA training"), ("knyholos_preparer.py", "The dataset preparer")):
             with self.subTest(script):
                 run = subprocess.run([sys.executable, "-B", script, "--help"], cwd=paths.APP_DIR, capture_output=True,
                                      text=True, timeout=120)
@@ -21501,7 +21501,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.cfg = os.path.join(self.root, "config.json")
         self._config(check_clips=True)
-        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.cfg, "ALEXANDRIA_DATA_DIR": self.root})
+        env = mock.patch.dict(os.environ, {"KNYHOLOS_CONFIG_PATH": self.cfg, "KNYHOLOS_DATA_DIR": self.root})
         env.start()
         self.addCleanup(env.stop)
         utils.atomic_json_write(_custom_voices(*"ABC"), os.path.join(self.root, "voice_config.json"))
@@ -22666,7 +22666,7 @@ class StagePlanTests(unittest.TestCase):
     def test_the_plan_as_text(self):
         stages = stage_plan.plan_stages(self.CHOICE)
         text = "\n".join(stage_plan.describe(stages, present=["llama.cpp", "audio.cpp", "drama3", "tinyasr"]))
-        self.assertIn("2. script  runs Alexandria + LLM; stops voice design, Drama 3, models in Alexandria", text)
+        self.assertIn("2. script  runs Knyholos + LLM; stops voice design, Drama 3, models in Knyholos", text)
         self.assertTrue(text.endswith("Downloads: llm 35.2 GB, design 4.2 GB"), text)
         there = dict.fromkeys(("llama.cpp", "audio.cpp", "drama3", "tinyasr"), 100)
         self.assertAlmostEqual(stage_plan.download_gb(stages, there), 39.4)
@@ -23563,7 +23563,7 @@ class StageRunnerTests(unittest.TestCase):
         self.app.polls["script"] = 3
         with mock.patch.object(self, "sleep", side_effect=KeyboardInterrupt):
             done, output = self.run_choice(self.MULTI)
-        self.assertEqual((done, "What runs in Alexandria goes on" in output), (False, True))
+        self.assertEqual((done, "What runs in Knyholos goes on" in output), (False, True))
         self.assertEqual(self.record()["job"]["id"], "script1")
         for _ in range(2):
             with mock.patch.object(self, "sleep", side_effect=KeyboardInterrupt):
@@ -23777,7 +23777,7 @@ class StageRunnerTests(unittest.TestCase):
                 self.assertEqual([body["only_failed"] for body in self.bodies("script")], [False, True])
 
     def test_a_kernel_that_ends_during_a_request(self):
-        """Alexandria took it, and the script is written before the next run, which does not write it again."""
+        """Knyholos took it, and the script is written before the next run, which does not write it again."""
         def ends(method, path):
             if path == "/api/generate_script":
                 raise KeyboardInterrupt
@@ -23974,7 +23974,7 @@ class StageRunnerTests(unittest.TestCase):
         runner = self.runner()
 
         def broken():
-            raise RuntimeError("Alexandria is not installed yet. Run Step 2 first.")
+            raise RuntimeError("Knyholos is not installed yet. Run Step 2 first.")
         runner.start["app"] = broken
         for call in (lambda: runner.run({**self.ONE, "book": self.book}), lambda: runner.run_stage(self.MULTI, "compile"),
                      lambda: self.runner().run(None)):
@@ -24195,7 +24195,7 @@ class RealAppStageTests(ProjectAppCase):
 def _with_folders(cell, root):
     """The first code cell of the notebook with its folders in `root`, whatever its settings say: the user edits the
     notebook of the checkout, and tests write to the places that it names, over the server programs too."""
-    folders = {"ALEXANDRIA_DIR": repr(root), "MODELS_DIR": repr(os.path.join(root, "models")),
+    folders = {"KNYHOLOS_DIR": repr(root), "MODELS_DIR": repr(os.path.join(root, "models")),
                "VENV_DIR": 'APP_DIR / "env"'}
     lines, found = cell.split("\n"), set()
     for node in reversed(ast.parse(cell).body):     # from the end, so that the line numbers above stay
@@ -24222,8 +24222,8 @@ def _require_inside(namespace, root):
 
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
 class NotebookTests(unittest.TestCase):
-    """alexandria_local_steps_run.ipynb: the functions of its first code cell with an app and servers that only answer."""
-    PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(stage_plan.__file__))), "alexandria_local_steps_run.ipynb")
+    """knyholos_local_steps_run.ipynb: the functions of its first code cell with an app and servers that only answer."""
+    PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(stage_plan.__file__))), "knyholos_local_steps_run.ipynb")
     CHOICE = {**StagePlanTests.CHOICE, "language": "English"}
     CHECK = "# ---------------- System check"
 
@@ -24277,7 +24277,7 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(found, 1, name)
             return changed
         named = self.code[0]
-        for name, value in (("ALEXANDRIA_DIR", f"{elsewhere!r}  # mine"), ("MODELS_DIR", f"r'{elsewhere}'"),
+        for name, value in (("KNYHOLOS_DIR", f"{elsewhere!r}  # mine"), ("MODELS_DIR", f"r'{elsewhere}'"),
                             ("VENV_DIR", f"Path({elsewhere!r})")):
             named = with_line(named, name, f"{name} = {value}")
         nb, own = self.load(named), Path(self.root).resolve()
@@ -24306,7 +24306,7 @@ class NotebookTests(unittest.TestCase):
         return was
 
     def http_json(self, url, payload=None, timeout=10):
-        """Alexandria with its real settings (config_store), and an LLM."""
+        """Knyholos with its real settings (config_store), and an LLM."""
         if url.endswith("/api/config"):
             if payload is not None:
                 self.posted.append(payload)
@@ -24350,7 +24350,7 @@ class NotebookTests(unittest.TestCase):
         for gone in ("LLM_PRESET", "GPU_LAYERS_9B", "Qwen3.6", "qwen3.6", "Qwen3.5", "qwen3.5", "Rough estimate", "run_stages"):
             self.assertNotIn(gone, text)
 
-    def test_the_stages_of_the_notebook_follow_the_settings_of_alexandria(self):
+    def test_the_stages_of_the_notebook_follow_the_settings_of_knyholos(self):
         for language, engine in (("English", "qwen"), ("Russian", "drama3")):
             config_store.save(self.config_path, {"language": language, "tts": {"clone_engine": engine}})
             with self.subTest(language):
@@ -24389,7 +24389,7 @@ class NotebookTests(unittest.TestCase):
         config_store.save(self.config_path, {"language": "English", "llm": {"api_key": "secret", "model_name": "mine"},
                                              "tts": {"pause_same_speaker_ms": 9, "clone_engine": "qwen"}})
         self.running = "persona"
-        with self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Alexandria"):
+        with self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Knyholos"):
             self.call("save_settings")
         self.assertEqual(self.posted, [])
         self.running = None
@@ -24462,8 +24462,8 @@ class NotebookTests(unittest.TestCase):
                 self.assertFalse(self.nb["downloaded"](name))
                 before = len(asked)
                 text = self.call("get_download", name)
-                own = name in self.nb["APP_MODELS"]     # Alexandria downloads these
-                self.assertEqual((self.nb["downloaded"](name), len(asked) > before, "Alexandria downloads" in text),
+                own = name in self.nb["APP_MODELS"]     # Knyholos downloads these
+                self.assertEqual((self.nb["downloaded"](name), len(asked) > before, "Knyholos downloads" in text),
                                  (not own, not own, own))
                 before = len(asked)
                 self.call("get_download", name)
@@ -24559,7 +24559,7 @@ class NotebookTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertFalse((self.nb["RUN_DIR"] / "llm.pid").exists())
 
-    def test_an_alexandria_that_the_notebook_did_not_start(self):
+    def test_a_knyholos_that_the_notebook_did_not_start(self):
         self.use_real_processes()
         instance = {"data_dir": self.root, "config_path": self.config_path}
         real = self.nb["http_json"]
@@ -24569,7 +24569,7 @@ class NotebookTests(unittest.TestCase):
             other.bind(("127.0.0.1", self.nb["APP_PORT"]))
             other.listen(50)
             self.assertFalse(self.nb["ensure_app"]())
-            self.assertIn("Alexandria is running", self.call("start_app"))
+            self.assertIn("Knyholos is running", self.call("start_app"))
             for change in ({"data_dir": r"C:\other"}, {"config_path": r"C:\other\config.json"}):
                 instance.update({"data_dir": self.root, "config_path": self.config_path, **change})
                 with self.subTest(change), self.assertRaisesRegex(
@@ -24644,7 +24644,7 @@ class NotebookTests(unittest.TestCase):
         self.call("start_llm")
         self.assertEqual(len(self.started), 3)
 
-    def test_the_model_that_alexandria_has_loaded_needs_no_more_room(self):
+    def test_the_model_that_knyholos_has_loaded_needs_no_more_room(self):
         self.card(10.0)
         self.nb["port_open"] = lambda port: True
         self.alive.add("app")
@@ -24658,7 +24658,7 @@ class NotebookTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "2.0 of 12.0 GB are free"):
                         self.call("require_room", stage)
 
-    def test_the_memory_of_a_model_that_alexandria_dropped_is_no_reason_to_stop(self):
+    def test_the_memory_of_a_model_that_knyholos_dropped_is_no_reason_to_stop(self):
         """After a save of the settings it holds memory without a loaded model. While it renders a line it refuses to
         give any back: what is free counts then."""
         self.nb["port_open"] = lambda port: True
@@ -24666,7 +24666,7 @@ class NotebookTests(unittest.TestCase):
         desktop, models = 2.4, 6.0
         asked = []
 
-        def alexandria(url, payload=None, timeout=10):
+        def knyholos(url, payload=None, timeout=10):
             asked.append(url.rpartition("/api/")[2])
             if url.endswith("/api/runtime"):
                 return {"stages": {"tts": {"precision": self.precision}}}
@@ -24674,7 +24674,7 @@ class NotebookTests(unittest.TestCase):
                 raise stage_runner.Refused("a line is being rendered or checked", 409, {})
             self.held = desktop
             return {"status": "ok", "unloaded": []}
-        self.nb["http_json"] = alexandria
+        self.nb["http_json"] = knyholos
         for gpu, precision, busy, asks, stops in (
                 (["app models"], None, False, ["runtime", "unload"], False),
                 (["app models"], None, True, ["runtime", "unload"], True),
@@ -24692,7 +24692,7 @@ class NotebookTests(unittest.TestCase):
                     self.call("require_room", stage)
                 self.assertEqual(asked, asks)
 
-    def test_a_server_starts_whatever_alexandria_answers(self):
+    def test_a_server_starts_whatever_knyholos_answers(self):
         self.card(2.1)
         self.nb["port_open"] = lambda port: True
         for error in (ConnectionResetError("reset"), stage_runner.Refused("config.json is unreadable", 409, {})):
@@ -24718,7 +24718,7 @@ class NotebookTests(unittest.TestCase):
         self.assertIs(runner.room, self.nb["require_room"])
         self.assertEqual(set(runner.start), {"app", *stage_plan.GPU_SERVERS})
 
-    def test_a_qualification_run_gives_alexandria_the_settings_of_its_choice(self):
+    def test_a_qualification_run_gives_knyholos_the_settings_of_its_choice(self):
         path = os.path.join(os.path.dirname(self.PATH), "qualification", "steps", "choice.py")
         with open(path, encoding="utf-8") as f:
             exec(compile(f.read(), path, "exec"), self.nb)

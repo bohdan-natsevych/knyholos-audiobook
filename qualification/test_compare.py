@@ -160,7 +160,7 @@ class BookTests(unittest.TestCase):
                 expected = json.loads((HERE / "expected" / f"book{number}.json").read_text(encoding="utf-8"))
                 found = next(path for path in books.iterdir() if path.name.startswith(f"book{number}"))
                 if found.suffix == ".epub":
-                    with tempfile.TemporaryDirectory() as data, mock.patch.dict(os.environ, {"ALEXANDRIA_DATA_DIR": data}):
+                    with tempfile.TemporaryDirectory() as data, mock.patch.dict(os.environ, {"KNYHOLOS_DATA_DIR": data}):
                         import app
                         text = script_check.strip_markup("\n\n".join(t for _, t in app.epub_chapters(str(found))))
                 else:

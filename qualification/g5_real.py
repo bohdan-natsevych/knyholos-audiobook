@@ -5,7 +5,7 @@ clips. The results go to WORK/g5_real.json.
 
   <python> -B qualification/g5_recovery.py --real WORK --books DIR --kernel PYTHON --models DIR
 
-DIR has the finished data roots as DIR/book<n>/alexandria; they are only read. PYTHON is that of the notebook's kernel,
+DIR has the finished data roots as DIR/book<n>/knyholos; they are only read. PYTHON is that of the notebook's kernel,
 whose Step 9 helper starts the Drama 3 server."""
 import argparse
 import json
@@ -51,7 +51,7 @@ class Project:
     def __init__(self, check, results, books, work, book):
         root = work / "data" / f"book{book}"
         shutil.rmtree(root, ignore_errors=True)
-        copy_project(books / f"book{book}" / "alexandria", root)
+        copy_project(books / f"book{book}" / "knyholos", root)
         self.check, self.results, self.book = check, results, book
         self.app = App(root, None)
         lines = self.lines()
@@ -204,7 +204,7 @@ def main(argv):
     def notebook(*arguments):
         return subprocess.run([args.kernel, "-B", HERE / "notebook_run.py", *map(str, arguments)]).returncode
 
-    if not (work / "alexandria").exists() and notebook("prepare", work, "--models", args.models, "--venv",
+    if not (work / "knyholos").exists() and notebook("prepare", work, "--models", args.models, "--venv",
                                                        Path(sys.executable).parent.parent):
         return 1
     os.environ.update(HF_HOME=str(args.models.resolve() / "huggingface"), HF_HUB_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1")

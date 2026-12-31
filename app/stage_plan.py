@@ -317,7 +317,7 @@ def _least_free_gpu_gb(part, layers) -> float:
     return max(0.0, peak - _DESKTOP_GB[part] - more * _LAYER_GB)
 
 
-_NAMES = {"app": "Alexandria", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Alexandria"}
+_NAMES = {"app": "Knyholos", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Knyholos"}
 _LAYER_SETTINGS = {"llm": "N_CPU_MOE", "drama3": "DRAMA3_CPU_EXPERT_LAYERS"}
 
 

@@ -3,7 +3,7 @@ this file rebuilds from chunks.json, the clip files and the pause settings, with
 
 <python> -B qualification/g6_exports.py [--books DIR] [--models DIR] [--work DIR] [CASE...]
 
-Without --books (finished projects in DIR/book1..book4/alexandria, which are only read) the cases run on a book of their
+Without --books (finished projects in DIR/book1..book4/knyholos, which are only read) the cases run on a book of their
 own with fake model servers; `spoiled` also needs --models (TinyASR in DIR/huggingface) and ffmpeg.
 
 The rules of the timeline:
@@ -553,7 +553,7 @@ PROJECT = ("state.json", "chunks.json", "annotated_script.json", "voice_config.j
 
 def copy_project(name, root, tts=None):
     """A data root with copies of the project of this book; `tts`: settings of its config that differ."""
-    source = BOOKS / name / "alexandria"
+    source = BOOKS / name / "knyholos"
     root.mkdir(parents=True)
     for part in PROJECT:
         if (source / part).is_dir():

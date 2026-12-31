@@ -9,7 +9,7 @@ import tempfile
 
 import paths
 
-DATA_DIR = tempfile.mkdtemp(prefix="alexandria-unit-")
+DATA_DIR = tempfile.mkdtemp(prefix="knyholos-unit-")
 os.environ[paths.DATA_DIR_ENV] = DATA_DIR
 os.environ[paths.CONFIG_PATH_ENV] = os.path.join(DATA_DIR, "config.json")
 atexit.register(shutil.rmtree, DATA_DIR, ignore_errors=True)

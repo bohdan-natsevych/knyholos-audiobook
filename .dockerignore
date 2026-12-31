@@ -31,7 +31,7 @@ ENVIRONMENT
 .git
 .github
 *.md
-alexandria_colab.ipynb
+*.ipynb
 install.js
 start.js
 reset.js

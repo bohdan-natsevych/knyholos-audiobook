@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated API test script for Alexandria audiobook generator.
+"""Automated API test script for Knyholos audiobook generator.
 
 Usage (from app/):
     python test_api.py                              # Quick tests only
@@ -10,7 +10,7 @@ By default the script starts its own app.py on a temporary data root and a free 
 and removes both when it ends. A fresh root has no config.json, so the app's defaults
 apply; --config copies one in (--full needs the LLM and TTS settings).
 --url attaches only to a test instance: a server whose data root has the file
-.alexandria-test-data. Any other server is refused with exit code 2, since the tests
+.knyholos-test-data. Any other server is refused with exit code 2, since the tests
 change and delete what they find.
 """
 
@@ -163,7 +163,7 @@ def start_test_server(config_src):
 
     config_src, if given, is copied to the root's config.json.
     Returns (process, base URL, data root)."""
-    data_dir = tempfile.mkdtemp(prefix="alexandria-api-test-")
+    data_dir = tempfile.mkdtemp(prefix="knyholos-api-test-")
     try:
         open(os.path.join(data_dir, paths.TEST_MARKER), "w").close()
         if config_src:
@@ -181,7 +181,7 @@ def launch_server(data_dir):
         port = s.getsockname()[1]
     env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir,
            paths.CONFIG_PATH_ENV: os.path.join(data_dir, "config.json"),
-           "ALEXANDRIA_HOST": "127.0.0.1", "ALEXANDRIA_PORT": str(port), "PYTHONUTF8": "1"}
+           "KNYHOLOS_HOST": "127.0.0.1", "KNYHOLOS_PORT": str(port), "PYTHONUTF8": "1"}
     log_path = os.path.join(data_dir, "server.log")
     with open(log_path, "wb") as log:
         process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, env=env,
@@ -4068,7 +4068,7 @@ def cleanup():
 def main():
     global BASE_URL, FULL_MODE
 
-    parser = argparse.ArgumentParser(description="Alexandria API test suite")
+    parser = argparse.ArgumentParser(description="Knyholos API test suite")
     parser.add_argument("--url",
                         help="Run against this test instance instead of starting a server")
     parser.add_argument("--config",
@@ -4080,7 +4080,7 @@ def main():
         parser.error("--config applies only to the server this script starts, not with --url")
 
     FULL_MODE = args.full
-    print(f"Alexandria API Tests")
+    print(f"Knyholos API Tests")
     print(f"Mode:   {'FULL (includes TTS/LLM tests)' if FULL_MODE else 'QUICK (no TTS/LLM)'}")
 
     process = data_dir = None

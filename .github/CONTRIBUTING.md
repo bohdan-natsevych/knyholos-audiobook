@@ -1,13 +1,13 @@
-# Contributing to Alexandria
+# Contributing to Knyholos
 
 Thanks for your interest in contributing! Here are a few guidelines to help PRs get reviewed and merged smoothly.
 
 ## Branch Workflow
 
-- **`main`** is the stable release branch. Users install from `main`.
-- **`dev`** is the integration branch where new features land first.
+- **`drama3`** is the branch of Knyholos. Users install from it.
+- **`main`** and **`dev`** are copies of [Alexandria](https://github.com/Finrandojin/alexandria-audiobook), the project that Knyholos is a fork of.
 
-**All pull requests must target the `dev` branch, not `main`.** PRs targeting `main` will be asked to retarget.
+**All pull requests must target the `drama3` branch.** A change that is also useful for Alexandria belongs in a pull request there, by its own [guidelines](https://github.com/Finrandojin/alexandria-audiobook/blob/main/.github/CONTRIBUTING.md).
 
 ## PR Guidelines
 
@@ -25,7 +25,7 @@ Each PR should address **one feature or fix**. Small, focused PRs are easier to 
 - If a feature needs documentation, add it alongside existing docs
 
 ### Preserve cross-platform compatibility
-Alexandria runs on Linux, Windows, and macOS. Avoid platform-specific APIs without fallbacks (e.g., `select.select()` on pipes doesn't work on Windows).
+Knyholos is tested on Windows only, but keep the code usable on Linux and macOS. Avoid platform-specific APIs without fallbacks (e.g., `select.select()` on pipes doesn't work on Windows).
 
 ### Preserve existing functionality
 - Don't add top-level imports that break startup on systems without optional dependencies (e.g., `import torch` in `app.py`)
@@ -60,8 +60,8 @@ If your PR modifies or adds API endpoints, add corresponding tests to `test_api.
 
 ## Getting Started
 
-1. Fork the repo and create a feature branch from `dev`
+1. Fork the repo and create a feature branch from `drama3`
 2. Make your changes
 3. Run `python test_api.py` and verify tests pass
 4. Test manually by restarting the app
-5. Open a PR targeting `dev`
+5. Open a PR targeting `drama3`

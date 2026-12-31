@@ -19,7 +19,7 @@ def transcribe(wav_path, language, last_seconds=None, hearing="first"):
 
 def _gated(run):
     def run_ffmpeg(*args, **kwargs):
-        gate = os.path.abspath(os.environ["ALEXANDRIA_DATA_DIR"]) + ".gate"
+        gate = os.path.abspath(os.environ["KNYHOLOS_DATA_DIR"]) + ".gate"
         if os.path.exists(gate):
             open(f"{gate}-arrived", "w").close()
             deadline = time.time() + 120

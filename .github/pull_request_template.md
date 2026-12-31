@@ -16,4 +16,4 @@
 
 ---
 
-> **Reminder:** PRs should target the `dev` branch, not `main`. See [CONTRIBUTING.md](/.github/CONTRIBUTING.md) for guidelines.
+> **Reminder:** PRs should target the `drama3` branch. See [CONTRIBUTING.md](/.github/CONTRIBUTING.md) for guidelines.

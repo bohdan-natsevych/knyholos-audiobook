@@ -92,7 +92,7 @@ AUTO_BATCH_LINES = 16       # the most lines of a call with tts.sub_batch_max_it
 class TTSConfig(_Settings):
     mode: Annotated[str, offered("tts_modes")] = "local"
     url: str = "http://127.0.0.1:7860"  # "external" mode only
-    # CLAUDE CODE: What Qwen models in Alexandria run on: "cuda:<index>", or "auto" for the first usable GPU (devices.py).
+    # CLAUDE CODE: What Qwen models in Knyholos run on: "cuda:<index>", or "auto" for the first usable GPU (devices.py).
     device: Annotated[str, AfterValidator(_known_device)] = "auto"
     # CLAUDE CODE: Engine for clone voices, in every language. "drama3": Fish Audio Drama 3
     # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each

@@ -651,7 +651,7 @@ class ProjectManager:
         project keeps nothing of it. Raises what the render raises, and RuntimeError without a voice that can be used."""
         engine, config = self.engine_and_settings()
         if engine is None:
-            raise RuntimeError("the TTS engine cannot be made with these settings: see the log of Alexandria")
+            raise RuntimeError("the TTS engine cannot be made with these settings: see the log of Knyholos")
         text = TEST_LINE[config["language"]]
         if engine_name == "qwen_design":
             engine.design_to(path, "A calm voice of middle age.", text, config["language"], -1)

@@ -1,4 +1,4 @@
-"""Client for Fish Audio Drama 3 served by the audio.cpp server (Alexandria clone voices).
+"""Client for Fish Audio Drama 3 served by the audio.cpp server (Knyholos clone voices).
 
 The server owns sampling, text chunking and context settings (the notebook writes
 its config); this client only sends the line, the reference clip and the seed.

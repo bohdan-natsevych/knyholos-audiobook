@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Knyholos">
+  <rect width="512" height="512" rx="112" fill="#12306b"/>
+  <g fill="#ffcf33">
+    <rect x="84" y="184" width="40" height="76" rx="20"/>
+    <rect x="160" y="124" width="40" height="156" rx="20"/>
+    <rect x="236" y="72" width="40" height="236" rx="20"/>
+    <rect x="312" y="124" width="40" height="156" rx="20"/>
+    <rect x="388" y="184" width="40" height="76" rx="20"/>
+  </g>
+  <path d="M64 300C132 296 204 312 256 352C308 312 380 296 448 300V404C380 400 308 412 256 448C204 412 132 400 64 404Z" fill="#fff"/>
+  <path d="M256 352V448" stroke="#12306b" stroke-width="16"/>
+</svg>

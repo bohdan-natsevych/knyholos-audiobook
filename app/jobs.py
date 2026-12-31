@@ -19,7 +19,7 @@ from typing import Literal
 import paths
 from utils import atomic_json_write, file_lock, read_json
 
-logger = logging.getLogger("AlexandriaUI")
+logger = logging.getLogger("KnyholosUI")
 
 
 @dataclasses.dataclass(frozen=True)

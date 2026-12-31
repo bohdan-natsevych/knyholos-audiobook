@@ -1,6 +1,6 @@
 """Speech recognition with TinyASR (https://github.com/dkaraush/tinyasr) on the CPU, in this process.
 
-It runs as a WebAssembly module (tinyasr_wasm/, built by its build.py), so one file serves every system that Alexandria
+It runs as a WebAssembly module (tinyasr_wasm/, built by its build.py), so one file serves every system that Knyholos
 runs on. Its model, 33 MB for English, Russian and Ukrainian, comes from Hugging Face when it is used first.
 """
 import gzip

@@ -96,7 +96,7 @@ def _check_imports(check, feature, modules):
                 importlib.import_module(module)
             except Exception as e:      # a DLL that is missing is no ImportError
                 return check(f"{feature}: imports",
-                             f"{module} cannot be imported: {e}. Install the packages of Alexandria again.", None)
+                             f"{module} cannot be imported: {e}. Install the packages of Knyholos again.", None)
     return check(f"{feature}: imports", None, f"{', '.join(modules)}")
 
 
@@ -117,7 +117,7 @@ def _check_server(check, feature, url, model, api_key=None):
 
     def ask(address):
         request = urllib.request.Request(address, headers={
-            "User-Agent": "Alexandria", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
+            "User-Agent": "Knyholos", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
         with urllib.request.urlopen(request, timeout=REPLY_SECONDS) as response:
             return response.read()
 
@@ -167,7 +167,7 @@ def _test_clip(project_manager, engine, limit):
     def work(result):
         try:
             # A folder of its own, outside of the project.
-            with tempfile.TemporaryDirectory(prefix="alexandria-ready-", ignore_cleanup_errors=True) as folder:
+            with tempfile.TemporaryDirectory(prefix="knyholos-ready-", ignore_cleanup_errors=True) as folder:
                 path = f"{folder}/clip.wav"
                 project_manager.test_clip(engine, path)
                 result["seconds"] = ref_check.audible_seconds(path)

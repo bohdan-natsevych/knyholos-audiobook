@@ -343,7 +343,7 @@ def file_lock(path, timeout=10):
     write back. Raises TimeoutError. Not reentrant. The lock is a file in the temporary folder, and the system
     frees it when its process ends."""
     name = hashlib.sha256(os.path.normcase(os.path.realpath(path)).encode("utf-8")).hexdigest()[:16]
-    with open(os.path.join(tempfile.gettempdir(), f"alexandria-{name}.lock"), "ab") as lock:
+    with open(os.path.join(tempfile.gettempdir(), f"knyholos-{name}.lock"), "ab") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0)    # the byte that is locked and unlocked

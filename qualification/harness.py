@@ -407,7 +407,7 @@ def run_cases(cases):
         parser.error("ffmpeg is not on PATH")
     # The apps and their stages: no GPU, no download, the fake hearing, no .pyc in the checkout.
     os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", PYTHONPATH=str(HERE / "fake_hearing"), PYTHONDONTWRITEBYTECODE="1")
-    work = args.work or Path(tempfile.mkdtemp(prefix="alexandria-qualification-"))
+    work = args.work or Path(tempfile.mkdtemp(prefix="knyholos-qualification-"))
     results = {}
     for name in args.cases or cases:
         folder = work / name

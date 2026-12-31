@@ -1,27 +1,27 @@
 services:
-  alexandria:
+  knyholos:
     build: .
     ports:
       - "4200:4200"
     environment:
       # Store WebUI settings on a mounted volume so they survive container restarts
-      - ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json
+      - KNYHOLOS_CONFIG_PATH=/knyholos/config/config.json
     volumes:
       # Persist HuggingFace model cache (~3.5 GB per model, downloaded on first use)
       - hf_cache:/root/.cache/huggingface
       # Persist user data
-      - ./data/uploads:/alexandria/uploads
-      - ./data/designed_voices:/alexandria/designed_voices
-      - ./data/clone_voices:/alexandria/clone_voices
-      - ./data/lora_models:/alexandria/lora_models
-      - ./data/lora_datasets:/alexandria/lora_datasets
-      - ./data/dataset_builder:/alexandria/dataset_builder
-      - ./data/projects:/alexandria/projects
+      - ./data/uploads:/knyholos/uploads
+      - ./data/designed_voices:/knyholos/designed_voices
+      - ./data/clone_voices:/knyholos/clone_voices
+      - ./data/lora_models:/knyholos/lora_models
+      - ./data/lora_datasets:/knyholos/lora_datasets
+      - ./data/dataset_builder:/knyholos/dataset_builder
+      - ./data/projects:/knyholos/projects
       # Persist WebUI settings (OpenAI endpoint, prompts, TTS mode, etc.)
-      - ./data/config:/alexandria/config
+      - ./data/config:/knyholos/config
       # Persist audiobook output
-      - ./data/output:/alexandria/voicelines
-      - ./data/exports:/alexandria/exports
+      - ./data/output:/knyholos/voicelines
+      - ./data/exports:/knyholos/exports
     deploy:
       resources:
         reservations:

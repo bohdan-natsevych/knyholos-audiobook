@@ -62,9 +62,9 @@ from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapte
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("AlexandriaUI")
+logger = logging.getLogger("KnyholosUI")
 
-app = FastAPI(title="Alexandria Audiobook")
+app = FastAPI(title="Knyholos Audiobook")
 
 # Paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -79,7 +79,7 @@ def _hold_data_root():
     try:
         lock.__enter__()
     except TimeoutError:
-        sys.exit(f"Error: Alexandria already runs on the data root {DATA_DIR}. Use that one, or stop it before you "
+        sys.exit(f"Error: Knyholos already runs on the data root {DATA_DIR}. Use that one, or stop it before you "
                  "start another. Nothing was changed.")
     return lock
 
@@ -96,7 +96,7 @@ LORA_MODELS_DIR = os.path.join(DATA_DIR, "lora_models")
 LORA_DATASETS_DIR = os.path.join(DATA_DIR, "lora_datasets")
 BUILTIN_LORA_DIR = os.path.join(DATA_DIR, "builtin_lora")
 DATASET_BUILDER_DIR = os.path.join(DATA_DIR, "dataset_builder")
-PREPARER_SCRIPT_PATH = os.path.join(BASE_DIR, "alexandria_preparer.py")
+PREPARER_SCRIPT_PATH = os.path.join(BASE_DIR, "knyholos_preparer.py")
 PREPARER_OUTPUT_DIR = os.path.join(DATA_DIR, "preparer_output")
 
 os.makedirs(UPLOADS_DIR, exist_ok=True)
@@ -341,7 +341,7 @@ app.add_middleware(FileSends)
 # --- System Helpers ---
 
 def get_gpu_stats():
-    """The memory of the GPU that Alexandria renders on: what this process uses of it (the TTS models), in GB, and what
+    """The memory of the GPU that Knyholos renders on: what this process uses of it (the TTS models), in GB, and what
     all programs do, in GiB like Task Manager. None without a usable GPU.
     CLAUDE CODE: The page polls it, so what all programs use comes from nvidia-smi: torch would make a CUDA context."""
     try:
@@ -598,7 +598,7 @@ class GeneratePersonasRequest(BaseModel):
 
 class PreparerConfig(BaseModel):
     audio_filename: str
-    output_filename: str = "alexandria_dataset.zip"
+    output_filename: str = "knyholos_dataset.zip"
     lang: str = "en"
     min_confidence: float = 0.85
     min_snr: int = 25
@@ -3821,7 +3821,7 @@ async def preparer_start(
     if not os.path.exists(PREPARER_SCRIPT_PATH):
         raise HTTPException(
             status_code=503,
-            detail="Preparer script not installed. Add app/alexandria_preparer.py to enable this feature.",
+            detail="Preparer script not installed. Add app/knyholos_preparer.py to enable this feature.",
         )
     if process_state["preparer"]["running"]:
         raise HTTPException(status_code=400, detail="Preparer is already running.")
@@ -3923,7 +3923,7 @@ async def preparer_batch_start(request: BatchPreparerRequest, background_tasks: 
     if not os.path.exists(PREPARER_SCRIPT_PATH):
         raise HTTPException(
             status_code=503,
-            detail="Preparer script not installed. Add app/alexandria_preparer.py to enable this feature.",
+            detail="Preparer script not installed. Add app/knyholos_preparer.py to enable this feature.",
         )
     if process_state["batch_preparer"]["running"]:
         raise HTTPException(status_code=400, detail="Batch preparer is already running.")
@@ -3992,7 +3992,7 @@ async def preparer_batch_cancel():
 
 if __name__ == "__main__":
     import uvicorn
-    host = os.environ.get("ALEXANDRIA_HOST", "127.0.0.1")
-    port = int(os.environ.get("ALEXANDRIA_PORT", "4200"))
+    host = os.environ.get("KNYHOLOS_HOST", "127.0.0.1")
+    port = int(os.environ.get("KNYHOLOS_PORT", "4200"))
     _put_right_at_startup()
     uvicorn.run(app, host=host, port=port, access_log=False)

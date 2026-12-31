@@ -94,7 +94,7 @@ def resolve(setting: str) -> Device:
             return device
     there = "; ".join(f"{device.torch_name} ({device.name}{': ' + problem if problem else ''})" for device, problem in cards)
     if setting == "auto" or not cards:
-        raise DeviceError(f"Qwen models in Alexandria need an NVIDIA GPU: {there or _why_no_card()}.")
+        raise DeviceError(f"Qwen models in Knyholos need an NVIDIA GPU: {there or _why_no_card()}.")
     raise DeviceError(f"The device {setting} of the settings cannot be used. This PC has: {there}. Choose another Device "
                       "in Setup.")
 

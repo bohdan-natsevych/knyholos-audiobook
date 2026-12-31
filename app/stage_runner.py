@@ -23,7 +23,7 @@ STARTUP_WAIT = 180      # seconds in which the app has to answer (again)
 # Seconds without a new line in the log of a job, while somebody watches it; the LLM can read a whole book for 15 minutes.
 QUIET_WAIT = 30 * 60
 POLL = 2
-READY_WAIT = 3700       # for a test clip whose model Alexandria downloads first (readiness.CLIP_SECONDS)
+READY_WAIT = 3700       # for a test clip whose model Knyholos downloads first (readiness.CLIP_SECONDS)
 # How often a stage runs in one run. The second time asks the LLM only for the parts that failed.
 TRIES = {"script": 2, "review": 2}
 # Stages without whose result the next ones cannot work.
@@ -197,7 +197,7 @@ class Runner:
             except OSError as e:
                 silent_since = silent_since or time.monotonic()
                 if time.monotonic() - silent_since > STARTUP_WAIT:
-                    raise Stopped(f"Alexandria has not answered for {STARTUP_WAIT} seconds ({e}). Look at its log "
+                    raise Stopped(f"Knyholos has not answered for {STARTUP_WAIT} seconds ({e}). Look at its log "
                                   '(watch_log("app")), then run this cell again: it goes on with the same task.') from None
                 time.sleep(POLL)
                 continue
@@ -228,7 +228,7 @@ class Runner:
                 latest = self.get(f"/api/status/{task}")["job_id"]
             except OSError as e:
                 if time.monotonic() > deadline:
-                    raise Stopped(f"Alexandria does not answer ({e}), and nobody knows whether it took the last request. "
+                    raise Stopped(f"Knyholos does not answer ({e}), and nobody knows whether it took the last request. "
                                   "Look at its log, then run this cell again: it finds out.") from None
             if latest and latest != before:
                 return latest
@@ -252,11 +252,11 @@ class Runner:
                 return None
             raise
         except OSError as e:
-            print(f"No reply to the request ({e}): looking whether Alexandria took it.")
+            print(f"No reply to the request ({e}): looking whether Knyholos took it.")
             job_id = self._accepted(task, before, STARTUP_WAIT)
             if job_id is None:
                 self._write_record(job=None)
-                raise Stopped("Alexandria did not take the request. Run this cell again.") from None
+                raise Stopped("Knyholos did not take the request. Run this cell again.") from None
         self._write_record(job={**self.record["job"], "id": job_id})
         return job_id
 
@@ -275,7 +275,7 @@ class Runner:
                 self._write_record(job=None)
         for task in ("script", "review", "persona", "audio", "line", "clip_check"):
             if job_id := self._running(task):
-                print(f"Waiting for what runs in Alexandria already ({task}).")
+                print(f"Waiting for what runs in Knyholos already ({task}).")
                 self.follow(job_id)
 
     def _ended(self, stage, job):
@@ -285,7 +285,7 @@ class Runner:
             # What the other stages did shows in the project; a script that is written again takes hours.
             lost = stage == "script" and self.record["choice"] is not None
             self._write_record(job=None, unknown="script" if lost else None)
-            print(f"Alexandria was started again during the {stage} stage: its end is not known.")
+            print(f"Knyholos was started again during the {stage} stage: its end is not known.")
             return
         print(job_end(job))
         written = stage in ("script", "review") and job["outputs"].get("script_written")
@@ -347,9 +347,9 @@ class Runner:
         except (Stopped, Refused) as e:
             print(f"\nSTOPPED: {e}")
         except OSError as e:
-            print(f"\nSTOPPED: Alexandria does not answer ({e}). Run this cell again.")
+            print(f"\nSTOPPED: Knyholos does not answer ({e}). Run this cell again.")
         except KeyboardInterrupt:
-            print("\nStopped watching. What runs in Alexandria goes on: run this cell again to go on with it.")
+            print("\nStopped watching. What runs in Knyholos goes on: run this cell again to go on with it.")
         return False
 
     def _take_part(self, choice):
@@ -375,7 +375,7 @@ class Runner:
         self._do(stage, choice, state)
 
     def ready(self, choice, name=None):
-        """Print what Alexandria finds out about the features of the choice, without servers and models, or with `name`
+        """Print what Knyholos finds out about the features of the choice, without servers and models, or with `name`
         about those of this stage, whose servers must run. False when something does not work."""
         return self._until_stopped(self._show_ready, choice, name)
 
@@ -422,7 +422,7 @@ class Runner:
             self._require_own_project(choice, state, done)
             unfinished = tried & _NEEDED & stage_plan.lacking_stages(choice, state)
             if unfinished:
-                raise Stopped(f"The {sorted(unfinished)[0]} stage ended, but Alexandria says that its work is not complete: "
+                raise Stopped(f"The {sorted(unfinished)[0]} stage ended, but Knyholos says that its work is not complete: "
                               + (self._voices_text(state["routes"]) or "look at the log above."))
             if first:
                 self._say_what_it_does(choice, state, plan)
@@ -443,7 +443,7 @@ class Runner:
         if not final or not final["current"]:
             why = final["outdated"] if final else "The project has no final MP3 any more."
             raise Stopped(f"{why} It changed during the run: run this cell again.")
-        print(f"\nDone ({time.strftime('%H:%M')}). The audiobook is {final['path']} in the Alexandria folder; "
+        print(f"\nDone ({time.strftime('%H:%M')}). The audiobook is {final['path']} in the Knyholos folder; "
               "5. Result in the browser downloads it and makes an M4B.")
 
     def make_ready(self, stage):
@@ -471,7 +471,7 @@ class Runner:
         elif self.record["choice"] != script:
             self._write_record(choice=script, done=[], unknown=None)
         elif self.record.get("unknown"):
-            raise Stopped("Nobody knows whether the new script was written before Alexandria was started again. Look at "
+            raise Stopped("Nobody knows whether the new script was written before Knyholos was started again. Look at "
                           "4. Editor in the browser. If it has the new lines, set RESUME = True; if not, delete "
                           f"{self.record_path}. Then run this cell again.")
         elif self.record["done"]:
@@ -485,7 +485,7 @@ class Runner:
             raise Stopped(f"{e}. In the browser, 1. Setup: correct the settings and save them.") from None
         changes = stage_plan.settings_changes(current, wanted)
         if changes:
-            raise Stopped("the settings of Alexandria are not those of the choice:\n"
+            raise Stopped("the settings of Knyholos are not those of the choice:\n"
                           + "\n".join(f"  {name}: {now!r}, the choice needs {new!r}" for name, now, new in changes)
                           + "\nSave those of the choice in 1. Setup, or change the choice.")
 
@@ -496,7 +496,7 @@ class Runner:
             status = self.get("/api/project/status")
             whose = f"another book than {state['book']}" if state["other_book"] else state["book"]
             print(f"The new script replaces the {state['lines']} lines of {whose} with their edits and clips; "
-                  "Alexandria saves the project as an automatic backup first (2. Script, Projects).")
+                  "Knyholos saves the project as an automatic backup first (2. Script, Projects).")
             if status["retry_excluded"]:
                 print(f"{status['retry_excluded']} of them lost their speakers in failed script chunks. The LLM could be asked "
                       "for these alone only with the settings and the character guide of that script.")

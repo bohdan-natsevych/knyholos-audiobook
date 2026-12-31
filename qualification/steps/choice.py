@@ -1,6 +1,6 @@
 """Step file of notebook_run.py: the choice of a run, and the run itself. The values of the choice file replace those here.
 "py:run_choice(CHOICE)" makes the whole audiobook with app/stage_runner.py. Needs Step 1."""
-BOOK = ""                       # a path relative to WORK/alexandria; "" = the book that Alexandria has
+BOOK = ""                       # a path relative to WORK/knyholos; "" = the book that Knyholos has
 LANGUAGE = "Russian"
 NARRATION = "multi"
 VOICE_SOURCE = "personas"
@@ -22,7 +22,7 @@ CHOICE = {"book": BOOK, "language": LANGUAGE, "narration": NARRATION, "voice_sou
 
 
 def save_choice(choice):
-    """Save the settings of the notebook, and the language and clone engine of the choice, in the running Alexandria.
+    """Save the settings of the notebook, and the language and clone engine of the choice, in the running Knyholos.
     While a task runs nothing is changed."""
     save_settings()
     wanted = {"language": choice["language"], "tts": {"clone_engine": choice["clone_engine"]}}
@@ -30,7 +30,7 @@ def save_choice(choice):
         return
     for task in ("script", "review", "persona", "audio", "line", "clip_check", "m4b_export", "audacity_export"):
         if http_json(f"{APP_URL}/api/status/{task}")["running"]:
-            raise RuntimeError(f"Nothing was saved: a task runs in Alexandria ({task}).")
+            raise RuntimeError(f"Nothing was saved: a task runs in Knyholos ({task}).")
     http_json(f"{APP_URL}/api/config", wanted, timeout=60)
 
 

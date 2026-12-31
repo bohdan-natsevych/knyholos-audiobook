@@ -2,10 +2,10 @@
 notebook's kernel.
 
   notebook_run.py prepare WORK [--models DIR] [--venv DIR]
-      A fresh copy of HEAD in WORK/alexandria, whose Step 1 uses this models folder and app venv.
+      A fresh copy of HEAD in WORK/knyholos, whose Step 1 uses this models folder and app venv.
   notebook_run.py run WORK CHOICE.json STEP...
       The steps, in one namespace, as a fresh kernel runs them. CHOICE.json {name: value} replaces the values of
-      steps/choice.py (BOOK and CLIP relative to WORK/alexandria). A STEP is "Step 3" (the code cells of that step), code
+      steps/choice.py (BOOK and CLIP relative to WORK/knyholos). A STEP is "Step 3" (the code cells of that step), code
       after "py:", or a .py file, which gets its own __file__. Step 1 is needed before the others, and steps/choice.py
       before the step files and "py:run_choice(CHOICE)", which makes the whole audiobook.
       A name of CHOICE.json is one that steps/choice.py assigns, or NARRATOR_NAME or SUPPLIED_* of the step files.
@@ -29,7 +29,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-NOTEBOOK = "alexandria_local_steps_run.ipynb"
+NOTEBOOK = "knyholos_local_steps_run.ipynb"
 DONE, FAILED, STOPPED = 0, 1, 2
 # The file whose values a choice file replaces, and the names that only the other step files read.
 CHOICE_STEP = Path(__file__).resolve().parent / "steps" / "choice.py"
@@ -37,7 +37,7 @@ STEP_NAMES = {"NARRATOR_NAME", "SUPPLIED_SPEAKER", "SUPPLIED_VOICE"}
 
 
 def prepare(work, models, venv):
-    copy = work / "alexandria"
+    copy = work / "knyholos"
     if copy.exists():
         raise SystemExit(f"{copy} exists already: give another WORK, or stop its runs and delete it.")
     repo = Path(__file__).resolve().parent.parent
@@ -162,7 +162,7 @@ def guard(namespace, stopped):
 def run(work, choice_file, steps, log_name):
     caller = Path.cwd()
     choice = json.loads(Path(choice_file).read_text(encoding="utf-8")) if choice_file else {}
-    copy = work.resolve() / "alexandria"
+    copy = work.resolve() / "knyholos"
     notebook = json.loads((copy / NOTEBOOK).read_text(encoding="utf-8"))
     if choice:
         check_choice(choice)
@@ -179,7 +179,7 @@ def run(work, choice_file, steps, log_name):
     # The app and its stages take the environment of this process: no downloads of models, no .pyc beside the venv.
     os.environ.update(HF_HUB_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1")
     sys.dont_write_bytecode = True
-    for name in ("ALEXANDRIA_DATA_DIR", "ALEXANDRIA_CONFIG_PATH"):     # the app of a run writes into WORK only
+    for name in ("KNYHOLOS_DATA_DIR", "KNYHOLOS_CONFIG_PATH"):     # the app of a run writes into WORK only
         os.environ.pop(name, None)
     webbrowser.open = lambda *args, **kwargs: print("(no browser)", *args)
     namespace, stopped = {"__name__": "__main__"}, []

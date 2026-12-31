@@ -54,8 +54,8 @@ def main():
         raise FileNotFoundError(audio_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    model_name = os.environ.get("ALEXANDRIA_WHISPER_MODEL", "small")
-    device = os.environ.get("ALEXANDRIA_WHISPER_DEVICE", "auto")
+    model_name = os.environ.get("KNYHOLOS_WHISPER_MODEL", "small")
+    device = os.environ.get("KNYHOLOS_WHISPER_DEVICE", "auto")
     print(f"[LOAD] faster-whisper model={model_name} device={device}", flush=True)
     model = WhisperModel(model_name, device=device, compute_type="default")
     language = None if args.lang.lower() in {"", "auto"} else args.lang
@@ -68,7 +68,7 @@ def main():
     print(f"[ASR] language={info.language} probability={info.language_probability:.3f}", flush=True)
     source = AudioSegment.from_file(audio_path)
 
-    with tempfile.TemporaryDirectory(prefix="alexandria-preparer-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="knyholos-preparer-") as temporary:
         work = Path(temporary)
         metadata = []
         first_audio = None

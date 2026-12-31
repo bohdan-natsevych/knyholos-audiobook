@@ -1,16 +1,18 @@
-<img width="475" height="467" alt="Alexandria Logo" src="https://github.com/user-attachments/assets/fa2c36d3-a5f3-49ab-9dfe-30933359dfbd" />
+<img src=".github/images/icon.svg" width="120" alt="Knyholos icon: an open book with sound bars above it">
 
-# Alexandria Audiobook Generator
+# Knyholos: Multi-Voice Audiobook Generator
 
-English | [中文](README_CN.md)
+English | [Українська](README_UA.md)
 
-> **A note to new users:** Alexandria has recently seen a sudden surge of attention and new users. As a small project, I may not be able to respond to every issue promptly. Before opening an issue, please read this README and the [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) thoroughly — most common questions are already answered there. Thank you for your patience!
+Turns a book into an audiobook with a voice for each character, or with one narrator. An LLM splits the text into lines with speakers and voice directions, Fish Audio Drama 3 or Qwen3-TTS speaks them, and a browser-based editor lets you fix every line before the export.
 
-Transform any book or novel into a fully-voiced audiobook using AI-powered script annotation and text-to-speech. Features a built-in Qwen3-TTS engine with batch processing and a browser-based editor for fine-tuning every line before final export.
+*Knyholos* is Ukrainian: «книга» (book) + «голос» (voice).
+
+> **A fork of Alexandria:** Knyholos is based on [Alexandria](https://github.com/Finrandojin/alexandria-audiobook) by [Finrandojin](https://github.com/Finrandojin) and is developed separately. Please report problems of Knyholos here, not to the original project.
 
 ## About This Fork
 
-This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/alexandria-audiobook) (branch `drama3`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from upstream:
+Knyholos (branch `drama3`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from Alexandria:
 
 - **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
@@ -20,7 +22,7 @@ This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/a
 - **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; the app keeps the one whose speech, as TinyASR hears it, matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what was heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
-- **Local notebook** - `alexandria_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
+- **Local notebook** - `knyholos_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
 
 ## What This Release Supports
 
@@ -52,12 +54,13 @@ Other languages than English and Russian (Auto included), an external Gradio TTS
 
 Pinokio, Google Colab, Kaggle, Docker, Linux, macOS, other graphics cards, other LLMs and LLM servers, and voice design inside the app (PyTorch).
 
-## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
-
-
 ## Screenshots
 
-<img src="https://github.com/user-attachments/assets/874b5e30-56d2-4292-b754-4408fc53f5d6" width="30%"></img> <img src="https://github.com/user-attachments/assets/488cde02-6b93-47fa-874b-97a618ae482c" width="30%"></img> <img src="https://github.com/user-attachments/assets/4c0805a6-bb9d-42c1-a9ff-79bb29d0613c" width="30%"></img> <img src="https://github.com/user-attachments/assets/8e58a5bf-ed8f-4864-8545-1e3d9681b0cf" width="30%"></img> <img src="https://github.com/user-attachments/assets/531830da-8668-4189-a0dc-020e6661bfb6" width="30%"></img> 
+| Setup | Script |
+|-------|--------|
+| ![Setup tab](.github/images/setup.png) | ![Script tab](.github/images/script.png) |
+| **Voices** | **Editor** |
+| ![Voices tab](.github/images/voices.png) | ![Editor tab](.github/images/editor.png) |
 
 ## Features
 
@@ -115,7 +118,7 @@ This release was tested on one PC:
 | Other NVIDIA cards, NVIDIA on Linux | Not tested |
 | AMD (ROCm), Apple Silicon (MPS), CPU only | Not available: the Qwen models in the app run only on an NVIDIA GPU and refuse these; nothing else was tested on them |
 
-> **Documentation:** The original project's [Wiki](https://github.com/Finrandojin/alexandria-audiobook/wiki) has more on voice types and batch generation. It does not describe this fork's changes.
+> **Documentation:** The [Wiki of Alexandria](https://github.com/Finrandojin/alexandria-audiobook/wiki) has more on voice types and batch generation. It does not describe the changes of Knyholos.
 
 ## Installation
 
@@ -124,32 +127,32 @@ This release was tested on one PC:
 This is the tested way.
 
 ```bash
-git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
+git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
 ```
 
-Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-10 make the audiobook there, one stage at a time.
+Open `knyholos_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-10 make the audiobook there, one stage at a time.
 
-The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language and the voices in the web page. The GPU is shared, so each step starts only the servers that its stage needs, and downloads them the first time. Before the notebook starts a server, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. Every stage keeps its progress, so it goes on after a restart of the kernel or the PC. Models are kept in `alexandria_local_models/` next to the repo.
+The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language and the voices in the web page. The GPU is shared, so each step starts only the servers that its stage needs, and downloads them the first time. Before the notebook starts a server, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. Every stage keeps its progress, so it goes on after a restart of the kernel or the PC. Models are kept in `knyholos_local_models/` next to the repo.
 
 ### Option B: Pinokio (not tested in this release)
 
-`install.js` and `start.js` were not run with this release. The Pinokio links of the original project install the original project, not this release. Use the local notebook.
+`install.js` and `start.js` were not run with this release. The Pinokio links of Alexandria install Alexandria, not Knyholos. Use the local notebook.
 
 ### Option C: Google Colab (not tested in this release)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_colab_run.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/knyholos_colab_run.ipynb)
 
 The Colab notebook has the steps and the models of the local one (Qwen4, Drama 3, Qwen3-TTS VoiceDesign). It needs a High-RAM runtime for them (Colab Pro); on the free runtime, set its LLM to Ollama or a cloud API, and it takes a smaller Drama 3 model. Its first page has the suggested settings. It was not run with this release.
 
 ### Option D: Kaggle (not tested in this release)
 
-[Open the notebook in Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_kaggle_run.ipynb) with the accelerator **GPU T4 x2**. It has the steps and the models of the local notebook, and opens the web page through a public Cloudflare tunnel; check that Kaggle's [Acceptable Use Policy](https://www.kaggle.com/aup) allows your use. It was not run with this release.
+[Open the notebook in Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/drama3/knyholos_kaggle_run.ipynb) with the accelerator **GPU T4 x2**. It has the steps and the models of the local notebook, and opens the web page through a public Cloudflare tunnel; check that Kaggle's [Acceptable Use Policy](https://www.kaggle.com/aup) allows your use. It was not run with this release.
 
 ### Option E: Docker (not tested in this release)
 
 ```bash
-git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
-cd alexandria-audiobook
+git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
+cd knyholos-audiobook
 docker compose up --build
 ```
 
@@ -157,11 +160,11 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 ## First Launch — What to Expect
 
-If this is your first time running Alexandria, read this before anything else.
+If this is your first time running Knyholos, read this before anything else.
 
 ### 1. You Need an LLM Server Running First
 
-Alexandria does **not** include an LLM: it connects to one over an API. A multi-voice book needs one for the script, the review and the personas; a book with one narrator needs none. The local notebook starts llama.cpp with Qwen4-35B-A3B, which is also the default setting:
+Knyholos does **not** include an LLM: it connects to one over an API. A multi-voice book needs one for the script, the review and the personas; a book with one narrator needs none. The local notebook starts llama.cpp with Qwen4-35B-A3B, which is also the default setting:
 
 | Server | Default URL | Tested |
 |--------|-------------|--------|
@@ -178,8 +181,8 @@ The models are **not** part of the install:
 
 - The Qwen3-TTS models of the app (preset voices, Qwen clone voices) and TinyASR (the clip check) download from Hugging Face when they are used first, about 4 GB per Qwen model and 33 MB for TinyASR
 - The local notebook downloads the LLM (about 35 GB), Drama 3 (about 25 GB) and voice design (about 4 GB) when a stage needs them
-- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF). **Alexandria neither installs nor starts these servers, nor the LLM server.** The local notebook does. Without it you have to run them yourself. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
-- While a model downloads or loads, a job stays "running" for a long time. The app's console shows the download (with the notebook: `.local_run/alexandria_server.log`)
+- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF). **Knyholos neither installs nor starts these servers, nor the LLM server.** The local notebook does. Without it you have to run them yourself. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
+- While a model downloads or loads, a job stays "running" for a long time. The app's console shows the download (with the notebook: `.local_run/knyholos_server.log`)
 - After the first download, models are cached and load in seconds
 
 > **Tip:** If a download fails, check your internet connection, restart the app and try again: it goes on where it stopped.
@@ -199,8 +202,8 @@ On the tested 12 GB card the LLM, Drama 3 and voice design do not fit together. 
 
 The web page shows the log of each job. The full logs are files:
 
-- `logs/<task>_<time>.log` in the Alexandria folder: one per script, review or persona run
-- With the notebook, `.local_run/` has the logs of the servers (`llama_server.log`, `drama3_server.log`, `voice_design_server.log`) and of the app (`alexandria_server.log`)
+- `logs/<task>_<time>.log` in the Knyholos folder: one per script, review or persona run
+- With the notebook, `.local_run/` has the logs of the servers (`llama_server.log`, `drama3_server.log`, `voice_design_server.log`) and of the app (`knyholos_server.log`)
 
 For common issues and solutions, see [Troubleshooting](#troubleshooting).
 
@@ -237,7 +240,7 @@ Each character detected in the script gets a voice card. For each speaker:
 - **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters. Another click keeps the voices that you chose. With **Only speakers without a voice** (ticked by default once a speaker has a voice) it keeps every other voice too; without it, changed lines, prompts or settings give the generated voices anew
 - **Generate Selected** — A new voice for each speaker you ticked, whatever it has now, except one with an alias. The LLM describes it anew when a voice was already made from its description
 - **Speaker Aliases** — Use the "Alias of" dropdown on any voice card to map a speaker to another character's voice (e.g., set "YOUNG ELENA" as alias of "ELENA"). Aliased speakers use the target's voice config during generation
-- Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) for guidance on each type
+- Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) in the Wiki of Alexandria for guidance on each type
 
 **Step 4 — Editor**
 - Click **Render Pending** to generate audio for all chunks in batch. The render goes on when you close or reload the page, which then shows its **Cancel** and how it ended
@@ -259,9 +262,9 @@ Each character detected in the script gets a voice card. For each speaker:
 Configure connections to your LLM and TTS engine. If `config.json` has settings that are unknown or invalid, the tab names them and shows the valid ones, with defaults in place of the rest; check them and click **Save Configuration**. Until then everything that needs the settings is refused.
 
 **TTS Settings:**
-- **Device** - The NVIDIA GPU of the Qwen models that run in Alexandria: `auto` (recommended, the first one that PyTorch can use) or `cuda:<index>`. This release renders on no other device; an index that is not there is refused before a render, with the GPUs that are
+- **Device** - The NVIDIA GPU of the Qwen models that run in Knyholos: `auto` (recommended, the first one that PyTorch can use) or `cuda:<index>`. This release renders on no other device; an index that is not there is refused before a render, with the GPUs that are
 - **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
-- **Max Items/Batch** - The most lines that a Qwen model in Alexandria gets in one call (default: 12; higher = more VRAM usage). It gets fewer when fewer fit the free VRAM; 0 = as many as fit, 16 at most
+- **Max Items/Batch** - The most lines that a Qwen model in Knyholos gets in one call (default: 12; higher = more VRAM usage). It gets fewer when fewer fit the free VRAM; 0 = as many as fit, 16 at most
 - **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
 - **Compile Codec** - `torch.compile` of the codec of the Qwen models. **Leave it off on Windows**: it needs Triton, which PyTorch on Windows does not have
 - **Sub-batching** - Also split batches by text length to reduce wasted GPU compute on padding (enabled by default)
@@ -272,7 +275,7 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
 - **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Max Items/Batch, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
-- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)** (not tested with the real model in this release)
+- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Knyholos (PyTorch)** (not tested with the real model in this release)
 - **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
 - **Clip check** - Speech recognition (TinyASR, on the CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It compares words only: it cannot hear a wrong stress, loud distortion passes, and a repeated word or ending can pass too, often where only the ending is checked ([what was measured](qualification/results/G6.md#the-clip-check-with-tinyasr)). So listen to your book. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). A clip that failed or is uncertain is heard once more in another way first: a pass counts, and only a defect heard twice is re-rendered. On by default. With the checks on, a final merge or export takes a clip only once its check passed or you accepted it. A clip that nobody heard, because TinyASR could not run or its check did not end, is "unchecked": press **Check Clips**, or accept such clips with a note (**Accept unchecked** in the Editor); every start queues those still unheard (**Cancel** under **Check Clips** stops it). With the checks off every rendered clip counts as checked, also one that failed before, and a check that waits is dropped; what was heard stays in the Editor as information. Turning the checks on queues the clips that nobody heard at once, and the rule holds again. An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
@@ -281,8 +284,8 @@ Configure connections to your LLM and TTS engine. If `config.json` has settings 
 - **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
 
 **Prompt Settings (Advanced):**
-- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off everywhere, also one that is already built) and **Voice Takes per Persona** (reference takes designed per speaker, default 3)
-- **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty
+- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off everywhere, also one that is already built), **Voice Takes per Persona** (reference takes designed per speaker, default 3) and **Merge consecutive narrator lines** (the review joins neighbouring narrator lines with the same direction, off by default)
+- **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty. OpenAI and Gemini get no Top K, Min P and Banned Tokens, which they reject, and the reasoning models of OpenAI get no sampling parameters at all
 - **Banned Tokens** - Comma-separated list of tokens to ban from LLM output (useful for disabling thinking mode on models like GLM4, DeepSeek-R1, etc.)
 - **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
 
@@ -378,7 +381,7 @@ A clip that the check cannot judge is **uncertain**, not failed: a code, a numbe
 
 ### Render Modes
 
-Alexandria offers two methods for batch rendering audio. Both, and **Gen** on a single line, send the engine the same text, direction and seed for a line: the seed of its voice, else the **Batch Seed**, else a random one. The seed that made a clip and where it came from are kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`); a retry after a failed clip check always takes a random one.
+Knyholos offers two methods for batch rendering audio. Both, and **Gen** on a single line, send the engine the same text, direction and seed for a line: the seed of its voice, else the **Batch Seed**, else a random one. The seed that made a clip and where it came from are kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`); a retry after a failed clip check always takes a random one.
 
 #### Render Pending (Standard)
 The Editor's button, which renders as Batch (Fast) below does. The API also has `/api/generate_batch`, which sends one TTS call per line, `tts.parallel_workers` of them at a time.
@@ -400,7 +403,7 @@ Lists every export with its date and length: finals and partial previews, and wh
 - **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
 - **Export to Audacity** - Zip with per-speaker FLAC tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
-> **Note:** No player was tried with this release. The original project reports that the M4B works in VLC, Haruna and Audiobookshelf, and that some Linux players (e.g. Cozy) may not detect it.
+> **Note:** No player was tried with this release. Alexandria reports that its M4B works in VLC, Haruna and Audiobookshelf, and that some Linux players (e.g. Cozy) may not detect it.
 
 ## Performance
 
@@ -448,7 +451,7 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 
 There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared: after a change of these, export again too.
 
-The next export of its kind deletes the last one. To keep it, copy or rename it: Alexandria deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
+The next export of its kind deletes the last one. To keep it, copy or rename it: Knyholos deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -460,7 +463,7 @@ voicelines/
 
 Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Every render writes a file with a new `<take>` and the replaced one is deleted: `audio_path` of the chunk names the current file. Use the Audacity export below for clips in timeline order on per-speaker tracks.
 
-**Runtime files in the Alexandria folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
+**Runtime files in the Knyholos folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
 - `character_guide.json` - whole-book character guide and the id of its book
 - `script_sources.json` - the book passage behind each script entry (used by the review), with the language and the `source_id` of the book that the script was made from
 - `review_result.json` - which script the last review wrote, and the ranges of it that it could not review
@@ -488,7 +491,7 @@ Characters that a file name cannot have become `_`, and speakers whose names wou
 
 ## API Reference
 
-Alexandria exposes a REST API for programmatic access:
+Knyholos exposes a REST API for programmatic access. The running app lists every endpoint at `http://127.0.0.1:4200/docs`; these are the ones you need most:
 
 ### Configuration
 ```bash
@@ -536,10 +539,16 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 
 ### Runtime
 ```bash
-# Which process and device each stage computes on, and in which precision: the TTS models in Alexandria
+# Which process and device each stage computes on, and in which precision: the TTS models in Knyholos
 # (tts), TinyASR of the clip checks (tinyasr), and the servers of the LLM, Drama 3 and voice design. What
-# Alexandria cannot know is null, and "detail" says why. Loads no model
+# Knyholos cannot know is null, and "detail" says why. Loads no model
 curl http://127.0.0.1:4200/api/runtime
+
+# GPU memory, RAM and free disk space
+curl http://127.0.0.1:4200/api/system/stats
+
+# Free the GPU memory of the TTS models in Knyholos; 409 while a render uses them
+curl -X POST http://127.0.0.1:4200/api/unload
 ```
 
 ### Readiness
@@ -632,6 +641,17 @@ curl -X POST http://127.0.0.1:4200/api/save_voice_config \
 
 # Which engine, server, language and clip check each speaker's lines get, or why nothing renders them
 curl http://127.0.0.1:4200/api/routes
+
+# The library of uploaded reference clips: list, upload (.wav, .mp3, .flac or .ogg, in the book's language), delete
+curl http://127.0.0.1:4200/api/clone_voices/list
+curl -X POST http://127.0.0.1:4200/api/clone_voices/upload -F "file=@voice.wav"
+curl -X DELETE http://127.0.0.1:4200/api/clone_voices/voice_id_here
+
+# The Fix button of a persona voice whose best take did not match its text: choose the take (its index in
+# "ref_check" of the voice) and its text, "script" or "heard". "ref_audio" is that of the same "ref_check"
+curl -X POST http://127.0.0.1:4200/api/voices/<speaker>/ref_check \
+  -H "Content-Type: application/json" \
+  -d '{"take": 0, "use": "heard", "ref_audio": "<ref_audio>"}'
 ```
 
 ### Chunk Management
@@ -677,6 +697,19 @@ curl -X POST http://127.0.0.1:4200/api/chunks/restore \
   -H "Content-Type: application/json" \
   -d '{"chunk": <deleted>, "after_uid": "<after_uid>", "before_uid": "<before_uid>"}'
 
+# Lines whose speaker does not fit the dialogue marks of the book
+curl http://127.0.0.1:4200/api/speaker_checks
+
+# Mark the speaker of a line as fine ("ok": false takes the mark back)
+curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/speaker_ok \
+  -H "Content-Type: application/json" \
+  -d '{"ok": true}'
+
+# Give lines of one speaker another speaker
+curl -X POST http://127.0.0.1:4200/api/speakers/relabel \
+  -H "Content-Type: application/json" \
+  -d '{"old": "JIM", "new": "JAMES", "uids": ["<uid>"]}'
+
 # Generate audio for single chunk
 curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/generate \
   -H "Content-Type: application/json" \
@@ -716,6 +749,9 @@ curl -X POST http://127.0.0.1:4200/api/check_clips \
 curl -X POST http://127.0.0.1:4200/api/chunks/accept \
   -H "Content-Type: application/json" \
   -d '{"takes": {"<uid>": {"take": "<clip_version>", "state": "unverified"}}, "note": "listened to them"}'
+
+# What the check of a line's clip heard, word by word
+curl http://127.0.0.1:4200/api/chunks/<uid>/check_review
 
 # Accept for the whole book what the check heard in the place of a code that it is uncertain about ("confirmable" of
 # GET /api/chunks/<uid>/check_review); `passed` in the reply: the lines that pass by it now. DELETE with the take and a
@@ -823,6 +859,10 @@ curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
 # All finals and previews: path, date, length, whether each is "current" (only a current final can be downloaded) and
 # why not ("outdated")
 curl http://127.0.0.1:4200/api/exports
+
+# The cover picture of the M4B: set it, or remove it
+curl -X POST http://127.0.0.1:4200/api/m4b_cover -F "file=@cover.jpg"
+curl -X DELETE http://127.0.0.1:4200/api/m4b_cover
 
 # The M4B audiobook with chapters: start its job (all fields may be left out), then download it
 curl -X POST http://127.0.0.1:4200/api/merge_m4b \
@@ -1026,66 +1066,98 @@ LLM prompts are stored in plain-text files, one folder per book language (`promp
 ## Project Structure
 
 ```
-Alexandria/
+knyholos-audiobook/
 ├── app/
-│   ├── app.py                 # FastAPI server
-│   ├── routing.py             # Which engine renders a voice, for every render, check and signature
-│   ├── tts.py                 # TTS engine
-│   ├── train_lora.py          # LoRA training (not available in this release)
-│   ├── generate_script.py     # LLM script annotation
-│   ├── failed_parts.py        # The parts of a script that the LLM could not script, for their retry
-│   ├── script_check.py        # Word-for-word checks of LLM replies
-│   ├── text_integrity.py      # Comparison of the whole book with the lines
-│   ├── book_structure.py      # Scene breaks and headings
-│   ├── character_guide.py     # Whole-book character guide
-│   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
-│   ├── persona_stages.py      # The lines, checkpoint and status of persona generation
-│   ├── readiness.py           # Whether the features that a run needs work, up to a test clip
-│   ├── ref_check.py           # Reference clip trimming; what TinyASR hears in a clip
-│   ├── review_script.py       # LLM script review (second pass)
-│   ├── config_store.py        # What this release offers; every setting with its default; reads, checks and writes config.json
-│   ├── utils.py               # Shared utilities (atomic JSON writes)
-│   ├── default_prompts.py     # Generation prompt loader (prompts/<language>/default_prompts.txt)
-│   ├── review_prompts.py      # Review prompt loader (prompts/<language>/review_prompts.txt)
-│   ├── persona_prompts.py     # Persona prompt loader (prompts/<language>/persona_prompts.txt)
-│   ├── project.py             # Chunk management & batch generation
-│   ├── script_stages.py       # What a script and its review were made from
-│   ├── server_process.py      # Local notebook: which process a server is, and how to stop only that one
-│   ├── stage_plan.py          # Local notebook: the stages that a choice needs, and the memory and disk of each
-│   ├── stage_runner.py        # Local notebook: runs them through the API
-│   ├── tinyasr.py             # TinyASR, the speech recognition of the clip checks (CPU)
-│   ├── tinyasr_wasm/          # Its WebAssembly module, the source of that and how to build it
-│   ├── config.json            # Runtime configuration (gitignored)
-│   ├── static/index.html      # Web UI
-│   ├── test_api.py            # API tests (on their own temporary server)
-│   ├── test_pipeline_checks.py # Unit tests (no server or models)
-│   └── requirements.txt       # Python dependencies
-├── builtin_lora/              # Pre-trained LoRA voice presets (not available in this release)
-├── dataset_builder/           # Dataset builder projects (not available in this release; gitignored)
-├── designed_voices/           # Saved Voice Designer outputs (gitignored)
-├── lora_datasets/             # LoRA training datasets (not available in this release; gitignored)
-├── lora_models/               # Trained LoRA adapters (not available in this release; gitignored)
-├── prompts/                   # LLM prompts for script generation, review and personas, per language
-├── qualification/             # The checks of this release and their results
-├── alexandria_local_steps_run.ipynb # Local single-GPU notebook (Windows)
-├── alexandria_colab_run.ipynb # Google Colab notebook
-├── alexandria_kaggle_run.ipynb # Kaggle notebook
-├── install.js                 # Pinokio installer
-├── start.js                   # Pinokio launcher
-├── reset.js                   # Reset script
-├── pinokio.js                 # Pinokio UI config
-├── pinokio.json               # Pinokio metadata
-└── README.md
+│   ├── app.py                     # FastAPI server
+│   ├── jobs.py                    # The background jobs: what runs, what may run beside it, how each one ended
+│   ├── paths.py                   # The data root and the config file
+│   ├── config_store.py            # What this release offers; every setting with its default; reads, checks and writes config.json
+│   ├── utils.py                   # Shared utilities (atomic JSON writes, LLM requests)
+│   ├── generate_script.py         # LLM script annotation
+│   ├── book_structure.py          # Scene breaks and headings
+│   ├── character_guide.py         # Whole-book character guide
+│   ├── script_check.py            # Word-for-word checks of LLM replies
+│   ├── failed_parts.py            # The parts of a script that the LLM could not script, for their retry
+│   ├── script_stages.py           # What a script and its review were made from
+│   ├── review_script.py           # LLM script review (second pass)
+│   ├── text_integrity.py          # Comparison of the whole book with the lines
+│   ├── speaker_checks.py          # Checks of the speakers against the dialogue marks of the book
+│   ├── speaker_names.py           # How the names of speakers are compared
+│   ├── generate_personas.py       # LLM persona generation + VoiceDesign voice assignment
+│   ├── persona_stages.py          # The lines, checkpoint and status of persona generation
+│   ├── voice_assets.py            # Reference clips and the two voice libraries
+│   ├── ref_check.py               # Reference clip trimming; what TinyASR hears in a clip
+│   ├── default_prompts.py         # Generation prompt loader (prompts/<language>/default_prompts.txt)
+│   ├── review_prompts.py          # Review prompt loader (prompts/<language>/review_prompts.txt)
+│   ├── persona_prompts.py         # Persona prompt loader (prompts/<language>/persona_prompts.txt)
+│   ├── project.py                 # Chunk management & batch generation
+│   ├── project_store.py           # Saved projects and automatic backups
+│   ├── exports.py                 # The finished files and their list
+│   ├── routing.py                 # Which engine renders a voice, for every render, check and signature
+│   ├── render_request.py          # What an engine gets for a line
+│   ├── tts.py                     # TTS engine
+│   ├── drama3_tts.py              # Client of the Drama 3 server
+│   ├── audiocpp_design.py         # Client of the voice design server
+│   ├── audiocpp_http.py           # Requests to an audio.cpp server, for both clients
+│   ├── devices.py                 # The GPU of the models in the app, and its memory
+│   ├── runtime_stages.py          # Which process and card serve each stage
+│   ├── readiness.py               # Whether the features that a run needs work, up to a test clip
+│   ├── clip_check.py              # Whether a rendered clip speaks its line
+│   ├── spoken_forms.py            # How numbers, acronyms and abbreviations are spoken
+│   ├── tinyasr.py                 # TinyASR, the speech recognition of the clip checks (CPU)
+│   ├── tinyasr_wasm/              # Its WebAssembly module, the source of that and how to build it
+│   ├── server_process.py          # Local notebook: which process a server is, and how to stop only that one
+│   ├── stage_plan.py              # Local notebook: the stages that a choice needs, and the memory and disk of each
+│   ├── stage_runner.py            # Local notebook: runs them through the API
+│   ├── train_lora.py              # LoRA training (not available in this release)
+│   ├── knyholos_preparer.py       # Dataset preparer (not available in this release)
+│   ├── hf_utils.py                # Download of LoRA presets (not available in this release)
+│   ├── config.json                # Runtime configuration (gitignored)
+│   ├── static/index.html          # Web UI
+│   ├── test_api.py                # API tests (on their own temporary server)
+│   ├── test_pipeline_checks.py    # Unit tests (no server or models)
+│   ├── test_persona_names.py      # Unit tests of the persona names
+│   ├── test_support.py            # The temporary data root of the unit tests
+│   ├── test_data/                 # Clips for the unit tests
+│   └── requirements.txt           # Python dependencies
+├── builtin_lora/                  # Pre-trained LoRA voice presets (not available in this release)
+├── dataset_builder/               # Dataset builder projects (not available in this release; gitignored)
+├── designed_voices/               # Saved Voice Designer outputs (gitignored)
+├── clone_voices/                  # Uploaded reference clips (gitignored)
+├── lora_datasets/                 # LoRA training datasets (not available in this release; gitignored)
+├── lora_models/                   # Trained LoRA adapters (not available in this release; gitignored)
+├── projects/                      # Saved projects and automatic backups (gitignored)
+├── uploads/                       # Uploaded books (gitignored)
+├── voicelines/                    # Rendered clips (gitignored)
+├── exports/                       # Finished audiobooks and previews (gitignored)
+├── prompts/                       # LLM prompts for script generation, review and personas, per language
+├── qualification/                 # The checks of this release and their results
+├── knyholos_local_steps_run.ipynb # Local single-GPU notebook (Windows)
+├── knyholos_colab_run.ipynb       # Google Colab notebook
+├── knyholos_kaggle_run.ipynb      # Kaggle notebook
+├── VOICE_REFERENCE.md             # Words for voice descriptions and directions
+├── lora.md                        # LoRA training guide (not available in this release)
+├── Dockerfile, docker-compose.yml # Docker image (not tested in this release)
+├── install.js, start.js, update.js, reset.js, torch.js # Pinokio scripts (not tested in this release)
+├── pinokio.js, pinokio.json       # Pinokio menu and metadata
+├── icon.png                       # Icon of the page and of Pinokio, made from .github/images/icon.svg
+├── TODO.md                        # Ideas and known problems
+├── LICENSE
+└── README.md, README_UA.md
 ```
 
 ## Acknowledgements
+
+- [Finrandojin](https://github.com/Finrandojin): [Alexandria](https://github.com/Finrandojin/alexandria-audiobook), the project that Knyholos is a fork of
+
+Contributors to Alexandria whose work is in Knyholos:
 
 - [Ayush Naphade](https://github.com/aayushnaphade) — Persona generation, speaker alias resolution, and contextual script review ([PR #42](https://github.com/Finrandojin/alexandria-audiobook/pull/42)). Check out his project [Lily](https://lily.rayoneai.in/) — looking forward to seeing where it goes!
 - [Michii](https://github.com/on22s) — System Health Dashboard with real-time GPU/disk monitoring ([PR #45](https://github.com/Finrandojin/alexandria-audiobook/pull/45)), cross-platform subprocess runner ([PR #46](https://github.com/Finrandojin/alexandria-audiobook/pull/46)), Voice Training Dataset Preparer tab ([PR #47](https://github.com/Finrandojin/alexandria-audiobook/pull/47))
 
 ## License
 
-MIT
+[MIT](LICENSE). Alexandria is Copyright (c) 2026 Finrandojin.
 
 ### Third-Party Licenses
 
