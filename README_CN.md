@@ -35,7 +35,7 @@
 
 ### 本版本未测试
 
-Pinokio、Google Colab、Docker、Linux、macOS、其他显卡、其他 LLM 和 LLM 服务器，以及应用内的声音设计（PyTorch）。
+Pinokio、Google Colab、Kaggle、Docker、Linux、macOS、其他显卡、其他 LLM 和 LLM 服务器，以及应用内的声音设计（PyTorch）。
 
 ## 示例音频：[sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
@@ -119,11 +119,15 @@ git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobo
 
 [![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_colab_run.ipynb)
 
-Colab notebook 使用 Qwen3-TTS 克隆声音（没有 Drama 3 服务器），未随本版本运行过。
+Colab notebook 的步骤和模型与本地 notebook 相同（Qwen4、Drama 3、Qwen3-TTS VoiceDesign），为此需要 High-RAM 运行时（Colab Pro）；在免费运行时上，请把 LLM 设为 Ollama 或云端 API，并会使用较小的 Drama 3 模型。建议的设置见 notebook 开头。未随本版本运行过。
 
-### 方式 D：Docker（本版本未测试）
+### 方式 D：Kaggle（本版本未测试）
 
-见 [English README](README.md#option-d-docker-not-tested-in-this-release)。
+[在 Kaggle 中打开 notebook](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_kaggle_run.ipynb)，加速器选择 **GPU T4 x2**。步骤和模型与本地 notebook 相同，网页通过公开的 Cloudflare 隧道打开；请先确认 Kaggle 的[可接受使用政策](https://www.kaggle.com/aup)允许您的用途。未随本版本运行过。
+
+### 方式 E：Docker（本版本未测试）
+
+见 [English README](README.md#option-e-docker-not-tested-in-this-release)。
 
 ---
 

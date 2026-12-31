@@ -50,7 +50,7 @@ Other languages than English and Russian (Auto included), an external Gradio TTS
 
 ### Not Tested in This Release
 
-Pinokio, Google Colab, Docker, Linux, macOS, other graphics cards, other LLMs and LLM servers, and voice design inside the app (PyTorch).
+Pinokio, Google Colab, Kaggle, Docker, Linux, macOS, other graphics cards, other LLMs and LLM servers, and voice design inside the app (PyTorch).
 
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
@@ -139,9 +139,13 @@ The notebook installs and runs everything on one PC: a llama.cpp server with Qwe
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_colab_run.ipynb)
 
-The Colab notebook uses Qwen3-TTS for clone voices: it has no Drama 3 server. It was not run with this release.
+The Colab notebook has the steps and the models of the local one (Qwen4, Drama 3, Qwen3-TTS VoiceDesign). It needs a High-RAM runtime for them (Colab Pro); on the free runtime, set its LLM to Ollama or a cloud API, and it takes a smaller Drama 3 model. Its first page has the suggested settings. It was not run with this release.
 
-### Option D: Docker (not tested in this release)
+### Option D: Kaggle (not tested in this release)
+
+[Open the notebook in Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/drama3/alexandria_kaggle_run.ipynb) with the accelerator **GPU T4 x2**. It has the steps and the models of the local notebook, and opens the web page through a public Cloudflare tunnel; check that Kaggle's [Acceptable Use Policy](https://www.kaggle.com/aup) allows your use. It was not run with this release.
+
+### Option E: Docker (not tested in this release)
 
 ```bash
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
@@ -1065,6 +1069,7 @@ Alexandria/
 ├── qualification/             # The checks of this release and their results
 ├── alexandria_local_steps_run.ipynb # Local single-GPU notebook (Windows)
 ├── alexandria_colab_run.ipynb # Google Colab notebook
+├── alexandria_kaggle_run.ipynb # Kaggle notebook
 ├── install.js                 # Pinokio installer
 ├── start.js                   # Pinokio launcher
 ├── reset.js                   # Reset script
