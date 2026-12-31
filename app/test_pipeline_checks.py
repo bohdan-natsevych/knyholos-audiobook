@@ -42,6 +42,7 @@ import urllib.parse
 import weakref
 import zipfile
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -9384,6 +9385,63 @@ class NumberUnitTests(unittest.TestCase):
                 self.assertEqual(_kind(result), expected)
                 self.assertEqual(ok, expected is None)
                 self.assertEqual(hear.call_count, 1 if expected else 2)
+
+    def test_zero_denominator_mixed_fractions(self):
+        # A mixed fraction with a zero (or leading-zero) denominator is parsed as separate numbers, never crashes.
+        for language, text, expected in (
+                ("English", "Score was 3 1/0 today.", [(10, 11, Fraction(3), "3"), (12, 15, Fraction(10), "10")]),
+                ("English", "Model 2 1/00 failed.", [(6, 7, Fraction(2), "2"), (8, 12, Fraction(100), "100")]),
+                ("English", "It was 0 5/0 in the log.", [(7, 8, Fraction(0), "0"), (9, 12, Fraction(50), "50")]),
+                ("Russian", "Счёт был 3 1/0 сегодня.", [(9, 10, Fraction(3), "3"), (11, 14, Fraction(10), "10")]),
+                ("English", "Section 3 1/02 opened.", [(8, 9, Fraction(3), "3"), (10, 14, Fraction(1, 2), "1/02")]),
+                ("English", "Ratio 1/0 and 1/00 and 0/0.",
+                 [(6, 9, Fraction(10), "10"), (14, 18, Fraction(100), "100"), (23, 26, Fraction(0), "00")]),
+                ("English", "He waited 3 1/2 hours.", [(10, 15, Fraction(7, 2), "")]),
+                ("English", "He waited 2 3/4 hours.", [(10, 15, Fraction(11, 4), "")]),
+                ("English", "The bolt was 1 3/16 inches.", [(13, 19, Fraction(19, 16), "")]),
+                ("English", "The rope was 1 3/10 metres.", [(13, 19, Fraction(13, 10), "")])):
+            with self.subTest(text=text):
+                got = [(s, e, num.value, num.digits) for s, e, num in spoken_forms.digit_numbers(text, language)]
+                self.assertEqual(got, expected)
+
+        prof = spoken_forms.PROFILES["en"]
+        for raw, value, digits in (
+                ("3 1/0", Fraction(310), "310"),
+                ("2 1/00", Fraction(2100), "2100"),
+                ("0 5/0", Fraction(50), "050"),
+                ("1/0", Fraction(10), "10"),
+                ("3 1/2", Fraction(7, 2), ""),
+                ("2 3/4", Fraction(11, 4), "")):
+            with self.subTest(raw=raw):
+                num = spoken_forms._parts_of(raw, prof)
+                self.assertEqual((num.value, num.digits), (value, digits))
+
+        for language, line, heard, expected in (
+                ("English", "Score was 3 1/0 today.", "Score was three one zero today.", None),
+                ("English", "Score was 3 1/0 today.", "Score was three one two today.", "protected word"),
+                ("English", "Model 2 1/00 failed.", "Model two one zero zero failed.", None),
+                ("English", "It was 0 5/0 in the log.", "It was zero five zero in the log.", None),
+                ("English", "It was 1/0 in the log.", "It was one zero in the log.", None),
+                ("English", "It was 1/0 in the log.", "It was one two in the log.", "protected word"),
+                ("Russian", "Счёт был 3 1/0 сегодня.", "Счет был три один ноль сегодня.", None),
+                ("English", "He waited 3 1/2 hours for the last train home.",
+                 "He waited three and a half hours for the last train home.", None),
+                ("English", "He waited 2 3/4 hours for the last train home.",
+                 "He waited two and three quarters hours for the last train home.", None),
+                ("English", "He waited 2 3/4 hours for the last train home.",
+                 "He waited two and one quarter hours for the last train home.", "protected word")):
+            with self.subTest(line=line, heard=heard):
+                self.assertEqual(_kind(clip_check.judge(line, heard, language, True)), expected)
+
+        self.assertIsNotNone(clip_check.judge("Score was 3 1/0 today.",
+                                              "Score was three hundred and ten today.", "English", True))
+        self.assertEqual(_kind(clip_check.ending_problem("Model 2 1/00 failed.",
+                                                         "Score was three one zero today.", "English")), "ends early")
+        self.assertIsNone(clip_check.ending_problem("Score was 3 1/0 today.",
+                                                    "Score was three one zero today.", "English"))
+        self.assertEqual(_kind(clip_check.ending_problem("It was 0 5/0 in the log.",
+                                                         "It was zero five two in the log.", "English")),
+                         "protected word")
 
 
 class GeneratedCheckTests(unittest.TestCase):
