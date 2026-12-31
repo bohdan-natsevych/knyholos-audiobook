@@ -27,7 +27,7 @@ START = {"design": "py:stop_llm(); stop_tts(); start_app(); start_designer(); st
          "llm": "py:stop_tts(); stop_designer(); start_llm()", "drama3": "py:stop_llm(); stop_designer(); start_tts()"}
 # What the test server needs to know of this PC.
 SETUP = """py:(ROOT.parent / 'api_full_setup.json').write_text(json.dumps({
-    'config': notebook_settings({**CHOICE, 'clone_engine': 'drama3'}), 'HF_HOME': str(HF_HOME), 'ffmpeg': str(find_ffmpeg_dir())}), encoding='utf-8')"""
+    'config': {**notebook_settings(), 'language': CHOICE['language']}, 'HF_HOME': str(HF_HOME), 'ffmpeg': str(find_ffmpeg_dir())}), encoding='utf-8')"""
 
 
 def judged(run_test, need, report):

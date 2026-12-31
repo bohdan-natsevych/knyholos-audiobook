@@ -5,7 +5,7 @@ Checks that the app does what this release says, on one PC. Results: [results/RE
 | Here | What it is |
 |---|---|
 | `books/`, `expected/` | the test books and, for books 1 and 2, the words and speakers that a script must have |
-| `choices/`, `steps/`, `voices/` | the choices of the notebook per book, extra steps, two supplied reference clips |
+| `choices/`, `steps/`, `voices/` | what to make per book, the steps that read it (`choice.py` runs it), two supplied reference clips |
 | `harness.py`, `fake_hearing/` | apps on scratch data roots with fake model servers |
 | `notebook_run.py` | runs the cells of the local notebook on a copy of the committed tree |
 | `compare.py`, `correct_speakers.py` | the lines against the expected file; the corrections as a person makes them |
@@ -29,11 +29,11 @@ scratch folder. ffmpeg and ffprobe must be on PATH. Run one GPU program at a tim
 
 # G3, one narrator: about 15 minutes a book; the English auditions about 15 minutes. Like G4, each run starts with
 # `prepare` (above) in a new WORK
-<kernel> -B qualification/notebook_run.py run WORK qualification/choices/book4.json "Step 1" "Step 3" "Step 4" "Step 5"
-<kernel> -B qualification/notebook_run.py run WORK qualification/choices/audition_en.json "Step 1" "Step 3" "Step 4" qualification/steps/auditions.py
+<kernel> -B qualification/notebook_run.py run WORK qualification/choices/book4.json "Step 1" qualification/steps/choice.py "Step 3" "py:run_choice(CHOICE)"
+<kernel> -B qualification/notebook_run.py run WORK qualification/choices/audition_en.json "Step 1" qualification/steps/choice.py "Step 3" qualification/steps/auditions.py
 
 # G4, a voice for each character: about 35 minutes a book. Stages one by one, with the corrections between
-<kernel> -B qualification/notebook_run.py run WORK qualification/choices/book1.json "Step 1" "Step 3" "Step 4" <steps>
+<kernel> -B qualification/notebook_run.py run WORK qualification/choices/book1.json "Step 1" qualification/steps/choice.py "Step 3" "py:save_choice(CHOICE)" <steps>
 <python> -B qualification/compare.py WORK/alexandria qualification/expected/book1.json
 <python> -B qualification/correct_speakers.py URL WORK/alexandria qualification/expected/book1.json
 <kernel> -B qualification/notebook_run.py stop WORK
@@ -48,4 +48,6 @@ scratch folder. ffmpeg and ffprobe must be on PATH. Run one GPU program at a tim
 ```
 
 The other commands of G3 (book 3) and the `<steps>` of G4 are in [results/G3.md](results/G3.md) and
-[results/G4.md](results/G4.md).
+[results/G4.md](results/G4.md). They name the steps of the notebook of that time:
+write `qualification/steps/choice.py` for their `"Step 3"`, `"Step 3"` for their `"Step 4"`, and `"py:run_choice(CHOICE)"` for
+their `"Step 5"`.

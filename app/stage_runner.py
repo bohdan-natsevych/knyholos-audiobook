@@ -487,7 +487,7 @@ class Runner:
         if changes:
             raise Stopped("the settings of Alexandria are not those of the choice:\n"
                           + "\n".join(f"  {name}: {now!r}, the choice needs {new!r}" for name, now, new in changes)
-                          + "\nSave those of the choice (Step 4: save_settings()), or change the choice.")
+                          + "\nSave those of the choice in 1. Setup, or change the choice.")
 
     def _say_what_it_does(self, choice, state, plan):
         names = [stage["name"] for stage in plan]
@@ -506,7 +506,7 @@ class Runner:
             print(f"{state['narrator']} keeps the voice that it has in 3. Voices, which is not the one of the choice.")
         if choice["narration"] == "multi" and choice["review"] != "none" and "review" not in names and state["review"] != "done":
             print("The script has no complete review, but a review would drop the edits and clips of the lines: "
-                  "Step 7 reviews it if you want that.")
+                  "Step 5 reviews it if you want that.")
 
     def _require_details(self, choice, stages):
         """Stop when the choice lacks something that one of the stages needs."""

@@ -6,7 +6,7 @@ clips. The results go to WORK/g5_real.json.
   <python> -B qualification/g5_recovery.py --real WORK --books DIR --kernel PYTHON --models DIR
 
 DIR has the finished data roots as DIR/book<n>/alexandria; they are only read. PYTHON is that of the notebook's kernel,
-whose Step 11 helper starts the Drama 3 server."""
+whose Step 9 helper starts the Drama 3 server."""
 import argparse
 import json
 import os
@@ -213,7 +213,7 @@ def main(argv):
         results.append({"part": part, "gpu_before": gpu()})
         print(f"\n==== {part}: GPU {results[-1]['gpu_before']}", flush=True)
         try:
-            if part == "drama3" and notebook("run", work, HERE / "choices" / "book1.json", "Step 1", "Step 3", "py:start_tts()"):
+            if part == "drama3" and notebook("run", work, HERE / "choices" / "book1.json", "Step 1", "py:start_tts()"):
                 raise RuntimeError("the Drama 3 server did not start")
             {"drama3": drama3, "qwen": qwen}[part](check, results, args.books.resolve(), work)
         except Exception:

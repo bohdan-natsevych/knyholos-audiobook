@@ -363,9 +363,9 @@ def config_code(language):
 
 
 def notebook(kernel, work, *steps):
-    """Run these steps after Step 1 and Step 3 of the notebook in WORK (notebook_run.py); returns the exit code."""
+    """Run these steps after Step 1 of the notebook and steps/choice.py in WORK (notebook_run.py); returns the exit code."""
     return subprocess.run([kernel, "-B", HERE / "notebook_run.py", "run", work, HERE / "choices" / "audition_ru.json",
-                           "Step 1", "Step 3", *map(str, steps)]).returncode
+                           "Step 1", HERE / "steps" / "choice.py", *map(str, steps)]).returncode
 
 
 # --- Cases -------------------------------------------------------------------------------------------------------------

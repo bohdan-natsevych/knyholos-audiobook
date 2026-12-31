@@ -169,7 +169,7 @@
                                     <option value="audiocpp">Qwen3-TTS VoiceDesign on the audio.cpp server</option>
                                     <option value="pytorch">Qwen3-TTS VoiceDesign in Alexandria (PyTorch)</option>
                                 </select>
-                                <div class="form-text">Runs persona reference clips and the Designer's previews. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 8); PyTorch loads the model into Alexandria.</div>
+                                <div class="form-text">Runs persona reference clips and the Designer's previews. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 7); PyTorch loads the model into Alexandria.</div>
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Voice Design Server URL</label>
@@ -511,10 +511,11 @@
                         <button class="btn btn-sm btn-outline-dark ms-2" onclick="convertToMultiVoice()">Convert to multi-voice</button>
                     </div>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
+                        <button class="btn btn-outline-primary multi-voice-only" id="btn-describe-voices" onclick="generatePersonas([], true)" title="The LLM describes the voice of each speaker and makes no audio. Generate Personas then makes the voices from these descriptions without the LLM, so the LLM and the voice design server need not run together.">Describe Voices</button>
                         <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas" onclick="generatePersonas()" title="Makes a voice for every speaker without a usable one and, unless 'Only speakers without a voice' is ticked, makes the generated voices anew when the lines or the settings changed. Voices that you chose stay, also those that you choose while it runs. A voice of a type that is not available in this release counts as none."><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
                         <button class="btn btn-outline-primary multi-voice-only" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Makes a new voice for each of the voices ticked below, whatever it has now" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
-                        <div class="form-check m-0 multi-voice-only" title="For Generate Personas. Not ticked: one changed line of the script is enough for the LLM to describe every speaker again, and each generated voice that it describes differently is made anew.">
-                            <input class="form-check-input" type="checkbox" id="persona-new-only" onchange="personaNewOnlyChosen = true">
+                        <div class="form-check m-0 multi-voice-only" title="For Describe Voices and Generate Personas: leave it the same for both. Not ticked: one changed line of the script is enough for the LLM to describe every speaker again, and each generated voice that it describes differently is made anew.">
+                            <input class="form-check-input" type="checkbox" id="persona-new-only" onchange="personaNewOnlyChosen = true; showPersonaHint()">
                             <label class="form-check-label" for="persona-new-only">Only speakers without a voice</label>
                         </div>
                         <div class="form-check form-switch m-0 multi-voice-only">
@@ -528,6 +529,7 @@
                         <button class="btn btn-outline-danger" id="btn-cancel-personas" onclick="cancelPersonas()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button>
                         <span id="persona-status" class="text-muted small"></span>
                     </div>
+                    <div class="form-text mt-0 mb-2 multi-voice-only" id="persona-hint"></div>
                     <div id="voices-list"></div>
                 </div>
             </div>
@@ -1863,6 +1865,8 @@
             const options = document.getElementById('advanced-persona-options');
             if (advanced && options) {
                 options.style.display = advanced.checked ? 'flex' : 'none';
+                document.getElementById('btn-describe-voices').style.display = advanced.checked ? '' : 'none';
+                showPersonaHint();
             }
         }
 
@@ -1876,24 +1880,42 @@
                 (window._voicesData || []).some(v => v.has_voice && !v.problems.length);
         }
 
-        async function generatePersonas(speakers = []) {
+        // CLAUDE CODE: While a speaker lacks a voice: which button is next, and whether that needs the LLM.
+        async function showPersonaHint() {
+            const hint = document.getElementById('persona-hint');
+            const missing = (window._voicesData || []).some(v => !v.has_voice || v.problems.length);
+            let text = '';
+            if (missing && document.getElementById('advanced-persona-toggle').checked && !document.body.classList.contains('single-narrator')) {
+                try {
+                    const newOnly = document.getElementById('persona-new-only').checked;
+                    const { compile_current } = await API.get(`/api/personas/status?new_only=${newOnly}`);
+                    text = compile_current
+                        ? 'The voices are described. Next: Generate Personas makes them, with the voice design server and without the LLM.'
+                        : 'First Describe Voices (LLM), then Generate Personas (voice design server). Generate Personas alone needs both servers at once.';
+                } catch (e) { /* the tab works without the hint */ }
+            }
+            hint.innerText = text;
+        }
+
+        // CLAUDE CODE: describeOnly = the LLM's part alone (Describe Voices); the next run designs the voices from it.
+        async function generatePersonas(speakers = [], describeOnly = false) {
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
             const advancedToggle = document.getElementById('advanced-persona-toggle');
             const advanced = !!(advancedToggle && advancedToggle.checked);
             try {
                 const batchSize = numberIn(document.getElementById('persona-batch-size'), 'The batch size') ?? 40;
-                statusSpan.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i>${advanced ? 'Starting advanced...' : 'Starting...'}`;
+                statusSpan.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i>${advanced && !describeOnly ? 'Starting advanced...' : 'Starting...'}`;
                 if (cancelButton) {
                     cancelButton.style.display = '';
                 }
                 const newOnly = !speakers.length && document.getElementById('persona-new-only').checked;
                 await savePendingVoices();
-                const started = await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly });
+                const started = await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers, new_only: newOnly, compile_only: describeOnly });
                 personaJob = started.job_id;
                 showBackup(started);
-                if (!speakers.length) personaNewOnlyChosen = false;
-                pollPersonaStatus();
+                if (!speakers.length && !describeOnly) personaNewOnlyChosen = false;
+                pollPersonaStatus(describeOnly);
             } catch (e) {
                 showToast('Failed to start persona generation: ' + e.message, 'error');
                 showProjectStatus();
@@ -1919,7 +1941,7 @@
             }
         }
 
-        async function pollPersonaStatus() {
+        async function pollPersonaStatus(describeOnly = false) {
             const logEl = document.getElementById('voices-logs');
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
@@ -1933,7 +1955,7 @@
                         queueVoiceWork(updateVoiceCards).catch(() => { /* the next poll, or the end of the run, tries again */ });
                     }
                     const advanced = !!(document.getElementById('advanced-persona-toggle')?.checked);
-                    statusSpan.innerText = status.running ? (advanced ? 'Advanced running...' : 'Running...') : 'Finished';
+                    statusSpan.innerText = status.running ? (describeOnly ? 'Describing the voices...' : advanced ? 'Advanced running...' : 'Running...') : 'Finished';
                     if (cancelButton) {
                         cancelButton.style.display = status.running ? '' : 'none';
                     }
@@ -1945,7 +1967,7 @@
                     if (!status.running) {
                         clearInterval(interval);
                         await queueVoiceWork(updateVoiceCards).catch(e => showToast('The voices could not be read: ' + e.message, 'error'));
-                        if (status.state === 'succeeded') showToast('Persona generation finished', 'success');
+                        if (status.state === 'succeeded') showToast(describeOnly ? 'The voices are described: Generate Personas makes them' : 'Persona generation finished', 'success');
                         else if (status.state === 'cancelled') showToast('Persona generation cancelled', 'info');
                         else showToast(`Persona generation failed: ${status.error} The log says more.`, 'error');
                         statusSpan.innerText = '';
@@ -2249,6 +2271,7 @@
             showUsedDirections();
             document.getElementById('voice-save-status').innerHTML = '';
             showPersonaNewOnly();
+            showPersonaHint();
             // Cache simple names for the Editor's speaker lists
             window._voicesNames = voices.map(v => v.name);
             // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
@@ -2285,6 +2308,7 @@
             voicesRevision = revision;
             showUsedDirections();
             showPersonaNewOnly();
+            showPersonaHint();
             const lost = {};
             voiceCards().forEach((card, i) => {
                 const voice = voices[i];

@@ -4,10 +4,11 @@ notebook's kernel.
   notebook_run.py prepare WORK [--models DIR] [--venv DIR]
       A fresh copy of HEAD in WORK/alexandria, whose Step 1 uses this models folder and app venv.
   notebook_run.py run WORK CHOICE.json STEP...
-      The steps, in one namespace, as a fresh kernel runs them. CHOICE.json {name: value} replaces the values of the choice
-      cell of Step 3 (BOOK and CLIP relative to WORK/alexandria). A STEP is "Step 5" (the code cells of that step), code
-      after "py:", or a .py file, which gets its own __file__. Step 1 and Step 3 are needed before Step 4 and Step 5.
-      A name of CHOICE.json is one that the choice cell assigns, or NARRATOR_NAME or SUPPLIED_* of the step files.
+      The steps, in one namespace, as a fresh kernel runs them. CHOICE.json {name: value} replaces the values of
+      steps/choice.py (BOOK and CLIP relative to WORK/alexandria). A STEP is "Step 3" (the code cells of that step), code
+      after "py:", or a .py file, which gets its own __file__. Step 1 is needed before the others, and steps/choice.py
+      before the step files and "py:run_choice(CHOICE)", which makes the whole audiobook.
+      A name of CHOICE.json is one that steps/choice.py assigns, or NARRATOR_NAME or SUPPLIED_* of the step files.
       A runner().run_stage(...) step goes through only when the job of its stage ended "succeeded", or it needed none.
   notebook_run.py stop WORK
       Stops the servers that the runs in WORK started (the notebook's stop_everything).
@@ -30,7 +31,8 @@ from pathlib import Path
 
 NOTEBOOK = "alexandria_local_steps_run.ipynb"
 DONE, FAILED, STOPPED = 0, 1, 2
-# The names of a choice file that the step files read and the choice cell does not assign.
+# The file whose values a choice file replaces, and the names that only the other step files read.
+CHOICE_STEP = Path(__file__).resolve().parent / "steps" / "choice.py"
 STEP_NAMES = {"NARRATOR_NAME", "SUPPLIED_SPEAKER", "SUPPLIED_VOICE"}
 
 
@@ -70,15 +72,11 @@ def step_cells(notebook, step):
     return cells
 
 
-def check_choice(notebook, choice):
-    """Stop when the choice cannot be put into the choice cell, or has a name that nothing reads."""
-    cell = next((source for source in ("".join(cell["source"]) for cell in step_cells(notebook, "Step 3"))
-                 if "CHOICE = {" in source), None)
-    if cell is None:
-        raise SystemExit('the notebook has no "CHOICE = {" under "Step 3", where the values of a choice file go')
-    unknown = set(choice) - set(re.findall(r"^(\w+) *=", cell, re.MULTILINE)) - STEP_NAMES
+def check_choice(choice):
+    """Stop when the choice has a name that nothing reads."""
+    unknown = set(choice) - set(re.findall(r"^(\w+) *=", CHOICE_STEP.read_text(encoding="utf-8"), re.MULTILINE)) - STEP_NAMES
     if unknown:
-        raise SystemExit(f"the choice file has names that the choice cell does not assign: {', '.join(sorted(unknown))}")
+        raise SystemExit(f"the choice file has names that steps/choice.py does not assign: {', '.join(sorted(unknown))}")
 
 
 def sources(notebook, step, choice, caller):
@@ -87,15 +85,12 @@ def sources(notebook, step, choice, caller):
         return [(step, step[3:], None)]
     if step.endswith(".py"):
         path = (caller / step).resolve()
-        return [(path.name, path.read_text(encoding="utf-8"), str(path))]
-    found = []
-    for cell in step_cells(notebook, step):
-        source = "".join(cell["source"])
-        if choice and "CHOICE = {" in source:
-            at = source.index("CHOICE = {")
+        source = path.read_text(encoding="utf-8")
+        if path == CHOICE_STEP:
+            at = source.index("\nCHOICE = {") + 1
             source = source[:at] + "".join(f"{name} = {value!r}\n" for name, value in choice.items()) + source[at:]
-        found.append((step, source, None))
-    return found
+        return [(path.name, source, str(path))]
+    return [(step, "".join(cell["source"]), None) for cell in step_cells(notebook, step)]
 
 
 class Tee:
@@ -170,7 +165,7 @@ def run(work, choice_file, steps, log_name):
     copy = work.resolve() / "alexandria"
     notebook = json.loads((copy / NOTEBOOK).read_text(encoding="utf-8"))
     if choice:
-        check_choice(notebook, choice)
+        check_choice(choice)
     plan = [part for step in steps for part in sources(notebook, step, choice, caller)]
 
     logs = work.resolve() / "logs"

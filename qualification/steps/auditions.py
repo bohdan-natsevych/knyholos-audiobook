@@ -1,5 +1,5 @@
 """Step file of notebook_run.py: an audition of every preset voice in the language of the choice, whose book is one sentence.
-For each voice it runs Step 5's run_choice with that preset, as a person who tries one after the other: the run replaces the
+For each voice it runs run_choice (choice.py) with that preset, as a person who tries one after the other: the run replaces the
 voice that it gave before, renders and checks the line and makes the MP3. The clips go to WORK/auditions/<language>/<voice>.wav.
 Fails when a voice is not made or the line is not rendered by it. Each language needs a WORK of its own."""
 import shutil

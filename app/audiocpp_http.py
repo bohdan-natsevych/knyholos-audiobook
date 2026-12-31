@@ -12,7 +12,7 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
     to output_path (None: throw it away). A request that the server refuses (HTTP 4xx) raises
     error_cls, every other failure no_answer_cls, since it says nothing about the request: the server is
     not reachable, too slow or busy, or has an error of its own. server_name ("Drama 3") and start_step
-    ("Step 11") name the server and the notebook step that starts it."""
+    ("Step 9") name the server and the notebook step that starts it."""
     no_answer_cls = no_answer_cls or error_cls
     request = urllib.request.Request(f"{url}/v1/audio/speech", method="POST",
                                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"),

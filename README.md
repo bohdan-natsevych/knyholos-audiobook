@@ -127,9 +127,9 @@ This is the tested way.
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 ```
 
-Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Choose your book in Step 3, then run Step 4 and Step 5.
+Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-11 make the audiobook there, one stage at a time.
 
-The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language, one narrator or a voice for each character, and which voices; the notebook prints the plan with its downloads, and one cell runs it up to the final MP3. The GPU is shared, so each stage gets only the servers that it needs. Before it starts one, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. The run stops where you have to decide something (a difference from the book, a line without a speaker, a narrator's voice that you chose yourself, a clip to listen to); the same cell goes on from there, also after a restart of the kernel or the PC. The stages can also be run one by one with the web page. Models are kept in `alexandria_local_models/` next to the repo.
+The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language and the voices in the web page. The GPU is shared, so each step starts only the servers that its stage needs, and downloads them the first time. Before the notebook starts a server, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. Every stage keeps its progress, so it goes on after a restart of the kernel or the PC. Models are kept in `alexandria_local_models/` next to the repo.
 
 ### Option B: Pinokio (not tested in this release)
 
@@ -316,6 +316,7 @@ Several takes are designed per speaker (**Voice Takes per Persona**); each is tr
 
 - **Standard mode** — Processes all speakers at once
 - **Advanced mode** — Toggle "Advanced" to control batch size (default 40) for large casts. In advanced mode, speakers are processed in discovery batches, with the LLM receiving dialogue samples to infer voice characteristics
+- **Describe Voices** — In Advanced mode, the LLM's part alone: it describes the voices and makes no audio. **Generate Personas** then makes the voices without the LLM, for a GPU that cannot hold the LLM and the voice design server together. A change of the lines or the settings in between needs a new description
 
 **Speaker Aliases:**
 Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of another speaker means it will use the target's voice configuration during audio generation. Useful for:

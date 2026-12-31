@@ -1,4 +1,4 @@
-"""Step file of notebook_run.py for a supplied voice for one speaker, which the choice cell cannot express: gives
+"""Step file of notebook_run.py for a supplied voice for one speaker, which the choice cannot express: gives
 SUPPLIED_SPEAKER the clip SUPPLIED_VOICE (both from the choice file; its transcript is in the .json beside it) through the
 app's API as 3. Voices does. After the voices are designed and before the render."""
 import json

@@ -130,15 +130,15 @@ class StageStepTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    """The driver as a process, on a WORK whose notebook has a choice cell only."""
+    """The driver as a process, on a WORK whose notebook has no cells."""
+    CHOICE_STEP = str(notebook_run.CHOICE_STEP)
 
-    def drive(self, *args, choice=None, cell='BOOK = "a"\nLANGUAGE = "Russian"\nCHOICE = {"book": BOOK}\n'):
+    def drive(self, *args, choice=None):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         work = Path(folder.name)
         (work / "alexandria").mkdir()
-        cells = [{"cell_type": "markdown", "source": ["## Step 3. Choose"]}, {"cell_type": "code", "source": [cell]}]
-        (work / "alexandria" / notebook_run.NOTEBOOK).write_text(json.dumps({"cells": cells}), encoding="utf-8")
+        (work / "alexandria" / notebook_run.NOTEBOOK).write_text(json.dumps({"cells": []}), encoding="utf-8")
         (work / "choice.json").write_text(json.dumps(choice or {}), encoding="utf-8")
         args = [{"WORK": str(work), "CHOICE": str(work / "choice.json")}.get(arg, arg) for arg in args]
         env = {**os.environ, "ALEXANDRIA_DATA_DIR": str(work), "ALEXANDRIA_CONFIG_PATH": str(work / "c.json")}
@@ -146,21 +146,17 @@ class CommandLineTests(unittest.TestCase):
                               text=True, encoding="utf-8", errors="replace", env=env)
         return done.returncode, done.stdout + done.stderr
 
-    def test_the_choice_replaces_the_values_of_the_cell(self):
-        code, output = self.drive("run", "WORK", "CHOICE", "Step 3", "py:assert CHOICE == {'book': 'b'}",
+    def test_the_choice_replaces_the_values_of_the_choice_step(self):
+        code, output = self.drive("run", "WORK", "CHOICE", self.CHOICE_STEP,
+                                  "py:assert (CHOICE['book'], CHOICE['language'], NARRATOR_NAME) == ('b', 'Russian', 'N')",
                                   choice={"BOOK": "b", "NARRATOR_NAME": "N", "SUPPLIED_SPEAKER": "S",
                                           "SUPPLIED_VOICE": "v"})
         self.assertEqual(0, code, output)
 
     def test_a_mistyped_key(self):
-        code, output = self.drive("run", "WORK", "CHOICE", "Step 3", choice={"LANGUGE": "English"})
+        code, output = self.drive("run", "WORK", "CHOICE", self.CHOICE_STEP, choice={"LANGUGE": "English"})
         self.assertEqual(1, code, output)
         self.assertIn("LANGUGE", output)
-
-    def test_a_notebook_without_the_choice_cell(self):
-        code, output = self.drive("run", "WORK", "CHOICE", "Step 3", choice={"BOOK": "b"}, cell='BOOK = "a"\n')
-        self.assertEqual(1, code, output)
-        self.assertIn("CHOICE = {", output)
 
     def test_the_caller_s_data_root_and_config_stay_outside(self):
         code, output = self.drive("run", "WORK", "CHOICE", "py:import os; assert not "

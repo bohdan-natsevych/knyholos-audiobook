@@ -39,7 +39,7 @@ class DesignClient:
             raise DesignError(f"Voice design server at {self.url} is not ready (HTTP {e.code})") from e
         except OSError as e:
             raise DesignError(
-                f"Voice design server is not reachable at {self.url}: start it (notebook Step 8)") from e
+                f"Voice design server is not reachable at {self.url}: start it (notebook Step 7)") from e
         raise DesignError(f"Voice design server at {self.url} is not ready")
 
     def design(self, description, text, language, seed, output_path):
@@ -50,4 +50,4 @@ class DesignClient:
         if seed is not None and seed >= 0:
             body["seed"] = seed
         audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, DesignError,
-                                  "Voice design", "Step 8", output_path)
+                                  "Voice design", "Step 7", output_path)

@@ -62,7 +62,7 @@ class Drama3Client:
                 "reference_text": ref_text, "seed": seed}
         try:
             audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, Drama3Error,
-                                      "Drama 3", "Step 11", output_path, Drama3NoAnswer)
+                                      "Drama 3", "Step 9", output_path, Drama3NoAnswer)
         except Drama3NoAnswer:
             _read_references.pop((self.url, self.model), None)
             raise

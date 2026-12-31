@@ -6840,7 +6840,7 @@ class Drama3ClientTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}", "drama-3")
-        with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 11"):
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 9"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
 
     def test_slow_server_is_a_drama3_error(self):
@@ -6928,7 +6928,7 @@ class VoiceDesignClientTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         client = audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design")
-        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 7"):
             client.design("Male.", "Текст.", "Russian", 1, self.out)
 
     def test_check_passes_when_the_server_answers(self):
@@ -6938,7 +6938,7 @@ class VoiceDesignClientTests(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 7"):
             audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design").check()
 
     def test_reply_that_is_not_audio_is_an_error(self):
@@ -22637,7 +22637,7 @@ class StagePlanTests(unittest.TestCase):
                               ({"saved_voice": "no"}, "saved_voice is 'no': use one of ask, keep, replace")):
             with self.subTest(change), self.assertRaisesRegex(ValueError, words):
                 stage_plan.plan_stages({**self.CHOICE, **change})
-        self.assertIn("Step 3", stage_plan.choice_problems(None)[0])
+        self.assertEqual(stage_plan.choice_problems(None), ["There is no choice to plan."])
         self.assertEqual(stage_plan.missing_details({**self.ONE, "voice_source": "manual_clone", "clip": "a.wav", "transcript": " "}),
                          ["transcript"])
         self.assertEqual(stage_plan.missing_details(self.CHOICE), [])
@@ -23960,7 +23960,7 @@ class StageRunnerTests(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertFalse(call())
-            self.assertRegex(out.getvalue(), "STOPPED: .*Step [23]")
+            self.assertRegex(out.getvalue(), "STOPPED: .*(Step 2|no choice)")
 
     def test_one_stage_alone(self):
         def one(name, **changes):
@@ -24329,28 +24329,22 @@ class NotebookTests(unittest.TestCase):
         for gone in ("LLM_PRESET", "GPU_LAYERS_9B", "Qwen3.6", "qwen3.6", "Qwen3.5", "qwen3.5", "Rough estimate", "run_stages"):
             self.assertNotIn(gone, text)
 
-    def test_the_choice_of_the_notebook_has_a_plan(self):
-        [choice] = [source for source in self.code if source.startswith("BOOK = ")]
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            exec(choice, self.nb)
-        self.assertEqual(output.getvalue(), "NEXT: the cell below.\n")
-        text = self.call("show_plan", self.nb["CHOICE"])
-        for words in ("1. import ", "script  runs Alexandria + LLM", "llm 35.2 GB", "Disk: 68 GB for the downloads and up to 5 GB of audio"):
-            self.assertIn(words, text)
-        for wrong, words in ((None, "Step 3"), ({**self.nb["CHOICE"], "review": "all"}, "review is 'all'")):
-            self.assertRegex(self.call("show_plan", wrong), "^This choice cannot run now: .*" + words)
-        self.files("Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-bf16.gguf",
-                   "huggingface/hub/models--TelegramMessenger--TinyASR/snapshots/1/models/en-ru-uk.tzf.gz")
-        self.assertNotIn("tinyasr", self.call("show_plan", self.nb["CHOICE"]).partition("Downloads")[2])
+    def test_the_stages_of_the_notebook_follow_the_settings_of_alexandria(self):
+        for language, engine in (("English", "qwen"), ("Russian", "drama3")):
+            config_store.save(self.config_path, {"language": language, "tts": {"clone_engine": engine}})
+            with self.subTest(language):
+                choice = self.nb["project_choice"]()
+                self.assertEqual((choice["language"], choice["clone_engine"], self.nb["language"]()), (language, engine, language))
+                self.assertEqual(stage_plan.choice_problems(choice), [])
+                self.assertIn("compile", [stage["name"] for stage in stage_plan.plan_stages(choice)])
+        self.nb["http_json"] = mock.Mock(side_effect=ConnectionRefusedError("no app"))
+        self.assertEqual(self.nb["language"](), "Russian")
 
     def test_a_first_start_saves_the_settings_and_no_later_one_does(self):
-        self.nb["CHOICE"] = {**self.CHOICE, "clone_engine": "qwen"}
+        self.nb["LLM_PARALLEL"] = 3
         text = self.call("start_app")
-        self.assertIn("tts.clone_engine: 'drama3' -> 'qwen'", text)
-        config = config_store.effective(self.config_path)
-        self.assertEqual((config["language"], config["tts"]["clone_engine"], config["generation"]["review_parallel"]),
-                         ("English", "qwen", 2))
+        self.assertRegex(text, r"generation\.review_parallel: \d+ -> 3")
+        self.assertEqual(config_store.effective(self.config_path)["generation"]["review_parallel"], 3)
         self.assertEqual(len(self.posted), 1)
         # The user changes settings; the app is started again, and is running the second time.
         config_store.save(self.config_path, {"language": "Russian", "llm": {"api_key": "secret", "model_name": "mine"},
@@ -24361,28 +24355,30 @@ class NotebookTests(unittest.TestCase):
         for n in range(2):
             text = self.call("start_app")
             self.assertIn("other settings than this notebook", text)
-            self.assertIn("save_settings() (Step 4) shows them", text)
+            self.assertIn("save_settings() (Step 3) shows them", text)
             self.assertNotIn("->", text)
             self.assertNotIn("secret", text)
             self.assertEqual((config_store.effective(self.config_path), len(self.posted)), (before, 1))
         self.assertEqual([name for name, _ in self.started], ["app", "app"])
         # A run needs some of them.
-        needed = stage_plan.required_settings(self.nb["CHOICE"], self.nb["SERVER_SETTINGS"])
+        needed = stage_plan.required_settings(self.CHOICE, self.nb["SERVER_SETTINGS"])
         self.assertEqual([name for name, *_ in stage_plan.settings_changes(before, needed)], ["language", "llm.model_name"])
 
     def test_saving_the_settings_shows_them_first_and_waits_for_no_task(self):
-        config_store.save(self.config_path, {"language": "Russian", "llm": {"api_key": "secret"}, "tts": {"pause_same_speaker_ms": 9}})
-        self.nb["CHOICE"], self.running = self.CHOICE, "persona"
+        config_store.save(self.config_path, {"language": "English", "llm": {"api_key": "secret", "model_name": "mine"},
+                                             "tts": {"pause_same_speaker_ms": 9, "clone_engine": "qwen"}})
+        self.running = "persona"
         with self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Alexandria"):
             self.call("save_settings")
         self.assertEqual(self.posted, [])
         self.running = None
         text = self.call("save_settings")
-        self.assertIn("  language: 'Russian' -> 'English'\n", text)
+        self.assertIn("  llm.model_name: 'mine' -> 'qwen4-35b-a3b'\n", text)
         self.assertTrue(text.endswith("Saved.\n"))
         self.assertNotIn("secret", text)
         config = config_store.effective(self.config_path)
-        self.assertEqual((config["language"], config["llm"]["api_key"], config["tts"]["pause_same_speaker_ms"]), ("English", "secret", 9))
+        self.assertEqual((config["language"], config["tts"]["clone_engine"], config["llm"]["api_key"], config["tts"]["pause_same_speaker_ms"]),
+                         ("English", "qwen", "secret", 9))
         self.assertIn("has the settings", self.call("save_settings"))
         self.assertEqual(len(self.posted), 1)
 
@@ -24390,18 +24386,19 @@ class NotebookTests(unittest.TestCase):
         self.files("gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
                    "gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
                    f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
-        self.nb["CHOICE"] = self.CHOICE
-        self.assertIn("LLM server is ready: qwen4-35b-a3b, mode solo, 20.0 tokens/s", self.call("start_llm"))
+        config_store.save(self.config_path, {"language": "English"})
+        self.assertIn("LLM server is ready: qwen4-35b-a3b, 20.0 tokens/s", self.call("start_llm"))
         self.assertIn("three little pigs", self.asked)
         self.assertIn("The LLM server runs already", self.call("start_llm"))
         self.assertEqual((len(self.started), self.stopped), (1, ["llm"]))
-        self.call("start_llm", "shared")
+        self.nb["N_CPU_MOE"] = 36
+        self.call("start_llm")
         commands = [" ".join(cmd) for _, cmd in self.started]
         self.assertEqual([re.search(r"--n-cpu-moe \d+$", c).group() for c in commands], ["--n-cpu-moe 30", "--n-cpu-moe 36"])
         for command in commands:
             self.assertIn("-ngl 99 -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 2", command)
         self.alive.clear()
-        self.call("start_llm", "shared")
+        self.call("start_llm")
         self.assertEqual(len(self.started), 3)
 
     def test_the_voice_servers_are_tested_in_the_language_of_the_book(self):
@@ -24414,7 +24411,7 @@ class NotebookTests(unittest.TestCase):
         speech.side_effect = lambda request, timeout: bodies.append(json.loads(request.data)) or mock.DEFAULT
         with mock.patch.object(self.nb["urllib"].request, "urlopen", speech):
             for language, sentence in (("English", "This is a test."), ("Russian", "Проверка.")):
-                self.nb["CHOICE"] = {**self.CHOICE, "language": language}
+                config_store.save(self.config_path, {"language": language})
                 for start, name in (("start_tts", "tts"), ("start_designer", "design")):
                     self.alive.clear()
                     self.assertIn(" is ready: http://127.0.0.1:80", self.call(start))
@@ -24461,7 +24458,7 @@ class NotebookTests(unittest.TestCase):
         self.nb.update(self.real)
         exec(compile(self.helpers, "notebook", "exec"), self.nb)
         self.nb.update(server_health=lambda url: True, gpu_memory=lambda: None, http_json=self.http_json, webbrowser=mock.Mock(),
-                       print_gpu_memory=lambda: None, disk_free_gb=lambda path: 500.0, ram_gb=lambda: (47.9, 40.0), CHOICE=self.CHOICE)
+                       print_gpu_memory=lambda: None, disk_free_gb=lambda path: 500.0, ram_gb=lambda: (47.9, 40.0))
         for name in ("LLM_PORT", "APP_PORT"):
             with socket.socket() as free:
                 free.bind(("127.0.0.1", 0))
@@ -24557,7 +24554,6 @@ class NotebookTests(unittest.TestCase):
                 with self.subTest(change), self.assertRaisesRegex(
                         RuntimeError, rf"Port {self.nb['APP_PORT']} .*PID {os.getpid()}"):
                     self.nb["ensure_app"]()
-                self.assertRegex(self.call("show_plan", {**self.CHOICE, "book": ""}), "^This choice cannot run now: Port")
         stop.assert_not_called()
 
     # --- Room for a stage
@@ -24608,7 +24604,7 @@ class NotebookTests(unittest.TestCase):
 
     def test_a_server_starts_only_with_room(self):
         self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
-        self.nb.update(CHOICE=self.CHOICE, ram_gb=lambda: (47.9, 20.0))
+        self.nb.update(ram_gb=lambda: (47.9, 20.0))
         self.card(9.0)
         with self.assertRaisesRegex(RuntimeError, "N_CPU_MOE"):
             self.call("start_llm")
@@ -24662,7 +24658,7 @@ class NotebookTests(unittest.TestCase):
                 (["app models"], None, False, ["runtime", "unload"], False),
                 (["app models"], None, True, ["runtime", "unload"], True),
                 (["app models"], "bfloat16", False, ["runtime"], False),        # the stage uses this model
-                (["drama3"], None, False, ["runtime", "unload"], False),        # Step 11
+                (["drama3"], None, False, ["runtime", "unload"], False),        # Step 9
                 (["drama3"], "bfloat16", False, ["runtime"], True),             # the lines can have voices of both
                 ([], None, False, [], False)):
             with self.subTest(gpu=gpu, precision=precision, busy=busy):
@@ -24684,12 +24680,13 @@ class NotebookTests(unittest.TestCase):
                     self.alive = {"app"} if ours else set()
                     self.call("require_room", self.LLM_STAGE)
 
-    def test_the_readiness_of_the_choice(self):
+    def test_the_readiness_of_the_project(self):
+        choice = self.nb["project_choice"]()
         with mock.patch.object(self.nb["stage_runner"].Runner, "ready", autospec=True, return_value=False) as ready:
-            self.call("app_ready", self.CHOICE)
+            self.call("app_ready")
             self.assertFalse(self.result)
-            self.call("app_ready", self.CHOICE, "render")
-        self.assertEqual([call.args[1:] for call in ready.call_args_list], [(self.CHOICE, None), (self.CHOICE, "render")])
+            self.call("app_ready", "render")
+        self.assertEqual([call.args[1:] for call in ready.call_args_list], [(choice, None), (choice, "render")])
         self.assertEqual(self.nb["not_installed"](), "ffmpeg is missing" if not self.nb["find_ffmpeg_dir"]() else "")
         self.nb["VENV_PY"].unlink()
         self.assertIn("environment", self.nb["not_installed"]())
@@ -24699,23 +24696,44 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual({"app", *runner.stop} - {"app models"}, set(runner.start))
         self.assertIs(runner.room, self.nb["require_room"])
         self.assertEqual(set(runner.start), {"app", *stage_plan.GPU_SERVERS})
+
+    def test_a_qualification_run_gives_alexandria_the_settings_of_its_choice(self):
+        path = os.path.join(os.path.dirname(self.PATH), "qualification", "steps", "choice.py")
+        with open(path, encoding="utf-8") as f:
+            exec(compile(f.read(), path, "exec"), self.nb)
+        self.nb["ensure_app"] = lambda: False
         with mock.patch.object(self.nb["stage_runner"].Runner, "run", autospec=True, return_value=True) as run:
             self.call("run_choice", self.CHOICE)
+        self.assertEqual(config_store.effective(self.config_path)["language"], "English")
+        self.running, saved = "audio", len(self.posted)     # goes on with a run: nothing to save
+        with mock.patch.object(self.nb["stage_runner"].Runner, "run", autospec=True, return_value=True):
+            self.call("run_choice", self.CHOICE)
+            self.assertEqual(len(self.posted), saved)
+            with self.assertRaisesRegex(RuntimeError, "Nothing was saved"):
+                self.call("run_choice", {**self.CHOICE, "language": "Russian"})
         self.assertEqual(run.call_args.args[1:], (self.CHOICE, {
             "language": "English", "llm": {"base_url": "http://127.0.0.1:8080/v1", "model_name": "qwen4-35b-a3b"},
             "tts": {"clone_engine": "drama3", "voice_design_url": "http://127.0.0.1:8036", "drama3_url": "http://127.0.0.1:8035"}}))
-        self.assertIn("STOPPED: Choose what to make first: run Step 3.", self.call("run_choice", None))
+        self.assertIn("STOPPED: There is no choice to plan.", self.call("run_choice", None))
 
-    def test_the_voice_design_step_asks_for_the_personas_that_step_7b_compiles(self):
-        [step] = [source for source in self.code if "/api/personas/status" in source and source.startswith("start_app()")]
-        asked, called = [], []
+    def test_the_voice_design_step_leaves_the_gpu_to_its_server(self):
+        [step] = [source for source in self.code if source.startswith("start_app()\nstop_tts()")]
+        called = []
         self.nb.update({name: lambda *args, name=name: called.append(name) for name in (
-            "start_app", "stop_tts", "stop_llm", "start_llm", "start_designer")})
-        self.nb["http_json"] = lambda url, **kwargs: asked.append(url) or {"compile_current": True}
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(step, self.nb)
-        self.assertTrue(asked[0].endswith("/api/personas/status?new_only=true"))
-        self.assertEqual(called, ["start_app", "stop_tts", "stop_llm", "start_designer"])
+            "start_app", "stop_tts", "stop_llm", "start_llm", "start_designer", "watch_task")})
+        exec(step, self.nb)
+        self.assertEqual(called, ["start_app", "stop_tts", "stop_llm", "start_designer", "watch_task"])
+
+    def test_the_step_that_makes_the_voices_waits_after_they_were_only_described(self):
+        ended = {"state": "succeeded", "error": None, "outputs": {}, "logs": []}
+        for stage, says_go_on in (("compiled", False), ("designed", True)):
+            polls = [{**ended, "running": False, "job_id": "described"}, {**ended, "running": True, "job_id": "voices"}]
+            self.nb["http_json"] = lambda url, *args, **kwargs: {"stage": stage} if url.endswith("/api/personas/status") else polls.pop(0)
+            with self.subTest(stage), mock.patch.object(self.nb["stage_runner"].Runner, "follow", return_value=ended):
+                text = self.call("watch_task", "persona", "Generate Personas", "Step 8")
+                self.assertEqual("stop this cell and go to Step 8" in text, says_go_on, text)
+                self.assertIn("Waiting for you to click Generate Personas", text)
+                self.assertTrue(text.endswith("Go to Step 8.\n"), text)
 
     def test_a_pc_with_little_memory_gets_one_warning(self):
         for ram, warnings in ((31.8, 1), (47.9, 0)):
@@ -24726,7 +24744,7 @@ class NotebookTests(unittest.TestCase):
             text = out.getvalue()
             self.assertEqual(text.count("WARNING"), warnings, text)
             self.assertEqual("took up to 37.7 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
-            self.assertTrue(text.endswith("NEXT: Step 3.\n"))
+            self.assertTrue(text.endswith("Installed         : yes\n"), text)
 
 
 if __name__ == "__main__":

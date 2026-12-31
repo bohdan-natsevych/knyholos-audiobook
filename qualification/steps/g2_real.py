@@ -1,7 +1,7 @@
 """Step file of notebook_run.py, the real part of G2 (g2_settings.py --real runs it): one Russian line by Drama 3 and one
 English line by Qwen3-TTS Base, both with the supplied references, each after a cold start of its model and after a reload.
 Capabilities, settings, routes, /api/runtime, the check of the clip and the logs must name the same language, engine and
-device, and TinyASR must hear the words of the line. A stopped Drama 3 must fail the render by name. Needs Step 1 and Step 3.
+device, and TinyASR must hear the words of the line. A stopped Drama 3 must fail the render by name. Needs Step 1 and choice.py.
 The results go to WORK/g2_real.json; it fails when a check failed."""
 import hashlib
 import re
@@ -80,7 +80,7 @@ def check_names(language, engine, route_engine, model_id, provider):
 start_app()
 print("\n==== Russian, Drama 3")
 stop_tts()
-save_settings({**CHOICE, "language": "Russian", "clone_engine": "drama3"})
+save_choice({**CHOICE, "language": "Russian", "clone_engine": "drama3"})
 make_line("Russian")
 check_names("Russian", "drama3", "drama3", "drama-3", f"audiocpp:{DRAMA3_URL}")
 job = render()
@@ -98,7 +98,7 @@ for what in ("a cold start of Drama 3", "Drama 3 started again"):
     stop_tts()
 
 print("\n==== English, Qwen3-TTS Base")
-save_settings({**CHOICE, "language": "English", "clone_engine": "qwen"})
+save_choice({**CHOICE, "language": "English", "clone_engine": "qwen"})
 make_line("English")
 check_names("English", "qwen", "qwen_base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "local")
 for what in ("a cold start of Qwen Base", "Qwen Base loaded again"):

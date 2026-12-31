@@ -61,7 +61,7 @@ _ANEW = {"single": {"import", "script"}, "multi": {"import", "script", "compile"
 def choice_problems(choice: dict | None) -> list[str]:
     """Why no plan can be made for the choice."""
     if choice is None:
-        return ["Choose what to make first: run Step 3."]
+        return ["There is no choice to plan."]
     problems = [f"{key} is {choice.get(key)!r}: use one of {', '.join(values)}"
                 for key, values in OPTIONS.items() if choice.get(key) not in values]
     if not problems and (choice["narration"] == "multi") != (choice["voice_source"] == "personas"):
@@ -346,7 +346,7 @@ def preflight(stage: dict, available: dict) -> list[dict]:
                 f"are free. Programs that use the GPU: {', '.join(available['gpu_programs']) or 'none that Windows names'}. ")
         if len(stage["gpu"]) > 1:
             text += ("Its lines have voices of Drama 3 and of Qwen, whose models are then on the GPU together. Use one engine for "
-                     'all voices: CLONE_ENGINE = "qwen" in Step 3 (then Step 4), or clone voices in place of the preset voices in 3. Voices. '
+                     'all voices: Qwen as the Clone Voice Engine in 1. Setup, or clone voices in place of the preset voices in 3. Voices. '
                      f"Or raise {_LAYER_SETTINGS['drama3']} in Step 1 and run Step 1.")
         else:
             text += "Close those that you do not need" + "".join(
