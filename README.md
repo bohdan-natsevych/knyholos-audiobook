@@ -1,6 +1,6 @@
 <img src=".github/images/icon.svg" width="120" alt="Knyholos icon: an open book with sound bars above it">
 
-# Knyholos: Multi-Voice Audiobook Generator
+# Knýholos: Multi-Voice Audiobook Generator
 
 English | [Українська](README_UA.md)
 
