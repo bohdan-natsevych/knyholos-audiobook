@@ -68,6 +68,8 @@ _LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
 _ROOT_JSON = re.compile(r"\w+\.json")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
+# CLAUDE CODE: The longest name of a file on Windows, in UTF-16 code units.
+_WINDOWS_NAME_MAX = 255
 
 
 class RevisionError(Exception):
@@ -98,8 +100,12 @@ def book_name_problem(data_dir: str, name: str) -> str | None:
         open(os.path.join(folder, name), "x").close()
         kept = [unicodedata.normalize("NFC", entry) for entry in os.listdir(folder)]
     except OSError as e:
-        # CLAUDE CODE: The folder exists, so ENOENT is Windows' answer to a path that is too long.
-        return "it is too long" if e.errno in (errno.ENAMETOOLONG, errno.ENOENT) else str(e.strerror)
+        # CLAUDE CODE: The folder exists, so ENOENT is Windows' answer to a path that is too long. With long paths
+        # turned on it answers EINVAL to a name that is too long, as to one with a character that no name can have.
+        too_long = e.errno in (errno.ENAMETOOLONG, errno.ENOENT) or (
+            os.name == "nt" and e.errno == errno.EINVAL
+            and len(name.encode("utf-16-le", "surrogatepass")) // 2 > _WINDOWS_NAME_MAX)
+        return "it is too long" if too_long else str(e.strerror)
     except ValueError as e:
         return str(e)
     finally:

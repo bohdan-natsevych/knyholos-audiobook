@@ -3824,7 +3824,8 @@ class GuideOfTheBookTests(unittest.TestCase):
                 return json.dumps([{"speaker": s, "text": t, "instruct": "n"} for s, t in self.LINES_B]), "stop"
             if module is review_script:
                 return prompt[prompt.rindex("ENTRIES TO REVIEW:") + len("ENTRIES TO REVIEW:"):].strip(), "stop"
-            return '{"ВЕРА": {"features": ["calm"]}, "description": "A calm voice."}', "stop"
+            return ('{"ВЕРА": {"features": ["calm"]}, "description": "A calm voice.", "ref_text": "Пора, поздно."}',
+                    "stop")
         out = io.StringIO()
         files = {name: self.path(os.path.basename(getattr(module, name))) for name in
                  ("SCRIPT_PROGRESS_PATH", "SCRIPT_SOURCES_PATH", "REVIEW_PROGRESS_PATH", "REVIEW_RESULT_PATH")
@@ -15703,7 +15704,8 @@ class ProjectApiTests(ProjectAppCase):
         before = project_files_of(self.root)
         incomplete = _epub({"OEBPS/ch1.xhtml": _page("One.")}, [("a", "ch1.xhtml", XHTML), ("b", "ch2.xhtml", XHTML)],
                            ["a", "b"])
-        names = [("x" * 300 + ".txt", "it is too long"), ("x" * 300 + ".epub", "it is too long"), ("a\0b.txt", "null")]
+        names = [("x" * 300 + ".txt", "it is too long"), ("x" * 300 + ".epub", "it is too long"),
+                 ("x" * 252 + ".txt", "it is too long"), ("\U0001F600" * 126 + ".txt", "it is too long"), ("a\0b.txt", "null")]
         if os.name == "nt":
             names += [("a?.txt", "Invalid argument"), ("a.t?t", "Invalid argument"), ("a?.epub", "Invalid argument"),
                       ("NUL", "would not keep it"), ("book:1.txt", "would not keep it"), ("book.txt.", "would not keep it")]
