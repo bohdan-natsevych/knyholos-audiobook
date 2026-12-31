@@ -14,6 +14,7 @@ import dataclasses
 import decimal
 import errno
 import functools
+import gc
 import gzip
 import hashlib
 import http.server
@@ -7286,6 +7287,83 @@ class TTSSettingsTests(unittest.TestCase):
             result = engine.generate_batch(chunks, voices, out)
         self.assertEqual(result["completed"], [0, 2])
         self.assertEqual(result["failed"], [(1, "disk full")])
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _without_torch(blocked=False):
+        """Run with torch either absent from sys.modules (and unimportable) or set to None."""
+        if blocked:
+            with mock.patch.dict(sys.modules, {"torch": None}):
+                yield
+            return
+        import builtins
+        real_import = builtins.__import__
+
+        def forbid_torch(name, *args, **kwargs):
+            if name == "torch" or name.startswith("torch."):
+                raise ModuleNotFoundError("No module named 'torch'", name="torch")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.dict(sys.modules), mock.patch.object(builtins, "__import__", forbid_torch):
+            sys.modules.pop("torch", None)
+            yield
+
+    def test_drama3_batch_does_not_load_pytorch(self):
+        for compile_codec in (False, True):
+            for blocked in (False, True):
+                with self.subTest(compile_codec=compile_codec, blocked=blocked):
+                    engine, fake, voices, ref, out = self._drama3_engine(compile_codec=compile_codec)
+                    chunks = [{"uid": 0, "speaker": "A", "request": _request("Раз.")}]
+                    with self._without_torch(blocked=blocked), contextlib.redirect_stdout(io.StringIO()):
+                        result = engine.generate_batch(chunks, voices, out)
+                        if not blocked:
+                            self.assertNotIn("torch", sys.modules)
+                    self.assertEqual((result["completed"], result["failed"]), ([0], []))
+                    self.assertTrue(os.path.exists(os.path.join(out, "temp_batch_0.wav")))
+
+    def test_clear_gpu_cache_collects_and_only_clears_loaded_cuda(self):
+        for blocked in (False, True):
+            with self.subTest(clear_blocked=blocked), self._without_torch(blocked=blocked), \
+                    mock.patch.object(gc, "collect") as collect:
+                tts.TTSEngine._clear_gpu_cache()
+                if not blocked:
+                    self.assertNotIn("torch", sys.modules)
+                collect.assert_called_once_with()
+
+        for mode, expected_calls in (("absent", 0), ("blocked", 0), ("loaded", 1)):
+            with self.subTest(unload=mode), \
+                    mock.patch.object(tts, "_engines", weakref.WeakSet()), \
+                    mock.patch.object(tts.TTSEngine, "_clear_gpu_cache") as clear, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                ctx = (mock.patch.dict(sys.modules, {"torch": _fake_torch(_card(0))})
+                       if mode == "loaded" else self._without_torch(blocked=mode == "blocked"))
+                with ctx:
+                    self.assertEqual(tts.unload_models(), [])
+                self.assertEqual(clear.call_count, expected_calls)
+
+        for cards, expected_calls in (((), 0), ((_card(0),), 1)):
+            with self.subTest(cards=len(cards)):
+                fake = _fake_torch(*cards)
+                fake.cuda.empty_cache = mock.Mock()
+                with mock.patch.dict(sys.modules, {"torch": fake}), mock.patch.object(gc, "collect") as collect:
+                    tts.TTSEngine._clear_gpu_cache()
+                collect.assert_called_once_with()
+                self.assertEqual(fake.cuda.empty_cache.call_count, expected_calls)
+
+    def test_reset_compile_cache_skips_unloaded_and_non_rocm(self):
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked), self._without_torch(blocked=blocked):
+                tts.TTSEngine._reset_compile_cache()
+                if not blocked:
+                    self.assertNotIn("torch", sys.modules)
+
+        for hip, expected_calls in ((None, 0), ("6.3", 1)):
+            with self.subTest(hip=hip):
+                fake = _fake_torch(_card(0), hip=hip)
+                fake._dynamo = mock.Mock()
+                with mock.patch.dict(sys.modules, {"torch": fake}):
+                    tts.TTSEngine._reset_compile_cache()
+                self.assertEqual(fake._dynamo.reset.call_count, expected_calls)
 
     def _design(self, engine):
         """Run generate_voice_design; returns (wav_path, sample_rate) and deletes the preview afterwards."""
