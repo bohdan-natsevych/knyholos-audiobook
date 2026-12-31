@@ -4,10 +4,10 @@ Thanks for your interest in contributing! Here are a few guidelines to help PRs 
 
 ## Branch Workflow
 
-- **`drama3`** is the branch of Knyholos. Users install from it.
-- **`main`** and **`dev`** are copies of [Alexandria](https://github.com/Finrandojin/alexandria-audiobook), the project that Knyholos is a fork of.
+- **`main`** is the branch of Knyholos. Users install from it.
+- **`dev`** is a copy of [Alexandria](https://github.com/Finrandojin/alexandria-audiobook), the project that Knyholos is a fork of.
 
-**All pull requests must target the `drama3` branch.** A change that is also useful for Alexandria belongs in a pull request there, by its own [guidelines](https://github.com/Finrandojin/alexandria-audiobook/blob/main/.github/CONTRIBUTING.md).
+**All pull requests must target the `main` branch.** A change that is also useful for Alexandria belongs in a pull request there, by its own [guidelines](https://github.com/Finrandojin/alexandria-audiobook/blob/main/.github/CONTRIBUTING.md).
 
 ## PR Guidelines
 
@@ -60,8 +60,8 @@ If your PR modifies or adds API endpoints, add corresponding tests to `test_api.
 
 ## Getting Started
 
-1. Fork the repo and create a feature branch from `drama3`
+1. Fork the repo and create a feature branch from `main`
 2. Make your changes
 3. Run `python test_api.py` and verify tests pass
 4. Test manually by restarting the app
-5. Open a PR targeting `drama3`
+5. Open a PR targeting `main`
