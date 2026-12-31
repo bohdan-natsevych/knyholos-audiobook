@@ -1,6 +1,6 @@
 # TODO
 
-Ideas and known problems of Knyholos. Nothing here is promised or scheduled. Discuss an entry in the [issues](https://github.com/bohdan-natsevych/alexandria-audiobook/issues) before you start on it.
+Ideas and known problems of Knyholos. Nothing here is promised or scheduled. Discuss an entry in the [issues](https://github.com/bohdan-natsevych/knyholos-audiobook/issues) before you start on it.
 
 ## Ideas
 

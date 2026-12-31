@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting
-    url: https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/README.md#troubleshooting
+    url: https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#troubleshooting
     about: Check here first — most common issues are already documented.
   - name: README (First Launch Guide)
-    url: https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/README.md#first-launch--what-to-expect
+    url: https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#first-launch--what-to-expect
     about: First-time setup, model downloads, VRAM requirements, and common pitfalls.

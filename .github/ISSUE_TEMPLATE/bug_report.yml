@@ -7,9 +7,9 @@ body:
     attributes:
       value: |
         Thanks for reporting a bug! Before submitting, please check:
-        - [ ] The [Troubleshooting](https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/README.md#troubleshooting) section in the README
-        - [ ] The [First Launch](https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/README.md#first-launch--what-to-expect) section in the README
-        - [ ] Existing [issues](https://github.com/bohdan-natsevych/alexandria-audiobook/issues) for duplicates
+        - [ ] The [Troubleshooting](https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#troubleshooting) section in the README
+        - [ ] The [First Launch](https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#first-launch--what-to-expect) section in the README
+        - [ ] Existing [issues](https://github.com/bohdan-natsevych/knyholos-audiobook/issues) for duplicates
 
   - type: textarea
     id: description

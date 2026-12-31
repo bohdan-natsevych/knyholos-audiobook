@@ -127,7 +127,7 @@ This release was tested on one PC:
 This is the tested way.
 
 ```bash
-git clone https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
+git clone https://github.com/bohdan-natsevych/knyholos-audiobook.git
 ```
 
 Open `knyholos_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-10 make the audiobook there, one stage at a time.
@@ -140,18 +140,18 @@ The notebook installs and runs everything on one PC: a llama.cpp server with Qwe
 
 ### Option C: Google Colab (not tested in this release)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/main/knyholos_colab_run.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/knyholos-audiobook/blob/main/knyholos_colab_run.ipynb)
 
 The Colab notebook has the steps and the models of the local one (Qwen4, Drama 3, Qwen3-TTS VoiceDesign). It needs a High-RAM runtime for them (Colab Pro); on the free runtime, set its LLM to Ollama or a cloud API, and it takes a smaller Drama 3 model. Its first page has the suggested settings. It was not run with this release.
 
 ### Option D: Kaggle (not tested in this release)
 
-[Open the notebook in Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/knyholos_kaggle_run.ipynb) with the accelerator **GPU T4 x2**. It has the steps and the models of the local notebook, and opens the web page through a public Cloudflare tunnel; check that Kaggle's [Acceptable Use Policy](https://www.kaggle.com/aup) allows your use. It was not run with this release.
+[Open the notebook in Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/knyholos_kaggle_run.ipynb) with the accelerator **GPU T4 x2**. It has the steps and the models of the local notebook, and opens the web page through a public Cloudflare tunnel; check that Kaggle's [Acceptable Use Policy](https://www.kaggle.com/aup) allows your use. It was not run with this release.
 
 ### Option E: Docker (not tested in this release)
 
 ```bash
-git clone https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
+git clone https://github.com/bohdan-natsevych/knyholos-audiobook.git
 cd knyholos-audiobook
 docker compose up --build
 ```

@@ -129,7 +129,7 @@ Pinokio, Google Colab, Kaggle, Docker, Linux, macOS, інші відеокарт
 Це перевірений спосіб.
 
 ```bash
-git clone https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
+git clone https://github.com/bohdan-natsevych/knyholos-audiobook.git
 ```
 
 Відкрийте `knyholos_local_steps_run.ipynb` у VS Code з ядром Python 3.10-3.12. Виконайте Step 1 і один раз Step 2 (він встановлює програму). Step 3 запускає програму та відкриває її у браузері, а Step 4-10 етап за етапом створюють там аудіокнигу.
@@ -142,18 +142,18 @@ Notebook встановлює та запускає все на одному П�
 
 ### Варіант C: Google Colab (не перевірено в цій версії)
 
-[![Відкрити в Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/main/knyholos_colab_run.ipynb)
+[![Відкрити в Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/knyholos-audiobook/blob/main/knyholos_colab_run.ipynb)
 
 Notebook для Colab має ті самі кроки й моделі, що й локальний (Qwen4, Drama 3, Qwen3-TTS VoiceDesign). Для них потрібне середовище High-RAM (Colab Pro); у безплатному середовищі виберіть для LLM Ollama або хмарний API, тоді буде використано меншу модель Drama 3. Рекомендовані налаштування описано на його початку. Із цією версією він не запускався.
 
 ### Варіант D: Kaggle (не перевірено в цій версії)
 
-[Відкрити notebook у Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/alexandria-audiobook/blob/main/knyholos_kaggle_run.ipynb) з прискорювачем **GPU T4 x2**. Він має ті самі кроки й моделі, що й локальний notebook, і відкриває вебсторінку через публічний тунель Cloudflare; перевірте, чи дозволяють ваше використання [правила Kaggle](https://www.kaggle.com/aup). Із цією версією він не запускався.
+[Відкрити notebook у Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/knyholos_kaggle_run.ipynb) з прискорювачем **GPU T4 x2**. Він має ті самі кроки й моделі, що й локальний notebook, і відкриває вебсторінку через публічний тунель Cloudflare; перевірте, чи дозволяють ваше використання [правила Kaggle](https://www.kaggle.com/aup). Із цією версією він не запускався.
 
 ### Варіант E: Docker (не перевірено в цій версії)
 
 ```bash
-git clone https://github.com/bohdan-natsevych/alexandria-audiobook.git knyholos-audiobook
+git clone https://github.com/bohdan-natsevych/knyholos-audiobook.git
 cd knyholos-audiobook
 docker compose up --build
 ```
