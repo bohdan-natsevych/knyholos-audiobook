@@ -109,7 +109,7 @@ Pinokio、Google Colab、Docker、Linux、macOS、其他显卡、其他 LLM 和 
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 ```
 
-在 VS Code 中用 Python 3.10-3.12 内核打开 `alexandria_local_steps_run.ipynb`。运行 Step 1，首次运行 Step 2（安装应用）。Step 3 启动应用并在浏览器中打开；然后按 Step 4-11 在网页中逐步制作有声书。notebook 会安装并启动所需的 LLM 服务器（llama.cpp）、audio.cpp 服务器和应用。
+在 VS Code 中用 Python 3.10-3.12 内核打开 `alexandria_local_steps_run.ipynb`。运行 Step 1，首次运行 Step 2（安装应用）。Step 3 启动应用并在浏览器中打开；然后按 Step 4-10 在网页中逐步制作有声书。notebook 会安装并启动所需的 LLM 服务器（llama.cpp）、audio.cpp 服务器和应用。
 
 ### 方式 B：Pinokio（本版本未测试）
 

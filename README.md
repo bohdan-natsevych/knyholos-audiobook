@@ -127,7 +127,7 @@ This is the tested way.
 git clone --branch drama3 https://github.com/bohdan-natsevych/alexandria-audiobook.git
 ```
 
-Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-11 make the audiobook there, one stage at a time.
+Open `alexandria_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-10 make the audiobook there, one stage at a time.
 
 The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language and the voices in the web page. The GPU is shared, so each step starts only the servers that its stage needs, and downloads them the first time. Before the notebook starts a server, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. Every stage keeps its progress, so it goes on after a restart of the kernel or the PC. Models are kept in `alexandria_local_models/` next to the repo.
 
