@@ -21,6 +21,7 @@ from jobs import stop_if_dropped
 from paths import data_dir, data_path
 from ref_check import reference_problems
 from render_request import RenderRequest, engine_input
+from utils import safe_http_url
 
 
 def sanitize_filename(name):
@@ -677,7 +678,7 @@ class TTSEngine:
 
         from gradio_client import Client
 
-        print(f"Connecting to TTS server at {self._url}...")
+        print(f"Connecting to TTS server at {safe_http_url(self._url)}...")
         self._gradio_client = Client(self._url)
         print("Connected to external TTS server.")
         return self._gradio_client
@@ -831,7 +832,9 @@ class TTSEngine:
             if os.path.exists(wav_path):
                 os.remove(wav_path)
             raise
-        print(f"VoiceDesign ({self._design_route.provider}): done in {time.time() - t_start:.1f}s -> {duration:.1f}s audio")
+        provider = (self._design_route.provider if self._design_route.provider == "local"
+                    else f"audiocpp:{safe_http_url(self._voice_design_url)}")
+        print(f"VoiceDesign ({provider}): done in {time.time() - t_start:.1f}s -> {duration:.1f}s audio")
 
         return wav_path, sr
 

@@ -40,6 +40,7 @@ import unicodedata
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 import weakref
 import zipfile
 from datetime import datetime
@@ -58,6 +59,7 @@ import character_guide
 import clip_check
 import config_store
 import audiocpp_design
+import audiocpp_http
 import default_prompts
 import devices
 import drama3_tts
@@ -5655,15 +5657,20 @@ class ConfigStoreTests(unittest.TestCase):
     def test_server_urls_require_http_or_https_with_host(self):
         self._write({})
         invalid_urls = (
-            "file:///etc/hosts", "FILE:///C:/Windows/win.ini", "ftp://user:sk-URLSECRET@127.0.0.1/x",
+            "file:///etc/hosts", "file://localhost/etc/hosts", "FILE:///C:/Windows/win.ini",
+            "ftp://user:sk-URLSECRET@127.0.0.1/x",
             "data:text/plain,hello", "gopher://127.0.0.1:70", "http://", "https://", "http:///v1",
             "http:127.0.0.1:8080", "http://user:sk-URLSECRET@", "http://:8080", "", "   ",
             "http://127.0.0.1:8080/v1\r\nX-Injected: 1", "\nhttp://127.0.0.1:8080/v1",
-            "http://127.0.0.1:8080/v1\t", "http://127.0.0.1:8080/v1\x00", "http://127.0.0.1:8080/v1\x7f",
+            "http://127.0.0.1:8080/v1\t", "http://127.0.0.1:8080/v1\x00",
+            "http://127.0.0.1:8080/v1\x1b", "http://127.0.0.1:8080/v1\x7f",
             "http://127.0.0.1:8080/v 1", "http://evil.com\\@127.0.0.1:8080/v1",
             "http://127.0.0.1:0/v1", "http://127.0.0.1:65536/v1", "http://127.0.0.1:abc/v1",
             "http://[::1", "http://[not-ipv6]/v1",
         )
+        for bad_non_str in (None, 123):
+            with self.assertRaises(ValueError):
+                utils.validate_http_url(bad_non_str)
         for field_name, make_partial in (
                 ("llm.base_url", lambda u: {"llm": {"base_url": u}}),
                 ("tts.url", lambda u: {"tts": {"url": u}}),
@@ -6965,6 +6972,17 @@ class Drama3ClientTests(unittest.TestCase):
         self.assertIn(f"http://127.0.0.1:{port}", msg)
         for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
             self.assertNotIn(leak, msg)
+        secret_url = f"http://user:SUPERSECRET@127.0.0.1:{port}?api_key=LEAKED#frag"
+        for exc in (TimeoutError("timed out"), OSError(f"read failed for {secret_url}"),
+                    urllib.error.HTTPError(secret_url, 500, "err", {}, io.BytesIO(f"bad {secret_url}".encode()))):
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = exc
+            with mock.patch.object(audiocpp_http, "http_opener", return_value=fake_opener):
+                with self.assertRaises(drama3_tts.Drama3NoAnswer) as caught:
+                    client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+            msg = str(caught.exception)
+            for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
+                self.assertNotIn(leak, msg)
 
 
 class VoiceDesignClientTests(unittest.TestCase):
@@ -7045,6 +7063,15 @@ class VoiceDesignClientTests(unittest.TestCase):
         client = audiocpp_design.DesignClient(f"http://user:SUPERSECRET@127.0.0.1:{port}?api_key=LEAKED#frag", "voice-design")
         with self.assertRaises(audiocpp_design.DesignError) as caught:
             client.check()
+        msg = str(caught.exception)
+        self.assertIn(f"http://127.0.0.1:{port}", msg)
+        for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
+            self.assertNotIn(leak, msg)
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = urllib.error.HTTPError(f"http://127.0.0.1:{port}/health", 503, "Busy", {}, None)
+        with mock.patch.object(audiocpp_design, "http_opener", return_value=fake_opener):
+            with self.assertRaises(audiocpp_design.DesignError) as caught:
+                client.check()
         msg = str(caught.exception)
         self.assertIn(f"http://127.0.0.1:{port}", msg)
         for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
@@ -23242,6 +23269,8 @@ class ReadinessTests(ProjectAppCase):
             ("ftp://user:SECRET@127.0.0.1/pub", "<invalid URL>"),
             ("http://user:SECRET@:badport", "<invalid URL>"),
             ("http://user:SECRET@[::1", "<invalid URL>"),
+            ("http://127.0.0.1:0/v1", "<invalid URL>"),
+            ("http://evil.com\\@127.0.0.1:8080/v1", "<invalid URL>"),
             (None, "<invalid URL>"),
         )
         for raw, expected in cases:
@@ -23339,11 +23368,12 @@ class ReadinessTests(ProjectAppCase):
         self.assertIn(f"http://127.0.0.1:{port}/v1/models", found[0][0])
         assert_clean(found[0][0])
 
-        # 5. URLError embedding raw URL, bare userinfo@, query/fragment, and a separate proxy URL in reason
-        raw_enc = f"https://user:SUPER%20SECRET@[::1]:8443/v1?api_key=LEAKED123#fragtok"
+        # 5. URLError embedding raw URL, unquoted spaces in password/query/fragment, bare userinfo@, and proxy URL
+        raw_enc = "https://user:SUPER%20SECRET@[::1]:8443/v1?api_key=LEAKED%20123#frag%20tok"
         fake_opener.open.side_effect = urllib.error.URLError(
-            f"connect failed for {raw_enc} via https://proxyuser:PROXYSECRET@proxy.example:8080/gate?tok=PROXYTOK#pf "
-            f"(Hostname 'user:SUPER SECRET@[::1]' /v1?api_key=LEAKED123#fragtok)"
+            f"connect failed for {raw_enc} and https://user:SUPER SECRET@[::1]:8443/v1?api_key=LEAKED 123#frag tok "
+            f"via https://proxyuser:PROXYSECRET@proxy.example:8080/gate?tok=PROXYTOK#pf "
+            f"(Hostname 'user:SUPER SECRET@[::1]' /v1?api_key=LEAKED 123#frag tok)"
         )
         with mock.patch.object(readiness, "http_opener", return_value=fake_opener):
             found = []
@@ -23353,8 +23383,8 @@ class ReadinessTests(ProjectAppCase):
             )
         self.assertIn("https://[::1]:8443/v1", found[0][0])
         self.assertIn("https://proxy.example:8080/gate", found[0][0])
-        for leak in ("user:", "SUPER%20SECRET", "SUPER SECRET", "api_key=", "LEAKED123", "fragtok",
-                     "proxyuser", "PROXYSECRET", "PROXYTOK"):
+        for leak in ("user:", "SUPER%20SECRET", "SUPER SECRET", "SECRET@", "api_key=", "LEAKED%20123", "LEAKED 123",
+                     "frag%20tok", "frag tok", "proxyuser", "PROXYSECRET", "PROXYTOK"):
             self.assertNotIn(leak, found[0][0])
 
         # 6. Unreachable closed port (real socket refusal)
@@ -23447,22 +23477,52 @@ class ReadinessTests(ProjectAppCase):
         self.assertEqual((ready, failed), (True, {}))
         self.assertEqual(origin_seen, [("/health", None), ("/v1/models", "Bearer TOPSECRET"), ("/v2/models", "Bearer TOPSECRET")])
 
-        # 3. Redirect to ftp:// or file:// is blocked with HTTP 302 without leaking redirect credentials
-        for bad_target in ("ftp://user:FTPSECRET@127.0.0.1/pub?tok=LEAK", "file:///etc/hosts"):
+        # 3. Redirect to non-HTTP or malformed targets (including backslash-in-netloc and broken IPv6) is blocked
+        for bad_target in (
+            "ftp://user:FTPSECRET@127.0.0.1/pub?tok=LEAK",
+            "file:///etc/hosts",
+            f"http://evil.com\\@127.0.0.1:{origin_srv.server_address[1]}/v2/models",
+            "http://[::1/bad",
+            "http://127.0.0.1:0/v2/models",
+        ):
             redirect_mode["to"] = bad_target
             ready, failed, _ = self.ready("llm")
-            self.assertFalse(ready)
-            self.assertIn("HTTP 302", failed["llm: server"])
-            self.assertNotIn("FTPSECRET", failed["llm: server"])
-            self.assertNotIn("LEAK", failed["llm: server"])
-            self.assertNotIn("/etc/hosts", failed["llm: server"])
+            self.assertFalse(ready, bad_target)
+            self.assertIn("HTTP 302", failed["llm: server"], bad_target)
+            for leak in ("FTPSECRET", "LEAK", "/etc/hosts", "evil.com"):
+                self.assertNotIn(leak, failed["llm: server"])
 
-        # 4. http_opener itself has no FileHandler / FTPHandler / DataHandler
+        # 4. http_opener ignores non-HTTP *_PROXY env vars and rejects file/ftp/data via UnknownHandler
         existing_file = os.path.join(self.root, "ref.wav")
         file_url = "file:///" + existing_file.replace("\\", "/").lstrip("/")
-        for non_http in (file_url, "ftp://127.0.0.1/pub", "data:text/plain,hi"):
-            with self.subTest(non_http=non_http), self.assertRaises(urllib.error.URLError):
-                utils.http_opener().open(non_http, timeout=1)
+        with mock.patch.dict(os.environ, {"FTP_PROXY": "http://127.0.0.1:1", "FILE_PROXY": "http://127.0.0.1:1",
+                                          "DATA_PROXY": "http://127.0.0.1:1"}):
+            opener = utils.http_opener()
+            self.assertLessEqual(set(opener.handle_open), {"http", "https", "unknown"})
+            for non_http in (file_url, "ftp://127.0.0.1/pub", "data:text/plain,hi"):
+                with self.subTest(non_http=non_http), self.assertRaises(urllib.error.URLError) as caught:
+                    opener.open(non_http, timeout=1)
+                self.assertIn("unknown url type", str(caught.exception.reason))
+
+        # 5. Direct redirect-handler checks: default-port parity, userinfo stripping, lowercase and unredirected headers
+        handler = utils._SafeHttpRedirectHandler()
+        for start, dest, keeps_auth in (
+            ("http://127.0.0.1/v1", "http://127.0.0.1:80/v2", True),
+            ("https://127.0.0.1/v1", "https://127.0.0.1:443/v2", True),
+            ("http://127.0.0.1/v1", "https://127.0.0.1/v1", False),
+            ("http://127.0.0.1:8080/v1", "http://user:pass@127.0.0.1:8080/v2", False),
+        ):
+            req = urllib.request.Request(start)
+            req.headers["authorization"] = "Bearer SECRET"
+            out = handler.redirect_request(req, None, 302, "Found", {}, dest)
+            self.assertEqual(any(k.lower() == "authorization" for k in out.headers), keeps_auth, (start, dest))
+        req_unredir = urllib.request.Request("http://127.0.0.1:8080/v1")
+        out_unredir = urllib.request.Request("http://127.0.0.1:9090/v2")
+        out_unredir.headers["authorization"] = "Bearer SECRET"
+        out_unredir.unredirected_hdrs["authorization"] = "Bearer SECRET"
+        with mock.patch.object(urllib.request.HTTPRedirectHandler, "redirect_request", return_value=out_unredir):
+            result_req = handler.redirect_request(req_unredir, None, 302, "Found", {}, "http://127.0.0.1:9090/v2")
+        self.assertEqual((result_req.headers, result_req.unredirected_hdrs), ({}, {}))
 
 
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")

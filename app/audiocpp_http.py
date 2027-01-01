@@ -34,7 +34,7 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
             with opener.open(request, timeout=timeout) as response:
                 audio = response.read()
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")
+            detail = safe_url_error(e.read().decode("utf-8", errors="replace"), clean_url)
             refused = 400 <= e.code < 500
             raise (error_cls if refused else no_answer_cls)(f"{server_name} server returned HTTP {e.code}: {detail[:300]}") from e
         except (urllib.error.URLError, ConnectionRefusedError) as e:
