@@ -386,7 +386,9 @@ def _parts_of(text, prof):
     if " " in text and "/" in text:
         whole, fraction = text.split()
         a, b = fraction.split("/")
-        return Num(int(whole) + Fraction(int(a), int(b))) if int(b) else _whole(whole + a + b)
+        if int(b) and not b.startswith("0"):
+            return Num(int(whole) + Fraction(int(a), int(b)))
+        return Num(kind="groups", parts=(_whole(whole), _whole(a), _whole(b)), digits=text)
     if "/" in text:
         a, b = text.split("/")
         return Num(Fraction(int(a), int(b)), text) if int(b) else _whole(a + b)
