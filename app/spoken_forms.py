@@ -386,7 +386,9 @@ def _parts_of(text, prof):
     if " " in text and "/" in text:
         whole, fraction = text.split()
         a, b = fraction.split("/")
-        return Num(int(whole) + Fraction(int(a), int(b)))
+        if int(b) and not b.startswith("0"):
+            return Num(int(whole) + Fraction(int(a), int(b)))
+        return Num(kind="groups", parts=(_whole(whole), _whole(a), _whole(b)), digits=text)
     if "/" in text:
         a, b = text.split("/")
         return Num(Fraction(int(a), int(b)), text) if int(b) else _whole(a + b)
@@ -406,7 +408,7 @@ _VULGAR = {"½": Fraction(1, 2), "¼": Fraction(1, 4), "¾": Fraction(3, 4), "�
            "⅛": Fraction(1, 8), "⅜": Fraction(3, 8), "⅝": Fraction(5, 8), "⅞": Fraction(7, 8)}
 VULGAR_FRACTION = re.compile(rf"\d*[{''.join(_VULGAR)}]")
 _NUMBER = (r"(?:[1-9]\d{0,2}(?:[,\u00a0\u202f ]\d{3})+(?!\d|[.,]\d)|\d{1,2}:\d{2}(?!\d)|\d*[" + "".join(_VULGAR)
-           + r"]|\d+ [1-9]/\d{1,2}(?![\d/])|\d+/\d+|\d+(?:{sep}\d+)?)")
+           + r"]|\d+ [1-9]/[1-9]\d?(?![\d/])|\d+/\d+|\d+(?:{sep}\d+)?)")
 _DASH = r"(?:\s?[-\u2010\u2011\u2013\u2014]\s?|:(?!\d{2}(?!\d)))"
 
 
