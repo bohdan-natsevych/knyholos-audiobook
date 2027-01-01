@@ -240,6 +240,11 @@ def answering_server(status, content_type, body):
     asked = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):       # a model server that has loaded its model answers /health
+            self.send_response(200 if self.path == "/health" else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             request = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             asked.append(self.path)
@@ -260,6 +265,22 @@ def answering_server(status, content_type, body):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@contextlib.contextmanager
+def gone_after_one_connection():
+    """The URL of a server that is there when the app looks whether one answers, and gone when it is asked."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+        def look():
+            with contextlib.suppress(OSError):
+                listener.accept()[0].close()
+            listener.close()
+        threading.Thread(target=look, daemon=True).start()
+        yield url
 
 
 def require_test_instance(base_url):
@@ -836,6 +857,70 @@ def test_system_stats():
         raise TestFailure(f"disk.free_gb should be numeric, got {type(disk['free_gb']).__name__}")
     if not isinstance(disk["low_space"], bool):
         raise TestFailure(f"disk.low_space should be bool, got {type(disk['low_space']).__name__}")
+
+
+MODEL_STATES = {"closed", "opening", "open", "closing", "online", "not_answering"}
+
+
+def test_models():
+    """The models, the card and what each action would change; asking opens and changes nothing."""
+    def found():
+        r = get("/api/models")
+        assert_status(r, 200)
+        data = r.json()
+        for key in ("can_open", "card", "ram", "disk_free_gb", "models", "plans"):
+            assert_key(data, key)
+        return data
+
+    first, second = found(), found()
+    if not {"text", "voice", "speech"} <= {row["id"] for row in first["models"]}:
+        raise TestFailure(f"Not the three models: {first['models']}")
+    for row in first["models"]:
+        for key in ("id", "name", "uses", "where", "state", "gb", "program", "address", "in_use", "can_close", "problem"):
+            assert_key(row, key)
+        if row["state"] not in MODEL_STATES:
+            raise TestFailure(f"Unknown state of a model: {row}")
+    if set(first["plans"]) != {"script", "review", "describe", "create", "record", "line"}:
+        raise TestFailure(f"Unexpected actions: {list(first['plans'])}")
+    for plan in first["plans"].values():
+        for key in ("needs", "closes", "opens", "why"):
+            assert_key(plan, key)
+    states = [{row["id"]: row["state"] for row in data["models"]} for data in (first, second)]
+    if states[0] != states[1]:
+        raise TestFailure(f"Asking changed the models: {states}")
+
+
+def test_close_model_unknown():
+    assert_status(post("/api/models/nothing/close"), 404)
+
+
+def test_jobs_overview():
+    r = get("/api/jobs")
+    assert_status(r, 200)
+    data = r.json()
+    if set(data) != {"active", "ended"} or not isinstance(data["active"], list) or not isinstance(data["ended"], dict):
+        raise TestFailure(f"Unexpected overview of the jobs: {data}")
+    if any("logs" in job for job in [*data["active"], *data["ended"].values()]):
+        raise TestFailure("The overview has the logs of jobs")
+
+
+def test_activity():
+    """The entries are numbered, and `since` gives only those after a number."""
+    first = get("/api/activity?since=0")
+    assert_status(first, 200)
+    before = first.json()["last"]
+    # A script with one narrator opens no model, so the job is the same in every mode.
+    ok = upload_text(f"{TEST_PREFIX}activity.txt", b"One. Two.")
+    assert_status(ok, 200)
+    generate_with_one_narrator("Olga")
+    found = get(f"/api/activity?since={before}").json()
+    numbers = [entry["n"] for entry in found["entries"]]
+    if not numbers or numbers != list(range(before + 1, found["last"] + 1)):
+        raise TestFailure(f"Unexpected numbers after {before}: {numbers[:5]}... {found['last']}")
+    if ("You", "Making the script") not in [(entry["who"], entry["text"]) for entry in found["entries"]]:
+        raise TestFailure(f"The start of the job is not in the log: {found['entries'][:5]}")
+    if get(f"/api/activity?since={found['last']}").json()["entries"]:
+        raise TestFailure("Entries that were read already came again")
 
 
 def test_runtime():
@@ -2501,6 +2586,7 @@ def test_one_narrator_renders_without_llm_and_designer():
         try:
             with answering_server(200, "audio/wav", read(wav)) as (drama3_url, asked):
                 ok(post("/api/config", json={
+                    "models": {"speech": "self"},
                     "llm": {"base_url": f"http://127.0.0.1:{llm.getsockname()[1]}/v1"},
                     "tts": {"device": "auto", "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False,
                             "voice_design_url": f"http://127.0.0.1:{designer.getsockname()[1]}"}}))
@@ -2752,8 +2838,8 @@ def test_unreachable_drama3_fails_the_line():
         with open(os.path.join(tmp, "voice.wav"), "rb") as f:
             reference = post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")})
         assert_status(reference, 200)
-        tts = get("/api/config").json()["tts"]
-        old = {key: tts[key] for key in ("clone_engine", "drama3_url")}
+        config = get("/api/config").json()
+        old = {"tts": {key: config["tts"][key] for key in ("clone_engine", "drama3_url")}, "models": config["models"]}
         url = f"http://127.0.0.1:{closed.getsockname()[1]}"
         try:
             assert_status(post("/api/config", json={"tts": {"clone_engine": "drama3", "drama3_url": url}}), 200)
@@ -2761,12 +2847,21 @@ def test_unreachable_drama3_fails_the_line():
             route = get("/api/routes").json()[get("/api/chunks").json()[0]["speaker"]]
             if (route["engine"], route["provider"], route["check"]) != ("drama3", f"audiocpp:{url}", "whole_line"):
                 raise TestFailure(f"Unexpected route of a clone voice: {route}")
-            job = ended_job(post(line_url(0, "/generate"), json=with_voices()), "failed")
+            if shared["own_server"] and config["models"]["speech"] == "knyholos":      # it would open Drama 3 there
+                before = get("/api/chunks").json()[0]
+                r = post(line_url(0, "/generate"), json=with_voices())
+                assert_status(r, 409)
+                if "not downloaded" not in r.json()["detail"] or get("/api/chunks").json()[0] != before:
+                    raise TestFailure(f"Without its model a line is not refused as it should be: {r.json()}")
+            # A server of the user's own that stops between the look at it and the request.
+            with gone_after_one_connection() as url:
+                assert_status(post("/api/config", json={"models": {"speech": "self"}, "tts": {"drama3_url": url}}), 200)
+                job = ended_job(post(line_url(0, "/generate"), json=with_voices()), "failed")
             line = get("/api/chunks").json()[0]
             if line["status"] != "error" or "start it" not in line["error"] or job["outputs"]["failed"] != 1:
                 raise TestFailure(f"The line does not say why it failed: {line}")
         finally:
-            assert_status(post("/api/config", json={"tts": old}), 200)
+            assert_status(post("/api/config", json=old), 200)
             save_voices(RYAN)
             delete(f"/api/clone_voices/{reference.json()['voice_id']}")
 
@@ -3007,20 +3102,24 @@ def test_generate_personas_saves_a_backup():
     assert_status(post("/api/project/narration", json={"mode": "multi"}), 200)
     config = get("/api/config").json()
     body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation", "models")}
-    # CLAUDE CODE: Without a voice design server the run ends before any LLM request.
-    offline = {**config["tts"], "voice_design_engine": "audiocpp", "voice_design_url": "http://127.0.0.1:9"}
-    assert_status(post("/api/config", json={**body, "tts": offline}), 200)
-    try:
-        r = post("/api/generate_personas", json={"new_only": True})
-        assert_status(r, 200)
-        if r.json().get("new_only") is not True:
-            raise TestFailure(f"Expected new_only in the reply, got {r.json()}")
-        second = post("/api/generate_personas", json={})
-        job = ended_job(r, "failed")
-        if not job["outputs"]["without_voice"]:
-            raise TestFailure(f"A run without a voice design server names no speaker without a voice: {job}")
-    finally:
-        assert_status(post("/api/config", json=body), 200)
+    # CLAUDE CODE: Without a voice design server the run ends before any LLM request. Both servers are the user's
+    # own, so the app only looks whether they answer.
+    with answering_server(200, "application/json", b"{}") as (llm_url, asked), gone_after_one_connection() as design_url:
+        offline = {**body, "models": {**config["models"], "text": "self", "voice": "self"},
+                   "llm": {**config["llm"], "base_url": f"{llm_url}/v1"},
+                   "tts": {**config["tts"], "voice_design_engine": "audiocpp", "voice_design_url": design_url}}
+        assert_status(post("/api/config", json=offline), 200)
+        try:
+            r = post("/api/generate_personas", json={"new_only": True})
+            assert_status(r, 200)
+            if r.json().get("new_only") is not True:
+                raise TestFailure(f"Expected new_only in the reply, got {r.json()}")
+            second = post("/api/generate_personas", json={})
+            job = ended_job(r, "failed")
+            if not job["outputs"].get("without_voice") or asked:
+                raise TestFailure(f"A run without a voice design server names no speaker without a voice: {job}")
+        finally:
+            assert_status(post("/api/config", json=body), 200)
     assert_status(second, 409)
     if second.json()["detail"] != "persona generation is running: wait until it has finished.":
         raise TestFailure(f"Unexpected reason: {second.json()}")
@@ -4037,6 +4136,12 @@ def run_all_tests():
     run_test("generate_batch_fast", test_generate_batch_fast, requires_full=True)
     run_test("cancel_batch", test_cancel_batch)
     run_test("export_audacity", test_export_audacity, requires_full=True)
+
+    section("Models")
+    run_test("models", test_models)
+    run_test("close_model_unknown", test_close_model_unknown)
+    run_test("jobs_overview", test_jobs_overview)
+    run_test("activity", test_activity)     # uploads a book of its own, so it comes last
 
 
 # ── Cleanup ──────────────────────────────────────────────────

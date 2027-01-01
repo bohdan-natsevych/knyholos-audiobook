@@ -1767,6 +1767,57 @@ async def cancel_job(job_id: str):
         project_manager.cancel_checks()
     return {"status": "cancelling", "job_id": job_id, "state": job.state}
 
+@app.get("/api/jobs")
+async def get_jobs():
+    """The jobs that have not ended, and the last ended one of each kind, without their logs."""
+    return project_manager.jobs.overview()
+
+@app.get("/api/activity")
+async def get_activity(since: int = 0):
+    """What happened after the entry number `since` (activity.Activity.since)."""
+    return activity_log.since(since)
+
+def _record_needs() -> tuple[str, ...]:
+    """The models that record what Render Pending would: by its lines, and while the script is not divided into lines,
+    by the engine of clone voices."""
+    try:
+        to_render = project_manager.stages()["to_render"]
+        if to_render is not None:
+            return _line_needs(to_render)
+    except (ProjectFileError, OSError):
+        pass        # the project status says it
+    return ("speech",) if config_store.effective(CONFIG_PATH)["tts"]["clone_engine"] == "drama3" else ("inside",)
+
+def _models_overview(record: tuple) -> dict:
+    ram = get_ram_stats()
+    actions = {"script": ("text",), "review": ("text",), "describe": ("text",), "create": _design_needs(),
+               "record": record, "line": record}
+    plans = {}
+    for action, plan in models.plans(actions).items():
+        if isinstance(plan, model_manager.ModelError):
+            plans[action] = {"needs": list(actions[action]), "closes": [], "opens": [], "why": "", "problem": str(plan)}
+        else:
+            plans[action] = {"needs": list(plan.needs), "closes": list(plan.closes), "opens": list(plan.opens),
+                             "why": plan.why}
+    return {"can_open": config_store.can_open_models(), "card": models.card(),
+            "ram": ram and {"used_gb": round(ram["used_gb"], 1), "total_gb": round(ram["total_gb"], 1)},
+            "disk_free_gb": round(check_disk_space(DATA_DIR, 0)[1], 1), "models": models.rows(), "plans": plans}
+
+@app.get("/api/models")
+async def get_models():
+    """The models that the settings use or that are open, the graphics card, and what each action would close and open.
+    Opens nothing and loads no PyTorch."""
+    record = _record_needs()        # reads the project, so not in a thread
+    return await run_in_threadpool(_models_overview, record)
+
+@app.post("/api/models/{model_id}/close")
+async def close_model(model_id: str):
+    """Close an open model that no work uses."""
+    if model_id not in model_manager.NAMES:
+        raise HTTPException(status_code=404, detail="There is no such model")
+    await run_in_threadpool(models.close, model_id)     # a model inside waits for the call that runs
+    return {"status": "closed"}
+
 @app.get("/api/voices")
 async def get_voices(response: Response):
     """The speakers of the lines with their voices. The header X-Voices-Revision names these voices: a save and a

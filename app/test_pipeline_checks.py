@@ -23750,6 +23750,72 @@ class ModelNeedsTests(ProjectAppCase):
                          [("You", "Making the MP3"), ("You", "Stopped: Making the MP3")])
 
 
+    def test_the_page_can_ask_for_jobs_and_activity(self):
+        with mock.patch.object(self.app, "run_process", lambda *args, **kwargs: {}):
+            self.request("POST", "/api/review_script")
+        overview = self.request("GET", "/api/jobs").json()
+        self.assertEqual((overview["active"], list(overview["ended"])), ([], ["review"]))
+        entries = self.request("GET", "/api/activity?since=0").json()["entries"]
+        self.assertIn(("You", "Checking the speakers"), [(e["who"], e["text"]) for e in entries])
+
+
+class ModelEndpointTests(ProjectAppCase):
+    """GET /api/models and the close of a model, with the real ModelManager and _Servers in place of the servers."""
+
+    def setUp(self):
+        super().setUp()
+        self.servers = _Servers(open_=["tts"])
+        for target, name, value in (
+                (config_store, "can_open_models", lambda: True),
+                (local_models, "gpu_memory", lambda: ("NVIDIA GeForce RTX 3060", 11.9, 12.0)),
+                (local_models, "healthy", lambda port: False), (local_models, "port_open", lambda port: False),
+                (model_manager, "_connects", lambda host, port, timeout: False),
+                (self.app, "models", model_manager.ModelManager(
+                    self.servers, lambda: config_store.effective(self.config),
+                    types.SimpleNamespace(loaded=lambda: False, unload=lambda: None), lambda text: None))):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def overview(self):
+        reply = self.request("GET", "/api/models")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply.json()
+
+    def test_the_models_the_card_and_what_each_action_would_change(self):
+        found = self.overview()
+        self.assertEqual({k for k in found}, {"can_open", "card", "ram", "disk_free_gb", "models", "plans"})
+        self.assertEqual((found["can_open"], found["card"]),
+                         (True, {"name": "NVIDIA GeForce RTX 3060", "used_gb": 11.9, "total_gb": 12.0}))
+        self.assertEqual([row["id"] for row in found["models"]], ["text", "voice", "speech"])
+        self.assertEqual(set(found["plans"]), {"script", "review", "describe", "create", "record", "line"})
+        self.assertEqual(found["plans"]["describe"], {
+            "needs": ["text"], "closes": ["speech"], "opens": ["text"],
+            "why": "The speech model (11.8 GB) and the text model (10.4 GB) do not fit together in the 12 GB of your "
+                   "graphics card."})
+        # Every line is still to record, by a preset voice, which a model of the app renders.
+        self.assertEqual(found["plans"]["record"]["needs"], ["inside"])
+        self.assertEqual(found["plans"]["line"], found["plans"]["record"])
+        for _ in range(10):
+            self.overview()
+        self.assertEqual(self.servers.events, [])
+
+    def test_an_action_that_cannot_have_its_models_says_why(self):
+        self.servers.gone = {"llm"}
+        self.assertEqual(self.overview()["plans"]["review"], {
+            "needs": ["text"], "closes": [], "opens": [], "why": "",
+            "problem": "The text model is not downloaded yet: run Step 2 of the notebook, or choose where it runs in "
+                       "Settings, Models."})
+
+    def test_a_model_is_closed_from_the_page(self):
+        self.assertEqual(self.request("POST", "/api/models/speech/close").status_code, 200)
+        self.assertEqual(self.servers.events, [("stop", "tts")])
+        reply = self.request("POST", "/api/models/speech/close")
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "The speech model is not open."))
+        self.assertEqual(self.request("POST", "/api/models/none/close").status_code, 404)
+        self.assertEqual({row["id"]: row["state"] for row in self.overview()["models"]}["speech"], "closed")
+
+
 class LocalModelsTests(unittest.TestCase):
     """local_models: the three model servers, with empty files for their programs and models; none is started."""
 

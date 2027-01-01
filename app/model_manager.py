@@ -205,12 +205,14 @@ class ModelManager:
 
     # --- What to do ---
 
-    def _work(self, needs, cfg) -> tuple[Plan, dict, list, dict]:
-        """(the plan for `needs`, {model: _Server}, the models that are stopped to be started again, _gb). Raises
-        ModelError for what cannot be done; changes nothing."""
+    def _work(self, needs, cfg, seen=None) -> tuple[Plan, dict, list, dict]:
+        """(the plan for `needs`, {model: _Server}, the models that are stopped to be started again, _gb). `seen`: the
+        _Server of every server, when they were looked at already. Raises ModelError for what cannot be done; changes
+        nothing."""
         served = [model for model in needs if model in SERVERS and cfg["models"][model] == "knyholos"]
         managed = [model for model in needs if model == "inside" or model in served]
-        loaded, facts, opens, restarts = self.inside.loaded(), self._looks(served, cfg), [], []
+        loaded, opens, restarts = self.inside.loaded(), [], []
+        facts = dict(seen) if seen is not None else self._looks(served, cfg)
         for model in managed:
             if model == "inside":
                 if not loaded:
@@ -262,6 +264,18 @@ class ModelManager:
         """What acquire(needs) would do now. Raises ModelError; changes nothing and connects to no model that the user
         runs."""
         return self._work(tuple(needs), self.config())[0]
+
+    def plans(self, actions: dict) -> dict:
+        """{action: plan(needs)} for `actions` {action: needs}, with the ModelError in place of a plan that cannot be
+        made. For a page that polls: by what the system said at most CACHE_SECONDS ago."""
+        cfg, facts = self._facts()
+        found = {}
+        for action, needs in actions.items():
+            try:
+                found[action] = self._work(tuple(needs), cfg, facts)[0]
+            except ModelError as e:
+                found[action] = e
+        return found
 
     # --- Doing it ---
 
@@ -442,6 +456,13 @@ class ModelManager:
                 self._cache[key] = (time.monotonic(), value)
         return value
 
+    def _facts(self) -> tuple[dict, dict]:
+        """(the settings, {model: _Server} of every server), kept as _cached keeps them."""
+        def build():
+            cfg = self.config()
+            return cfg, self._looks(list(SERVERS), cfg)
+        return self._cached("facts", build)
+
     def card(self) -> dict | None:
         """{"name", "used_gb", "total_gb"} of the graphics card, None when nothing says."""
         def build():
@@ -454,8 +475,8 @@ class ModelManager:
         return [dict(row) for row in self._cached("rows", self._rows)]
 
     def _rows(self):
-        cfg = self.config()
-        facts, loaded = self._looks(list(SERVERS), cfg), self.inside.loaded()
+        cfg, facts = self._facts()
+        loaded = self.inside.loaded()
         used = {"text": True, "voice": cfg["tts"]["voice_design_engine"] == "audiocpp",
                 "speech": cfg["tts"]["clone_engine"] == "drama3"}
         rows = [self._row(model, cfg, server) for model, server in facts.items()
