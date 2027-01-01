@@ -49,14 +49,7 @@
     ]
   })
 
-  const make = () =>
-    jobs.start('/api/generate_script', {
-      source_id: project.book?.source_id,
-      only_failed: false,
-      single_speaker: single,
-      speaker_name: reader.name,
-      instruct: reader.how,
-    })
+  const make = () => jobs.start('/api/generate_script', { source_id: project.book?.source_id, ...reader.request })
 </script>
 
 <div class="making">

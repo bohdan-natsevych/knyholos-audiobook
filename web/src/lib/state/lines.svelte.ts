@@ -28,6 +28,16 @@ const CHANGED_ELSEWHERE = 'This line was changed in another window. The list sho
 
 const same = (a: Line, b: Line) => a === b || JSON.stringify(a) === JSON.stringify(b)
 
+export const pauseText = (line: Line): string => line.pause_after?.toString() ?? ''
+
+// The fields that the user did not type in are those of the changed line.
+const rebased = (draft: Draft, line: Line): Draft => ({
+  text: draft.text === draft.base.text ? line.text : draft.text,
+  instruct: draft.instruct === draft.base.instruct ? line.instruct : draft.instruct,
+  pause: draft.pause === pauseText(draft.base) ? pauseText(line) : draft.pause,
+  base: line,
+})
+
 class Lines {
   version: string | null = null
   drafts = new SvelteMap<string, Draft>()
@@ -47,6 +57,13 @@ class Lines {
   })
   labels: string[] = $derived([...this.counts.keys()])
   speakers = $derived([...this.counts].map(([label, lines]) => ({ label, lines })).sort((a, b) => b.lines - a.lines))
+
+  // Open the editor of a line; an open one keeps what was typed.
+  open(uid: string): void {
+    const line = this.get(uid)
+    if (line && !this.drafts.has(uid))
+      this.drafts.set(uid, { text: line.text, instruct: line.instruct, pause: pauseText(line), base: line })
+  }
 
   numberOf(uid: string): number {
     return (this.rows.get(uid) ?? -1) + 1
@@ -104,7 +121,7 @@ class Lines {
       const line = now.get(uid)
       if (!line) this.drafts.delete(uid)
       else if (line.text !== draft.base.text || line.instruct !== draft.base.instruct || line.speaker !== draft.base.speaker)
-        this.drafts.set(uid, { ...draft, base: line })
+        this.drafts.set(uid, rebased(draft, line))
       else continue
       told = true
     }

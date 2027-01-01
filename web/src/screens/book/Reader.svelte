@@ -61,7 +61,7 @@
   }
 </script>
 
-<Card class="who">
+<Card class="who-reads">
   <h2>Who reads the book</h2>
   <div class="choices">
     {#each cards as card (card.mode)}
@@ -113,7 +113,7 @@
 </Card>
 
 <style>
-  :global(.who) {
+  :global(.who-reads) {
     display: flex;
     flex-direction: column;
     gap: 14px;

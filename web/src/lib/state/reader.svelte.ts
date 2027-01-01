@@ -56,6 +56,11 @@ class Reader {
   set how(how: string) {
     this.put({ how })
   }
+
+  // The choice as /api/generate_script takes it, but for the book.
+  get request() {
+    return { only_failed: false, single_speaker: this.mode === 'single', speaker_name: this.name, instruct: this.how }
+  }
 }
 
 export let reader = new Reader()

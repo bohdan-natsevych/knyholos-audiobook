@@ -13,6 +13,7 @@ import { reset as questions } from '../lib/state/questions.svelte'
 import { reset as reader } from '../lib/state/reader.svelte'
 import { reset as revisions } from '../lib/state/revisions.svelte'
 import { reset as route } from '../lib/state/route.svelte'
+import { reset as scriptChecks } from '../lib/state/scriptChecks.svelte'
 import { reset as settings } from '../lib/state/settings.svelte'
 import { reset as voices } from '../lib/state/voices.svelte'
 import { Answer } from './fakeApi'
@@ -23,7 +24,7 @@ export function resetAll(): void {
   localStorage.clear()
   connection.lost = false
   for (const reset of [
-    checks, files, jobs, lines, live, log, models, notices, project, questions, reader, revisions, route, settings, voices,
+    checks, files, jobs, lines, live, log, models, notices, project, questions, reader, revisions, route, scriptChecks, settings, voices,
   ])
     reset()
 }
@@ -42,5 +43,8 @@ export const everything = (change: Record<string, unknown> = {}): Record<string,
   'GET /api/exports': { final: {}, preview: {}, folder: null, can_open_folder: false },
   'GET /api/script/live': liveReply(),
   'GET /api/projects': [],
+  'GET /api/text_check': { source_id: 'abc', checked_at: '', discrepancies: [], unresolved: 0, fallback_lines: 0, fallback_rows: [] },
+  'GET /api/speaker_checks': { available: true, flags: [] },
+  'GET /api/script/review_changes': { speakers: {} },
   ...change,
 })

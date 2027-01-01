@@ -8,6 +8,7 @@
   import { notices } from '../state/notices.svelte'
   import { project } from '../state/project.svelte'
   import { route } from '../state/route.svelte'
+  import { scriptChecks } from '../state/scriptChecks.svelte'
   import { settings } from '../state/settings.svelte'
   import Notice, { type Action } from '../ui/Notice.svelte'
 
@@ -36,8 +37,6 @@
     }
   })
 
-  const putIn = () =>
-    jobs.start('/api/generate_script', { source_id: settings.config?.source_id, only_failed: true })
 </script>
 
 <div class="messages">
@@ -65,7 +64,7 @@
     {#if status.waiting_answers}
       <Notice
         text="The answers for the missing speakers are not in the lines yet."
-        buttons={[{ text: 'Put them in', press: () => void putIn(), disabled: !!jobs.shown, title: jobs.shown ? waits(jobs.shown) : undefined }]}
+        buttons={[{ text: 'Put them in', press: () => void scriptChecks.askAgain(), disabled: !!jobs.shown, title: jobs.shown ? waits(jobs.shown) : undefined }]}
       />
     {/if}
   {/if}

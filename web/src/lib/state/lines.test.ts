@@ -78,6 +78,16 @@ describe('the lines', () => {
     expect(told()).toEqual([GONE])
   })
 
+  it('keeps what was typed and takes the other fields from the changed line', async () => {
+    const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
+    await lines.refresh()
+    lines.open('a')
+    lines.drafts.set('a', { ...lines.drafts.get('a')!, instruct: 'Typed.' })
+    api.replies['GET /api/chunks'] = list([{ ...a, text: 'Elsewhere', instruct: 'Also.' }, b], 'v2')
+    await lines.refresh()
+    expect(lines.drafts.get('a')).toMatchObject({ text: 'Elsewhere', instruct: 'Typed.' })
+  })
+
   it('drops the draft of a line that is gone', async () => {
     const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
     await lines.refresh()
