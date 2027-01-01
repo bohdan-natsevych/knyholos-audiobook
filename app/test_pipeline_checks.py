@@ -17,6 +17,7 @@ import functools
 import gzip
 import hashlib
 import http.server
+import importlib
 import inspect
 import io
 import itertools
@@ -65,6 +66,7 @@ import failed_parts
 import generate_personas
 import generate_script
 import jobs
+import local_models
 import paths
 import persona_prompts
 import persona_stages
@@ -22759,8 +22761,8 @@ class PreflightTests(unittest.TestCase):
                 self.assertRegex(text, rf"needs at least \d+\.\d GB of free GPU memory, and {12 - held:.1f} of 12\.0 GB are free")
                 self.assertIn("game.exe", text)
                 self.assertTrue(stage_plan.preflight(stage, self.room(held))[0]["waits"])
-        self.assertIn("N_CPU_MOE", self.stops(self.LLM, held=5)[0])
-        self.assertIn("DRAMA3_CPU_EXPERT_LAYERS", self.stops(self.DRAMA3, held=5)[0])
+        self.assertIn("n_cpu_moe", self.stops(self.LLM, held=5)[0])
+        self.assertIn("drama3_cpu_expert_layers", self.stops(self.DRAMA3, held=5)[0])
         # A card that is too small is no question of time, and more layers in RAM are a way out.
         [found] = stage_plan.preflight(self.LLM, self.room(1, total=8.0))
         self.assertEqual((found["stops"], found["waits"]), (True, False))
@@ -22777,7 +22779,7 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(changes):
                 [text] = self.stops(self.MIXED, **changes)
                 self.assertIn("one engine", text)
-                self.assertIn("raise DRAMA3_CPU_EXPERT_LAYERS in Step 1", text)
+                self.assertIn("raise drama3_cpu_expert_layers in app\\local_models.py", text)
         self.assertEqual(self.stops(self.MIXED, held=2, total=24.0), [])
         self.assertEqual(self.stops(self.MIXED, held=11.9, loaded=["drama3", "app models"]), [])
 
@@ -23161,6 +23163,88 @@ class ReadinessTests(ProjectAppCase):
                     "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "tinyasr"],
                     "render": ["drama3", "tinyasr"], "checks": ["tinyasr"], "export": ["export"]})
         self.assertEqual(seen, set(readiness.FEATURES))
+
+
+class LocalModelsTests(unittest.TestCase):
+    """local_models: the three model servers, with empty files for their programs and models; none is started."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.servers = local_models.LocalServers(self.root / "models", self.root / "run", self.root / "env")
+
+    def put(self, *names):
+        for name in names:
+            path = self.root / "models" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def put_all(self):
+        self.put(f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe",
+                 f"audio.cpp/{local_models.AUDIOCPP_VERSION}/bin/audiocpp_server.exe",
+                 *("gguf/" + name for name in local_models.LLM_FILES), "Drama-3-GGUF/" + local_models.DRAMA3_FILE,
+                 f"{local_models.DESIGN_FOLDER}/{local_models.DESIGN_FILE}")
+
+    @contextlib.contextmanager
+    def replaced(self, healthy, runs=True, log=""):
+        """No process is started: a start notes (name, port) in the list that this yields and writes the log of the
+        server with `log` after its first line. `healthy(port)`: whether the server has loaded; `runs`: whether it
+        still runs."""
+        started = []
+
+        def start_process(name, cmd, cwd, env, log_path, port):
+            started.append((name, port))
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(f"===== 2026-12-31 10:00:00 {' '.join(cmd)}\n{log}")
+        with mock.patch.object(local_models.time, "sleep", lambda seconds: None), \
+                mock.patch.object(local_models, "healthy", healthy), \
+                mock.patch.object(self.servers, "start_process", start_process), \
+                mock.patch.object(self.servers, "running", lambda name: 7 if runs else None):
+            yield started
+
+    def test_what_is_missing(self):
+        self.assertEqual([self.servers.missing(name) for name in ("llm", "tts", "design")], ["its program"] * 3)
+        self.put(f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe",
+                 f"audio.cpp/{local_models.AUDIOCPP_VERSION}/bin/audiocpp_server.exe")
+        self.assertEqual([self.servers.missing(name) for name in ("llm", "tts", "design")], ["its model file"] * 3)
+        self.put(*("gguf/" + name for name in local_models.LLM_FILES))
+        self.assertIsNone(self.servers.missing("llm"))
+
+    def test_the_commands(self):
+        self.put_all()
+        cmd, config = self.servers.command("llm", port=8080, model_id="m", slots=3)
+        text = " ".join(cmd)
+        self.assertIsNone(config)
+        for part in ("-a m", "--port 8080", "-np 3", "-c 49152", "--n-cpu-moe 30", "--kv-unified", "-ctk q8_0"):
+            self.assertIn(part, text)
+        cmd, config = self.servers.command("tts", port=8035, model_id="drama-3")
+        self.assertEqual(cmd[1:], ["--config", str(self.servers.config_path("tts"))])
+        model = json.loads(config)["models"][0]
+        self.assertEqual((model["id"], model["task"], model["session_options"]["moe_cpu_expert_layers"],
+                          model["default_request_options"]["text_chunk_size"]), ("drama-3", "tts", 32, 300))
+        model = json.loads(self.servers.command("design")[1])["models"][0]
+        self.assertEqual((model["id"], model["task"]), ("qwen3-tts-voicedesign", "vdes"))
+
+    def test_a_start_waits_for_the_model_and_notes_its_settings(self):
+        """start_process and healthy are replaced: nothing runs."""
+        health = iter([False, False, True])
+        with self.replaced(healthy=lambda port: next(health)) as started:
+            self.assertTrue(self.servers.start("tts", ["x", "--config", "c"], "{}", 8035))
+        self.assertEqual(started, [("tts", 8035)])
+        self.assertEqual(self.servers.config_path("tts").read_text(encoding="utf-8"), "{}")
+        self.assertTrue(self.servers.started_with("tts", ["x", "--config", "c"], "{}"))
+        self.assertFalse(self.servers.started_with("tts", ["x", "--config", "c"], "{ }"))
+
+    def test_a_start_that_is_cancelled_stops_the_server(self):
+        with self.replaced(healthy=lambda port: False) as started, \
+                mock.patch.object(self.servers, "stop", return_value=True) as stop:
+            self.assertFalse(self.servers.start("tts", ["x"], "{}", 8035, cancelled=lambda: bool(started)))
+        stop.assert_called_once_with("tts")
+
+    def test_a_server_that_ends_while_it_loads_is_named_with_its_last_words(self):
+        with self.replaced(healthy=lambda port: False, runs=False, log="a\nCUDA out of memory\n\n"):
+            with self.assertRaisesRegex(local_models.ServerError, "stopped while loading: CUDA out of memory"):
+                self.servers.start("tts", ["x"], "{}", 8035)
 
 
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
@@ -24237,10 +24321,10 @@ def _with_folders(cell, root):
 def _require_inside(namespace, root):
     """Raises AssertionError unless every folder and file that the notebook's first cell names is in `root`."""
     places = {name: value for name, value in namespace.items() if isinstance(value, Path)}
-    for n, path in enumerate(namespace["llm_files"]()):
-        places[f"LLM_FILES[{n}]"] = path
-    for folder, file in (("DRAMA3_DIR", "DRAMA3_FILE"), ("DESIGN_DIR", "DESIGN_FILE")):
-        places[file] = namespace[folder] / namespace[file]
+    servers = namespace["servers"]
+    places |= {f"servers.{name}": getattr(servers, name) for name in ("models_dir", "run_dir", "venv_dir")}
+    for server in ("llm", "tts", "design"):
+        places |= {f"{server} model file {n}": path for n, path in enumerate(servers.files(server))}
     own = Path(root).resolve()
     if outside := [f"{name} = {path}" for name, path in places.items() if not path.resolve().is_relative_to(own)]:
         raise AssertionError(f"The notebook names places outside the folder of the test: {'; '.join(outside)}")
@@ -24311,11 +24395,14 @@ class NotebookTests(unittest.TestCase):
             self.assertTrue(nb[name].resolve().is_relative_to(own), f"{name}: {nb[name]}")
         # What no setting of a folder reaches stops a test before its body.
         outside = os.path.join(elsewhere, "x")
-        for name, line in (("MODELS", f"MODELS = Path({outside!r})"), ("LLAMA_CPP_BUILD", f"LLAMA_CPP_BUILD = {outside!r}"),
-                           ("LLM_PARALLEL", f"LLM_PARALLEL, LLM_FILES = 2, [{outside!r}]"),
-                           ("DRAMA3_FILE", f"DRAMA3_FILE = {outside!r}")):
-            with self.subTest(name), self.assertRaisesRegex(AssertionError, "outside the folder of the test"):
-                self.load(with_line(self.code[0], name, line))
+        with self.subTest("MODELS"), self.assertRaisesRegex(AssertionError, "outside the folder of the test"):
+            self.load(with_line(self.code[0], "MODELS", f"MODELS = Path({outside!r})"))
+        # The names of the model files are in local_models, which the cell loads anew.
+        for name, value in (("LLAMA_CPP_BUILD", outside), ("LLM_FILES", [outside]), ("DRAMA3_FILE", outside)):
+            with self.subTest(name), mock.patch.object(importlib, "reload", lambda module: module), \
+                    mock.patch.object(local_models, name, value), \
+                    self.assertRaisesRegex(AssertionError, "outside the folder of the test"):
+                self.load(self.code[0])
         with self.assertRaisesRegex(AssertionError, "MODELS_DIR"):      # a setting that was renamed
             self.load(with_line(self.code[0], "MODELS_DIR", "MODEL_FOLDER = ''\nMODELS_DIR: str = ''"))
 
@@ -24432,13 +24519,13 @@ class NotebookTests(unittest.TestCase):
     def test_a_server_that_runs_with_the_same_settings_stays(self):
         self.files("gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
                    "gguf/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
-                   f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
+                   f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe")
         config_store.save(self.config_path, {"language": "English"})
         self.assertIn("LLM server is ready: qwen4-35b-a3b, 20.0 tokens/s", self.call("start_llm"))
         self.assertIn("three little pigs", self.asked)
         self.assertIn("The LLM server runs already", self.call("start_llm"))
         self.assertEqual((len(self.started), self.stopped), (1, ["llm"]))
-        self.nb["N_CPU_MOE"] = 36
+        self.nb["servers"].n_cpu_moe = 36
         self.call("start_llm")
         commands = [" ".join(cmd) for _, cmd in self.started]
         self.assertEqual([re.search(r"--n-cpu-moe \d+$", c).group() for c in commands], ["--n-cpu-moe 30", "--n-cpu-moe 36"])
@@ -24450,8 +24537,9 @@ class NotebookTests(unittest.TestCase):
 
     def test_the_voice_servers_are_tested_in_the_language_of_the_book(self):
         config_store.save(self.config_path, {})
-        self.files(f"audio.cpp/{self.nb['AUDIOCPP_VERSION']}/bin/audiocpp_server.exe", "Drama-3-GGUF/" + self.nb["DRAMA3_FILE"],
-                   "Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/" + self.nb["DESIGN_FILE"])
+        self.files(f"audio.cpp/{local_models.AUDIOCPP_VERSION}/bin/audiocpp_server.exe",
+                   "Drama-3-GGUF/" + local_models.DRAMA3_FILE,
+                   "Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/" + local_models.DESIGN_FILE)
         bodies = []
         speech = mock.MagicMock()
         speech.return_value.__enter__.return_value.read.return_value = b"RIFF"
@@ -24506,13 +24594,18 @@ class NotebookTests(unittest.TestCase):
         exec(compile(self.helpers, "notebook", "exec"), self.nb)
         self.nb.update(server_health=lambda url: True, gpu_memory=lambda: None, http_json=self.http_json, webbrowser=mock.Mock(),
                        print_gpu_memory=lambda: None, disk_free_gb=lambda path: 500.0, ram_gb=lambda: (47.9, 40.0))
-        for name in ("LLM_PORT", "APP_PORT"):
+        ports = {}
+        for server, name in (("llm", "LLM_PORT"), ("app", "APP_PORT")):
             with socket.socket() as free:
                 free.bind(("127.0.0.1", 0))
-                self.nb[name] = free.getsockname()[1]
+                ports[server] = self.nb[name] = free.getsockname()[1]
+        patcher = mock.patch.dict(local_models.PORTS, ports)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.nb["APP_URL"] = f"http://127.0.0.1:{self.nb['APP_PORT']}"
-        self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe",
-                   f"audio.cpp/{self.nb['AUDIOCPP_VERSION']}/bin/audiocpp_server.exe")
+        self.files(*("gguf/" + name for name in local_models.LLM_FILES),
+                   f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe",
+                   f"audio.cpp/{local_models.AUDIOCPP_VERSION}/bin/audiocpp_server.exe")
         self.llm, self.audio, self.python = self.nb["find_llama_server"](), self.nb["find_audiocpp_server"](), self.nb["VENV_PY"]
         for path in (self.llm, self.audio, self.python):
             shutil.copy(os.environ["COMSPEC"], path)
@@ -24530,28 +24623,30 @@ class NotebookTests(unittest.TestCase):
     def test_a_server_is_stopped_only_by_its_own_record(self):
         self.use_real_processes()
         self.nb["start_process"]("llm", [self.llm, *self.WAITS], self.root, os.environ.copy(), self.nb["LLM_LOG"])
+        servers = self.nb["servers"]
         record_path = self.nb["RUN_DIR"] / "llm.pid"
         record = json.loads(record_path.read_text(encoding="utf-8"))
         self.addCleanup(server_process.stop, record)
         self.assertEqual({**server_process.identity(record["pid"]), "port": self.nb["LLM_PORT"]}, record)
         self.assertEqual(os.path.normcase(record["path"]), os.path.normcase(os.path.realpath(self.llm)))
-        self.assertEqual(self.nb["process_running"]("llm"), record["pid"])
+        self.assertEqual(servers.running("llm"), record["pid"])
         # The PID of a record can be another process by now, and a file of an older notebook has nothing but a PID.
         for other in ({**record, "created": record["created"] - 1}, {**record, "path": r"C:\other.exe"}, record["pid"], "x", {}):
             with self.subTest(other):
                 record_path.write_text(json.dumps(other), encoding="utf-8")
-                self.assertIsNone(self.nb["process_running"]("llm"))
-                self.assertFalse(self.nb["stop_process"]("llm"))
+                self.assertIsNone(servers.running("llm"))
+                self.assertFalse(servers.stop("llm"))
                 self.assertFalse(record_path.exists())
                 self.assertIsNotNone(server_process.identity(record["pid"]))
         record_path.write_text(json.dumps(record), encoding="utf-8")
-        self.assertTrue(self.nb["stop_process"]("llm"))
+        self.assertTrue(servers.stop("llm"))
         self.assertIsNone(server_process.identity(record["pid"]))
-        self.assertFalse(self.nb["stop_process"]("llm"))
+        self.assertFalse(servers.stop("llm"))
 
     def test_the_servers_of_others_are_a_conflict_and_stay(self):
         self.use_real_processes()
-        llm, tts = self.by_hand(self.llm), self.by_hand(self.audio, self.nb["TTS_CONFIG"].name)
+        servers = self.nb["servers"]
+        llm, tts = self.by_hand(self.llm), self.by_hand(self.audio, servers.config_path("tts").name)
         app = self.by_hand(self.python, "app.py")
         for name, process, label in (("stop_llm", llm, "The LLM server"), ("start_llm", llm, "The LLM server"),
                                      ("stop_tts", tts, "The Drama 3 server")):
@@ -24560,9 +24655,9 @@ class NotebookTests(unittest.TestCase):
             for words in (label, f"PID {process.pid}", "stop_everything(others=True)", ".exe"):
                 self.assertIn(words, str(raised.exception))
         self.call("stop_designer")
-        self.nb["start_process"]("design", [self.audio, *self.WAITS, self.nb["DESIGN_CONFIG"].name], self.root,
+        self.nb["start_process"]("design", [self.audio, *self.WAITS, servers.config_path("design").name], self.root,
                                  os.environ.copy(), self.nb["DESIGN_LOG"])
-        own = self.nb["process_running"]("design")
+        own = servers.running("design")
         text = self.call("stop_everything")
         self.assertIn(f"The voice design server stopped (PID {own}).", text)
         for process in (llm, tts, app):
@@ -24647,13 +24742,15 @@ class NotebookTests(unittest.TestCase):
         self.assertIn("WARNING", self.call("require_room", stage))
 
     def test_its_defaults_are_the_measured_ones(self):
-        self.assertEqual({"llm": self.nb["N_CPU_MOE"], "drama3": self.nb["DRAMA3_CPU_EXPERT_LAYERS"]}, stage_plan._LAYERS_IN_RAM)
+        self.assertEqual({"llm": local_models.LocalServers.n_cpu_moe,
+                          "drama3": local_models.LocalServers.drama3_cpu_expert_layers}, stage_plan._LAYERS_IN_RAM)
 
     def test_a_server_starts_only_with_room(self):
-        self.files(*("gguf/" + name for name in self.nb["LLM_FILES"]), f"llama.cpp/{self.nb['LLAMA_CPP_BUILD']}/llama-server.exe")
+        self.files(*("gguf/" + name for name in local_models.LLM_FILES),
+                   f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe")
         self.nb.update(ram_gb=lambda: (47.9, 20.0))
         self.card(9.0)
-        with self.assertRaisesRegex(RuntimeError, "N_CPU_MOE"):
+        with self.assertRaisesRegex(RuntimeError, "n_cpu_moe"):
             self.call("start_llm")
         self.assertEqual(self.started, [])
         self.card(2.1)
@@ -24663,7 +24760,7 @@ class NotebookTests(unittest.TestCase):
         self.call("require_room", self.LLM_STAGE)
         self.card(5.0)      # raised as the message says
         self.call("stop_llm")
-        self.nb["N_CPU_MOE"] = 34
+        self.nb["servers"].n_cpu_moe = 34
         self.call("start_llm")
         self.nb["LLM_NAME"] = "a-small-one"      # nobody measured it
         self.card(9.0)

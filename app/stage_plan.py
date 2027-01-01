@@ -318,7 +318,7 @@ def _least_free_gpu_gb(part, layers) -> float:
 
 
 _NAMES = {"app": "Knyholos", "llm": "LLM", "design": "voice design", "drama3": "Drama 3", "app models": "models in Knyholos"}
-_LAYER_SETTINGS = {"llm": "N_CPU_MOE", "drama3": "DRAMA3_CPU_EXPERT_LAYERS"}
+_LAYER_SETTINGS = {"llm": "n_cpu_moe", "drama3": "drama3_cpu_expert_layers"}
 
 
 def preflight(stage: dict, available: dict) -> list[dict]:
@@ -347,10 +347,10 @@ def preflight(stage: dict, available: dict) -> list[dict]:
         if len(stage["gpu"]) > 1:
             text += ("Its lines have voices of Drama 3 and of Qwen, whose models are then on the GPU together. Use one engine for "
                      'all voices: Qwen as the Clone Voice Engine in 1. Setup, or clone voices in place of the preset voices in 3. Voices. '
-                     f"Or raise {_LAYER_SETTINGS['drama3']} in Step 1 and run Step 1.")
+                     f"Or raise {_LAYER_SETTINGS['drama3']} in app\\local_models.py and run Step 1.")
         else:
             text += "Close those that you do not need" + "".join(
-                f", or raise {_LAYER_SETTINGS[part]} in Step 1 by 4 and run Step 1" for part in parts if part in _LAYER_SETTINGS
+                f", or raise {_LAYER_SETTINGS[part]} in app\\local_models.py by 4 and run Step 1" for part in parts if part in _LAYER_SETTINGS
             ) + ". Then run this cell again."
         found(text, waits=sum(needed.values()) <= total)
     for part in parts:
