@@ -12220,21 +12220,33 @@ class ProjectTests(unittest.TestCase):
                 slug_right = speaker_slug(store("a1b2c3d4e5f6", right), "a1b2c3d4e5f6")
                 self.assertNotEqual(slug_left, slug_right)
 
-        # Empty, punctuation-only, and Windows reserved names never produce empty, trailing-dot/space, or reserved slugs.
-        for canonical in ("", "   ", "...", "CON", "NUL", "PRN", "AUX", "COM1", "LPT9", "COM¹"):
+        # Case-expanding speakers whose raw UTF-8 fits (60B) but lowered slug exceeds 80B (90B) are still capped.
+        expanding_slug = speaker_slug(store("a1b2c3d4e5f6", "İ" * 30), "a1b2c3d4e5f6")
+        self.assertLessEqual(len(expanding_slug.encode("utf-8")), 80)
+        self.assertRegex(expanding_slug, r"_[0-9a-f]{8}$")
+
+        # Empty, None, lone-surrogate, punctuation-only, and Windows reserved names stay safe and non-reserved.
+        for canonical in (None, "", "   ", "...", "a\ud800b", "CON", "NUL", "PRN", "AUX", "COM1", "LPT9", "COM¹", "CON.", "CON ", "CON.txt"):
             with self.subTest(special=canonical):
                 rel = store("a1b2c3d4e5f6", canonical)
                 slug = speaker_slug(rel, "a1b2c3d4e5f6")
                 self.assertTrue(slug.strip("_-"))
                 self.assertEqual(slug.rstrip(" ."), slug)
-                self.assertNotIn(slug.split(".", 1)[0].upper(), exports._RESERVED_NAMES)
+                self.assertNotIn(slug.split(".", 1)[0].rstrip(" ").upper(), exports._RESERVED_NAMES)
                 self.assertTrue(os.path.isfile(os.path.join(self.root, rel)))
         self.assertNotEqual(
             speaker_slug(store("a1b2c3d4e5f6", "CON"), "a1b2c3d4e5f6"),
             speaker_slug(store("a1b2c3d4e5f6", "_CON"), "a1b2c3d4e5f6"),
         )
 
-        # Even an adversarial overlong uid stays within the filename byte budget.
+        # Tight speaker budgets (<= 8 bytes) truncate the digest cleanly, and overlong uids stay within 180 bytes.
+        self.assertEqual(project._clip_speaker_slug("A" * 50, max_bytes=6), hashlib.sha256(b"A" * 50).hexdigest()[:6])
+        tight_uid = "u" * 144
+        rel_tight = store(tight_uid, "A" * 50)
+        base_tight = os.path.basename(rel_tight)
+        self.assertLessEqual(len(base_tight.encode("utf-8")), 180)
+        self.assertEqual(speaker_slug(rel_tight, tight_uid), hashlib.sha256(b"A" * 50).hexdigest()[:8])
+
         rel_long_uid = store("u" * 250, "A" * 120)
         base_long_uid = os.path.basename(rel_long_uid)
         self.assertLessEqual(len(base_long_uid.encode("utf-8")), 180)
@@ -21466,27 +21478,36 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertRegex(restored[0], r"^recovered-[0-9a-f]{8}$")
         self.assertEqual(json.loads(self._read(self._saved(restored[0], "chunks.json")))[0]["text"], "newer")
 
-        # Tampered short .old- backup with reserved/traversal manifest name or damaged manifest never trusts manifest name.
-        for idx, bad_name in enumerate(("CON", "../escape", ".hidden", "a" * 260, None)):
+        # Staging folder padding tracks UTF-16 code units (2 per non-BMP char) within 255 bytes.
+        self.assertEqual(len(project_store._staging_folder_name("𠀀" * 63)), 126)
+
+        # Tampered short .old- backup with reserved/traversal/control/drive/surrogate manifest name never trusts manifest name.
+        tampered_names = (
+            "CON", "CON.txt", "CON .txt", "NUL.bak", "COM¹.txt",
+            "../escape", "sub/escape", "..\\escape", "sub\\escape", "C:escape", "foo:stream",
+            "a\x00b", "a\ud800b", "bad*name", "bad\nname",
+            "foo.", "foo ", ".hidden", "a" * 260, None,
+        )
+        for idx, bad_name in enumerate(tampered_names):
             with self.subTest(tampered=bad_name):
                 tag = f"{idx:08x}"
-                digest = hashlib.sha256((bad_name or "x").encode("utf-8")).hexdigest()[:8]
+                digest = hashlib.sha256((bad_name or "x").encode("utf-8", "surrogatepass")).hexdigest()[:8]
                 short_old = f"projects/.old-{tag}.{digest}"
                 shutil.copytree(self._path(f"projects/{restored[0]}"), self._path(short_old))
-                manifest_path = self._path(f"{short_old}/manifest.json")
+                manifest_rel = f"{short_old}/manifest.json"
                 if bad_name is None:
-                    self._write(manifest_path, b"{broken")
+                    self._write(manifest_rel, b"{broken")
                 else:
-                    data = json.loads(self._read(manifest_path))
+                    data = json.loads(self._read(manifest_rel))
                     data["name"] = bad_name
-                    self._write_json(manifest_path, data)
+                    self._write(manifest_rel, json.dumps(data).encode("ascii"))
                 recovered = project_store.recover_interrupted_saves(self.root)
                 self.assertEqual(len(recovered), 1)
                 self.assertRegex(recovered[0], r"^recovered-[0-9a-f]{8}$")
                 project_store.delete_revision(self.root, recovered[0])
         project_store.delete_revision(self.root, restored[0])
 
-        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) falls back to short .old- name on ENAMETOOLONG.
+        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) and Windows MAX_PATH (ENOENT/EINVAL) fall back to short .old- name.
         ecrypt_name = "x" * 135
         self._save(ecrypt_name)
 
@@ -21499,6 +21520,17 @@ class ProjectRevisionTests(unittest.TestCase):
         with mock.patch.object(utils, "replace_with_retries", short_limit_replace):
             self._save(ecrypt_name, overwrite=True)
         self.assertEqual(json.loads(self._read(self._saved(ecrypt_name, "chunks.json")))[0]["text"], "ecrypt-v2")
+
+        def win_max_path_replace(src, dest, max_retries):
+            if project_store._REPLACED.fullmatch(os.path.basename(dest)):
+                raise OSError(errno.ENOENT, "The system cannot find the path specified", src, None, dest)
+            real_replace(src, dest, max_retries)
+
+        self._write_json("chunks.json", [{"uid": "u1", "text": "win-v3"}])
+        with mock.patch.object(project_store.os, "name", "nt"), \
+                mock.patch.object(utils, "replace_with_retries", win_max_path_replace):
+            self._save(ecrypt_name, overwrite=True)
+        self.assertEqual(json.loads(self._read(self._saved(ecrypt_name, "chunks.json")))[0]["text"], "win-v3")
 
     def test_link_into_place_bounds_near_limit_clip_temp_name(self):
         long_clip = f"voicelines/voiceline_u1_{'а' * 114}.wav"
@@ -21526,15 +21558,19 @@ class ProjectRevisionTests(unittest.TestCase):
             self.assertLessEqual(len(temp_name.encode("utf-8")), 255)
             self.assertTrue(project_store._LINK_TEMP.fullmatch(temp_name), temp_name)
 
-        # Short dest keeps exact {dest}.tmp-<32hex>; reserved near-limit dest never creates a CON.* temp stem.
+        # Short dest keeps exact {dest}.tmp-<32hex>; reserved and dot-only near-limit dests stay safe.
         short_temp = os.path.basename(project_store._link_temp_path(self._path("voicelines/short.wav")))
         self.assertRegex(short_temp, r"^short\.wav\.tmp-[0-9a-f]{32}$")
-        reserved_temp = os.path.basename(project_store._link_temp_path(self._path(f"voicelines/CON.{'x' * 220}.wav")))
-        self.assertLessEqual(len(reserved_temp.encode("utf-8")), 255)
-        self.assertNotIn(reserved_temp.split(".", 1)[0].upper(), exports._RESERVED_NAMES)
-        self.assertTrue(project_store._LINK_TEMP.fullmatch(reserved_temp))
+        for near_name in (f"CON.{'x' * 220}.wav", f"CON .{'x' * 220}.wav", f"CON.{'a' * 212}.b{'x' * 50}"):
+            reserved_temp = os.path.basename(project_store._link_temp_path(self._path(f"voicelines/{near_name}")))
+            self.assertLessEqual(len(reserved_temp.encode("utf-8")), 255)
+            self.assertNotIn(reserved_temp.split(".", 1)[0].rstrip(" ").upper(), exports._RESERVED_NAMES)
+            self.assertNotIn("..tmp-", reserved_temp)
+            self.assertTrue(project_store._LINK_TEMP.fullmatch(reserved_temp))
+        dots_temp = os.path.basename(project_store._link_temp_path(self._path(f"voicelines/{'.' * 220}.wav")))
+        self.assertRegex(dots_temp, r"^link\.tmp-[0-9a-f]{32}$")
 
-        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) falls back to link.tmp-<32hex> on ENAMETOOLONG.
+        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) and Windows MAX_PATH (ENOENT/EINVAL) fall back to link.tmp-<32hex>.
         src = self._path(long_clip)
         dst = self._path(f"voicelines/voiceline_u1_{'x' * 110}.wav")
         fallback_temps = []
@@ -21551,6 +21587,30 @@ class ProjectRevisionTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(dst))
         self.assertEqual(len(fallback_temps), 2)
         self.assertRegex(fallback_temps[1], r"^link\.tmp-[0-9a-f]{32}$")
+
+        win_temps = []
+
+        def win_link(s, d):
+            base = os.path.basename(d)
+            win_temps.append(base)
+            if not base.startswith("link.tmp-"):
+                raise OSError(errno.ENOENT, "The system cannot find the path specified", s, None, d)
+            real_link(s, d)
+
+        with mock.patch.object(project_store.os, "name", "nt"), \
+                mock.patch.object(project_store.os, "link", win_link):
+            project_store._link_into_place(src, dst)
+        self.assertEqual(len(win_temps), 2)
+        self.assertRegex(win_temps[1], r"^link\.tmp-[0-9a-f]{32}$")
+
+        # Interrupted short-fallback link temps under exports/<kind>/ are cleaned up at startup without touching user files.
+        exp_temp = f"exports/mp3/link.tmp-{'a' * 32}"
+        user_file = "exports/mp3/my_notes.txt"
+        self._write(exp_temp, b"orphan")
+        self._write(user_file, b"keep")
+        project_store.recover_interrupted_saves(self.root)
+        self.assertFalse(os.path.exists(self._path(exp_temp)))
+        self.assertTrue(os.path.exists(self._path(user_file)))
 
     def test_empty_data_root_has_nothing_to_save(self):
         root = self._temp_dir()

@@ -68,6 +68,11 @@ _REPLACED = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}-([^.].*)")
 # Bounded backup folder name used when adding `_OLD_PREFIX + <8hex>-` would exceed _NAME_MAX_BYTES.
 _REPLACED_SHORT = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}\.([0-9a-f]{8})")
 _LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
+_EXPORT_LINK_TEMP = re.compile(
+    rf"{re.escape(exports.EXPORTS_DIR)}/(?:{'|'.join(exports.KINDS)})/link\.tmp-[0-9a-f]{{32}}"
+)
+# Characters illegal in a single folder name across Linux, macOS, and Windows (including ':' drive/ADS prefix).
+_UNSAFE_FOLDER_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
 _ROOT_JSON = re.compile(r"\w+\.json")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
@@ -88,6 +93,10 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if max_bytes <= 0:
         return ""
     return text.encode("utf-8", "ignore")[:max_bytes].decode("utf-8", "ignore")
+
+
+def _is_windows_reserved(name: str) -> bool:
+    return name.split(".", 1)[0].rstrip(" ").upper() in exports._RESERVED_NAMES
 
 
 class RevisionError(Exception):
@@ -423,14 +432,15 @@ def _recorded_replaced_name(entry: str, folder: str) -> str:
     if short := _REPLACED_SHORT.fullmatch(entry):
         try:
             candidate = _read_manifest(folder)["name"]
-        except RevisionError:
+            candidate_bytes = candidate.encode("utf-8")
+        except (RevisionError, UnicodeEncodeError):
             return ""
         if (candidate and not candidate.startswith(".")
-                and "/" not in candidate and "\\" not in candidate
+                and not _UNSAFE_FOLDER_CHARS.search(candidate)
                 and candidate.strip(" .") and candidate.rstrip(" .") == candidate
-                and candidate.upper() not in exports._RESERVED_NAMES
+                and not _is_windows_reserved(candidate)
                 and _fits_name_limit(candidate)
-                and hashlib.sha256(candidate.encode("utf-8", "surrogatepass")).hexdigest()[:8] == short[1]):
+                and hashlib.sha256(candidate_bytes).hexdigest()[:8] == short[1]):
             return candidate
     return ""
 
@@ -442,7 +452,7 @@ def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_d
         raise RevisionError("Give the project a name with letters or digits.")
     if kind == "manual" and safe_name.startswith(AUTO_PREFIX):
         raise RevisionError(f'Names starting with "{AUTO_PREFIX}" are used for automatic backups.')
-    if safe_name.upper() in exports._RESERVED_NAMES:
+    if _is_windows_reserved(safe_name):
         raise RevisionError(f'The project name "{safe_name}" is reserved on Windows.')
     if not _fits_name_limit(safe_name):
         raise RevisionError("The project name is too long.")
@@ -538,7 +548,8 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
     clips_dir = os.path.join(data_dir, CLIPS_DIR)
     clips = os.listdir(clips_dir) if os.path.isdir(clips_dir) else []
     for rel in [*(f"{CLIPS_DIR}/{name}" for name in clips if _LINK_TEMP.fullmatch(name)),
-                *(rel for rel in _files_under(data_dir, exports.EXPORTS_DIR) if exports.made_as(rel) == exports.TEMP)]:
+                *(rel for rel in _files_under(data_dir, exports.EXPORTS_DIR)
+                  if exports.made_as(rel) == exports.TEMP or _EXPORT_LINK_TEMP.fullmatch(rel))]:
         with contextlib.suppress(OSError):
             os.remove(_path(data_dir, rel))
     return restored
@@ -868,8 +879,8 @@ def _link_temp_path(dest: str, *, short: bool = False) -> str:
         return os.path.join(parent, candidate)
     budget = _NAME_MAX_BYTES - len(suffix)
     prefix = _truncate_utf8(name, budget).rstrip(" .") or "link"
-    if prefix.split(".", 1)[0].upper() in exports._RESERVED_NAMES:
-        prefix = f"_{_truncate_utf8(prefix, budget - 1)}"
+    if _is_windows_reserved(prefix):
+        prefix = f"_{_truncate_utf8(prefix, budget - 1)}".rstrip(" .")
     return os.path.join(parent, f"{prefix}{suffix}")
 
 
