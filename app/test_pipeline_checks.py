@@ -16,6 +16,7 @@ import errno
 import functools
 import gzip
 import hashlib
+import html.parser
 import http.server
 import inspect
 import io
@@ -24768,6 +24769,272 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(text.count("WARNING"), warnings, text)
             self.assertEqual("took up to 37.7 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
             self.assertTrue(text.endswith("Installed         : yes\n"), text)
+
+
+class _HtmlTagCollector(html.parser.HTMLParser):
+    """Collect start tags and (name, value) attribute lists with HTML entities decoded."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, list(attrs)))
+
+
+class IndexHtmlTests(unittest.TestCase):
+    """Regression checks for UI line numbering, HTML attribute escaping, and voice clip matching."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
+            cls.page = f.read()
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", cls.page, flags=re.S)
+        cls.inline_scripts = [s for s in scripts if s.strip()]
+        cls.script = "\n".join(cls.inline_scripts)
+        cls.node = shutil.which("node")
+
+    def _extract_block(self, start_marker: str) -> str:
+        start = self.script.index(start_marker)
+        end = re.search(r"\n {8}\};?(?=\n)", self.script[start:])
+        self.assertIsNotNone(end, f"Closing brace not found for {start_marker!r}")
+        return self.script[start:start + end.end()]
+
+    def _run_node_json(self, js_code: str):
+        proc = subprocess.run(
+            [self.node, "-e", js_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return json.loads(proc.stdout)
+
+    @staticmethod
+    def _parse_tags(markup: str):
+        parser = _HtmlTagCollector()
+        parser.feed(markup)
+        parser.close()
+        return parser.tags
+
+    def test_inline_scripts_have_valid_js_syntax(self):
+        self.assertTrue(self.inline_scripts)
+        if not self.node:
+            return
+        for idx, body in enumerate(self.inline_scripts):
+            with self.subTest(script=idx), tempfile.NamedTemporaryFile(
+                "w", suffix=".js", encoding="utf-8", delete=False
+            ) as tmp:
+                tmp.write(body)
+                tmp_path = tmp.name
+            try:
+                proc = subprocess.run([self.node, "--check", tmp_path], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, f"JS syntax check failed:\n{proc.stderr}")
+            finally:
+                os.unlink(tmp_path)
+
+    def test_review_clip_shows_one_based_line_number(self):
+        review_fn = self._extract_block("        window.reviewClip = async (uid) => {")
+        with self.subTest("static"):
+            self.assertNotIn("line #${review.id}", review_fn)
+            self.assertRegex(review_fn, r"line #\$\{[^}]*review\.id[^}]*\+\s*1\b")
+        if not self.node:
+            return
+        with self.subTest("js"):
+            escape_fn = self._extract_block("        function escapeHtml(str) {")
+            words_fn = self._extract_block("        function reviewWordsHtml(words) {")
+            audio_fn = self._extract_block("        function chunkAudioHtml(chunk) {")
+            runner = "\n".join([
+                "const window = {};",
+                "const elements = {};",
+                "const makeEl = () => ({",
+                "  textContent: '', innerHTML: '', onclick: null,",
+                "  classList: { toggle() {} },",
+                "  replaceChildren() {},",
+                "  addEventListener() {},",
+                "  querySelector() { return null; },",
+                "});",
+                "const document = {",
+                "  getElementById(id) { return (elements[id] ||= makeEl()); },",
+                "  createElement() { return makeEl(); },",
+                "};",
+                "const bootstrap = { Modal: { getOrCreateInstance() { return { show() {}, hide() {} }; } } };",
+                "let nextReview = null;",
+                "const API = { async get() { return nextReview; } };",
+                escape_fn,
+                words_fn,
+                audio_fn,
+                review_fn,
+                "(async () => {",
+                "  const out = [];",
+                "  for (const sample of [{id: 0, speaker: 'Alice'}, {id: 4, speaker: 'Bob'}, {id: '2', speaker: 'Carol'}]) {",
+                "    nextReview = {",
+                "      ...sample, audio_path: 'audio/line.wav', clip_version: 'v1',",
+                "      line: [['Hello', null]], heard: [['Hello', null]],",
+                "      accepted: false, can_accept: false, confirmable: null, confirmed: [],",
+                "    };",
+                "    await window.reviewClip('u0');",
+                "    out.push(elements.clipReviewTitle.textContent);",
+                "  }",
+                "  console.log(JSON.stringify(out));",
+                "})();",
+            ])
+            self.assertEqual(
+                self._run_node_json(runner),
+                ["Review clip: line #1 (Alice)", "Review clip: line #5 (Bob)", "Review clip: line #3 (Carol)"],
+            )
+
+    def test_chunk_audio_html_escapes_audio_path(self):
+        audio_fn = self._extract_block("        function chunkAudioHtml(chunk) {")
+        with self.subTest("static"):
+            self.assertNotIn('src="${src}"', audio_fn)
+            self.assertRegex(audio_fn, r'src="\$\{[^"]*escapeHtml\(')
+        if not self.node:
+            return
+        escape_fn = self._extract_block("        function escapeHtml(str) {")
+        runner = "\n".join([
+            escape_fn,
+            audio_fn,
+            "console.log(JSON.stringify({",
+            "  attrBreak: chunkAudioHtml({audio_path: 'x\" onerror=\"alert(1)', clip_version: 'v1'}),",
+            "  tagBreak: chunkAudioHtml({audio_path: 'x\"><img src=y onerror=alert(1)>', clip_version: ''}),",
+            "  singleQuote: chunkAudioHtml({audio_path: \"a'b/c.wav\", clip_version: \"v'1\"}),",
+            "  normal: chunkAudioHtml({audio_path: 'audio/chunk_0001.wav', clip_version: 'a&b'}),",
+            "}));",
+        ])
+        rendered = self._run_node_json(runner)
+
+        for key, expected_src in (
+            ("attrBreak", '/x" onerror="alert(1)?v=v1'),
+            ("tagBreak", '/x"><img src=y onerror=alert(1)>?v='),
+            ("singleQuote", "/a'b/c.wav?v=v'1"),
+            ("normal", "/audio/chunk_0001.wav?v=a%26b"),
+        ):
+            with self.subTest(case=key):
+                tags = self._parse_tags(rendered[key])
+                self.assertEqual([tag for tag, _ in tags], ["audio"], rendered[key])
+                attrs = tags[0][1]
+                attr_names = [name for name, _ in attrs]
+                self.assertEqual(len(attr_names), len(set(attr_names)), attrs)
+                attr_map = dict(attrs)
+                self.assertNotIn("onerror", attr_map)
+                self.assertEqual(set(attr_map), {"class", "controls", "preload", "src", "style", "onplay"})
+                self.assertEqual(attr_map["src"], expected_src)
+
+    def test_designed_voices_buttons_avoid_single_quote_breakout(self):
+        load_fn = self._extract_block("        async function loadDesignedVoices() {")
+        with self.subTest("static"):
+            self.assertNotRegex(load_fn, r"onclick=['\"][^'\"]*JSON\.stringify\(")
+            self.assertIn('data-filename="${escapeHtml(v.filename)}"', load_fn)
+            self.assertIn('onclick="playDesignedVoice(this.dataset.filename)"', load_fn)
+            self.assertIn('data-id="${escapeHtml(v.id)}"', load_fn)
+            self.assertIn('onclick="openDesignedVoiceForEdit(this.dataset.id)"', load_fn)
+            self.assertIn('onclick="deleteDesignedVoice(this.dataset.id)"', load_fn)
+        if not self.node:
+            return
+        with self.subTest("js"):
+            escape_fn = self._extract_block("        function escapeHtml(str) {")
+            payload_id = "v' onclick='alert(1)\"><script>"
+            payload_file = "o'malley\" onmouseover=\"alert(1).wav"
+            runner = "\n".join([
+                "const window = {};",
+                "const container = { innerHTML: '' };",
+                "const document = { getElementById() { return container; } };",
+                f"const voices = [{{id: {json.dumps(payload_id)}, name: \"O'Malley\", description: 'Warm', filename: {json.dumps(payload_file)}}},",
+                "  {id: 'narrator_12345678', name: 'Narrator', description: 'Calm', filename: 'narrator_12345678.wav'}];",
+                "const API = { async get() { return voices; } };",
+                escape_fn,
+                load_fn,
+                "(async () => { await loadDesignedVoices(); console.log(JSON.stringify(container.innerHTML)); })();",
+            ])
+            html_out = self._run_node_json(runner)
+            tags = self._parse_tags(html_out)
+            self.assertNotIn("script", [tag for tag, _ in tags], html_out)
+            buttons = [attrs for tag, attrs in tags if tag == "button"]
+            self.assertEqual(len(buttons), 6, html_out)
+            for attrs in buttons:
+                names = [name for name, _ in attrs]
+                self.assertEqual(len(names), len(set(names)), attrs)
+                self.assertNotIn("onmouseover", names)
+            btn_maps = [dict(attrs) for attrs in buttons]
+            self.assertEqual(btn_maps[0].get("data-filename"), payload_file)
+            self.assertEqual(btn_maps[0].get("onclick"), "playDesignedVoice(this.dataset.filename)")
+            self.assertEqual(btn_maps[1].get("data-id"), payload_id)
+            self.assertEqual(btn_maps[1].get("onclick"), "openDesignedVoiceForEdit(this.dataset.id)")
+            self.assertEqual(btn_maps[2].get("data-id"), payload_id)
+            self.assertEqual(btn_maps[2].get("onclick"), "deleteDesignedVoice(this.dataset.id)")
+            self.assertEqual(btn_maps[3].get("data-filename"), "narrator_12345678.wav")
+            self.assertEqual(btn_maps[4].get("data-id"), "narrator_12345678")
+            self.assertEqual(btn_maps[5].get("data-id"), "narrator_12345678")
+
+    def test_voice_clip_matching_avoids_substring_and_folder_collisions(self):
+        clip_fn = self._extract_block("        function clipOptions(refAudio) {")
+        card_fn = self._extract_block("        function createVoiceCard(voice, index) {")
+        with self.subTest("static"):
+            self.assertNotIn(".includes(v.filename)", clip_fn)
+            self.assertNotIn(".includes(v.filename)", card_fn)
+            self.assertIn("isLibraryClip(", clip_fn)
+            self.assertIn("isLibraryClip(", card_fn)
+        if not self.node:
+            return
+        escape_fn = self._extract_block("        function escapeHtml(str) {")
+        start = self.script.index("        const AVAILABLE_VOICES =")
+        card_end = self.script.index("        function createVoiceCard(voice, index) {") + len(card_fn)
+        voice_section = self.script[start:card_end]
+        cases = [
+            ("designed_voices/joann_11111111.wav", ["design:joann_11111111"], True, False),
+            ("designed_voices/same_11111111.wav", ["design:same_11111111"], True, False),
+            ("clone_voices/ann_11111111.wav", ["clone:ann_11111111"], True, True),
+            ("clone_voices/joann_11111111.wav", ["clone:joann_11111111"], True, True),
+            ("clone_voices\\ann_11111111.wav", ["clone:ann_11111111"], True, True),
+            ("./clone_voices/ann_11111111.wav", ["clone:ann_11111111"], True, True),
+            ("designed_voices\\joann_11111111.wav", ["design:joann_11111111"], True, False),
+            ("custom/ann_11111111.wav", ["__manual__"], False, False),
+            ("designed_voices/ref_takes/joann_11111111.wav", ["__manual__"], False, False),
+            ("", [], False, False),
+        ]
+        runner = "\n".join([
+            "const window = {",
+            "  _cloneVoicesCache: [",
+            "    {id: 'ann_11111111', filename: 'ann_11111111.wav', name: 'Ann'},",
+            "    {id: 'joann_11111111', filename: 'joann_11111111.wav', name: 'Uploaded Joann'},",
+            "    {id: 'same_11111111', filename: 'same_11111111.wav', name: 'Uploaded Same'},",
+            "  ],",
+            "  _designedVoicesCache: [",
+            "    {id: 'joann_11111111', filename: 'joann_11111111.wav', name: 'Joann'},",
+            "    {id: 'same_11111111', filename: 'same_11111111.wav', name: 'Designed Same'},",
+            "  ],",
+            "  _voicesData: [], _personaPicks: new Set(), _loraModelsCache: [],",
+            "};",
+            "const capabilities = { voice_types: ['custom', 'clone'] };",
+            "const OFFERED_NAMES = { custom: 'Custom', clone: 'Clone' };",
+            "const openRefCheck = () => false;",
+            escape_fn,
+            voice_section,
+            f"const refs = {json.dumps([c[0] for c in cases])};",
+            "console.log(JSON.stringify(refs.map(refAudio => ({",
+            "  options: clipOptions(refAudio),",
+            "  card: createVoiceCard({name: 'Speaker', similar: [], problems: [], config: {type: 'clone', ref_audio: refAudio, ref_text: 'Hi'}}, 0),",
+            "}))));",
+        ])
+        outputs = self._run_node_json(runner)
+        for (ref_audio, expected_selected, expected_readonly, expected_delete), rendered in zip(cases, outputs):
+            with self.subTest(ref_audio=ref_audio):
+                opt_tags = self._parse_tags(rendered["options"])
+                selected = [dict(attrs)["value"] for tag, attrs in opt_tags if tag == "option" and "selected" in dict(attrs)]
+                self.assertEqual(selected, expected_selected, rendered["options"])
+
+                card_tags = self._parse_tags(rendered["card"])
+                ref_inputs = [dict(attrs) for tag, attrs in card_tags
+                              if tag == "input" and "ref-audio" in dict(attrs).get("class", "").split()]
+                self.assertEqual(len(ref_inputs), 1)
+                self.assertEqual("readonly" in ref_inputs[0], expected_readonly, ref_inputs[0])
+
+                del_btns = [dict(attrs) for tag, attrs in card_tags
+                            if tag == "button" and "clone-delete-btn" in dict(attrs).get("class", "").split()]
+                self.assertEqual(len(del_btns), 1)
+                expected_display = "display:inline-block" if expected_delete else "display:none"
+                self.assertIn(expected_display, del_btns[0].get("style", ""), del_btns[0])
 
 
 if __name__ == "__main__":
