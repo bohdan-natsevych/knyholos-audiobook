@@ -40,16 +40,38 @@ _HEADING_RE = {language: re.compile(
     r"^(?:#+\s*)?(?:(?:" + "|".join(heading_words) + r")(?:\s+\S.*)?|\d{1,3}\.?|(?-i:[IVXLCDM]{1,7})\.?)$",
     re.IGNORECASE,
 ) for language, heading_words in _HEADING_WORDS.items()}
-# CLAUDE CODE: The usual forms in English books, which can end like a sentence: "CHAPTER I.", "Chapter 2. The Mail."
-_ENGLISH_NUMBERED_RE = re.compile(
-    r"^(?:" + "|".join(_ENGLISH_HEADING_WORDS) + r")\s+(?:\d{1,3}|(?-i:[IVXLCDM]{1,7}))\.(?:\s+\S.*)?$", re.IGNORECASE)
+# The usual numbered forms in books, which can end like a sentence: "CHAPTER I.", "Chapter 2. The Mail.",
+# "Глава 1.", "Глава I. Почта."
+_NUMBERED_HEADING_RE = {language: re.compile(
+    r"^(?:" + "|".join(heading_words) + r")\s+(?:\d{1,3}|(?-i:[IVXLCDM]{1,7}))\.(?:\s+\S.*)?$",
+    re.IGNORECASE,
+) for language, heading_words in _HEADING_WORDS.items()}
 _UNITS = "one|two|three|four|five|six|seven|eight|nine"
-# CLAUDE CODE: The only English heading in lower case: "chapter one", "part iv", "book 2". Anything more can be
-# the rest of a sentence.
-_LOWER_CASE_HEADING_RE = re.compile(
-    r"^(?:" + "|".join(_ENGLISH_HEADING_WORDS) + r")\s+(?:\d{1,3}|(?=[ivxl])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
-    r"|" + _UNITS + r"|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
-    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)ty(?:[-\s](?:" + _UNITS + r"))?)$")
+_LOWER_NUMERAL = r"\d{1,3}|(?=[ivxl])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
+_ENGLISH_NUMBER_WORD = (
+    _UNITS + r"|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)ty(?:[-\s](?:" + _UNITS + r"))?"
+)
+
+
+def _lower_case_heading_re(heading_words):
+    english = tuple(word for word in heading_words if word in _ENGLISH_HEADING_WORDS)
+    other = tuple(word for word in heading_words if word not in _ENGLISH_HEADING_WORDS)
+    branches = [
+        r"(?:" + "|".join(words) + r")\s+(?:" + numbers + r")"
+        for words, numbers in (
+            (english, f"{_LOWER_NUMERAL}|{_ENGLISH_NUMBER_WORD}"),
+            (other, _LOWER_NUMERAL),
+        )
+        if words
+    ]
+    return re.compile(r"^(?:" + "|".join(branches) + r")$")
+
+
+# The only headings in lower case: "chapter one", "part iv", "book 2", "глава 1", "часть iv".
+# Anything more can be the rest of a sentence.
+_LOWER_CASE_HEADING_RE = {language: _lower_case_heading_re(heading_words)
+                          for language, heading_words in _HEADING_WORDS.items()}
 _BARE_NUMERAL_RE = re.compile(r"^(?:\d{1,3}|[IVXLCDM]{1,7})\.?$")
 _SENTENCE_END_RE = re.compile(r"[.!?…][\"'”’)\]]*\s*$")
 _HEADING_MAX_CHARS = 80
@@ -63,10 +85,9 @@ def heading_text(line, language):
     """The heading on `line` (markdown "#" removed) of a book in `language`, or None if it is not a heading.
 
     A heading is one short line that does not end like a sentence, so prose such
-    as "Part of the crowd left." is not taken for one. English headings begin
-    with a capital or have only a number behind the heading word; any other
-    line, such as "part of his face, a black", goes on with the sentence of
-    the line above.
+    as "Part of the crowd left." is not taken for one. Headings begin with a
+    capital or have only a number behind the heading word; any other line, such
+    as "part of his face, a black", goes on with the sentence of the line above.
     """
     line = line.strip()
     if not line or len(line) > _HEADING_MAX_CHARS or line[0] in "-–—\"'«":
@@ -74,11 +95,10 @@ def heading_text(line, language):
     if not _HEADING_RE[language].match(line):
         return None
     body = line.lstrip("#").strip()
-    if language == "English":
-        if body[0].islower():
-            return body if _LOWER_CASE_HEADING_RE.match(body) else None
-        if _ENGLISH_NUMBERED_RE.match(body) and body[-1] not in ",;:…":
-            return body
+    if body[0].islower():
+        return body if _LOWER_CASE_HEADING_RE[language].match(body) else None
+    if _NUMBERED_HEADING_RE[language].match(body) and body[-1] not in ",;:…":
+        return body
     if body[-1] in "!?,;:…" or (body.endswith(".") and not re.match(r"^(?:\d{1,3}|[IVXLCDM]{1,7})\.$", body)):
         return None
     return body

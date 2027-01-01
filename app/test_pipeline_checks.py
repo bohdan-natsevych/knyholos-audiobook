@@ -1531,6 +1531,8 @@ class SpeakerCheckTests(unittest.TestCase):
                 ((opening, asked, "– Так слушайте:", plain, plain), [0]),
                 ((opening, asked, "– Знал, – сказал Олег и начал так:", plain), [0, 3]),
                 ((opening, asked, begun, mine, "Глава 2", plain), [0, 5]),
+                ((opening, asked, begun, mine, "Глава 2.", plain), [0, 5]),
+                ((opening, asked, begun, mine, "часть пути мы прошли молча", plain), [0]),
                 ((opening, asked, begun, mine, "***", plain), [0, 5]),
                 # The one who tells this book says "я" himself.
                 (("Я жил тогда у моря.", asked, begun, mine, plain), [0, 3, 4]),
@@ -1539,7 +1541,7 @@ class SpeakerCheckTests(unittest.TestCase):
                 ((opening, asked, begun, "Нас было двое: я, Олег, и мельник.", plain), [0])):
             with self.subTest(paragraphs=paragraphs):
                 found = self.flagged_as_narration(paragraphs, "ОЛЕГ")
-                self.assertEqual([i for i in found if paragraphs[i] not in ("Глава 2", "***")], flagged)
+                self.assertEqual([i for i in found if paragraphs[i] not in ("Глава 2", "Глава 2.", "***")], flagged)
         self.assertEqual(self.flagged_as_narration((opening, asked, begun, mine, "Старый мельник его боялся."), "МЕЛЬНИК"), [0])
 
     def test_a_story_does_not_go_back_as_narration(self):
@@ -1737,6 +1739,42 @@ class BookStructureTests(unittest.TestCase):
                      "book one by one", "act mild"):
             with self.subTest(line):
                 self.assertEqual(split_book(f"He covered\n{line}", "English"), [("text", f"He covered\n{line}")])
+
+    def test_russian_heading_forms(self):
+        for heading in ("Глава 1.", "ГЛАВА I.", "Глава IV.", "Часть 2.", "Книга 3.", "Том 1.", "Глава 999.",
+                        "# Глава 4.", "Глава 1.5", "Глава 1. Название", "Глава 12. Почта.",
+                        "ГЛАВА 105. Что делать?", "Глава 1. В путь!", "Глава 1. Она вошла в комнату.",
+                        "Chapter 1.", "CHAPTER II. The Road."):
+            with self.subTest(heading):
+                self.assertEqual(split_book(f"{heading}\n\nТекст.", "Russian"),
+                                 [(HEADING, heading.lstrip("# ")), ("text", "Текст.")])
+        # Russian numbered headings stay language-scoped and do not count as bare Roman chapter numerals.
+        self.assertEqual(split_book("Глава 1.\n\nText.", "English"), [("text", "Глава 1.\n\nText.")])
+        self.assertEqual(book_structure.chapter_numerals(split_book("Глава I.\n\nТекст.", "Russian")), set())
+        # In lower case with nothing but a number (Russian or mixed English heading words).
+        for heading in ("глава 1", "часть iv", "книга 12", "том ii", "глава xcix", "# глава 3",
+                        "chapter one", "part iv", "book twenty-one", "# act two"):
+            with self.subTest(heading):
+                self.assertEqual(split_book(f"Текст.\n\n{heading}\n\nТекст.", "Russian"),
+                                 [("text", "Текст."), (HEADING, heading.lstrip("# ")), ("text", "Текст.")])
+        self.assertEqual(split_book("Текст.\n\nглава 1\n\nТекст.", "English"),
+                         [("text", "Текст.\n\nглава 1\n\nТекст.")])
+        # Unnumbered lines with a period, sentence-like lines, punctuation-terminated numbered lines,
+        # overlong lines, dialogue/quotes, and lowercase wrapped prose must stay text.
+        long_heading = "Глава 1. " + "А" * 72
+        for line in ("Вступление.", "Глава.", "Глава вторая.", "Часть первая.", "Глава 1 была короткой.",
+                     "Часть 2 он пропустил.", "Глава 1000.", "Глава 1.5.", "Глава iv.", "Глава 1...",
+                     "Глава 1. Название,", "Глава 1. Название;", "Глава 1. Название:", "Глава 1. Название…",
+                     long_heading, "– Глава 1. Почта.", "«Глава 1.»",
+                     "часть его лица и сразу", "часть его лица, закрытая чёрной", "глава семьи сказал",
+                     "книга без обложки", "том в кожаном переплёте", "вступление к роману",
+                     "эпилог о его судьбе", "часть", "глава 1 была короткой", "глава 1.", "часть 2.",
+                     "часть iv.", "том 1.", "глава 1234", "глава c", "глава one", "часть I",
+                     "part of his face", "chapter one.", "chapter 1.", "# часть его лица"):
+            with self.subTest(line):
+                self.assertEqual(split_book(f"Он увидел только\n{line}\nотвернулся.", "Russian"),
+                                 [("text", f"Он увидел только\n{line}\nотвернулся.")])
+                self.assertEqual(split_book(f"{line}\n\nТекст.", "Russian"), [("text", f"{line}\n\nТекст.")])
 
     def test_a_bare_numeral_in_an_english_paragraph_is_no_heading(self):
         for text in ("“Who was it?” Elena asked. She knew it as well as\nI.", "They were nine, and the year was\n12.",
