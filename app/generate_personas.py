@@ -188,6 +188,9 @@ REF_TEXT_MAX_CHARS = 340
 # CLAUDE CODE: A take over the reference limit is redone with a text sized to
 # this share of the limit at that take's reading rate.
 REF_LENGTH_MARGIN = 0.85
+# Shortest text _design_reference will shrink to after a runaway take: shorter
+# clips carry too little speech for a clone reference.
+REF_TEXT_FLOOR_CHARS = 20
 
 
 def pick_ref_text(lines):
@@ -589,6 +592,7 @@ def shorten_ref_text(text, max_chars):
     """Whole leading sentences of `text` within max_chars; if the first sentence
     alone is too long, it is cut at the last comma or space before max_chars."""
     text = " ".join(str(text or "").split())
+    max_chars = max(1, int(max_chars))
     if len(text) <= max_chars:
         return text
     kept = ""
@@ -620,11 +624,21 @@ REF_TAKES_DIR = "takes"
 
 
 def _remove_files(paths):
-    for path in paths:
+    for path in dict.fromkeys(paths):
         try:
             os.remove(path)
         except OSError:
             pass
+
+
+def _aliases_any(path, destinations):
+    for dest in destinations:
+        try:
+            if os.path.samefile(path, dest):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def _design_reference(engine, description, ref_text, route, takes=1):
@@ -647,48 +661,55 @@ def _design_reference(engine, description, ref_text, route, takes=1):
 
     max_seconds, language = route.max_ref_seconds, route.language
     ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
-    candidates, rejected, too_long = [], [], 0
-    for take in range(1, max(1, int(takes)) + 1):
-        wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
-        trim_silent_edges(wav_path)
-        seconds = audio_duration_seconds(wav_path)
-        if max_seconds is not None and seconds > max_seconds:
-            print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
-            rejected.append(wav_path)
-            too_long += 1
-            ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
-            continue
-        problems = reference_problems(wav_path, ref_text, route)
-        if problems:
-            print(f"Take {take}: {'; '.join(problems)}.")
-            rejected.append(wav_path)
-            continue
-        heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
-        if not heard:
-            print(f"Take {take}: {seconds:.1f}s, no speech heard.")
-            rejected.append(wav_path)
-            continue
-        score = text_match(ref_text, heard, language)
-        print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
-        candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
-        if score >= REF_MATCH_GOOD:
-            break
-    if not candidates:
-        _remove_files(rejected)
-        if too_long and too_long == len(rejected):
-            raise RuntimeError(f"every take was over the {max_seconds:.0f}s reference limit")
-        raise RuntimeError("no speech in any take within the length limit")
-    candidates.sort(key=lambda c: (c["match"], -abs(c["seconds"] - REF_TARGET_SECONDS)), reverse=True)
-    best = candidates[0]
-    check = None
-    if best["match"] >= REF_MATCH_MIN:
-        rejected += [c["path"] for c in candidates[1:]]
-    else:
-        check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
-        print(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
-              "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
-    _remove_files(rejected)
-    return best["path"], best["text"], check
+    candidates, created, too_long = [], [], 0
+    try:
+        for take in range(1, max(1, int(takes)) + 1):
+            wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
+            created.append(wav_path)
+            trim_silent_edges(wav_path)
+            seconds = audio_duration_seconds(wav_path)
+            if max_seconds is not None and seconds > max_seconds:
+                too_long += 1
+                target = max(REF_TEXT_FLOOR_CHARS, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
+                shorter = shorten_ref_text(ref_text, target)
+                if shorter == ref_text:
+                    print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the text cannot be shortened further.")
+                    break
+                print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
+                ref_text = shorter
+                continue
+            problems = reference_problems(wav_path, ref_text, route)
+            if problems:
+                print(f"Take {take}: {'; '.join(problems)}.")
+                continue
+            heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
+            if not heard:
+                print(f"Take {take}: {seconds:.1f}s, no speech heard.")
+                continue
+            score = text_match(ref_text, heard, language)
+            print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
+            candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
+            if score >= REF_MATCH_GOOD:
+                break
+        if not candidates:
+            if too_long and too_long == len(created):
+                raise RuntimeError(f"every take was over the {max_seconds:.0f}s reference limit")
+            raise RuntimeError("no speech in any take within the length limit")
+        candidates.sort(key=lambda c: (c["match"], -abs(c["seconds"] - REF_TARGET_SECONDS)), reverse=True)
+        best = candidates[0]
+        check = None
+        if best["match"] >= REF_MATCH_MIN:
+            kept = {best["path"]}
+        else:
+            check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
+            kept = {c["path"] for c in candidates}
+            print(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
+                  "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
+        _remove_files(path for path in created if path not in kept)
+        return best["path"], best["text"], check
+    except BaseException:
+        _remove_files(created)
+        raise
 
 
 def _put_in_library(root, speaker, clip, **fields):
@@ -781,6 +802,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     language = design_opts["route"].language
     voice_entry = dict(voice_config.get(speaker) or {})
     made, takes = [], []
+    wav_path, check = None, None
     try:
         wav_path, ref_text, check = _design_reference(engine, description, ref_text, **design_opts)
         clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), wav_path)
@@ -790,12 +812,15 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
                                           take["path"])
             made.append(audio)
             takes.append({"audio": audio, "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
-        _remove_files(take["path"] for take in (check["takes"] if check else ()))
     except Exception as e:
         print(f"Error generating voice preview for {speaker}: {e}")
         for path in made:
             voice_assets.delete_if_unused(root, path)
         return False
+    finally:
+        saved = [os.path.join(root, path) for path in made]
+        previews = [path for path in (wav_path, *(take["path"] for take in (check["takes"] if check else ()))) if path]
+        _remove_files(path for path in previews if not _aliases_any(path, saved))
 
     # CLAUDE CODE: Never a clip in clone_voices/: that is the user's own recording, also when it was put there by
     # hand and no library entry names it.
