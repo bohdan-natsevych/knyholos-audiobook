@@ -340,15 +340,16 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
 
 
 def parse_script_reply(text):
-    """Entries from an LLM reply, their speakers as label_text has them, or None if no JSON array can
-    be read from it."""
+    """Entries from an LLM reply, their speakers as label_text has them (with NARRATOR in upper case),
+    or None if no JSON array can be read from it."""
     json_text = clean_json_string(text or "")
     if not json_text:
         return None
     entries = repair_json_array(json_text) or salvage_json_entries(json_text)
     for entry in entries or []:
         if isinstance(entry.get("speaker"), str):
-            entry["speaker"] = label_text(entry["speaker"])
+            label = label_text(entry["speaker"])
+            entry["speaker"] = "NARRATOR" if label.upper() == "NARRATOR" else label
     return entries
 
 

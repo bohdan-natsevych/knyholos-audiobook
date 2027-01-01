@@ -5,11 +5,13 @@ import unicodedata
 NARRATOR_LABELS = frozenset({"NARRATOR", "NARRATION", "NARRATIVE"})
 # CLAUDE CODE: An LLM writes them around a label (**OWEN**) or copies them from a book that hides a name (Countess ***).
 _MARKUP = re.compile(r"[*_`~#<>|]+")
+# Soft hyphens (EPUBs often have them at every syllable), zero-width characters and BOMs.
+_INVISIBLE = str.maketrans("", "", "\u00ad\u200b\u200c\u200d\u2060\ufeff")
 
 
 def label_text(label):
-    """A speaker label as the LLM wrote it, without markup characters and outer spaces."""
-    return " ".join(_MARKUP.sub(" ", str(label or "")).split())
+    """A speaker label as the LLM wrote it, without markup, invisible characters and outer spaces."""
+    return " ".join(_MARKUP.sub(" ", str(label or "").translate(_INVISIBLE)).split())
 
 
 def normalize_speaker_name(name):
@@ -20,7 +22,7 @@ def normalize_speaker_name(name):
     # CLAUDE CODE: isalnum() keeps the letters of every alphabet.
     letters = "".join(ch for ch in unicodedata.normalize("NFC", name).lower().replace("ё", "е")
                       if ch.isalnum() or ch.isspace())
-    return " ".join(letters.split()) or name.strip()
+    return " ".join(letters.split()) or name.translate(_INVISIBLE).strip()
 
 
 def _parts(name):
@@ -61,7 +63,7 @@ def name_matches(name, labels):
 
 def similar_speakers(names):
     """{name: [other names that may be the same person]} (name_matches), without the narrator."""
-    parts = {name: _parts(name) for name in names if name.upper() not in NARRATOR_LABELS}
+    parts = {name: _parts(name) for name in names if name.translate(_INVISIBLE).strip().upper() not in NARRATOR_LABELS}
     found = {name: _similar(own, {other: theirs for other, theirs in parts.items() if other != name})
              for name, own in parts.items()}
     return {name: others for name, others in found.items() if others}
