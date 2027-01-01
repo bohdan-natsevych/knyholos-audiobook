@@ -6258,6 +6258,355 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(context, ["произнесла в тревоге одна из младших офицеров.", "Before 3.", "Before 2.",
                                    "У неё не было доступа к карте."])
 
+    def test_save_generated_preview_removes_passing_preview_wav(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        route = routing.clone_route(_settings())
+
+        # Normal passing persona (check is None): wav_path must be deleted after add_clip copies it.
+        passing = _write_tone(os.path.join(root, "designed_voices", "previews", "pass.wav"), 100)
+        voices = {}
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (passing, "Hello there.", None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "ANNA", "Calm.", "Hello there.", {"takes": 1, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(passing))
+        self.assertTrue(os.path.isfile(os.path.join(root, voices["ANNA"]["ref_audio"])))
+
+        # Low-match persona where wav_path is also in check["takes"]: removed once each, saved clips kept.
+        take0 = _write_tone(os.path.join(root, "designed_voices", "previews", "t0.wav"), 200)
+        take1 = _write_tone(os.path.join(root, "designed_voices", "previews", "t1.wav"), 300)
+        check = {"takes": [
+            {"path": take0, "match": 0.75, "heard": "Hello.", "text": "Hello there."},
+            {"path": take1, "match": 0.65, "heard": "Hey.", "text": "Hello there."},
+        ]}
+        removed = []
+        real_remove = os.remove
+
+        def spy_remove(path):
+            removed.append(path)
+            return real_remove(path)
+
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take0, "Hello there.", check)), \
+                mock.patch.object(generate_personas.os, "remove", side_effect=spy_remove), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "BORIS", "Calm.", "Hello there.", {"takes": 2, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(take0))
+        self.assertFalse(os.path.exists(take1))
+        self.assertEqual([p for p in removed if p in (take0, take1)], [take0, take1])
+        self.assertTrue(os.path.isfile(os.path.join(root, voices["BORIS"]["ref_audio"])))
+        for entry in voices["BORIS"]["ref_check"]["takes"]:
+            self.assertTrue(os.path.isfile(os.path.join(root, entry["audio"])))
+
+        # Low-match persona where wav_path is distinct from check["takes"]: both wav_path and takes are removed.
+        winner = _write_tone(os.path.join(root, "designed_voices", "previews", "winner.wav"), 400)
+        other = _write_tone(os.path.join(root, "designed_voices", "previews", "other.wav"), 500)
+        extra_check = {"takes": [{"path": other, "match": 0.7, "heard": "Hi.", "text": "Hello there."}]}
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (winner, "Hello there.", extra_check)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "VERA", "Calm.", "Hello there.", {"takes": 2, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(winner))
+        self.assertFalse(os.path.exists(other))
+
+    def test_save_generated_preview_cleans_previews_on_add_clip_error(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        route = routing.clone_route(_settings())
+
+        # Failure on the very first add_clip call cleans up wav_path and every take in check.
+        wav = _write_tone(os.path.join(root, "designed_voices", "previews", "first_fail.wav"), 100)
+        extra = _write_tone(os.path.join(root, "designed_voices", "previews", "first_fail_take.wav"), 101)
+        check = {"takes": [
+            {"path": wav, "match": 0.7, "heard": "Hi.", "text": "Hello."},
+            {"path": extra, "match": 0.6, "heard": "Hey.", "text": "Hello."},
+        ]}
+        voices = {}
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (wav, "Hello.", check)), \
+                mock.patch.object(voice_assets, "add_clip", side_effect=OSError(errno.ENOSPC, "No space")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 2, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(wav))
+        self.assertFalse(os.path.exists(extra))
+
+        # Failure mid-save (after winner and take 0 were copied; take 1 is missing) cleans up both previews and copies.
+        wav2 = _write_tone(os.path.join(root, "designed_voices", "previews", "mid_fail0.wav"), 200)
+        missing = os.path.join(root, "designed_voices", "previews", "missing.wav")
+        check2 = {"takes": [
+            {"path": wav2, "match": 0.7, "heard": "Hi.", "text": "Hello."},
+            {"path": missing, "match": 0.6, "heard": "Hey.", "text": "Hello."},
+        ]}
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (wav2, "Hello.", check2)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 2, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(wav2))
+        self.assertEqual([n for n in os.listdir(os.path.join(root, "designed_voices")) if n.endswith(".wav")], [])
+        takes_dir = os.path.join(root, "designed_voices", "takes")
+        self.assertEqual(os.listdir(takes_dir) if os.path.isdir(takes_dir) else [], [])
+
+        # Failure inside _design_reference (wav_path is None) returns False cleanly without crashing finally.
+        with mock.patch.object(generate_personas, "_design_reference",
+                               side_effect=audiocpp_design.DesignError("server down")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 1, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertFalse(ok)
+        self.assertEqual(voices, {})
+
+        # KeyboardInterrupt during add_clip still deletes the preview WAVs in finally.
+        wav3 = _write_tone(os.path.join(root, "designed_voices", "previews", "interrupt.wav"), 300)
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (wav3, "Hello.", None)), \
+                mock.patch.object(voice_assets, "add_clip", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                generate_personas._save_generated_preview(
+                    root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 1, "route": route},
+                    save=_voices_saver(root, voices))
+        self.assertFalse(os.path.exists(wav3))
+
+    def test_save_generated_preview_keeps_saved_clip_when_preview_aliases_destination(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        route = routing.clone_route(_settings())
+
+        # Direct same-path alias on check take + distinct non-aliased take: aliased clip stays, other preview goes.
+        aliased = _write_tone(os.path.join(root, "designed_voices", "anna_aliased.wav"), 100)
+        other = _write_tone(os.path.join(root, "designed_voices", "previews", "other.wav"), 200)
+        check = {"takes": [
+            {"path": aliased, "match": 0.7, "heard": "Hi.", "text": "Hello."},
+            {"path": other, "match": 0.6, "heard": "Hey.", "text": "Hello."},
+        ]}
+        real_add = voice_assets.add_clip
+
+        def alias_add(data_dir, folder, name, source):
+            if source == aliased and folder == voice_assets.DESIGNED:
+                return "designed_voices/anna_aliased.wav"
+            return real_add(data_dir, folder, name, source)
+
+        voices = {}
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (aliased, "Hello.", check)), \
+                mock.patch.object(voice_assets, "add_clip", side_effect=alias_add), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "ANNA", "Calm.", "Hello.", {"takes": 2, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isfile(aliased))
+        self.assertFalse(os.path.exists(other))
+
+        # Passing persona (check=None) whose preview is a hardlink/samefile alias of the saved destination clip.
+        dest = _write_tone(os.path.join(root, "designed_voices", "boris_dest.wav"), 300)
+        link = os.path.join(root, "designed_voices", "previews", "boris_link.wav")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        try:
+            os.link(dest, link)
+            preview_for_boris = link
+        except OSError:
+            preview_for_boris = dest
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (preview_for_boris, "Hello.", None)), \
+                mock.patch.object(voice_assets, "add_clip", return_value="designed_voices/boris_dest.wav"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = generate_personas._save_generated_preview(
+                root, None, voices, "BORIS", "Calm.", "Hello.", {"takes": 1, "route": route},
+                save=_voices_saver(root, voices))
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isfile(dest))
+        self.assertTrue(os.path.isfile(preview_for_boris))
+
+    def test_design_reference_cleans_up_earlier_takes_on_error(self):
+        route = dataclasses.replace(routing.clone_route(_settings()), max_ref_seconds=30.0)
+        ref_text = "Good evening, everyone."
+
+        for name, fail_at, exc in (
+            ("generate_design_error", "generate", audiocpp_design.DesignError("server timed out")),
+            ("generate_os_error", "generate", OSError(errno.ECONNRESET, "reset")),
+            ("generate_interrupt", "generate", KeyboardInterrupt()),
+            ("trim_error_after_rejected_and_candidate", "trim", RuntimeError("corrupt wav")),
+            ("transcribe_error_on_take2", "transcribe", RuntimeError("asr crashed")),
+        ):
+            with self.subTest(name):
+                root = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, root)
+                made = []
+                # For trim_error_after_rejected_and_candidate: take 1 silent (rejected), take 2 candidate (0.85), take 3 fails in trim.
+                # For the others: take 1 candidate (0.85), take 2 fails at fail_at.
+                fail_take = 3 if fail_at == "trim" else 2
+                heard_seq = iter(["", "Good evening everyone!", "Good evening, everyone."] if fail_at == "trim"
+                                 else ["Good evening everyone!", "Good evening, everyone."])
+
+                class Engine:
+                    def generate_voice_design(self, description, sample_text):
+                        take_num = len(made) + 1
+                        if fail_at == "generate" and take_num == fail_take:
+                            raise exc
+                        path = _write_tone(os.path.join(root, f"take{take_num}.wav"), 1000 + take_num)
+                        made.append(path)
+                        return path, 24000
+
+                def fake_trim(path):
+                    if fail_at == "trim" and len(made) == fail_take:
+                        raise exc
+
+                def fake_transcribe(path, language):
+                    if fail_at == "transcribe" and len(made) == fail_take:
+                        raise exc
+                    return next(heard_seq)
+
+                with mock.patch.object(ref_check, "trim_silent_edges", side_effect=fake_trim), \
+                        mock.patch.object(ref_check, "transcribe", side_effect=fake_transcribe), \
+                        mock.patch.object(utils, "audio_duration_seconds", return_value=2.0), \
+                        mock.patch.object(ref_check, "text_match", side_effect=[0.85, 0.99]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(type(exc)):
+                        generate_personas._design_reference(Engine(), "Calm.", ref_text, route, takes=fail_take)
+
+                expected_created = fail_take - 1 if fail_at == "generate" else fail_take
+                self.assertEqual(len(made), expected_created)
+                self.assertEqual([p for p in made if os.path.exists(p)], [])
+
+        # On normal multi-take success, the winning take stays alive while earlier losing takes are deleted.
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        made = []
+
+        class PassingEngine:
+            def generate_voice_design(self, description, sample_text):
+                path = _write_tone(os.path.join(root, f"win{len(made)}.wav"), 100 + len(made))
+                made.append(path)
+                return path, 24000
+
+        with mock.patch.object(ref_check, "trim_silent_edges", lambda p: None), \
+                mock.patch.object(ref_check, "transcribe", lambda p, lang: ref_text), \
+                mock.patch.object(utils, "audio_duration_seconds", return_value=2.0), \
+                mock.patch.object(ref_check, "text_match", side_effect=[0.85, 0.99]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            winner, text, check = generate_personas._design_reference(PassingEngine(), "Calm.", ref_text, route, takes=2)
+        self.assertEqual((winner, text, check), (made[1], ref_text, None))
+        self.assertFalse(os.path.exists(made[0]))
+        self.assertTrue(os.path.isfile(made[1]))
+
+    def test_shorten_ref_text_never_returns_empty_for_non_empty_text(self):
+        self.assertEqual(generate_personas.shorten_ref_text("Hello world.", 0), "H")
+        self.assertEqual(generate_personas.shorten_ref_text("Hello world.", -5), "H")
+        self.assertEqual(generate_personas.shorten_ref_text("Hello world.", 1), "H")
+        self.assertEqual(generate_personas.shorten_ref_text("Hello world.", 5.9), "Hello")
+        self.assertEqual(generate_personas.shorten_ref_text("a b c", 2), "a")
+        self.assertEqual(generate_personas.shorten_ref_text("Hi, there!", 4), "Hi")
+        self.assertEqual(generate_personas.shorten_ref_text("", 0), "")
+        self.assertEqual(generate_personas.shorten_ref_text("   ", -3), "")
+
+    def test_design_reference_floors_shortened_text_and_stops_on_runaway_duration(self):
+        route = dataclasses.replace(routing.clone_route(_settings()), max_ref_seconds=30.0)
+
+        def run_case(ref_text, durations, heard_texts, takes):
+            root = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, root)
+            made, texts = [], []
+            dur_iter, heard_iter = iter(durations), iter(heard_texts)
+
+            class Engine:
+                def generate_voice_design(self, description, sample_text):
+                    texts.append(sample_text)
+                    path = _write_tone(os.path.join(root, f"take{len(made)}.wav"), 100 + len(made))
+                    made.append(path)
+                    return path, 24000
+
+            with mock.patch.object(ref_check, "trim_silent_edges", lambda p: None), \
+                    mock.patch.object(utils, "audio_duration_seconds", lambda p: next(dur_iter)), \
+                    mock.patch.object(ref_check, "transcribe", lambda p, lang: next(heard_iter)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return generate_personas._design_reference(Engine(), "Calm.", ref_text, route, takes=takes), texts, made
+
+        # Short line already at/below the floor with runaway 400 s: never sends "", stops after 1 take and cleans up.
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        short_made, short_texts = [], []
+
+        class ShortEngine:
+            def generate_voice_design(self, description, sample_text):
+                short_texts.append(sample_text)
+                path = _write_tone(os.path.join(root, f"s{len(short_made)}.wav"), 100 + len(short_made))
+                short_made.append(path)
+                return path, 24000
+
+        with mock.patch.object(ref_check, "trim_silent_edges", lambda p: None), \
+                mock.patch.object(utils, "audio_duration_seconds", return_value=400.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "every take was over the 30s reference limit"):
+                generate_personas._design_reference(ShortEngine(), "Calm.", "Hello world.", route, takes=3)
+        self.assertEqual(short_texts, ["Hello world."])
+        self.assertEqual([p for p in short_made if os.path.exists(p)], [])
+
+        # Longer text with runaway 400 s on take 1: floors shortening to a usable phrase (not "" or "G") and succeeds on take 2.
+        long_text = "Good evening, everyone. How are you today?"
+        (winner, ref_text, check), texts, made = run_case(long_text, [400.0, 2.0], ["Good evening"], takes=4)
+        self.assertEqual(texts, [long_text, "Good evening"])
+        self.assertEqual((winner, ref_text, check), (made[1], "Good evening", None))
+        self.assertFalse(os.path.exists(made[0]))
+        self.assertTrue(os.path.isfile(made[1]))
+
+        # Two consecutive runaway 400 s takes: shrinks once to floor, then stops after take 2 without looping takes 3-4.
+        root2 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root2)
+        runaway_made, runaway_texts = [], []
+
+        class RunawayEngine:
+            def generate_voice_design(self, description, sample_text):
+                runaway_texts.append(sample_text)
+                path = _write_tone(os.path.join(root2, f"r{len(runaway_made)}.wav"), 200 + len(runaway_made))
+                runaway_made.append(path)
+                return path, 24000
+
+        with mock.patch.object(ref_check, "trim_silent_edges", lambda p: None), \
+                mock.patch.object(utils, "audio_duration_seconds", return_value=400.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "every take was over the 30s reference limit"):
+                generate_personas._design_reference(RunawayEngine(), "Calm.", long_text, route, takes=4)
+        self.assertEqual(runaway_texts, [long_text, "Good evening"])
+        self.assertEqual([p for p in runaway_made if os.path.exists(p)], [])
+
+        # Moderate over-limit duration still scales proportionally above the floor (not over-clamped).
+        medium = "One two three four five six seven eight nine ten."
+        (_, med_text, _), med_texts, _ = run_case(medium, [40.0, 2.0], ["One two three four five six"], takes=2)
+        self.assertEqual(med_texts, [medium, "One two three four five six"])
+        self.assertEqual(med_text, "One two three four five six")
+
+        # Mixed failure (take 1 silent, take 2 runaway at floor): stops early and reports "no speech", cleaning both files.
+        root3 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root3)
+        mixed_made, mixed_texts = [], []
+        mixed_durs = iter([1.0, 400.0])
+
+        class MixedEngine:
+            def generate_voice_design(self, description, sample_text):
+                mixed_texts.append(sample_text)
+                path = _write_tone(os.path.join(root3, f"m{len(mixed_made)}.wav"), 300 + len(mixed_made))
+                mixed_made.append(path)
+                return path, 24000
+
+        with mock.patch.object(ref_check, "trim_silent_edges", lambda p: None), \
+                mock.patch.object(utils, "audio_duration_seconds", lambda p: next(mixed_durs)), \
+                mock.patch.object(ref_check, "transcribe", return_value=""), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "no speech in any take within the length limit"):
+                generate_personas._design_reference(MixedEngine(), "Calm.", "Hello world.", route, takes=4)
+        self.assertEqual(mixed_texts, ["Hello world.", "Hello world."])
+        self.assertEqual([p for p in mixed_made if os.path.exists(p)], [])
+
 
 class TaskLogTests(unittest.TestCase):
     def run_process(self, command, after=None, cancelled=False):
@@ -11567,9 +11916,9 @@ class LanguageProfileTests(unittest.TestCase):
         with open(book, "w", encoding="utf-8") as f:
             f.write("Hello.")
         utils.atomic_json_write({"input_file_path": book}, self.path("state.json"))
-        take = _write_tone(self.path("take.wav"))
         voices = {"ANNA": {"type": "clone", "ref_language": "Russian"}}
         for language in self.CODES:
+            take = _write_tone(self.path("take.wav"))
             self.assertTrue(_design_persona(self.root, voices, "ANNA", take, "Hello.", language=language))
             self.assertEqual(voices["ANNA"]["ref_language"], language)
             with open(self.path("designed_voices/manifest.json"), encoding="utf-8") as f:
@@ -20455,6 +20804,44 @@ class PersonaStageTests(ProjectAppCase):
         for other in ([("A", "One two. Three."), ("B", "Five.")], [("A", "One two."), ("B", "Three. Four.")],
                       [("A", "One two. Three."), ("C", "Four.")], [("B", "Four."), ("A", "One two. Three.")]):
             self.assertNotEqual(digest(*other), whole)
+
+    def test_persona_run_leaves_no_preview_wavs(self):
+        previews_dir = self.path("designed_voices/previews")
+        run = self.run_personas()
+        self.assertEqual(run.code, 0, run.output)
+        self.assertEqual(os.listdir(previews_dir) if os.path.isdir(previews_dir) else [], [])
+        voices = self.read("voice_config.json")
+        self.assertEqual(sorted(voices), sorted(self.SPEAKERS))
+        for voice in voices.values():
+            self.assertTrue(os.path.isfile(self.path(voice["ref_audio"])))
+
+        # Multi-take run where ANNA's take 1 scores below REF_MATCH_GOOD and take 2 raises: zero preview WAVs remain.
+        shutil.rmtree(self.path("designed_voices"), ignore_errors=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.path("persona_progress.json"))
+        self.write("voice_config.json", {})
+        self.settings(persona_voice_takes=2)
+        anna_calls = 0
+
+        def fail_anna_take2(description):
+            nonlocal anna_calls
+            if "ANNA" in description:
+                anna_calls += 1
+                if anna_calls == 2:
+                    raise audiocpp_design.DesignError("voice design timeout")
+
+        real_match = ref_check.text_match
+
+        def low_anna_take1(expected, heard, language=None):
+            if anna_calls == 1:
+                return 0.85
+            return real_match(expected, heard, language)
+
+        with mock.patch.object(ref_check, "text_match", side_effect=low_anna_take1):
+            run = self.run_personas(design=fail_anna_take2)
+        self.assertEqual(run.code, 1)
+        self.assertEqual(anna_calls, 2)
+        self.assertEqual(os.listdir(previews_dir) if os.path.isdir(previews_dir) else [], [])
 
 
 class ProjectRevisionTests(unittest.TestCase):
