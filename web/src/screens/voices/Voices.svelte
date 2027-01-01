@@ -77,24 +77,21 @@
 
   async function makeAll() {
     const labels = eligible.map(row => row.label)
-    if (!(await questions.ask(makeAllQuestion(labels.length, note('create'))))) return
-    await voiceDraft.flush()
-    await voices.create(labels)
+    if (await questions.ask(makeAllQuestion(labels.length, note('create')))) await run(() => voices.create(labels))
   }
 
   async function describeAgain() {
     const descriptions = owners.filter(row => row.description).length
-    if (!(await questions.ask(describeAgainQuestion(descriptions, note('describe'))))) return
-    await voiceDraft.flush()
-    await voices.describe(true)
+    if (await questions.ask(describeAgainQuestion(descriptions, note('describe')))) await run(() => voices.describe(true))
   }
 
-  async function makeChosen() {
-    const labels = ticked.map(row => row.label)
-    voicesView.mode = 'list'
-    chosen.clear()
-    await voices.create(labels)
-  }
+  const makeChosen = () =>
+    run(async () => {
+      const labels = ticked.map(row => row.label)
+      voicesView.mode = 'list'
+      chosen.clear()
+      await voices.create(labels)
+    })
 
   // A work that starts from the texts: what was typed in the panel is saved before it.
   async function run(work: () => Promise<unknown>) {
@@ -204,7 +201,7 @@
       {/each}
     </div>
   </div>
-  {#if editing && !choosing}
+  {#if editing}
     <EditPanel row={editing} onclose={() => void voicesView.close()} />
   {/if}
 </div>

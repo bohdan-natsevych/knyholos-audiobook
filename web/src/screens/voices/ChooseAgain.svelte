@@ -35,6 +35,7 @@
 <style>
   :global(.choose-again) {
     display: flex;
+    flex-wrap: wrap; /* beside the panel in a small window */
     align-items: center;
     gap: 12px;
     padding: 12px 16px;

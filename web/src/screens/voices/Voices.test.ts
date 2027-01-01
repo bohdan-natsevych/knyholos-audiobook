@@ -3,7 +3,7 @@ import { tick } from 'svelte'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { voices } from '../../lib/state/voices.svelte'
 import { resetAll } from '../../test/app'
-import { Answer } from '../../test/fakeApi'
+import { Answer, Refused } from '../../test/fakeApi'
 import { config, job, jobs, status, voice } from '../../test/samples'
 import { media } from '../../test/setup'
 import { article, bare, made, noVoice, posts, show, TEXT } from '../../test/voices'
@@ -261,6 +261,30 @@ describe('make again', () => {
     await fireEvent.click(button('Make 2 new versions'))
     await expect.poll(() => posts(api)).toEqual([['POST /api/voices/create', { speakers: ['АНГАВ', 'БЕРГ'] }]])
     await expect.poll(() => screen.queryByText('2 voices chosen')).toBeNull()
+  })
+
+  it('edits a voice while others are chosen, and makes them from what was typed', async () => {
+    const url = `/api/voices/${encodeURIComponent('БЕРГ')}/description`
+    const api = await show(rows, { ...versions, [`PUT ${url}`]: (body: any) => ({ description: { ...body, voice_traits: '' } }) })
+    await menu(/Choose voices to make again/)
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Make a new version of Берг' }))
+    await fireEvent.click(button('Edit Берг'))
+    const panel = screen.getByRole('complementary', { name: 'Edit voice' })
+    expect(screen.getByText('1 voice chosen')).not.toBeNull()
+    await fireEvent.input(within(panel).getByRole('textbox', { name: 'Description' }), { target: { value: 'High.' } })
+    await fireEvent.click(button('Make 1 new version'))
+    await expect.poll(() => posts(api).map(p => p[0])).toEqual([`PUT ${url}`, 'POST /api/voices/create'])
+  })
+
+  it('makes nothing from texts that could not be saved', async () => {
+    const api = await show(rows, { ...versions, [`PUT /api/voices/${encodeURIComponent('БЕРГ')}/description`]: new Refused(409, { detail: 'Try again.' }) })
+    await fireEvent.click(button('Edit Берг'))
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Description' }), { target: { value: 'High.' } })
+    await menu(/Make all 3 voices again/)
+    await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Make 3 versions' }))
+    expect(await screen.findByText('Try again.')).not.toBeNull()
+    await tick()
+    expect(posts(api).map(p => p[0]).filter(p => p.startsWith('POST'))).toEqual([])
   })
 
   it('chooses all or none, and Cancel sends nothing', async () => {
