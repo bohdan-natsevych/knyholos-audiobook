@@ -26754,5 +26754,42 @@ class NotebookTests(unittest.TestCase):
             self.assertTrue(text.endswith("Installed         : yes\n"), text)
 
 
+class PageBuildTests(ProjectAppCase):
+    """The committed page in app/static/app is the build of web/."""
+    WEB, BUILT = os.path.join(paths.REPO_DIR, "web"), os.path.join(paths.APP_DIR, "static", "app")
+
+    def source_digest(self):
+        names = ["index.html", "package-lock.json", "stamp.ts", "svelte.config.js", "vite.config.ts"]
+        for folder, _, files in os.walk(os.path.join(self.WEB, "src")):
+            rel = os.path.relpath(folder, self.WEB).replace(os.sep, "/")
+            if rel != "src/test" and not rel.startswith("src/test/"):
+                names += [f"{rel}/{name}" for name in files if not name.endswith(".test.ts")]
+        digest = hashlib.sha256()
+        for name in sorted(names):
+            with open(os.path.join(self.WEB, *name.split("/")), "rb") as f:
+                digest.update(name.encode() + b"\0" + f.read().replace(b"\r\n", b"\n") + b"\0")
+        return digest.hexdigest()
+
+    def test_the_built_page_is_of_this_source(self):
+        with open(os.path.join(self.BUILT, "source.sha256"), encoding="ascii") as f:
+            self.assertEqual(f.read().strip(), self.source_digest(), "run `npm run build` in web/ and commit app/static/app")
+
+    def test_the_page_loads_nothing_from_another_host(self):
+        read = 0
+        for folder, _, files in os.walk(self.BUILT):
+            for name in files:
+                if name.endswith((".html", ".css")):
+                    read += 1
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        self.assertNotRegex(f.read(), r"""(?:src|href)=["']https?:|url\(["']?https?:|@import""")
+        self.assertGreaterEqual(read, 2)
+
+    def test_the_page_is_served(self):
+        reply = self.request("GET", "/next/")
+        self.assertEqual((reply.status_code, reply.headers["cache-control"]), (200, "no-cache, no-store, must-revalidate"))
+        script = re.search(r'src="(/static/app/assets/[^"]+\.js)"', reply.text)[1]
+        self.assertEqual(self.request("GET", script).status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

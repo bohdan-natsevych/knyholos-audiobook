@@ -1189,12 +1189,20 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log
 
 # Endpoints
 
+# CLAUDE CODE: a page is asked for again at every load, since its scripts and their names change with it.
+_PAGE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
 @app.get("/")
 async def read_index():
-    return FileResponse(
-        os.path.join(STATIC_DIR, "index.html"),
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
-    )
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"), headers=_PAGE_HEADERS)
+
+@app.get("/next/")
+async def read_next():
+    """The new page: the build of web/."""
+    path = os.path.join(STATIC_DIR, "app", "index.html")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="The page is not built: run npm run build in web/.")
+    return FileResponse(path, headers=_PAGE_HEADERS)
 
 @app.get("/favicon.ico")
 async def read_favicon():

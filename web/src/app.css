@@ -1,0 +1,45 @@
+:root {
+  --ink: #17202B;
+  --sub: #4D5A6A;
+  --line: #D9DFE6;
+  --bg: #F4F6F8;
+  --blue: #1F49C7;
+  --tint: #E8EDFB;
+  --wheat: #FFD95A;
+  --navy: #16233F;
+  --ok-bg: #DDF3EC;
+  --ok: #0B6B57;
+  --warn: #8A4B00;
+  --mark: #FFF0B8;
+  --differs: #FFD08A;
+}
+
+body {
+  margin: 0;
+}
+
+.app {
+  height: 100vh;
+  min-height: 680px;
+  min-width: 1180px;
+  display: flex;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'Golos Text Variable', 'Segoe UI', sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.app > nav {
+  width: 232px;
+  flex: none;
+  box-sizing: border-box;
+  background: var(--navy);
+}
+
+.app > main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
