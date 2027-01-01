@@ -49,6 +49,7 @@ import paths
 import persona_stages
 import project_store
 import readiness
+import review_changes
 import audiobook_folder
 import routing
 import script_live
@@ -1230,6 +1231,18 @@ def _current_source() -> tuple[str, str] | None:
     return project_book(DATA_DIR)
 
 
+def _note_review(backup: str | None):
+    """state.json names the backup that the last speaker check took ("reviewed_from"), which
+    GET /api/script/review_changes compares the lines with; None drops it."""
+    state = _read_state()
+    if not state or state.get("reviewed_from") == backup:     # a state.json that cannot be read is left as it is
+        return
+    state.pop("reviewed_from", None)
+    if backup:
+        state["reviewed_from"] = backup
+    atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
+
+
 def _details(state: dict | None = None) -> dict:
     """The details of the audiobook: those saved in state.json, else the defaults; the title's default is the book's
     file name without its ending."""
@@ -1674,6 +1687,7 @@ async def upload_file(file: UploadFile = File(...)):
             journalled = backup is not None and project_store.begin_upload(DATA_DIR, backup, name)
             state.pop("narration", None)
             state.pop("details", None)
+            state.pop("reviewed_from", None)
             _clear_voices()
             project_manager.forget_confirmed_hearings()
             project_manager.exports.forget()
@@ -1732,6 +1746,8 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
     models.plan(needs)
     backup = _backup_before("before the missing speakers were asked for" if request.only_failed
                             else "before the script was made again")
+    if not request.only_failed:
+        _note_review(None)
     job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written(), needs=needs)
     return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
@@ -1748,6 +1764,7 @@ async def review_script(background_tasks: BackgroundTasks):
 
     models.plan(("text",))
     backup = _backup_before("before the speakers were checked")
+    _note_review(backup)
     job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"],
                        check=_script_written(), needs=("text",))
     return {"status": "started", "job_id": job.id, "backup": backup}
@@ -1776,6 +1793,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     models.plan(("text",))
     backup = _backup_before("before the speakers were checked")
+    _note_review(backup)
     job = _start_stage(background_tasks, "review",
                        [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)],
                        check=_script_written(), needs=("text",))
@@ -3025,6 +3043,22 @@ async def get_speaker_checks():
     thread, on data read here: see open_project."""
     flags = await run_in_threadpool(project_manager.prepare_speaker_checks())
     return {"available": flags is not None, "flags": flags or []}
+
+@app.get("/api/script/review_changes")
+async def get_review_changes():
+    """CLAUDE CODE: {"speakers": {uid: label before}} of the lines that the last speaker check gave another speaker
+    (review_changes.changed_speakers); none once the backup that it took is gone. The comparison runs in a thread, on
+    data read here: see open_project."""
+    name = _read_state().get("reviewed_from")
+    if not name:
+        return {"speakers": {}}
+    try:
+        before = load_speaker_lines(project_store.saved_files(DATA_DIR, name))
+        after = read_json_list(SCRIPT_PATH)
+    except (FileNotFoundError, ProjectFileError):
+        return {"speakers": {}}
+    now = project_manager.load_chunks()
+    return {"speakers": await run_in_threadpool(review_changes.changed_speakers, before, after, now)}
 
 @app.get("/api/text_check")
 async def get_text_check(force: bool = False):

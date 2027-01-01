@@ -78,6 +78,7 @@ import project_store
 import readiness
 import ref_check
 import render_request
+import review_changes
 import review_prompts
 import review_script
 import routing
@@ -26752,6 +26753,72 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(text.count("WARNING"), warnings, text)
             self.assertEqual("took up to 37.7 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
             self.assertTrue(text.endswith("Installed         : yes\n"), text)
+
+
+class ReviewChangesTests(unittest.TestCase):
+    row = staticmethod(lambda speaker, text, uid=None: {"speaker": speaker, "text": text, "uid": uid})
+
+    def test_which_lines_got_another_speaker(self):
+        before = [self.row("A", "Один два три."), self.row("B", "Четыре пять."), self.row("B", "Шесть семь.")]
+        after = [self.row("A", "Один два три."), self.row("A", "Четыре пять."), self.row("B", "Шесть семь.")]
+        joined = [self.row("A", "Один два три. Четыре пять.", "u1"), self.row("B", "Шесть семь.", "u2")]
+        rows = [self.row("A", "Один два три.", "u1"), self.row("A", "Четыре пять.", "u2"), self.row("B", "Шесть семь.", "u3")]
+        self.assertEqual(review_changes.changed_speakers(before, after, rows), {"u2": "B"})
+        self.assertEqual(review_changes.changed_speakers(before, after, joined), {})    # most of its words were A's
+        rows[1]["speaker"] = "C"        # the user's own change is not the check's
+        self.assertEqual(review_changes.changed_speakers(before, after, rows), {})
+
+
+class ReviewChangesApiTests(ProjectAppCase):
+    def changes(self):
+        reply = self.request("GET", "/api/script/review_changes")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply.json()["speakers"]
+
+    def check_speakers(self, url="/api/review_script", body=None):
+        """A speaker check that gives the second line to A; returns the name of its backup."""
+        def process(command, cwd, log, cancelled, log_prefix=""):
+            utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""},
+                                     {"speaker": "A", "text": "Two.", "instruct": "Loud."}], self.app.SCRIPT_PATH)
+            os.remove(self.app.CHUNKS_PATH)
+            return 0
+        with mock.patch.object(self.app, "_stream_subprocess_to_logs", process), \
+                mock.patch.object(self.app, "TASK_LOGS_DIR", os.path.join(self.root, "logs")):
+            reply = self.request("POST", url, body)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(self.pm.jobs.get(reply.json()["job_id"]).state, "succeeded")
+        return reply.json()["backup"]
+
+    def test_the_line_that_the_check_gave_another_speaker(self):
+        for url, body in (("/api/review_script", None), ("/api/review_script_contextual", {"window_size": 4})):
+            with self.subTest(url):
+                utils.atomic_json_write([{"speaker": "A", "text": "One.", "instruct": ""},
+                                         {"speaker": "B", "text": "Two.", "instruct": ""}], self.app.SCRIPT_PATH)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.app.CHUNKS_PATH)
+                self.pm.load_chunks()
+                self.check_speakers(url, body)
+                self.assertEqual(self.changes(), {self.pm.load_chunks()[1]["uid"]: "B"})
+
+    def test_without_a_check_there_are_none(self):
+        self.assertEqual(self.changes(), {})
+
+    def test_another_book_has_none(self):
+        self.check_speakers()
+        self.upload()
+        self.assertEqual(self.changes(), {})
+        self.assertNotIn("reviewed_from", utils.read_json(os.path.join(self.root, "state.json")))
+
+    def test_a_new_script_drops_them(self):
+        self.check_speakers()
+        self.generate()
+        self.end_jobs()
+        self.assertEqual(self.changes(), {})
+        self.assertNotIn("reviewed_from", utils.read_json(os.path.join(self.root, "state.json")))
+
+    def test_without_the_backup_there_are_none(self):
+        project_store.delete_revision(self.root, self.check_speakers())
+        self.assertEqual(self.changes(), {})
 
 
 class PageBuildTests(ProjectAppCase):

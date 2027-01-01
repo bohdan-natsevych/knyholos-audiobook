@@ -1939,6 +1939,14 @@ def test_speaker_checks():
             assert_key(flag, key)
 
 
+def test_review_changes():
+    r = get("/api/script/review_changes")
+    assert_status(r, 200)
+    speakers = r.json().get("speakers")
+    if not isinstance(speakers, dict) or not all(isinstance(label, str) for label in speakers.values()):
+        raise TestFailure(f"Expected speakers as {{uid: label}}, got {r.json()}")
+
+
 def test_speaker_checks_read_the_guide_of_the_book():
     require_chunks()
     require_local()
@@ -4041,6 +4049,7 @@ def run_all_tests():
     run_test("accept_clips", test_accept_clips)
     run_test("confirm_hearing_endpoint", test_confirm_hearing_endpoint)
     run_test("speaker_checks", test_speaker_checks)
+    run_test("review_changes", test_review_changes)
     run_test("speaker_checks_read_the_guide_of_the_book", test_speaker_checks_read_the_guide_of_the_book)
     run_test("voices_list_similar_speakers", test_voices_list_similar_speakers)
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
