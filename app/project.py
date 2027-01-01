@@ -2556,9 +2556,12 @@ class ProjectManager:
         """Export the book as a zip for Audacity with one FLAC track per speaker, a LOF file that opens them all, a
         label for each line and in tracks.json the speaker of each track (_export)."""
         def encode(tmp, book_path, timeline, tracks):
-            # CLAUDE CODE: A label is one line of the file and tabs part its columns: the text's become spaces.
-            labels = "".join(f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{chunk['speaker']}] "
-                             f"{' '.join(chunk.get('text', '').split())[:80]}\n" for chunk, start, end in timeline)
+            # CLAUDE CODE: A label is one line of the file and tabs part its columns: speaker and text whitespace become spaces.
+            labels = "".join(
+                f"{start / 1000:.6f}\t{end / 1000:.6f}\t[{' '.join(str(chunk.get('speaker') or '').split())}] "
+                f"{' '.join((chunk.get('text') or '').split())[:80]}\n"
+                for chunk, start, end in timeline
+            )
             files = {speaker: f"{name}.flac" for speaker, name in exports.track_names(tracks).items()}
             zip_path = os.path.join(tmp, "book.zip")
             with zipfile.ZipFile(zip_path, "w") as zf:
@@ -2603,7 +2606,7 @@ class ProjectManager:
                 meta_lines.append(f"title={self._escape_ffmeta(title)}")
                 meta_lines.append("")
             meta_path = os.path.join(tmp, "meta.txt")
-            with open(meta_path, "w", encoding="utf-8") as f:
+            with open(meta_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join(meta_lines))
 
             # FFmpeg: book + chapters -> M4B (AAC)
@@ -2665,6 +2668,8 @@ class ProjectManager:
         text = text.replace("=", "\\=")
         text = text.replace(";", "\\;")
         text = text.replace("#", "\\#")
+        text = text.replace("\r\n", " ")
+        text = text.replace("\r", " ")
         text = text.replace("\n", " ")
         return text
 
@@ -3195,22 +3200,41 @@ def invalidated_texts(results, row_numbers):
 
 
 def _join_parts(parts, path):
-    """Make the WAV files `parts` that an engine wrote one at `path`, in their order, PART_JOIN_PAUSE_MS apart. Returns
-    where the clip is: a single part stays where it is. Raises when one is missing or has no sound: its words would be
-    missing."""
+    """Make the WAV files `parts` that an engine wrote one mono WAV at `path`, in their order, PART_JOIN_PAUSE_MS
+    apart. Returns where the clip is: a single mono part stays where it is. Raises when one is missing or has no
+    sound: its words would be missing."""
+    parts = list(parts)
+    if not parts:
+        raise RuntimeError("The engine wrote no audio file for this line")
+    infos = []
     for part in parts:
         if not os.path.exists(part) or os.path.getsize(part) == 0:
             raise RuntimeError("The engine wrote no audio file for this line")
-        if sf.info(part).frames == 0:
+        info = sf.info(part)
+        if info.frames == 0:
             raise RuntimeError("Generated audio has 0 duration")
-    if len(parts) == 1:
+        infos.append(info)
+    if len(parts) == 1 and infos[0].channels == 1:
         return parts[0]
-    sounds = [sf.read(part, dtype="float32") for part in parts]
+    sounds = []
+    for part in parts:
+        audio, sr = sf.read(part, dtype="float32")
+        if audio.shape[0] == 0:
+            raise RuntimeError("Generated audio has 0 duration")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1, dtype=np.float32)
+        else:
+            audio = np.asarray(audio, dtype=np.float32)
+        sounds.append((audio, sr))
     rate = sounds[0][1]
     if any(sr != rate for _, sr in sounds):
         raise ValueError("the parts of the line have different sample rates")
-    gap = np.zeros(rate * PART_JOIN_PAUSE_MS // 1000, dtype=np.float32)
-    sf.write(path, np.concatenate([piece for audio, _ in sounds for piece in (gap, audio)][1:]), rate)
+    if len(sounds) == 1:
+        merged = sounds[0][0]
+    else:
+        gap = np.zeros(rate * PART_JOIN_PAUSE_MS // 1000, dtype=np.float32)
+        merged = np.concatenate([piece for audio, _ in sounds for piece in (gap, audio)][1:])
+    sf.write(path, merged, rate)
     return path
 
 

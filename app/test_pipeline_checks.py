@@ -12191,6 +12191,132 @@ class ProjectTests(unittest.TestCase):
         self.assertNotEqual(self.pm.chunks_tag(), tag)
         self.assertIsNone(self.pm.chunk_list_changes(self.pm.load_chunks(), version)[1])
 
+    def test_escape_ffmeta_escapes_carriage_returns_and_specials(self):
+        escape = project.ProjectManager._escape_ffmeta
+        self.assertEqual(escape("Title\rSubtitle"), "Title Subtitle")
+        self.assertEqual(escape("Title\r\nSubtitle"), "Title Subtitle")
+        self.assertEqual(escape("Title\nSubtitle"), "Title Subtitle")
+        self.assertEqual(escape("A=B;C#D\\E\r\nF\rG\nH"), "A\\=B\\;C\\#D\\\\E F G H")
+        injected = escape("Good\r[CHAPTER]\rTIMEBASE=1/1000\rSTART=0\rEND=500\rtitle=Fake")
+        self.assertNotIn("\r", injected)
+        self.assertNotIn("\n", injected)
+        self.assertEqual(injected, "Good [CHAPTER] TIMEBASE\\=1/1000 START\\=0 END\\=500 title\\=Fake")
+
+    def test_join_parts_downmixes_multichannel_and_handles_edge_cases(self):
+        rate = 24000
+        gap_frames = rate * project.PART_JOIN_PAUSE_MS // 1000
+
+        def write_wav(name, data, sr=rate):
+            p = os.path.join(self.root, name)
+            sf.write(p, data, sr)
+            return p
+
+        mono_data = np.full(1200, 0.25, dtype=np.float32)
+        stereo_a_data = np.column_stack([np.full(1000, 0.2, dtype=np.float32),
+                                         np.full(1000, 0.6, dtype=np.float32)])
+        stereo_b_data = np.column_stack([np.full(800, -0.4, dtype=np.float32),
+                                         np.full(800, 0.8, dtype=np.float32)])
+        quad_data = np.column_stack([np.full(600, 0.1, dtype=np.float32),
+                                     np.full(600, 0.3, dtype=np.float32),
+                                     np.full(600, 0.5, dtype=np.float32),
+                                     np.full(600, 0.7, dtype=np.float32)])
+
+        mono_wav = write_wav("mono.wav", mono_data)
+        stereo_a = write_wav("stereo_a.wav", stereo_a_data)
+        stereo_b = write_wav("stereo_b.wav", stereo_b_data)
+        quad_wav = write_wav("quad.wav", quad_data)
+        inplace = write_wav("inplace_stereo.wav", stereo_a_data)
+
+        written_arrays = []
+        real_write = sf.write
+
+        def capture_write(file, data, sr, *args, **kwargs):
+            written_arrays.append((data.ndim, data.dtype, data.shape))
+            return real_write(file, data, sr, *args, **kwargs)
+
+        with mock.patch.object(sf, "write", side_effect=capture_write):
+            # Two stereo parts downmix to 1D float32 mono separated by PART_JOIN_PAUSE_MS silence.
+            out_stereo = os.path.join(self.root, "joined_stereo.wav")
+            self.assertEqual(project._join_parts([stereo_a, stereo_b], out_stereo), out_stereo)
+            info = sf.info(out_stereo)
+            self.assertEqual((info.channels, info.samplerate, info.frames), (1, rate, 1000 + gap_frames + 800))
+            audio, _ = sf.read(out_stereo, dtype="float32")
+            self.assertEqual(audio.ndim, 1)
+            self.assertAlmostEqual(float(np.mean(audio[:1000])), 0.4, places=3)
+            self.assertTrue(np.allclose(audio[1000:1000 + gap_frames], 0.0))
+            self.assertAlmostEqual(float(np.mean(audio[1000 + gap_frames:])), 0.2, places=3)
+
+            # Mixed channel counts (mono + stereo + 4-channel) downmix cleanly to 1D mono.
+            out_mixed = os.path.join(self.root, "joined_mixed.wav")
+            self.assertEqual(project._join_parts([mono_wav, stereo_a, quad_wav], out_mixed), out_mixed)
+            info = sf.info(out_mixed)
+            self.assertEqual((info.channels, info.frames), (1, 1200 + gap_frames + 1000 + gap_frames + 600))
+            audio, _ = sf.read(out_mixed, dtype="float32")
+            self.assertAlmostEqual(float(np.mean(audio[:1200])), 0.25, places=3)
+            self.assertTrue(np.allclose(audio[1200:1200 + gap_frames], 0.0))
+            mid = 1200 + gap_frames
+            self.assertAlmostEqual(float(np.mean(audio[mid:mid + 1000])), 0.4, places=3)
+            self.assertTrue(np.allclose(audio[mid + 1000:mid + 1000 + gap_frames], 0.0))
+            self.assertAlmostEqual(float(np.mean(audio[mid + 1000 + gap_frames:])), 0.4, places=3)
+
+            # Single mono part stays where it is without rewriting.
+            out_single_mono = os.path.join(self.root, "unused_mono.wav")
+            self.assertEqual(project._join_parts([mono_wav], out_single_mono), mono_wav)
+            self.assertFalse(os.path.exists(out_single_mono))
+
+            # Single stereo part is downmixed to 1D mono without adding a silence gap.
+            out_single_stereo = os.path.join(self.root, "single_stereo_mono.wav")
+            self.assertEqual(project._join_parts([stereo_a], out_single_stereo), out_single_stereo)
+            info = sf.info(out_single_stereo)
+            self.assertEqual((info.channels, info.frames), (1, 1000))
+            audio, _ = sf.read(out_single_stereo, dtype="float32")
+            self.assertAlmostEqual(float(np.mean(audio)), 0.4, places=3)
+            self.assertEqual(sf.info(stereo_a).channels, 2)
+
+            # In-place single stereo part (as in batch renders where part path == target path).
+            self.assertEqual(project._join_parts([inplace], inplace), inplace)
+            self.assertEqual((sf.info(inplace).channels, sf.info(inplace).frames), (1, 1000))
+
+        self.assertEqual(len(written_arrays), 4)
+        for ndim, dtype, _ in written_arrays:
+            self.assertEqual((ndim, dtype), (1, np.float32))
+
+        # Empty/invalid inputs and mismatched sample rates raise clear errors.
+        with self.assertRaises(RuntimeError):
+            project._join_parts([], os.path.join(self.root, "none.wav"))
+        with self.assertRaises(RuntimeError):
+            project._join_parts([os.path.join(self.root, "missing.wav")], os.path.join(self.root, "out.wav"))
+        zero_bytes = os.path.join(self.root, "empty.wav")
+        with open(zero_bytes, "wb"):
+            pass
+        with self.assertRaises(RuntimeError):
+            project._join_parts([zero_bytes], os.path.join(self.root, "out.wav"))
+        zero_mono = write_wav("zero_mono.wav", np.zeros(0, dtype=np.float32))
+        zero_stereo = write_wav("zero_stereo.wav", np.zeros((0, 2), dtype=np.float32))
+        for bad in ([zero_mono], [zero_stereo], [stereo_a, zero_stereo]):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                project._join_parts(bad, os.path.join(self.root, "out.wav"))
+        other_sr = write_wav("other_sr.wav", stereo_a_data, sr=48000)
+        with self.assertRaises(ValueError):
+            project._join_parts([stereo_a, other_sr], os.path.join(self.root, "out.wav"))
+
+        # End-to-end multi-part render (split_parts=True) succeeds when an engine writes stereo WAV parts.
+        chunks = self.pm.load_chunks()
+        uid = chunks[0]["uid"]
+        self.pm.update_chunk(uid, {"text": "First half of a split line. Second half of a split line."})
+
+        def write_stereo(request, speaker, voice_config, output_path):
+            sf.write(output_path, stereo_a_data, rate)
+            return True
+
+        self.pm.engine.generate_voice = write_stereo
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.generate_chunks_batch([uid], 1, split_parts=True)
+        self.assertEqual((result["completed"], result["failed"]), ([uid], []))
+        clip_path = os.path.join(self.root, self.pm.load_chunks()[0]["audio_path"])
+        clip_info = sf.info(clip_path)
+        self.assertEqual((clip_info.channels, clip_info.frames), (1, 1000 + gap_frames + 1000))
+
 
 class TextIntegrityTests(unittest.TestCase):
     """The lines of the script or the Editor compared with the whole book."""
@@ -16240,6 +16366,91 @@ class ExportTests(ProjectAppCase):
         with zipfile.ZipFile(io.BytesIO(self.content("audacity"))) as z:
             labels = z.read("labels.txt").decode("utf-8").splitlines()
         self.assertEqual([label.split("\t")[2] for label in labels], ["[A] \u2014 One. \u2014", "[B] Two."])
+
+    def test_audacity_labels_sanitize_speaker_whitespace(self):
+        """Speaker names with tabs or line breaks cannot split TSV columns or inject lines into labels.txt."""
+        speakers = ["Alice\tSmith", "Dr.\r\nWatson", "Narrator\rOne\nTwo"]
+        utils.atomic_json_write(_custom_voices(*speakers), self.app.VOICE_CONFIG_PATH)
+        rows = self.pm.load_chunks()
+        write_lines(self.pm, [
+            {**rows[0], "uid": "u0", "speaker": speakers[0], "text": "One.", "status": "pending"},
+            {**rows[1], "uid": "u1", "speaker": speakers[1], "text": "Two.", "status": "pending"},
+            {**rows[0], "uid": "u2", "speaker": speakers[2], "text": "Three.", "status": "pending"},
+        ])
+        with open(os.path.join(self.root, "uploads", "x", "book.txt"), "w", encoding="utf-8") as f:
+            f.write("One. Two. Three.")
+        self.render()
+        self.exported("audacity")
+        with zipfile.ZipFile(io.BytesIO(self.content("audacity"))) as z:
+            raw_labels = z.read("labels.txt").decode("utf-8")
+            self.assertNotIn("\r", raw_labels)
+            lines = raw_labels.splitlines()
+            self.assertEqual(len(lines), 3)
+            cols = [line.split("\t") for line in lines]
+            self.assertEqual([len(c) for c in cols], [3, 3, 3])
+            for start, end, _ in cols:
+                self.assertLess(float(start), float(end))
+            self.assertEqual([c[2] for c in cols],
+                             ["[Alice Smith] One.", "[Dr. Watson] Two.", "[Narrator One Two] Three."])
+            flacs = [name for name in z.namelist() if name.endswith(".flac")]
+            self.assertEqual(len(flacs), 3)
+            self.assertEqual(z.read("project.lof").decode("utf-8"),
+                             "".join(f'file "{name}"\n' for name in flacs))
+            tracks_map = json.loads(z.read("tracks.json").decode("utf-8"))
+            self.assertEqual(tracks_map, dict(zip(flacs, speakers)))
+
+    def test_m4b_metadata_round_trips_carriage_returns_without_injection(self):
+        """Carriage returns in M4B metadata or chapter titles cannot truncate tags or inject FFMETADATA headers."""
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe not available")
+        utils.atomic_json_write(_custom_voices("A\r1", "B"), self.app.VOICE_CONFIG_PATH)
+        rows = self.pm.load_chunks()
+        write_lines(self.pm, [
+            {**rows[0], "uid": "h0", "speaker": "A\r1", "text": "Chapter 1\r\nThe\rStorm", "heading": True,
+             "status": "pending", "audio_path": None},
+            {**rows[1], "uid": "b1", "speaker": "B", "text": "Two.", "status": "pending", "audio_path": None},
+        ])
+        self.render()
+        digest = text_integrity.lines_digest(self.pm.load_chunks())
+        meta = {
+            "title": "My Book\r[CHAPTER]\rTIMEBASE=1/1000\rSTART=0\rEND=500\rtitle=Injected",
+            "author": "Jane\r\nDoe",
+            "narrator": "John\rSmith",
+            "year": "2025\r2026",
+            "description": "Line 1\r\nLine 2\rLine 3",
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok, rel = self.pm.merge_m4b(digest, metadata=meta)
+        self.assertTrue(ok, rel)
+        probed = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_format", "-show_chapters", "-of", "json",
+             os.path.join(self.root, rel)],
+            capture_output=True, text=True, check=True,
+        )
+        info = json.loads(probed.stdout)
+        tags = info["format"]["tags"]
+        self.assertEqual(tags.get("title"), "My Book [CHAPTER] TIMEBASE=1/1000 START=0 END=500 title=Injected")
+        self.assertEqual(tags.get("artist"), "Jane Doe")
+        self.assertEqual(tags.get("album_artist"), "John Smith")
+        self.assertEqual(tags.get("date"), "2025 2026")
+        self.assertEqual(tags.get("comment"), "Line 1 Line 2 Line 3")
+        chapters = info["chapters"]
+        self.assertEqual(len(chapters), 1)
+        self.assertEqual(chapters[0]["tags"]["title"], "Chapter 1 The Storm")
+
+        # per_chunk_chapters mode also escapes carriage returns in speaker and text.
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok2, rel2 = self.pm.merge_m4b(digest, per_chunk_chapters=True, metadata={"title": "Book\rOne"})
+        self.assertTrue(ok2, rel2)
+        probed2 = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_format", "-show_chapters", "-of", "json",
+             os.path.join(self.root, rel2)],
+            capture_output=True, text=True, check=True,
+        )
+        info2 = json.loads(probed2.stdout)
+        self.assertEqual(info2["format"]["tags"].get("title"), "Book One")
+        self.assertEqual([c["tags"]["title"] for c in info2["chapters"]],
+                         ["[A 1] Chapter 1 The Storm", "[B] Two."])
 
     def test_preview_never_replaces_the_final(self):
         for kind in self.POST:
