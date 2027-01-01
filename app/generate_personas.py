@@ -4,6 +4,7 @@ import json
 import time
 import re
 import argparse
+from bisect import bisect_left
 import contextlib
 import copy
 import filecmp
@@ -40,41 +41,222 @@ def _chat(client, max_retries=2, **kwargs):
                 raise LLMUnavailableError(str(e)) from e
 
 
-def extract_json_object(text):
-    # Find first JSON object in text
-    start = text.find('{')
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    end = None
-    for i, ch in enumerate(text[start:], start):
-        if esc:
-            esc = False
-            continue
-        if ch == '\\':
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    if end is None:
-        return None
-    obj_text = text[start:end]
+def _response_text(response):
+    """The trimmed text of the first choice in a chat completion response, or '' when empty."""
+    choices = getattr(response, "choices", None)
+    if not choices or isinstance(choices, (str, bytes)):
+        return ""
     try:
-        return json.loads(obj_text)
-    except Exception:
+        choice = choices[0]
+    except (IndexError, KeyError, TypeError):
+        return ""
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
+    return content.strip() if isinstance(content, str) else ""
+
+
+_THINK_TAGS = ("think", "thinking", "reflection", "reasoning")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_THINK_OPEN_RE = re.compile(r"<(think|thinking|reflection|reasoning)>", re.IGNORECASE)
+_SCAN_TOKEN_RE = re.compile(r'<(think|thinking|reflection|reasoning)>|\{(?=[ \t\r\n]*["}])', re.IGNORECASE)
+_JSON_TOKEN_RE = re.compile(
+    r'[ \t\r\n]*(?:'
+    r'(?P<str>"[^"\\]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\]*)*")'
+    r'|(?P<punct>[{}\[\]:,])'
+    r'|(?P<atom>true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+    r')',
+)
+
+
+def _resume_from_string(text, str_start, str_end):
+    """When an unclosed quote in a broken object swallowed a thinking tag or the '{' of a
+    following JSON object, return the earlier position to resume scanning from, or None."""
+    if text.find("<", str_start + 1, str_end - 1) != -1:
+        think = _THINK_OPEN_RE.search(text, str_start + 1, str_end - 1)
+        if think is not None:
+            return think.start()
+    j = str_end - 2
+    while j > str_start and text[j] in " \t\r\n":
+        j -= 1
+    return j if j > str_start and text[j] == "{" else None
+
+
+def _scan_json_region(text, pos):
+    """Single-pass iterative RFC 8259 scanner (with trailing-comma tolerance) starting at '{' (`pos`).
+    Returns (nodes, comma_positions, saw_empty, stop_pos, resume_pos), where each node is
+    [start, end, depth, children] for a complete valid non-empty JSON object."""
+    i = pos
+    stack = []
+    comma_positions = []
+    saw_empty = False
+    prev_comma = -1
+    last_str = None
+    resume_pos = None
+    int_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+
+    while i < len(text):
+        match = _JSON_TOKEN_RE.match(text, i)
+        if match is None:
+            break
+        punct = match.group("punct")
+        if not stack:
+            i = match.end()
+            stack.append(["{", i - 1, "K0", 0, []])
+            continue
+        frame = stack[-1]
+        state = frame[2]
+        if punct == "{":
+            if state not in ("V", "A0", "A"):
+                break
+            i = match.end()
+            frame[2] = ","
+            stack.append(["{", i - 1, "K0", 0, []])
+            prev_comma = -1
+            last_str = None
+        elif punct == "[":
+            if state not in ("V", "A0", "A"):
+                break
+            i = match.end()
+            frame[2] = ","
+            stack.append(["[", i - 1, "A0", 0, []])
+            prev_comma = -1
+            last_str = None
+        elif punct == "}":
+            if frame[0] != "{" or state not in ("K0", "K", ","):
+                break
+            i = match.end()
+            if state == "K":
+                comma_positions.append(prev_comma)
+            _, start, _, child_depth, children = stack.pop()
+            depth = child_depth + 1
+            if state == "K0":
+                saw_empty = True
+                if not stack:
+                    return [], comma_positions, True, i, None
+                stack[-1][3] = max(stack[-1][3], depth)
+            else:
+                node = [start, i, depth, children]
+                if not stack:
+                    return [node], comma_positions, saw_empty, i, None
+                stack[-1][3] = max(stack[-1][3], depth)
+                stack[-1][4].append(node)
+            prev_comma = -1
+            last_str = None
+        elif punct == "]":
+            if frame[0] != "[":
+                break
+            i = match.end()
+            if state == "A":
+                comma_positions.append(prev_comma)
+            _, _, _, child_depth, children = stack.pop()
+            stack[-1][3] = max(stack[-1][3], child_depth + 1)
+            if children:
+                stack[-1][4].append((None, None, 0, children))
+            prev_comma = -1
+            last_str = None
+        elif punct == ":":
+            if state != ":":
+                break
+            i = match.end()
+            frame[2] = "V"
+            prev_comma = -1
+            last_str = None
+        elif punct == ",":
+            if state != ",":
+                break
+            i = match.end()
+            frame[2] = "K" if frame[0] == "{" else "A"
+            prev_comma = i - 1
+        elif match.group("str") is not None:
+            if state in ("K0", "K"):
+                frame[2] = ":"
+            elif state in ("V", "A0", "A"):
+                frame[2] = ","
+            else:
+                break
+            i = match.end()
+            prev_comma = -1
+            last_str = match.span("str")
+        else:
+            if state not in ("V", "A0", "A"):
+                break
+            atom_start, atom_end = match.span("atom")
+            if int_limit and atom_end - atom_start - (text[atom_start] == "-") > int_limit:
+                atom = text[atom_start:atom_end]
+                if "." not in atom and "e" not in atom and "E" not in atom:
+                    break
+            i = match.end()
+            frame[2] = ","
+            prev_comma = -1
+            last_str = None
+
+    if i < len(text) and last_str is not None:
+        resume_pos = _resume_from_string(text, *last_str)
+    nodes = [node for frame in stack for node in frame[4]]
+    return nodes, comma_positions, saw_empty, max(i, pos + 1), resume_pos
+
+
+def _decode_candidates(decoder, text, nodes, comma_positions):
+    """Decode the first decodable non-empty JSON object in `nodes`, or None."""
+    max_depth = max(1, sys.getrecursionlimit() - 100)
+    pending = list(reversed(nodes))
+    while pending:
+        start, end, depth, children = pending.pop()
+        if start is None or depth > max_depth:
+            pending.extend(reversed(children))
+            continue
+        lo = bisect_left(comma_positions, start)
+        hi = bisect_left(comma_positions, end)
+        try:
+            if lo == hi:
+                found, _ = decoder.raw_decode(text, start)
+            else:
+                chars = list(text[start:end])
+                for idx in comma_positions[lo:hi]:
+                    chars[idx - start] = " "
+                found, _ = decoder.raw_decode("".join(chars), 0)
+            return found
+        except RecursionError:
+            max_depth = min(max_depth, max(1, depth // 2))
+            pending.extend(reversed(children))
+        except ValueError:
+            pass
+    return None
+
+
+def extract_json_object(text):
+    """Return the first JSON object in `text` (ignoring thinking tags and surrounding prose), or None."""
+    if not isinstance(text, str):
         return None
+    last_close = text.rfind("}")
+    if last_close == -1:
+        return None
+    # ASCII-only lowercasing preserves 1-to-1 string offsets even with characters like 'İ'.
+    lower = text.translate(_ASCII_LOWER) if "<" in text else ""
+    last_close_tag = {tag: lower.rfind(f"</{tag}>") for tag in _THINK_TAGS} if lower else None
+    decoder = json.JSONDecoder(strict=False)
+    empty = None
+    skip_until = 0
+    for match in _SCAN_TOKEN_RE.finditer(text, 0, last_close + 1):
+        pos = match.start()
+        if pos < skip_until:
+            continue
+        tag = match.group(1)
+        if tag is not None:
+            tag_lower = tag.translate(_ASCII_LOWER)
+            if last_close_tag[tag_lower] < match.end():
+                break
+            close_pos = lower.find(f"</{tag_lower}>", match.end())
+            skip_until = close_pos + len(tag_lower) + 3
+            continue
+        nodes, comma_positions, saw_empty, stop_pos, resume_pos = _scan_json_region(text, pos)
+        if saw_empty and empty is None:
+            empty = {}
+        found = _decode_candidates(decoder, text, nodes, comma_positions)
+        if found:
+            return found
+        skip_until = max(skip_until, resume_pos if resume_pos is not None else stop_pos)
+    return empty
 
 
 def _collect_narrator_context(script, speaker, window=4):
@@ -164,7 +346,7 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
             temperature=0.1,
             max_tokens=max(1500, len(speakers_info) * 80),
         ))
-        result = extract_json_object(response.choices[0].message.content.strip())
+        result = extract_json_object(_response_text(response))
         if isinstance(result, dict):
             # Normalize keys and values to match exact input names casing
             resolved = {}
@@ -511,6 +693,9 @@ def _fallback_batch_characters(batch_start, batch):
 
 # CLAUDE CODE: Longest evidence quote kept in a character reference file.
 EVIDENCE_QUOTE_MAX_CHARS = 240
+_ENTRY_INDEX_RE = re.compile(r"\s*(?:\[\s*([0-9]+)\s*\]|([0-9]+))\s*")
+_SIGNED_INDEX_RE = re.compile(r"\s*[+\-]\s*[0-9]+\s*")
+_INDEX_CHARS_RE = re.compile(r"[\s\[\]+\-0-9.]+")
 
 
 def _copy_batch_entries(character, speaker, batch_start, batch, owners):
@@ -531,7 +716,14 @@ def _copy_batch_entries(character, speaker, batch_start, batch, owners):
             if isinstance(value, dict):
                 value = value.get("entry_index", value.get("quote"))
             if isinstance(value, str):
-                value = int(value) if value.strip().isdigit() else quoted_entry(value)
+                match = _ENTRY_INDEX_RE.fullmatch(value)
+                if match:
+                    value = int(match.group(1) or match.group(2))
+                elif (_SIGNED_INDEX_RE.fullmatch(value)
+                      or (("[" in value or "]" in value) and _INDEX_CHARS_RE.fullmatch(value))):
+                    value = None
+                else:
+                    value = quoted_entry(value)
             if (isinstance(value, int) and not isinstance(value, bool)
                     and batch_start <= value < batch_start + len(batch) and value not in found
                     and _entry_text(batch[value - batch_start])):
@@ -867,7 +1059,7 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
-            raw_content = response.choices[0].message.content.strip()
+            raw_content = _response_text(response)
             parsed = extract_json_object(raw_content)
             characters = []
             if isinstance(parsed, dict):
@@ -931,11 +1123,12 @@ def _persona_from_reply(text, speaker, fallback):
     parsed = extract_json_object(text) or {}
     description, voice_traits, ref_text = (" ".join(str(parsed.get(key) or "").split())
                                            for key in ("description", "voice_traits", "ref_text"))
+    preview = str(text or "")[:300]
     if not ref_text:
-        raise ValueError(f"the LLM returned no ref_text. Response preview:\n{text[:300]}")
+        raise ValueError(f"the LLM returned no ref_text. Response preview:\n{preview}")
     persona = {"description": description, "voice_traits": voice_traits, "ref_text": ref_text}
     if not description:
-        print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{text[:300]}")
+        print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{preview}")
         persona.update(description=_fallback_description(fallback), fallback=True)
     return persona
 
@@ -971,7 +1164,7 @@ def compile_from_samples(speaker, lines, narrator_context, client, model_name, m
 def _reply(client, model_name, system_prompt, user_prompt, temperature, max_tokens):
     response = _chat(client, model=model_name, temperature=temperature, max_tokens=max_tokens, messages=[
         {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}])
-    return response.choices[0].message.content.strip()
+    return _response_text(response)
 
 
 def llm_aliases(speakers, samples, narrator_context, voice_config, client, model_name, guide=None):
