@@ -111,6 +111,7 @@ _LOST_WITH_FILE = {"text_check.json": "the approvals of text differences",
                    "exports.json": "the list of the exports, whose files stay in exports/ and can be made again",
                    "recognition_variants.json": "the hearings of identifiers confirmed for the book",
                    "character_guide.json": "the character guide, which the next script run builds again",
+                   "voice_descriptions.json": "the descriptions of the voices, also those that you edited",
                    "persona_lines.json": "the compiled personas, which the next persona run makes again",
                    "persona_progress.json": "the compiled personas, which the next persona run makes again"}
 
@@ -245,10 +246,10 @@ def read_config(path):
     object, or the file is damaged; the optional ones that were saved without a value (null)
     are left out."""
     config = read_json_object(path)
-    for section in ("generation", "prompts", "models"):
+    for section in ("generation", "prompts", "models", "files"):
         if section in config and config[section] is None:
             del config[section]
-    for section in ("llm", "tts", "generation", "prompts", "models"):
+    for section in ("llm", "tts", "generation", "prompts", "models", "files"):
         if not isinstance(config.get(section, {}), dict):
             raise ProjectFileError(path, f'"{section}" is not an object', can_delete=False)
     return config

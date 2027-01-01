@@ -23,6 +23,7 @@ import exports
 import script_stages
 import utils
 import voice_assets
+import voice_descriptions
 
 FORMAT = 1
 REVISIONS_DIR = "projects"
@@ -37,7 +38,7 @@ PERSONA_FILES = ("persona_lines.json", "persona_progress.json")
 COPIED_FILES = ("annotated_script.json", "chunks.json", "voice_config.json", script_stages.SCRIPT_SOURCES,
                 "character_guide.json", "script_progress.json", "review_progress.json",
                 script_stages.REVIEW_RESULT, *PERSONA_FILES, TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE,
-                "m4b_cover.jpg")
+                "m4b_cover.jpg", voice_descriptions.FILE)
 COPIED_DIRS = ("persona_refs",)
 CLIPS_DIR = "voicelines"
 
@@ -47,11 +48,13 @@ CONFIG_COPY = "config.json"
 
 # CLAUDE CODE: The files that must parse for a project to be usable, and what each holds.
 _PARSED = {STATE_FILE: dict, "annotated_script.json": list, "chunks.json": list, "voice_config.json": dict,
-           TEXT_CHECK: dict, clip_check.CONFIRMED_FILE: dict, exports.LIST_FILE: dict, **dict.fromkeys(PERSONA_FILES, dict)}
+           TEXT_CHECK: dict, clip_check.CONFIRMED_FILE: dict, exports.LIST_FILE: dict, voice_descriptions.FILE: dict,
+           **dict.fromkeys(PERSONA_FILES, dict)}
 # CLAUDE CODE: Those that the app makes again or that only keep the user's word. A damaged one is left out of a
 # revision, which then opens without it; all that is lost is what nobody can read any more (text_check.json: the
-# approvals, recognition_variants.json: the confirmed hearings, exports.json: which of the exports is which).
-_REMADE = (TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE, *PERSONA_FILES)
+# approvals, recognition_variants.json: the confirmed hearings, exports.json: which of the exports is which,
+# voice_descriptions.json: the descriptions of the voices).
+_REMADE = (TEXT_CHECK, clip_check.CONFIRMED_FILE, exports.LIST_FILE, voice_descriptions.FILE, *PERSONA_FILES)
 _MANIFEST_FIELDS = {"name": str, "kind": str, "reason": str, "saved_at": str,
                     "state": (dict, type(None)), "source": (dict, type(None)), "lines": int, "clips": int,
                     "missing_clips": list, "outside": list, "damaged": list, "files": dict, "config": bool}
@@ -184,6 +187,8 @@ def _parse(rel, data):
         utils.usable_entries(rel, value)
     if rel == "voice_config.json":
         utils.usable_voices(rel, value)
+    if rel == voice_descriptions.FILE:
+        voice_descriptions.usable(rel, value)
     return utils.usable_lines(rel, value) if rel == "chunks.json" else value
 
 

@@ -17,6 +17,7 @@ voices.json
 annotated_script.json
 annotated_script.txt
 /exports/
+/audiobooks/
 cloned_audiobook.mp3
 audacity_export.zip
 audiobook.m4b
@@ -48,6 +49,7 @@ character_guide.json
 pronunciations.json
 persona_progress.json
 persona_lines.json
+voice_descriptions.json
 temp_batch_*.wav
 temp_chunk_*.wav
 app/flash-attention/

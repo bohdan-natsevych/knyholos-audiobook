@@ -225,6 +225,8 @@ CHANGES = {
     "generation.presence_penalty": (0.5, none), "generation.banned_tokens": (["x"], none), "generation.merge_narrators": (True, none),
     "generation.review_batch_size": (5, none), "generation.review_parallel": (2, none),
     "models.text": ("online", none), "models.voice": ("knyholos", none), "models.speech": ("knyholos", none),
+    "generation.persona_from_all_lines": (False, none), "generation.persona_batch_size": (5, none),
+    "files.audiobook_folder": (os.path.abspath("audiobooks"), none),
     **{f"prompts.{name}": ("My own prompt {chunk}", none) for name in config_store.PromptConfig.model_fields}}
 ONE_VALUE = {"tts.mode"}        # nothing else is offered
 

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Annotated, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo
@@ -72,6 +73,12 @@ def _known_device(value: str) -> str:
     if not is_device(value):
         raise _refusal(value)
     return value
+
+
+def _full_path(folder: str) -> str:
+    if folder and not Path(folder).is_absolute():
+        raise _refusal(folder, "give the full path of a folder, such as D:\\Audiobooks")
+    return folder
 
 
 def can_open_models() -> bool:
@@ -164,6 +171,9 @@ class GenerationConfig(_Settings):
     narrator_voice_description: str = ""  # for NARRATOR and the one narrator of a converted book, instead of asking the LLM; "" = LLM
     # Reference clips designed per persona; the one whose speech matches its text best is kept
     persona_voice_takes: int = Field(default=3, ge=1, le=10)
+    # Describing the voices reads every line of each speaker, this many per LLM call; else only the lines around them
+    persona_from_all_lines: bool = True
+    persona_batch_size: int = Field(default=40, ge=1, le=200)
     temperature: float = Field(default=0.6, ge=0, le=2)
     top_p: float = Field(default=0.8, ge=0, le=1)
     top_k: int = Field(default=20, ge=0, le=200)
@@ -199,6 +209,11 @@ class ModelsConfig(_Settings):
     speech: Annotated[Literal["knyholos", "self"], AfterValidator(_openable)] = Field(default_factory=_default_place)
 
 
+class FilesConfig(_Settings):
+    # Where the copies of the finished files go: a full path, or "" for audiobooks/ in the data root
+    audiobook_folder: Annotated[str, AfterValidator(_full_path)] = ""
+
+
 class AppConfig(_Settings):
     # The book's language: for the prompts, the comparison with the book, the speaker checks, speech,
     # speech recognition and the reference clips
@@ -209,6 +224,7 @@ class AppConfig(_Settings):
     generation: GenerationConfig = Field(default_factory=dict)
     prompts: PromptConfig = Field(default_factory=dict)
     models: ModelsConfig = Field(default_factory=dict)
+    files: FilesConfig = Field(default_factory=dict)
 
 
 class ConfigError(ProjectFileError):

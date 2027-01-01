@@ -90,6 +90,7 @@ import tinyasr
 import tts
 import utils
 import voice_assets
+import voice_descriptions
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
 import script_check
 import script_stages
@@ -5496,6 +5497,23 @@ class ConfigStoreTests(unittest.TestCase):
             with self.subTest(model), self.assertRaises(ValueError):
                 config_store.AppConfig(models={model: "online"})
 
+    def test_the_audiobook_folder_is_a_full_path(self):
+        self.assertEqual(config_store.AppConfig().files.audiobook_folder, "")
+        for folder in ("", os.path.abspath(self.dir)):
+            self.assertEqual(config_store.save(self.path, {"files": {"audiobook_folder": folder}}).files.audiobook_folder, folder)
+        error = self._refused(config_store.save, self.path, {"files": {"audiobook_folder": "books"}})
+        self.assertEqual(error.problems, ["files.audiobook_folder: give the full path of a folder, such as D:\\Audiobooks"])
+
+    def test_the_settings_of_describing_the_voices(self):
+        generation = config_store.AppConfig().generation
+        self.assertEqual((generation.persona_from_all_lines, generation.persona_batch_size), (True, 40))
+        for size in (1, 200):
+            self.assertEqual(config_store.save(self.path, {"generation": {"persona_batch_size": size}}).generation.persona_batch_size, size)
+        for size in (0, 201):
+            with self.subTest(size=size):
+                error = self._refused(config_store.save, self.path, {"generation": {"persona_batch_size": size}})
+                self.assertEqual([p.split(":")[0] for p in error.problems], ["generation.persona_batch_size"])
+
     def test_the_folders_of_the_models_can_be_replaced(self):
         with mock.patch.dict(os.environ, {"KNYHOLOS_MODELS_DIR": "m", "KNYHOLOS_RUN_DIR": "r"}):
             self.assertEqual((paths.models_dir(), paths.run_dir()), (os.path.abspath("m"), os.path.abspath("r")))
@@ -5730,7 +5748,7 @@ class SettingsFileTests(unittest.TestCase):
         self.assertIn("fix or delete the file", str(utils.ProjectFileError("chunks.json", "x")))
 
     def test_config_section_that_is_not_an_object_is_damage(self):
-        for section in ("llm", "tts", "generation", "prompts", "models"):
+        for section in ("llm", "tts", "generation", "prompts", "models", "files"):
             for value in (b"[]", b"5", b'"x"') + ((b"null",) if section in ("llm", "tts") else ()):
                 with self.subTest(section=section, value=value):
                     self._write(b'{"%s": %s}' % (section.encode(), value))
@@ -19654,6 +19672,56 @@ class VoiceAssetTests(ProjectAppCase):
             self.assertEqual(run.returncode, 1, run.stderr.decode("utf-8", "replace"))
             self.assertIn("designed_voices/manifest.json is unreadable", run.stdout.decode("utf-8"))
         self.assertEqual((self.revisions(), self.tasks.tasks), ([], []))
+
+
+class VoiceDescriptionTests(ProjectAppCase):
+    """voice_descriptions.json: how each voice should sound and what its sample says."""
+
+    PERSONA = {"description": "Low and calm.", "voice_traits": "Male, 50.", "ref_text": "One."}
+
+    def test_what_the_user_wrote_and_what_the_model_wrote(self):
+        entry = voice_descriptions.by_model(self.PERSONA)
+        self.assertEqual(entry, {**self.PERSONA, "edited": False, "by_model": {"description": "Low and calm.", "ref_text": "One."}})
+        mine = voice_descriptions.edited(entry, "High.", "One.")
+        self.assertEqual((mine["description"], mine["edited"], mine["by_model"], mine["voice_traits"]),
+                         ("High.", True, entry["by_model"], "Male, 50."))
+        self.assertEqual(voice_descriptions.edited(mine, "Low and calm.", "One."), entry)
+        self.assertEqual(voice_descriptions.edited(None, "High.", "Two."),
+                         {"description": "High.", "ref_text": "Two.", "voice_traits": "", "edited": True, "by_model": None})
+
+    def test_a_voice_made_from_a_description_has_its_text_without_an_entry(self):
+        entry = voice_descriptions.by_model(self.PERSONA)
+        voice = {"type": "clone", "description": "Old.", "ref_text": "Two.", "character_style": "Female."}
+        self.assertEqual(voice_descriptions.text_of("A", {"A": entry}, {"A": voice}), entry)
+        self.assertEqual(voice_descriptions.text_of("A", {}, {"A": voice}),
+                         {"description": "Old.", "ref_text": "Two.", "voice_traits": "Female.", "edited": False, "by_model": None})
+        for voices in ({}, {"A": None}, {"A": {"type": "custom"}}, {"A": {"description": "Old."}}):
+            self.assertIsNone(voice_descriptions.text_of("A", {}, voices))
+
+    def test_they_belong_to_the_project(self):
+        with voice_descriptions.changed(self.root) as all_of_them:
+            all_of_them["A"] = voice_descriptions.by_model(self.PERSONA)
+        self.save("with")
+        self.upload()
+        self.assertEqual(voice_descriptions.read(self.root), {})
+        self.open("with")
+        self.assertEqual(list(voice_descriptions.read(self.root)), ["A"])
+
+    def test_a_change_that_raises_saves_nothing(self):
+        with self.assertRaises(KeyError), voice_descriptions.changed(self.root) as all_of_them:
+            all_of_them["A"] = voice_descriptions.by_model(self.PERSONA)
+            raise KeyError("A")
+        self.assertFalse(os.path.exists(os.path.join(self.root, voice_descriptions.FILE)))
+
+    def test_a_damaged_file_stops_no_backup_and_is_named(self):
+        for content in ("{", '{"A": 5}', '{"A": {"description": 5}}'):
+            with self.subTest(content):
+                with open(os.path.join(self.root, voice_descriptions.FILE), "w") as f:
+                    f.write(content)
+                with self.assertRaises(utils.ProjectFileError):
+                    voice_descriptions.read(self.root)
+                self.save("a", overwrite=True)
+                self.assertIn("voice_descriptions.json", self.request("GET", "/api/project/status").json()["error"])
 
 
 class ReferenceCheckTests(ProjectAppCase):

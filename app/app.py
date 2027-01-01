@@ -33,7 +33,7 @@ import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
                    load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
-                   read_progress_line, read_voices, save_narration, source_id, usable_lines)
+                   read_progress_line, read_voices, remove_with_retries, save_narration, source_id, usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import activity
@@ -52,6 +52,7 @@ import text_integrity
 import tinyasr
 import tts
 import voice_assets
+import voice_descriptions
 from character_guide import load_for
 from ref_check import reference_problems
 from runtime_stages import persona_stage, runtime_stage, server_stages
@@ -1543,10 +1544,11 @@ def _convert_upload(upload_path: str) -> str:
 
 def _clear_voices():
     """Another book: none of its speakers has a voice before the user, or persona generation, gives it one, also
-    when its name is that of a speaker of the book before. The clips and their library entries stay. Call it only
-    after the backup."""
+    when its name is that of a speaker of the book before; the descriptions of the voices go with them. The clips and
+    their library entries stay. Call it only after the backup."""
     if read_voices(VOICE_CONFIG_PATH):
         atomic_json_write({}, VOICE_CONFIG_PATH)
+    remove_with_retries(os.path.join(DATA_DIR, voice_descriptions.FILE))
 
 
 @app.post("/api/upload")
@@ -2801,6 +2803,7 @@ async def get_project_status():
         source = _current_source()
         load_for(DATA_DIR, source and source[1], config_store.load(CONFIG_PATH).generation.character_guide_section_chars > 0)
     for read in (lambda: config_store.load(CONFIG_PATH), lambda: read_voices(VOICE_CONFIG_PATH), read_guide,
+                 lambda: voice_descriptions.read(DATA_DIR),
                  lambda: read_json_object(project_manager.text_check_path), project_manager.confirmed_hearings,
                  project_manager.exports.read):
         try:
