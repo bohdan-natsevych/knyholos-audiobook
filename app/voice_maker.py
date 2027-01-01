@@ -39,7 +39,12 @@ def make(root, config, engine, speakers, job) -> dict:
             text = voice_descriptions.text_of(speaker, descriptions, at_start)
             voice = generate_personas.design_clip(root, engine, speaker, {"voice_traits": "", **text}, config, job.log)
             # CLAUDE CODE: A voice that the user chose or changed while this run worked stays.
-            made = _save(root, speaker, voice, at_start.get(speaker), speaker in first, job)
+            try:
+                made = _save(root, speaker, voice, at_start.get(speaker), speaker in first, job)
+            except Exception:
+                for clip in voice_assets.voice_files(voice):    # those of a voice that was saved stay
+                    voice_assets.delete_if_unused(root, clip)
+                raise
             result[made].append(speaker)
         except jobs.JobCancelled:
             raise jobs.JobCancelled(result)

@@ -20375,6 +20375,19 @@ class VoiceMakerTests(ProjectAppCase):
         self.assertNotIn("A", self.voices())
         self.assertEqual(self.orphans(), [])
 
+    def test_a_voice_that_cannot_be_saved_leaves_no_clip(self):
+        self.describe("A")
+        self.misheard = "Nothing like the text."     # so its takes are kept too
+        for what in ("a version", "a first voice"):
+            with self.subTest(what):
+                if what == "a first voice":
+                    self.no_voice("A")
+                before = self.voices()
+                with mock.patch.object(self.app.voice_maker, "atomic_json_write", side_effect=OSError("the disk is full")):
+                    job = self.create(["A"])
+                self.assertEqual((job.state, job.outputs["failed"]), ("failed", {"A": "the disk is full"}))
+                self.assertEqual((self.voices(), self.orphans()), (before, []))
+
     def test_create_needs_descriptions(self):
         def refused(speakers):
             reply = self.post_create(speakers)
