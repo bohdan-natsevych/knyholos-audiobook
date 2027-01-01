@@ -20388,6 +20388,22 @@ class VoiceMakerTests(ProjectAppCase):
                 self.assertEqual((job.state, job.outputs["failed"]), ("failed", {"A": "the disk is full"}))
                 self.assertEqual((self.voices(), self.orphans()), (before, []))
 
+    def test_a_take_that_cannot_be_heard_leaves_no_clip(self):
+        config_store.save(self.config, {"generation": {"persona_voice_takes": 2}})
+        self.describe("A")
+        self.no_voice("A")
+        heard = iter(["Nothing like the text."])     # the second take raises
+
+        def transcribe(*args, **kwargs):
+            try:
+                return next(heard)
+            except StopIteration:
+                raise RuntimeError("the speech recognition model cannot be loaded") from None
+        with mock.patch.object(ref_check, "transcribe", transcribe):
+            job = self.create(None)
+        self.assertEqual(job.outputs["failed"], {"A": "the speech recognition model cannot be loaded"})
+        self.assertEqual(self.orphans(), [])
+
     def test_create_needs_descriptions(self):
         def refused(speakers):
             reply = self.post_create(speakers)

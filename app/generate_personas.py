@@ -655,36 +655,37 @@ def _design_reference(engine, description, ref_text, route, takes=1, log=print):
 
     max_seconds, language = route.max_ref_seconds, route.language
     ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
-    candidates, rejected, too_long = [], [], 0
-    for take in range(1, max(1, int(takes)) + 1):
-        try:
+    candidates, rejected, made, too_long = [], [], [], 0
+    try:
+        for take in range(1, max(1, int(takes)) + 1):
             wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
-        except Exception:
-            _remove_files(rejected + [c["path"] for c in candidates])
-            raise
-        trim_silent_edges(wav_path)
-        seconds = audio_duration_seconds(wav_path)
-        if max_seconds is not None and seconds > max_seconds:
-            log(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
-            rejected.append(wav_path)
-            too_long += 1
-            ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
-            continue
-        problems = reference_problems(wav_path, ref_text, route)
-        if problems:
-            log(f"Take {take}: {'; '.join(problems)}.")
-            rejected.append(wav_path)
-            continue
-        heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
-        if not heard:
-            log(f"Take {take}: {seconds:.1f}s, no speech heard.")
-            rejected.append(wav_path)
-            continue
-        score = text_match(ref_text, heard, language)
-        log(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
-        candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
-        if score >= REF_MATCH_GOOD:
-            break
+            made.append(wav_path)
+            trim_silent_edges(wav_path)
+            seconds = audio_duration_seconds(wav_path)
+            if max_seconds is not None and seconds > max_seconds:
+                log(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
+                rejected.append(wav_path)
+                too_long += 1
+                ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
+                continue
+            problems = reference_problems(wav_path, ref_text, route)
+            if problems:
+                log(f"Take {take}: {'; '.join(problems)}.")
+                rejected.append(wav_path)
+                continue
+            heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
+            if not heard:
+                log(f"Take {take}: {seconds:.1f}s, no speech heard.")
+                rejected.append(wav_path)
+                continue
+            score = text_match(ref_text, heard, language)
+            log(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
+            candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
+            if score >= REF_MATCH_GOOD:
+                break
+    except Exception:
+        _remove_files(made)
+        raise
     if not candidates:
         _remove_files(rejected)
         if too_long and too_long == len(rejected):
