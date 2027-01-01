@@ -3071,7 +3071,7 @@ class RelabelRequest(BaseModel):
     new: str
     uids: LineUids      # the lines labelled `old` that the user saw
 
-def _takes_the_voice(old, new, uids, voices) -> bool:
+def _takes_the_voice(old, new, uids, voices, descriptions) -> bool:
     """Whether giving the lines `uids` of `old` the label `new` is a new name for `old`, which takes its voice along:
     no line keeps the label `old`, `new` is no speaker yet and has no voice, alias or description, and `old` has one of
     these or others use its voice."""
@@ -3082,7 +3082,6 @@ def _takes_the_voice(old, new, uids, voices) -> bool:
     if (not new or new == old or named - {line["uid"] for line in lines} or old not in speakers or new in speakers
             or any(line["speaker"] == old and line["uid"] not in named for line in lines)):
         return False
-    descriptions = voice_descriptions.read(DATA_DIR)
     if ((voices.get(new) or {}).get("alias_of") or routing.chosen_voice(new, voices)
             or voice_descriptions.text_of(new, descriptions, voices)):
         return False
@@ -3106,9 +3105,17 @@ async def relabel_speaker(request: RelabelRequest):
     from those of another book, which can have the same labels. A new name takes the voice along (_takes_the_voice)."""
     _require_lines_kept()
     old, new = request.old.strip(), request.new.strip()
-    voices = read_voices(VOICE_CONFIG_PATH)
-    moves = _takes_the_voice(old, new, request.uids, voices)
-    described = moves and old in voice_descriptions.read(DATA_DIR)
+    # CLAUDE CODE: The lines can be renamed without these two files: one that cannot be used is left as it is.
+    try:
+        voices = read_voices(VOICE_CONFIG_PATH)
+    except ProjectFileError:
+        voices = None
+    try:
+        descriptions = voice_descriptions.read(DATA_DIR)
+    except ProjectFileError:
+        descriptions = {}
+    moves = voices is not None and _takes_the_voice(old, new, request.uids, voices, descriptions)
+    described = moves and old in descriptions
     if moves:
         running = project_manager.jobs.active("persona", "voices")
         if running:
@@ -3137,7 +3144,7 @@ async def relabel_speaker(request: RelabelRequest):
             with _changed_descriptions() as descriptions:
                 descriptions.pop(old, None)
     return {"status": "ok", "changed": changed, "voice_moved": moves,
-            "voice_revision": project_manager.voices_revision()}
+            "voice_revision": None if voices is None else project_manager.voices_revision()}
 
 ## ── Projects ───────────────────────────────────────────────────
 

@@ -16208,6 +16208,30 @@ class ProjectApiTests(ProjectAppCase):
         with self.running("persona"):       # a relabel that moves no voice is not held up
             self.assertEqual(self.relabel("A", "B", [uid]).status_code, 200)
 
+    def text_of_file(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_relabel_goes_through_without_the_voices_file(self):
+        self.voices_of_a_and_its_alias()
+        uid = uid_at(self.pm, 0)
+        self.damage("voice_config.json", "[")
+        reply = self.relabel("A", "Д", [uid])
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"status": "ok", "changed": 1, "voice_moved": False, "voice_revision": None})
+        self.assertEqual(self.pm.line(uid)[1]["speaker"], "Д")
+        self.assertEqual(self.text_of_file(self.app.VOICE_CONFIG_PATH), "[")
+
+    def test_a_new_name_takes_the_voice_without_the_descriptions_file(self):
+        voices, _ = self.voices_of_a_and_its_alias()
+        path = os.path.join(self.root, voice_descriptions.FILE)
+        self.damage(voice_descriptions.FILE, "[")
+        reply = self.relabel("A", "Д", [uid_at(self.pm, 0)])
+        self.assertEqual((reply.status_code, reply.json().get("voice_moved")), (200, True), reply.text)
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH),
+                         {"Д": voices["A"], "B": voices["B"], "C": {"alias_of": "Д"}})
+        self.assertEqual(self.text_of_file(path), "[")
+
     def book_and_lines(self, book, texts):
         """A book with this text, and lines of A with these texts."""
         with open(os.path.join(self.root, "uploads", "x", "book.txt"), "w", encoding="utf-8") as f:

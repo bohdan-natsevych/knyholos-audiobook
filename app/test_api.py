@@ -16,6 +16,7 @@ change and delete what they find.
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import http.server
 import io
@@ -3423,7 +3424,7 @@ def test_exports_lists_current_and_outdated():
 
     def require(when, final, preview, download):
         listed = ok(get("/api/exports"))
-        found = {role: {kind: entry["current"] for kind, entry in entries.items()} for role, entries in listed.items()}
+        found = {role: {kind: entry["current"] for kind, entry in listed[role].items()} for role in ("final", "preview")}
         if found != {"final": final, "preview": preview}:
             raise TestFailure(f"Unexpected exports {when}: {listed}")
         assert_status(get("/api/export_audacity"), download, f"the download {when}")
@@ -4128,6 +4129,9 @@ def run_all_tests():
     run_test("get_audacity_export", test_get_audacity_export)
     run_test("listen_to_an_export_that_is_not_there", test_listen_to_an_export_that_is_not_there)
 
+    section("The new page")
+    run_new_page_tests()
+
     section("Generation (TTS/LLM)")
     run_test("generate_script", test_generate_script, requires_full=True)
     run_test("review_script", test_review_script, requires_full=True)
@@ -4136,12 +4140,183 @@ def run_all_tests():
     run_test("generate_batch_fast", test_generate_batch_fast, requires_full=True)
     run_test("cancel_batch", test_cancel_batch)
     run_test("export_audacity", test_export_audacity, requires_full=True)
+    run_test("a_voice_is_made_and_replaced_with_the_models", test_a_voice_is_made_and_replaced_with_the_models,
+             requires_full=True)
 
     section("Models")
     run_test("models", test_models)
     run_test("close_model_unknown", test_close_model_unknown)
     run_test("jobs_overview", test_jobs_overview)
     run_test("activity", test_activity)     # uploads a book of its own, so it comes last
+
+
+# ── The endpoints of the new page ───────────────────────────
+# CLAUDE CODE: On a server of their own with a book of one narrator, in this order.
+
+def ok(r):
+    assert_status(r, 200, r.request.url)
+    return r.json()
+
+
+def require_reply(r, keys):
+    """The reply `r`, which must be a 200 with these keys."""
+    data = ok(r)
+    if set(data) != set(keys):
+        raise TestFailure(f"Expected the keys {sorted(keys)} of {r.request.url}, got {json.dumps(data)[:300]}")
+    return data
+
+
+def require_refusal(r, status, reason=""):
+    assert_status(r, status, r.request.url)
+    if reason not in str(r.json()["detail"]):
+        raise TestFailure(f"{r.request.url}: expected the reason {reason!r}, got {r.json()}")
+
+
+def page_book(root):
+    require_refusal(get("/api/book"), 404, "No book is loaded.")
+    assert_status(upload_text(f"{TEST_PREFIX}page.txt", b"One two three. Four five."), 200)
+    book = require_reply(get("/api/book"), {"name", "source_id", "characters", "text"})
+    if book["text"] != "One two three. Four five." or book["characters"] != len(book["text"]):
+        raise TestFailure(f"Not the book: {book}")
+
+
+def page_live_script(root):
+    live = require_reply(get("/api/script/live"), {"stage", "book", "guide", "parts", "lines"})
+    if live["stage"] is not None or live["lines"]["rows"]:
+        raise TestFailure(f"Without a script: {live}")
+    generate_with_one_narrator("Olga")
+    if ok(get("/api/script/live", params={"run": live["lines"]["run"], "since": 0}))["stage"] is not None:
+        raise TestFailure("A script that is made already is not being made")
+
+
+def page_details(root):
+    details = require_reply(get("/api/project/details"),
+                            {"title", "author", "narrator", "year", "description", "chapter_per_line"})
+    if details["title"] != f"{TEST_PREFIX}page" or details["chapter_per_line"]:
+        raise TestFailure(f"Unexpected defaults: {details}")
+    changed = ok(put("/api/project/details", json={"author": "Anna"}))
+    if changed != {**details, "author": "Anna"}:
+        raise TestFailure(f"A partial change: {changed}")
+    assert_status(put("/api/project/details", json={"publisher": "x"}), 422)
+
+
+def page_descriptions(root):
+    require_refusal(post("/api/voices/create", json={"speakers": ["Olga"]}), 409, "has no description yet")
+    require_refusal(put("/api/voices/nobody/description", json={"description": "Deep.", "ref_text": "Hello."}), 404)
+    ok(post("/api/config", json={"language": "English", "generation": {"narrator_voice_description": "Deep."}}))
+    require_refusal(post("/api/voices/describe", json={"speakers": ["nobody"]}), 400, "nobody")
+    reply = post("/api/voices/describe", json={})
+    require_reply(reply, {"status", "job_id", "speakers", "backup"})
+    ended_job(reply)
+    described = require_reply(put("/api/voices/Olga/description",
+                                  json={"description": "Bright.", "ref_text": "Hello there."}), {"description"})
+    [card] = ok(get("/api/voices"))
+    if card["description"] != described["description"] or card["description"]["description"] != "Bright." \
+            or not card["description"]["edited"]:
+        raise TestFailure(f"The description is not read back: {card}")
+
+
+def page_versions(root):
+    require_refusal(post("/api/voices/Olga/version", json={"id": "x"}), 409)
+    require_refusal(delete("/api/voices/Olga/version", params={"id": "x"}), 409)
+    require_refusal(post("/api/voices/Olga/keep", json={"name": "Olga"}), 409, "has no voice of its own")
+    assert_status(post("/api/voice_design/sample", json={}), 422)
+    write_wav(os.path.join(root, "voice.wav"))
+    with open(os.path.join(root, "voice.wav"), "rb") as f:
+        reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
+    ok(post_voices({"Olga": {"type": "clone", "ref_audio": f"clone_voices/{reference['filename']}",
+                             "ref_text": "Hello."}}))
+    require_reply(post("/api/voices/Olga/keep", json={"name": "Olga"}), {"status", "voice_id"})
+
+
+def page_relabel(root):
+    uids = [line["uid"] for line in ok(get("/api/chunks"))]
+    require_refusal(post("/api/speakers/relabel", json={"old": "Olga", "new": "Vera", "uids": ["gone"]}), 409)
+    reply = require_reply(post("/api/speakers/relabel", json={"old": "Olga", "new": "Vera", "uids": uids}),
+                          {"status", "changed", "voice_moved", "voice_revision"})
+    names = [card["name"] for card in ok(get("/api/voices"))]
+    if not reply["voice_moved"] or names != ["Vera"] or reply["voice_revision"] != with_voices()["voice_revision"]:
+        raise TestFailure(f"The voice did not go with the name: {reply}, {names}")
+
+
+def page_put_back(root):
+    ok(post(line_url(0), json={"text": "One three. Four five."}))
+    [found] = ok(get("/api/text_check"))["discrepancies"]
+    if not found["can_put_back"]:
+        raise TestFailure(f"A lost word can be put back: {found}")
+    reply = require_reply(post("/api/text_check/put_back", json={"id": found["id"]}), {"uids", "text_check"})
+    if reply["text_check"]["discrepancies"]:
+        raise TestFailure(f"The word is still missing: {reply}")
+    require_refusal(post("/api/text_check/put_back", json={"id": "gone"}), 404)
+
+
+def page_check_again(root):
+    job = ended_job(post("/api/check_clips", json={"again": True}))
+    if job["outputs"]["checked"] != 0:
+        raise TestFailure(f"There is no clip to check: {job['outputs']}")
+    assert_status(post("/api/check_clips", json={"again": "perhaps"}), 422)
+
+
+def page_exports(root):
+    listed = require_reply(get("/api/exports"), {"final", "preview", "folder", "can_open_folder"})
+    folder = os.path.join(root, "audiobooks")
+    if os.path.realpath(listed["folder"]) != os.path.realpath(folder) or not isinstance(listed["can_open_folder"], bool):
+        raise TestFailure(f"Unexpected folder: {listed}")
+    require_refusal(get("/api/exports/final/audacity/download"), 404, "make it again")
+    ok(post_voices({"Vera": RYAN}))
+    render_without_tts(root)
+    ended_job(post("/api/export_audacity", json={}))
+    entry = ok(get("/api/exports"))["final"]["audacity"]
+    if entry["folder_problem"] or entry["saved_as"] != os.path.join(listed["folder"], entry["file_name"]) \
+            or not os.path.isfile(entry["saved_as"]):
+        raise TestFailure(f"No copy in the folder: {entry}")
+    download = get("/api/exports/final/audacity/download")
+    assert_status(download, 200)
+    if "attachment" not in download.headers["content-disposition"]:
+        raise TestFailure(f"Not a download: {download.headers}")
+
+
+NEW_PAGE_TESTS = (page_book, page_live_script, page_details, page_descriptions, page_versions, page_relabel,
+                  page_put_back, page_check_again, page_exports)
+
+
+def run_new_page_tests():
+    global BASE_URL
+    shared_url = BASE_URL
+    process, BASE_URL, root = start_test_server(None)
+    try:
+        for test in NEW_PAGE_TESTS:
+            run_test(test.__name__, functools.partial(test, root))
+    finally:
+        BASE_URL = shared_url
+        stop_server(process)
+        remove_data_root(root)
+
+
+def test_a_voice_is_made_and_replaced_with_the_models():
+    """Describe (LLM), create, a second version and its use (voice design), each as a job."""
+    assert_status(upload_text(f"{TEST_PREFIX}made.txt", b"The old house stood alone. Nobody came there."), 200)
+    generate_with_one_narrator("Olga")
+    ok(post("/api/project/narration", json={"mode": "multi"}))
+    ended_job(post("/api/voices/describe", json={"speakers": ["Olga"]}), timeout=FULL_JOB_SECONDS)
+
+    def card():
+        return next(card for card in ok(get("/api/voices")) if card["name"] == "Olga")
+
+    ended_job(post("/api/voices/create", json={"speakers": ["Olga"]}), timeout=FULL_JOB_SECONDS)
+    first = card()["config"]["ref_audio"]
+    ended_job(post("/api/voices/create", json={"speakers": ["Olga"]}), timeout=FULL_JOB_SECONDS)
+    version = card()["version"]
+    if not version or card()["config"]["ref_audio"] != first:
+        raise TestFailure(f"Expected a version beside the voice: {card()}")
+    ok(post("/api/voices/Olga/version", json={"id": version["id"]}))
+    if card()["version"] or card()["config"]["ref_audio"] == first:
+        raise TestFailure(f"The version did not become the voice: {card()}")
+    sample = ended_job(post("/api/voice_design/sample", json={"description": "A calm voice.",
+                                                              "sample_text": "Good evening."}),
+                       timeout=FULL_JOB_SECONDS)
+    if not sample["outputs"].get("audio_url"):
+        raise TestFailure(f"No sample: {sample['outputs']}")
 
 
 # ── Cleanup ──────────────────────────────────────────────────

@@ -22,21 +22,22 @@ from harness import EN_BOOK, RU_BOOK, App, in_use, run_cases, until
 LINES = r"chunks\.json|text_check\.json"
 CLIPS = r"voicelines/.+"
 VOICES = r"voice_config\.json"
+DESCRIPTIONS = r"voice_descriptions\.json"
 LIBRARY = r"(designed_voices|clone_voices)/.+"      # of the app, whatever project is open
 AUTO = r"projects/auto-[\d-]+/.+"                   # a backup, and the oldest that it pushes out
 SCRIPT = r"annotated_script\.json|script_sources\.json|script_progress\.json|\.stage_run\.json"
 # What a saved project holds and an open replaces: the lines and everything that was made from them, the voices with the
 # clips they name, the book, and the settings.
-PROJECT = "|".join([LINES, CLIPS, VOICES, SCRIPT, r"exports/.+|state\.json|config\.json|recognition_variants\.json"
+PROJECT = "|".join([LINES, CLIPS, VOICES, DESCRIPTIONS, SCRIPT, r"exports/.+|state\.json|config\.json|recognition_variants\.json"
                     r"|character_guide\.json|review_\w+\.json|persona_\w+\.json|persona_refs/.+|m4b_cover\.jpg"])
 # {operation: the files that it may write, change or delete}
 MAY_CHANGE = {
-    "upload": rf"uploads/.+|state\.json|recognition_variants\.json|exports/.+|{VOICES}|{AUTO}",
+    "upload": rf"uploads/.+|state\.json|recognition_variants\.json|exports/.+|{VOICES}|{DESCRIPTIONS}|{AUTO}",
     "script": rf"{SCRIPT}|{LINES}|state\.json|{AUTO}",       # state.json has the narration mode
     "voices": f"{VOICES}|{LIBRARY}",
     "edit": LINES,
     "render": f"{LINES}|{CLIPS}",
-    "export": rf"exports/.+|{LINES}",
+    "export": rf"exports/.+|audiobooks/.+|{LINES}",      # audiobooks/: the copy of the export
     "settings": r"config\.json",
     "save": r"projects/{name}/.+",
     "open": f"{PROJECT}|{LIBRARY}|uploads/.+|{AUTO}",
@@ -98,7 +99,7 @@ def compare(check, what, app, expected):
 
 
 # What a project holds besides the lines, voices and exports. The app makes these in runs that a case does not do.
-EXTRA_FILES = ("recognition_variants.json", "character_guide.json", "persona_lines.json", "persona_progress.json",
+EXTRA_FILES = ("recognition_variants.json", "character_guide.json", "voice_descriptions.json", "persona_lines.json", "persona_progress.json",
                "persona_refs/NARRATOR.json", "review_progress.json", "review_result.json", "m4b_cover.jpg")
 
 
@@ -108,7 +109,9 @@ def extras(app):
     book = os.path.basename(app.json("state.json")["input_file_path"])
     source = app.get("/api/config")["source_id"]
     os.makedirs(app.path("persona_refs"), exist_ok=True)
-    content = {"recognition_variants.json": {"KR-7": [book]}, "character_guide.json": {"source_id": source, "guide": [{"label": book}]}}
+    texts = {"description": book, "ref_text": book, "voice_traits": "", "edited": True, "by_model": None}
+    content = {"recognition_variants.json": {"KR-7": [book]}, "character_guide.json": {"source_id": source, "guide": [{"label": book}]},
+               "voice_descriptions.json": {"NARRATOR": texts}}
     for rel in EXTRA_FILES[:-1]:
         app.write(rel, json.dumps(content.get(rel, {"of": f"{rel} of {book}"}), ensure_ascii=False).encode())
     cover = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0x{hashlib.sha256(book.encode()).hexdigest()[:6]}:s=64x64",
@@ -738,7 +741,13 @@ BY_DESIGN = {       # requests that are about the project that is open, whicheve
     "POST /api/voice_design/preview": "the library", "POST /api/voice_design/save": "the library",
     "PUT /api/voice_design/{voice_id}": "the library", "DELETE /api/voice_design/{voice_id}": "the library",
     "POST /api/clone_voices/upload": "the library", "DELETE /api/clone_voices/{voice_id}": "the library",
-    "POST /api/unload": "the models", "POST /api/models/{model_id}/close": "the models"}
+    "POST /api/unload": "the models", "POST /api/models/{model_id}/close": "the models",
+    "POST /api/voices/describe": "the descriptions, after a backup when they are replaced",
+    "PUT /api/voices/{speaker}/description": "the texts of a speaker of the open project",
+    "POST /api/voices/create": "voices from the descriptions: a voice that is there stays",
+    "POST /api/voices/{speaker}/keep": "the library", "POST /api/voice_design/sample": "the library",
+    "PUT /api/project/details": "the details of the audiobook, like its cover",
+    "POST /api/files/open_folder": "a folder of this PC"}
 
 
 def stale_tab(check, fakes, work):
@@ -771,6 +780,7 @@ def stale_tab(check, fakes, work):
     app.get("/api/text_check")      # the first one writes its file
     voices = app.json("voice_config.json")      # a reference of B whose text waits for the user, as the one of A did
     voices["NARRATOR"]["ref_check"] = {"ref_audio": voices["NARRATOR"]["ref_audio"], "best": 0, "takes": []}
+    voices["NARRATOR"]["version"] = {"id": "of-b", "ref_audio": voices["NARRATOR"]["ref_audio"], "ref_text": "B."}
     app.write("voice_config.json", json.dumps(voices, ensure_ascii=False).encode())
     speakers = {line["speaker"] for line in app.lines()}
     check("a label that both books have", "NARRATOR" in speakers, True)
@@ -799,6 +809,9 @@ def stale_tab(check, fakes, work):
         "POST /api/save_voice_config": ("/api/save_voice_config", voices, "voices_changed"),
         "POST /api/voices/{speaker}/ref_check": ("/api/voices/NARRATOR/ref_check",
                                                  {"take": 0, "use": "heard", "ref_audio": "designed_voices/a.wav"}, "voices_changed"),
+        "POST /api/voices/{speaker}/version": ("/api/voices/NARRATOR/version", {"id": "of-a"}, "voices_changed"),
+        "DELETE /api/voices/{speaker}/version": ("/api/voices/NARRATOR/version?id=of-a", None, "voices_changed"),
+        "POST /api/text_check/put_back": ("/api/text_check/put_back", {"id": difference[0]}, (404, "There is no text discrepancy")),
         "POST /api/generate_script": ("/api/generate_script", {"source_id": source, "only_failed": False},
                                      (409, "The book changed since it was selected")),
         "POST /api/jobs/{job_id}/cancel": (f"/api/jobs/{job}/cancel", None, (200, '"status":"ended"'))}

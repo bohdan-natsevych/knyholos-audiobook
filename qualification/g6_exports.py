@@ -547,7 +547,8 @@ def case_hearing_down(check, fakes, work):
 
 PROJECT = ("state.json", "chunks.json", "annotated_script.json", "voice_config.json", "script_sources.json",
            "text_check.json", "review_result.json", "character_guide.json", "persona_lines.json",
-           "persona_progress.json", "recognition_variants.json", "uploads", "voicelines", "designed_voices",
+           "persona_progress.json", "recognition_variants.json", "voice_descriptions.json", "uploads", "voicelines",
+           "designed_voices",
            "clone_voices", "persona_refs", "exports")
 
 
