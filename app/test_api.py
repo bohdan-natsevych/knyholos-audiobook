@@ -444,6 +444,51 @@ def test_invalid_config_post_422():
         raise TestFailure("A refused save changed the settings")
 
 
+def test_server_url_settings_require_http_or_https():
+    original = get("/api/config").json()
+    bad_urls = (
+        "file:///etc/hosts", "ftp://user:SECRET_BAD@127.0.0.1/x", "data:text/plain,hi",
+        "http://", "http:///v1", "http:127.0.0.1:8080", "", "   ",
+        "http://127.0.0.1:8080/v1\r\nX-Test: 1", "http://127.0.0.1:8080/v 1", "http://127.0.0.1:0",
+    )
+    fields = (
+        ("llm.base_url", lambda u: {"llm": {"base_url": u}}),
+        ("tts.url", lambda u: {"tts": {"url": u}}),
+        ("tts.drama3_url", lambda u: {"tts": {"drama3_url": u}}),
+        ("tts.voice_design_url", lambda u: {"tts": {"voice_design_url": u}}),
+    )
+    for name, make_body in fields:
+        for bad in bad_urls:
+            for path in ("/api/config", "/api/config/impact"):
+                r = post(path, json=make_body(bad))
+                assert_status(r, 422, f"{path} {name}={bad!r}")
+                problems = r.json().get("problems")
+                if [p.split(":")[0] for p in problems or []] != [name]:
+                    raise TestFailure(f"{path}: expected {name} problem, got {r.text}")
+                if "SECRET_BAD" in r.text:
+                    raise TestFailure(f"{path}: rejected URL secret leaked: {r.text}")
+    if get("/api/config").json() != original:
+        raise TestFailure("A refused URL save changed the settings")
+
+    try:
+        r = post("/api/config", json={
+            "llm": {"base_url": "  HTTP://[::1]:8000/v1  "},
+            "tts": {"url": "HTTPS://127.0.0.1:7860", "drama3_url": "http://[::1]:8035",
+                    "voice_design_url": "https://[::1]:8036"},
+        })
+        assert_status(r, 200)
+        saved = get("/api/config").json()
+        if saved["llm"]["base_url"] != "HTTP://[::1]:8000/v1":
+            raise TestFailure(f"Whitespace-stripped IPv6 HTTP URL not saved cleanly: {saved['llm']['base_url']!r}")
+        if saved["tts"]["drama3_url"] != "http://[::1]:8035":
+            raise TestFailure(f"IPv6 drama3_url not persisted: {saved['tts']['drama3_url']!r}")
+    finally:
+        assert_status(post("/api/config", json={
+            "llm": {"base_url": original["llm"]["base_url"]},
+            "tts": {k: original["tts"][k] for k in ("url", "drama3_url", "voice_design_url")},
+        }), 200)
+
+
 def test_invalid_config_file_409():
     """CLAUDE CODE: A config.json of another version: the answer has what the Settings page needs to save it again."""
     require_local()
@@ -891,6 +936,108 @@ def test_readiness():
         raise TestFailure(f"Nothing says that the server was not asked: {installed.json()}")
     if all_checks.json()["checks"][0]["ok"]:
         raise TestFailure(f"A server that does not run is ready: {all_checks.json()}")
+
+
+def test_readiness_redacts_credentials_and_refuses_file_config():
+    """Readiness refuses hand-edited file:// configs, redacts URL creds/query/fragment, and omits Authorization on /health."""
+    original = get("/api/config").json()
+    before_bytes = read(shared["config_path"]) if shared["local"] and os.path.exists(shared["config_path"]) else None
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append((self.path, self.headers.get("Authorization")))
+            body = json.dumps({"object": "list", "data": [{"id": "test-model"}]}).encode() if "/models" in self.path else b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        if shared["local"]:
+            fake_dir = tempfile.mkdtemp(prefix="knyholos-file-url-")
+            try:
+                with open(os.path.join(fake_dir, "health"), "w", encoding="utf-8") as f:
+                    f.write("{}")
+                with open(os.path.join(fake_dir, "models"), "w", encoding="utf-8") as f:
+                    json.dump({"data": [{"id": "test-model"}]}, f)
+                file_url = "file:///" + fake_dir.replace("\\", "/").lstrip("/")
+                with open(shared["config_path"], "wb") as f:
+                    f.write(json.dumps({"llm": {"base_url": file_url, "model_name": "test-model"}}).encode())
+                assert_status(get("/api/readiness?features=llm"), 409, "hand-edited file:// config must be refused")
+                cfg_r = get("/api/config")
+                assert_status(cfg_r, 409)
+                if [p.split(":")[0] for p in cfg_r.json().get("problems", [])] != ["llm.base_url"]:
+                    raise TestFailure(f"Expected llm.base_url problem, got {cfg_r.text}")
+            finally:
+                shutil.rmtree(fake_dir, ignore_errors=True)
+                if before_bytes is None:
+                    if os.path.exists(shared["config_path"]):
+                        os.remove(shared["config_path"])
+                else:
+                    with open(shared["config_path"], "wb") as f:
+                        f.write(before_bytes)
+
+        # Unreachable server with embedded credentials, query, and fragment
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            closed_port = closed.getsockname()[1]
+            assert_status(post("/api/config", json={
+                "llm": {
+                    "base_url": f"https://user:SUPERSECRET@127.0.0.1:{closed_port}/v1?api_key=LEAKED123#fragtok",
+                    "api_key": "MYBEARER", "model_name": "test-model",
+                },
+                "tts": {
+                    "clone_engine": "drama3",
+                    "drama3_url": f"http://user:SUPERSECRET@127.0.0.1:{closed_port}?api_key=LEAKED123#fragtok",
+                },
+            }), 200)
+            r_unreach = get("/api/readiness?features=llm&features=drama3")
+            assert_status(r_unreach, 200)
+            body_unreach = r_unreach.text
+            for secret in ("user:", "SUPERSECRET", "api_key=", "LEAKED123", "fragtok"):
+                if secret in body_unreach:
+                    raise TestFailure(f"Unreachable readiness leaked {secret!r}: {body_unreach}")
+            if f"http://127.0.0.1:{closed_port}" not in body_unreach:
+                raise TestFailure(f"Expected redacted drama3 URL in {body_unreach}")
+
+        # Reachable server with embedded credentials, query, and fragment
+        assert_status(post("/api/config", json={
+            "llm": {
+                "base_url": f"http://user:SUPERSECRET@127.0.0.1:{port}/v1?api_key=LEAKED123#fragtok",
+                "api_key": "MYBEARER", "model_name": "test-model",
+            },
+        }), 200)
+        r_reach = get("/api/readiness?features=llm")
+        assert_status(r_reach, 200)
+        body_reach = r_reach.text
+        for secret in ("user:", "SUPERSECRET", "api_key=", "LEAKED123", "fragtok"):
+            if secret in body_reach:
+                raise TestFailure(f"Reachable readiness leaked {secret!r}: {body_reach}")
+        llm_checks = {c["name"]: c for c in r_reach.json()["checks"]}
+        if llm_checks.get("llm: imports", {}).get("ok"):
+            if not llm_checks["llm: server"]["ok"] or f"http://127.0.0.1:{port}/v1" not in llm_checks["llm: server"]["detail"]:
+                raise TestFailure(f"Unexpected reachable LLM check: {llm_checks}")
+            if ("/health", None) not in asked:
+                raise TestFailure(f"Expected /health without Authorization header, saw: {asked}")
+            if any(path == "/health" and auth is not None for path, auth in asked):
+                raise TestFailure(f"Authorization header was sent on /health: {asked}")
+            if ("/v1/models?api_key=LEAKED123", "Bearer MYBEARER") not in asked:
+                raise TestFailure(f"Expected /v1/models with Bearer auth, saw: {asked}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        post("/api/config", json={
+            "llm": original["llm"],
+            "tts": {k: original["tts"][k] for k in ("clone_engine", "drama3_url")},
+        })
 
 
 # ── Section: Fresh instance ─────────────────────────────────
@@ -3846,6 +3993,7 @@ def run_all_tests():
     run_test("save_pause_config_roundtrip", test_save_pause_config_roundtrip)
     run_test("minimal_config_round_trip", test_minimal_config_round_trip)
     run_test("invalid_config_post_422", test_invalid_config_post_422)
+    run_test("server_url_settings_require_http_or_https", test_server_url_settings_require_http_or_https)
     run_test("invalid_config_file_409", test_invalid_config_file_409)
     run_test("save_config_keeps_unsent_settings", test_save_config_keeps_unsent_settings)
     run_test("save_review_batch_size_roundtrip", test_save_review_batch_size_roundtrip)
@@ -3869,6 +4017,8 @@ def run_all_tests():
     run_test("system_stats", test_system_stats)
     run_test("runtime", test_runtime)
     run_test("readiness", test_readiness)
+    run_test("readiness_redacts_credentials_and_refuses_file_config",
+             test_readiness_redacts_credentials_and_refuses_file_config)
 
     section("Fresh instance")
     run_test("fresh_config_has_no_current_file", test_fresh_config_has_no_current_file)

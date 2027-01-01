@@ -38,6 +38,7 @@ import tracemalloc
 import types
 import unicodedata
 import unittest
+import urllib.error
 import urllib.parse
 import weakref
 import zipfile
@@ -5651,6 +5652,56 @@ class ConfigStoreTests(unittest.TestCase):
             config_store.save(self.path, {"language": "English"})
         self.assertEqual((self._bytes(), os.listdir(self.dir)), (before, ["config.json"]))
 
+    def test_server_urls_require_http_or_https_with_host(self):
+        self._write({})
+        invalid_urls = (
+            "file:///etc/hosts", "FILE:///C:/Windows/win.ini", "ftp://user:sk-URLSECRET@127.0.0.1/x",
+            "data:text/plain,hello", "gopher://127.0.0.1:70", "http://", "https://", "http:///v1",
+            "http:127.0.0.1:8080", "http://user:sk-URLSECRET@", "http://:8080", "", "   ",
+            "http://127.0.0.1:8080/v1\r\nX-Injected: 1", "\nhttp://127.0.0.1:8080/v1",
+            "http://127.0.0.1:8080/v1\t", "http://127.0.0.1:8080/v1\x00", "http://127.0.0.1:8080/v1\x7f",
+            "http://127.0.0.1:8080/v 1", "http://evil.com\\@127.0.0.1:8080/v1",
+            "http://127.0.0.1:0/v1", "http://127.0.0.1:65536/v1", "http://127.0.0.1:abc/v1",
+            "http://[::1", "http://[not-ipv6]/v1",
+        )
+        for field_name, make_partial in (
+                ("llm.base_url", lambda u: {"llm": {"base_url": u}}),
+                ("tts.url", lambda u: {"tts": {"url": u}}),
+                ("tts.drama3_url", lambda u: {"tts": {"drama3_url": u}}),
+                ("tts.voice_design_url", lambda u: {"tts": {"voice_design_url": u}})):
+            for bad in invalid_urls:
+                with self.subTest(field=field_name, url=bad):
+                    error = self._refused(config_store.save, self.path, make_partial(bad))
+                    self.assertIsInstance(error, config_store.InvalidSettings)
+                    self.assertEqual([p.split(":")[0] for p in error.problems], [field_name])
+                    self.assertNotIn("sk-URLSECRET", "".join(traceback.format_exception(error)))
+                    self.assertNotIn("sk-URLSECRET", str(error.problems))
+
+        # Hand-edited config.json with file:// fails load() and restores default in error.usable
+        self._write({"llm": {"base_url": "file:///etc/hosts", "model_name": "kept"},
+                     "tts": {"drama3_url": "ftp://127.0.0.1/x", "pause_same_speaker_ms": 11}})
+        error = self._refused(config_store.load, self.path)
+        self.assertEqual(sorted(p.split(":")[0] for p in error.problems), ["llm.base_url", "tts.drama3_url"])
+        self.assertEqual(error.usable.llm.base_url, "http://127.0.0.1:8080/v1")
+        self.assertEqual(error.usable.llm.model_name, "kept")
+        self.assertEqual(error.usable.tts.drama3_url, "http://127.0.0.1:8035")
+        self.assertEqual(error.usable.tts.pause_same_speaker_ms, 11)
+
+        # Valid URLs: defaults, uppercase scheme, IPv6, leading/trailing spaces, credentials+query
+        self._write({})
+        saved = config_store.save(self.path, {
+            "llm": {"base_url": "  HTTP://[::1]:8000/v1  "},
+            "tts": {
+                "url": "HTTPS://LOCALHOST:7860",
+                "drama3_url": "http://[2001:db8::1]:8035",
+                "voice_design_url": "https://user:pass@127.0.0.1:8036/sub?token=abc#frag",
+            },
+        })
+        self.assertEqual(saved.llm.base_url, "HTTP://[::1]:8000/v1")
+        self.assertEqual(saved.tts.url, "HTTPS://LOCALHOST:7860")
+        self.assertEqual(saved.tts.drama3_url, "http://[2001:db8::1]:8035")
+        self.assertEqual(saved.tts.voice_design_url, "https://user:pass@127.0.0.1:8036/sub?token=abc#frag")
+
 
 class SettingsFileTests(unittest.TestCase):
     """config.json and voice_config.json: a missing file means defaults, a damaged one is an error."""
@@ -6896,6 +6947,25 @@ class Drama3ClientTests(unittest.TestCase):
         self.server.status, self.server.reply = 200, None
         self.client.probe_reference(self.ref, "Текст.")
 
+    def test_non_http_url_is_refused_and_credentials_redacted(self):
+        secret_file = os.path.join(self.dir, "secret.txt")
+        with open(secret_file, "wb") as f:
+            f.write(b"RIFFfakewavdata")
+        file_url = "file:///" + self.dir.replace("\\", "/").lstrip("/")
+        for bad in (file_url, "ftp://127.0.0.1/x", "data:text/plain,hi", "http://"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "invalid"):
+                drama3_tts.Drama3Client(bad, "drama-3").synthesize("Да.", self.ref, "Текст.", 1, self._out())
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        client = drama3_tts.Drama3Client(f"http://user:SUPERSECRET@127.0.0.1:{port}?api_key=LEAKED#frag", "drama-3")
+        with self.assertRaises(drama3_tts.Drama3NoAnswer) as caught:
+            client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+        msg = str(caught.exception)
+        self.assertIn(f"http://127.0.0.1:{port}", msg)
+        for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
+            self.assertNotIn(leak, msg)
+
 
 class VoiceDesignClientTests(unittest.TestCase):
     def setUp(self):
@@ -6959,6 +7029,26 @@ class VoiceDesignClientTests(unittest.TestCase):
             t.join()
         self.assertEqual(len(self.server.bodies), 3)
         self.assertEqual(self.server.max_active, 1)
+
+    def test_non_http_url_is_refused_and_credentials_redacted(self):
+        file_url = "file:///" + self.dir.replace("\\", "/").lstrip("/")
+        for bad in (file_url, "ftp://127.0.0.1/x", "data:text/plain,hi", "http://"):
+            with self.subTest(bad=bad):
+                client = audiocpp_design.DesignClient(bad, "voice-design")
+                with self.assertRaisesRegex(audiocpp_design.DesignError, "invalid"):
+                    client.check()
+                with self.assertRaisesRegex(audiocpp_design.DesignError, "invalid"):
+                    client.design("Male.", "Текст.", "Russian", 1, self.out)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        client = audiocpp_design.DesignClient(f"http://user:SUPERSECRET@127.0.0.1:{port}?api_key=LEAKED#frag", "voice-design")
+        with self.assertRaises(audiocpp_design.DesignError) as caught:
+            client.check()
+        msg = str(caught.exception)
+        self.assertIn(f"http://127.0.0.1:{port}", msg)
+        for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED", "frag"):
+            self.assertNotIn(leak, msg)
 
 
 class _FakeCuda:
@@ -13358,7 +13448,9 @@ class ProjectApiTests(ProjectAppCase):
         self.assertIn("2 GPUs", two["detail"])
         hidden = self.runtime([(8080, None)])["llm"]
         self.assertEqual((hidden["process"], hidden["device"]), (None, None))
-        self.assertIsNone(self.runtime([(8080, 11)], llm="no address")["llm"]["process"])
+        self.assertIsNone(self.app.server_stages({"llm": "no address"})["llm"]["process"])
+        utils.atomic_json_write({"llm": {"base_url": "no address"}}, self.config)
+        self.assertEqual(self.request("GET", "/api/runtime").status_code, 409)
         missing = self.runtime(device="cuda:3")["tts"]
         self.assertIsNone(missing["device"])
         self.assertIn("cuda:0 (Card 0)", missing["detail"])
@@ -23137,6 +23229,240 @@ class ReadinessTests(ProjectAppCase):
                     "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "tinyasr"],
                     "render": ["drama3", "tinyasr"], "checks": ["tinyasr"], "export": ["export"]})
         self.assertEqual(seen, set(readiness.FEATURES))
+
+    def test_safe_url_helper(self):
+        cases = (
+            ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1"),
+            ("HTTP://LOCALHOST:8080/v1", "http://localhost:8080/v1"),
+            ("https://user:SUPERSECRET@127.0.0.1:8443/v1?api_key=LEAKED123#frag", "https://127.0.0.1:8443/v1"),
+            ("https://user:SUPERSECRET@[2001:db8::1]:8443/v1?api_key=LEAKED123#frag", "https://[2001:db8::1]:8443/v1"),
+            ("http://[::1]:8000/v1", "http://[::1]:8000/v1"),
+            ("http://[::1]/v1?tok=secret#sec", "http://[::1]/v1"),
+            ("file:///etc/hosts", "<invalid URL>"),
+            ("ftp://user:SECRET@127.0.0.1/pub", "<invalid URL>"),
+            ("http://user:SECRET@:badport", "<invalid URL>"),
+            ("http://user:SECRET@[::1", "<invalid URL>"),
+            (None, "<invalid URL>"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(readiness._safe_url(raw), expected)
+
+    def test_file_url_is_refused_in_config_and_directly(self):
+        fake_llm = os.path.join(self.root, "fake_llm")
+        os.makedirs(fake_llm)
+        with open(os.path.join(fake_llm, "health"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        with open(os.path.join(fake_llm, "models"), "w", encoding="utf-8") as f:
+            json.dump({"data": [{"id": "qwen4"}]}, f)
+        file_url = "file:///" + fake_llm.replace("\\", "/").lstrip("/")
+
+        # Hand-edited config.json containing file:// is rejected before urlopen
+        utils.atomic_json_write({"language": "English", "llm": {"base_url": file_url, "model_name": "qwen4"}}, self.config)
+        self.assertEqual(self.request("GET", "/api/readiness?features=llm").status_code, 409)
+
+        # Direct _check_server call also refuses non-http(s) URLs before any I/O
+        for bad in (file_url, "ftp://127.0.0.1/x", "data:text/plain,hi", "http://", "http://127.0.0.1:8080/v1\r\nX: 1"):
+            found = []
+            ok = readiness._check_server(
+                lambda name, problem, detail: found.append((name, problem, detail)) or (problem is None),
+                "llm", bad, "qwen4", "secret")
+            self.assertFalse(ok, bad)
+            self.assertIn("invalid", found[0][1])
+            self.assertNotIn("fake_llm", found[0][1])
+
+    def test_credentials_query_and_fragment_are_redacted_across_all_paths(self):
+        port = urllib.parse.urlsplit(self.url).port
+        secret_url = f"http://user:SUPERSECRET@127.0.0.1:{port}/v1?api_key=LEAKED123#fragtok"
+        expected_safe = f"http://127.0.0.1:{port}/v1"
+
+        def assert_clean(text):
+            for leak in ("user:", "SUPERSECRET", "api_key=", "LEAKED123", "fragtok"):
+                self.assertNotIn(leak, text)
+
+        # 1. Reachable (ok=True)
+        utils.atomic_json_write({
+            "language": "English",
+            "llm": {"base_url": secret_url, "api_key": "secret", "model_name": "qwen4"},
+            "tts": {"drama3_url": self.url, "voice_design_url": self.url},
+        }, self.config)
+        self.asked.clear()
+        ready, failed, passed = self.ready("llm")
+        self.assertEqual((ready, failed), (True, {}))
+        self.assertEqual(passed["llm: server"], f"qwen4 at {expected_safe}")
+        assert_clean(json.dumps(passed))
+        self.assertIn(("/health", None), self.asked)
+        self.assertFalse(any(path == "/health" and auth is not None for path, auth in self.asked))
+        self.assertIn(("/v1/models?api_key=LEAKED123", "Bearer secret"), self.asked)
+
+        # 2. Wrong model offered
+        self.models = ["other-model"]
+        ready, failed, _ = self.ready("llm")
+        self.assertFalse(ready)
+        self.assertIn(expected_safe, failed["llm: server"])
+        assert_clean(failed["llm: server"])
+
+        # 3. HTTPError (503 on /health, and 401 on /v1/models with e.url containing query)
+        self.models, self.health = ["qwen4"], 503
+        ready, failed, _ = self.ready("llm")
+        self.assertFalse(ready)
+        self.assertIn(f"HTTP 503 for http://127.0.0.1:{port}/health", failed["llm: server"])
+        assert_clean(failed["llm: server"])
+
+        def models_401(req, timeout=None):
+            if "/models" in req.full_url:
+                raise urllib.error.HTTPError(
+                    f"http://user:SUPERSECRET@127.0.0.1:{port}/v1/models?api_key=LEAKED123#fragtok",
+                    401, "Unauthorized", {}, None,
+                )
+            return io.BytesIO(b"{}")
+
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = models_401
+        with mock.patch.object(readiness, "http_opener", return_value=fake_opener):
+            found = []
+            readiness._check_server(
+                lambda name, problem, detail: found.append((problem, detail)) or (problem is None),
+                "llm", secret_url, "qwen4", "secret",
+            )
+        self.assertIn(f"HTTP 401 for http://127.0.0.1:{port}/v1/models", found[0][0])
+        assert_clean(found[0][0])
+
+        # 4. Non-JSON response on /models (ValueError path)
+        fake_opener.open.side_effect = lambda req, timeout=None: io.BytesIO(b"{}" if "/health" in req.full_url else b"not json")
+        with mock.patch.object(readiness, "http_opener", return_value=fake_opener):
+            found = []
+            readiness._check_server(
+                lambda name, problem, detail: found.append((problem, detail)) or (problem is None),
+                "llm", secret_url, "qwen4", "secret",
+            )
+        self.assertIn(f"http://127.0.0.1:{port}/v1/models", found[0][0])
+        assert_clean(found[0][0])
+
+        # 5. URLError embedding raw URL, bare userinfo@, query/fragment, and a separate proxy URL in reason
+        raw_enc = f"https://user:SUPER%20SECRET@[::1]:8443/v1?api_key=LEAKED123#fragtok"
+        fake_opener.open.side_effect = urllib.error.URLError(
+            f"connect failed for {raw_enc} via https://proxyuser:PROXYSECRET@proxy.example:8080/gate?tok=PROXYTOK#pf "
+            f"(Hostname 'user:SUPER SECRET@[::1]' /v1?api_key=LEAKED123#fragtok)"
+        )
+        with mock.patch.object(readiness, "http_opener", return_value=fake_opener):
+            found = []
+            readiness._check_server(
+                lambda name, problem, detail: found.append((problem, detail)) or (problem is None),
+                "llm", raw_enc, "qwen4", "secret",
+            )
+        self.assertIn("https://[::1]:8443/v1", found[0][0])
+        self.assertIn("https://proxy.example:8080/gate", found[0][0])
+        for leak in ("user:", "SUPER%20SECRET", "SUPER SECRET", "api_key=", "LEAKED123", "fragtok",
+                     "proxyuser", "PROXYSECRET", "PROXYTOK"):
+            self.assertNotIn(leak, found[0][0])
+
+        # 6. Unreachable closed port (real socket refusal)
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            closed_port = closed.getsockname()[1]
+            unreach = f"https://user:SUPERSECRET@127.0.0.1:{closed_port}/v1?api_key=LEAKED123#fragtok"
+            utils.atomic_json_write({
+                "language": "English",
+                "llm": {"base_url": unreach, "api_key": "secret", "model_name": "qwen4"},
+                "tts": {"drama3_url": self.url, "voice_design_url": self.url},
+            }, self.config)
+            ready, failed, _ = self.ready("llm")
+            self.assertFalse(ready)
+            self.assertIn(f"https://127.0.0.1:{closed_port}/v1", failed["llm: server"])
+            assert_clean(failed["llm: server"])
+
+    def test_auth_header_not_sent_on_health_or_cross_origin_redirect(self):
+        target_seen = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_seen.append((self.path, self.headers.get("Authorization")))
+                body = json.dumps({"object": "list", "data": [{"id": "qwen4"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+        self.addCleanup(target_srv.server_close)
+        self.addCleanup(target_srv.shutdown)
+        target_port = target_srv.server_address[1]
+
+        redirect_mode = {"to": None}
+        origin_seen = []
+
+        class OriginHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                origin_seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                if self.path == "/v1/models" and redirect_mode["to"]:
+                    self.send_response(302)
+                    self.send_header("Location", redirect_mode["to"])
+                    self.end_headers()
+                    return
+                body = json.dumps({"object": "list", "data": [{"id": "qwen4"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+        threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+        self.addCleanup(origin_srv.server_close)
+        self.addCleanup(origin_srv.shutdown)
+        origin_url = f"http://127.0.0.1:{origin_srv.server_address[1]}"
+
+        utils.atomic_json_write({
+            "language": "English",
+            "llm": {"base_url": f"{origin_url}/v1", "api_key": "TOPSECRET", "model_name": "qwen4"},
+            "tts": {"drama3_url": self.url, "voice_design_url": self.url},
+        }, self.config)
+
+        # 1. Cross-origin (different port) redirect strips Authorization; /health never gets Authorization
+        redirect_mode["to"] = f"http://127.0.0.1:{target_port}/v1/models"
+        ready, failed, _ = self.ready("llm")
+        self.assertEqual((ready, failed), (True, {}))
+        self.assertEqual(origin_seen, [("/health", None), ("/v1/models", "Bearer TOPSECRET")])
+        self.assertEqual(target_seen, [("/v1/models", None)])
+
+        # 2. Same-origin redirect keeps Authorization
+        origin_seen.clear()
+        redirect_mode["to"] = "/v2/models"
+        ready, failed, _ = self.ready("llm")
+        self.assertEqual((ready, failed), (True, {}))
+        self.assertEqual(origin_seen, [("/health", None), ("/v1/models", "Bearer TOPSECRET"), ("/v2/models", "Bearer TOPSECRET")])
+
+        # 3. Redirect to ftp:// or file:// is blocked with HTTP 302 without leaking redirect credentials
+        for bad_target in ("ftp://user:FTPSECRET@127.0.0.1/pub?tok=LEAK", "file:///etc/hosts"):
+            redirect_mode["to"] = bad_target
+            ready, failed, _ = self.ready("llm")
+            self.assertFalse(ready)
+            self.assertIn("HTTP 302", failed["llm: server"])
+            self.assertNotIn("FTPSECRET", failed["llm: server"])
+            self.assertNotIn("LEAK", failed["llm: server"])
+            self.assertNotIn("/etc/hosts", failed["llm: server"])
+
+        # 4. http_opener itself has no FileHandler / FTPHandler / DataHandler
+        existing_file = os.path.join(self.root, "ref.wav")
+        file_url = "file:///" + existing_file.replace("\\", "/").lstrip("/")
+        for non_http in (file_url, "ftp://127.0.0.1/pub", "data:text/plain,hi"):
+            with self.subTest(non_http=non_http), self.assertRaises(urllib.error.URLError):
+                utils.http_opener().open(non_http, timeout=1)
 
 
 @unittest.skipUnless(os.name == "nt", "the local notebook is for Windows")
