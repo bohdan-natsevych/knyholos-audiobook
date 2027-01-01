@@ -2414,9 +2414,9 @@ def _current_timelines() -> dict:
 
 def _with_copy(kind: str, role: str, entry: dict, title: str) -> dict:
     """An entry of the list of exports as the page gets it: "saved_as", the copy in the audiobook folder while it is
-    there; "folder_problem", why there is none; and "file_name", that of the copy or the one that it would get."""
+    there and of this export; "folder_problem", why there is none; and "file_name", that of the copy or the one that it would get."""
     saved = entry.get("saved_as")
-    saved = saved if saved and os.path.isfile(saved) else None
+    saved = saved if saved and not entry.get("folder_problem") and os.path.isfile(saved) else None
     return {**entry, "saved_as": saved, "folder_problem": entry.get("folder_problem"),
             "file_name": os.path.basename(saved) if saved else audiobook_folder.file_name(title, kind, role)}
 
@@ -2683,7 +2683,9 @@ def _copy_to_folder(job: jobs.Job, role: str, kind: str, old: dict | None):
         size = os.path.getsize(saved)
         job.log(f"Saved as {saved}")
     except (ProjectFileError, OSError) as e:
-        saved, problem = None, str(e)
+        problem = str(e)
+        # CLAUDE CODE: The copy of the export before stays known as the app's own, so that a later export replaces it.
+        saved, size = (old or {}).get("saved_as"), (old or {}).get("copy_size")
         job.log(f"The file could not be copied to {folder}: {problem}")
     try:
         project_manager.exports.note_copy(role, kind, entry["path"], saved, size, problem)

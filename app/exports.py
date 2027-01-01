@@ -28,7 +28,8 @@ _FILES = {kind: re.compile(rf"{EXPORTS_DIR}/{kind}/[0-9a-f]{{32}}-[0-9a-f]{{8}}\
           for kind, ext in KINDS.items()}
 _ENTRY_FIELDS = {"path": str, "timeline": str, "complete": bool, "created_at": str, "duration_s": (int, float),
                  "format": str, "size": int}
-# Where the copy of an export in the audiobook folder is and how large it is, or why there is none (note_copy).
+# Where the copy of an export in the audiobook folder is and how large it is; with "folder_problem", why there is none,
+# these two are of the last copy of an export before it, if there is one (note_copy).
 _COPY_FIELDS = {"saved_as": str, "copy_size": int, "folder_problem": str}
 
 
@@ -166,14 +167,16 @@ class Exports:
 
     def note_copy(self, role: str, kind: str, path: str, saved_as: str | None, size: int | None, problem: str | None):
         """Write into the entry of `role` and `kind`, while it is still the export at `path`, where its copy in the
-        audiobook folder is and how large it is ("saved_as", "copy_size"), or why there is none ("folder_problem")."""
+        audiobook folder is and how large it is ("saved_as", "copy_size"), and why there is none of this export
+        ("folder_problem"): the other two are then those of the last copy of an export before it."""
         with self.lock:
             listed = self.read()
             entry = listed[role].get(kind)
             if not entry or entry["path"] != path:
                 return
             entry = {key: value for key, value in entry.items() if key not in _COPY_FIELDS}
-            entry.update({"saved_as": saved_as, "copy_size": size} if saved_as else {"folder_problem": problem})
+            noted = {"saved_as": saved_as, "copy_size": size, "folder_problem": problem}
+            entry.update({key: value for key, value in noted.items() if value is not None})
             listed[role] = {**listed[role], kind: entry}
             utils.atomic_json_write(listed, self.list_path)
 

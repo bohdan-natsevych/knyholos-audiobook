@@ -17078,6 +17078,21 @@ class ExportTests(ProjectAppCase):
         entry = self.request("GET", "/api/exports").json()["final"]["mp3"]
         self.assertEqual((entry["saved_as"], entry["file_name"], entry["folder_problem"]), (None, "book.mp3", None))
 
+    def test_a_copy_that_was_in_use_is_replaced_later(self):
+        saved = self.copied()["saved_as"]
+        first = self.bytes_of(saved)
+        self.render(0)
+        with mock.patch.object(audiobook_folder, "put", side_effect=PermissionError("in use")):
+            for _ in range(2):
+                entry = self.copied()
+                self.assertEqual((entry["saved_as"], entry["folder_problem"], entry["file_name"]),
+                                 (None, "in use", "book.mp3"))
+        self.assertEqual(self.bytes_of(saved), first)
+        entry = self.copied()
+        self.assertEqual((entry["saved_as"], entry["folder_problem"]), (saved, None))
+        self.assertEqual(self.in_folder(), ["book.mp3"])
+        self.assertNotEqual(self.bytes_of(saved), first)
+
     def test_a_folder_that_cannot_be_used(self):
         taken = os.path.join(self.root, "a file")
         with open(taken, "w") as f:
