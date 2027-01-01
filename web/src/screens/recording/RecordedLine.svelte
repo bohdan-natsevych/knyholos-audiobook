@@ -10,6 +10,7 @@
   import { settings } from '../../lib/state/settings.svelte'
   import Icon from '../../lib/ui/Icon.svelte'
   import PlayButton from '../../lib/voices/PlayButton.svelte'
+  import LineCheck from './LineCheck.svelte'
 
   let {
     line,
@@ -41,6 +42,7 @@
   <div class="what">
     <p class="book-type" {lang}>{line.text}</p>
     <p class="note">{line.instruct}</p>
+    <LineCheck {line} {recordWait} {onrecord} />
     {#if lines.drafts.has(line.uid) && !locked}
       <LineEditor {line} more={{ text: 'Save and record', press: onrecord, disabled: !!recordWait, title: recordWait }} />
     {/if}

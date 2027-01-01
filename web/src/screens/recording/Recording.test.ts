@@ -52,6 +52,7 @@ describe('the progress', () => {
   it('records the lines that failed their check again', async () => {
     const failed: LineCheck = { ...passed, state: 'failed', reason: 'ends early' }
     await show([done('a', { check: failed, check_blocks: true })], {
+      'GET /api/chunks/a/check_review': new Refused(400, { detail: 'This line has no clip check result' }),
       'GET /api/project/status': status({ lines: 1, stages: stages({ to_render: ['a'] }) }),
     })
     expect(button('Record 1 line again').disabled).toBe(false)

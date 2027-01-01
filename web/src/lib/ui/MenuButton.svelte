@@ -1,21 +1,28 @@
-<!-- "Make again": what can be made once more. -->
+<!-- A button that opens a menu of what can be done. -->
 <script lang="ts">
   import { tick } from 'svelte'
-  import Button from '../../lib/ui/Button.svelte'
-  import Icon from '../../lib/ui/Icon.svelte'
+  import Button from './Button.svelte'
+  import Icon, { type IconName } from './Icon.svelte'
 
   interface Item {
     title: string
     note: string
+    disabled?: boolean
     press(): void
   }
-  let { items, disabled = false, title }: { items: Item[]; disabled?: boolean; title?: string } = $props()
+  let {
+    label,
+    icon,
+    items,
+    disabled = false,
+    title,
+  }: { label: string; icon?: IconName; items: Item[]; disabled?: boolean; title?: string } = $props()
 
   let open = $state(false)
   let box = $state<HTMLElement>()
 
   const opener = () => box!.querySelector<HTMLButtonElement>('button')!
-  const entries = () => [...box!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+  const entries = () => [...box!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')]
 
   async function show(at: number) {
     open = true
@@ -57,9 +64,9 @@
 
 <svelte:window onpointerdown={event => open && !box?.contains(event.target as Node) && close()} />
 
-<div class="again" bind:this={box}>
+<div class="menu-button" bind:this={box}>
   <Button
-    icon="redo"
+    {icon}
     aria-haspopup="menu"
     aria-expanded={open}
     {disabled}
@@ -67,12 +74,12 @@
     onkeydown={onopener}
     onclick={() => (open ? close() : void show(0))}
   >
-    Make again<Icon name="down" size={16} />
+    {label}<Icon name="down" size={16} />
   </Button>
   {#if open && !disabled}
-    <div class="menu" role="menu" tabindex="-1" aria-label="Make again" onkeydown={onmenu}>
+    <div class="menu" role="menu" tabindex="-1" aria-label={label} onkeydown={onmenu}>
       {#each items as item (item.note)}
-        <button type="button" role="menuitem" tabindex="-1" onclick={() => pick(item)}>
+        <button type="button" role="menuitem" tabindex="-1" disabled={item.disabled} onclick={() => pick(item)}>
           <span class="name">{item.title}</span>
           <span class="note">{item.note}</span>
         </button>
@@ -82,7 +89,7 @@
 </div>
 
 <style>
-  .again {
+  .menu-button {
     position: relative;
   }
   .menu {
@@ -107,7 +114,13 @@
     color: var(--ink);
     text-align: left;
   }
-  [role='menuitem']:hover,
+  [role='menuitem']:disabled {
+    color: #8794a5;
+  }
+  [role='menuitem']:disabled .note {
+    color: inherit;
+  }
+  [role='menuitem']:hover:not(:disabled),
   [role='menuitem']:focus-visible {
     background: var(--bg);
   }

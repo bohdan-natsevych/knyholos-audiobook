@@ -1,5 +1,6 @@
 // What App needs in a test: a reply for every request that it makes, and stores that are new.
 import { connection } from '../lib/state/connection.svelte'
+import { reset as checkReviews } from '../lib/state/checkReviews.svelte'
 import { reset as checks } from '../lib/state/checks.svelte'
 import { reset as designer } from '../lib/state/designer.svelte'
 import { reset as files } from '../lib/state/files.svelte'
@@ -33,7 +34,7 @@ export function resetAll(): void {
   connection.lost = false
   media.sound = null
   for (const reset of [
-    checks, files, heard, jobs, library, lines, live, log, models, notices, player, playLines, project, questions, reader, revisions, route, scriptChecks,
+    checkReviews, checks, files, heard, jobs, library, lines, live, log, models, notices, player, playLines, project, questions, reader, revisions, route, scriptChecks,
     settings, voiceDraft, voices, voicesView, designer,
   ])
     reset()

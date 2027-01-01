@@ -59,10 +59,21 @@
         {:else}
           <div>
             <label for="field-{field.name}">{field.label}</label>
-            {#if field.kind === 'number'}
+            {#if field.kind === 'choice'}
+              <select id="field-{field.name}" bind:value={values[field.name]}>
+                {#each field.options ?? [] as option (option.value)}<option value={option.value}>{option.text}</option>{/each}
+              </select>
+            {:else if field.kind === 'number'}
               <input id="field-{field.name}" type="number" min={field.min} max={field.max} required bind:value={values[field.name]} />
             {:else}
-              <input id="field-{field.name}" type="text" bind:value={values[field.name]} />
+              <input
+                id="field-{field.name}"
+                type="text"
+                required={field.required}
+                pattern={field.required ? '.*\\S.*' : undefined}
+                placeholder={field.placeholder}
+                bind:value={values[field.name]}
+              />
             {/if}
             {#if field.help}<span class="help">{field.help}</span>{/if}
           </div>
@@ -71,7 +82,9 @@
       <div class="buttons">
         <span class="tell">{question.tell ?? ''}</span>
         <Button data-cancel onclick={() => cancel()}>{question.no ?? 'Cancel'}</Button>
-        <Button kind="primary" type="submit">{question.yes}</Button>
+        <Button kind="primary" type="submit">
+          {typeof question.yes === 'function' ? question.yes(values) : question.yes}
+        </Button>
       </div>
     </form>
   </dialog>
@@ -124,7 +137,8 @@
     accent-color: var(--blue);
   }
   input[type='text'],
-  input[type='number'] {
+  input[type='number'],
+  select {
     width: 100%;
     box-sizing: border-box;
     min-height: 44px;

@@ -13,9 +13,9 @@
   const text = $derived.by(() => {
     if (!job) return ''
     const { lines, speakers, percent, voiced } = facts()
-    const { toCheck, waiting: toRecord } = countsOf(list.all)
+    const { toCheck, waiting: toRecord, notChecked } = countsOf(list.all)
     const failure = job.kind === 'render' ? failureOf(job, list.all) : undefined
-    return endedText(job, { lines, speakers, percent, voiced, toCheck, toRecord, failure })
+    return endedText(job, { lines, speakers, percent, voiced, toCheck, toRecord, notChecked, failure })
   })
 </script>
 

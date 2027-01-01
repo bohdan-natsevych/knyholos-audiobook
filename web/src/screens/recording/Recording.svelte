@@ -21,6 +21,7 @@
   import Notice from '../../lib/ui/Notice.svelte'
   import VirtualList from '../../lib/ui/VirtualList.svelte'
   import LineTabs, { type Tab } from './LineTabs.svelte'
+  import MoreMenu from './MoreMenu.svelte'
   import Progress from './Progress.svelte'
   import RecordedLine from './RecordedLine.svelte'
 
@@ -51,18 +52,19 @@
   const described = $derived(owners.every(label => voices.list.find(row => row.label === label)?.description))
 
   // --- Recording ---
-  const body = () => ({
-    uids: project.status?.stages?.to_render ?? [],
-    voice_revision: voices.revision,
-    chunks_version: lines.version,
-  })
-  const record = () =>
-    void jobs.start('/api/generate_batch_fast', body(), async error => {
+  const record = (uids: () => string[]) => {
+    const batch = () => ({ uids: uids(), voice_revision: voices.revision, chunks_version: lines.version })
+    void jobs.start('/api/generate_batch_fast', batch(), async error => {
       if (!error.body.lines_changed && !error.body.voices_changed) return null
       await Promise.all([lines.refresh(), voices.refresh(), project.refresh()])
-      return body()
+      return batch()
     })
-  const recordLine = (uid: string) => void jobs.start(`/api/chunks/${uid}/generate`, { voice_revision: voices.revision })
+  }
+  const rest = () => project.status?.stages?.to_render ?? []
+  async function recordLine(uid: string) {
+    const body = { voice_revision: voices.revision }
+    if (!(await jobs.start(`/api/chunks/${uid}/generate`, body))) await lines.refresh().catch(() => {})
+  }
 
   // --- Playing ---
   function playAll() {
@@ -93,8 +95,11 @@
 
 <div class="recording">
   <header>
-    <h1>Recording</h1>
-    <p class="lead">{checksOn ? 'Every line is recorded and then checked by listening to it.' : 'Every line is recorded.'}</p>
+    <div>
+      <h1>Recording</h1>
+      <p class="lead">{checksOn ? 'Every line is recorded and then checked by listening to it.' : 'Every line is recorded.'}</p>
+    </div>
+    <MoreMenu blocked={differences > 0 || missing.length > 0} wait={recordWait} onrecord={record} />
   </header>
   {#if differences}
     <Notice
@@ -123,7 +128,7 @@
       buttons={[{ text: 'Go to Script', press: () => route.go('script') }]}
     />
   {/if}
-  <Progress {counts} blocked={differences > 0 || missing.length > 0} onrecord={record} />
+  <Progress {counts} blocked={differences > 0 || missing.length > 0} onrecord={() => record(rest)} />
   <div class="bar">
     <LineTabs {tab} {counts} onpick={picked => (tab = picked)} />
     <span class="space"></span>
@@ -140,7 +145,7 @@
           playing={playLines.on && playLines.uid === line.uid}
           locked={locked ? waits(locked) : undefined}
           {recordWait}
-          onrecord={() => recordLine(line.uid)}
+          onrecord={() => void recordLine(line.uid)}
         />
       {/snippet}
     </VirtualList>
@@ -155,6 +160,14 @@
     flex-direction: column;
     gap: 14px;
     padding: 22px 32px 0;
+  }
+  header {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  header > div {
+    flex: 1;
   }
   .recording > :global(.notice) {
     margin: 0;

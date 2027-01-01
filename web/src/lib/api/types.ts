@@ -101,6 +101,7 @@ export interface LineCheck {
   reason: string | null
   heard: string | null
   accepted: { take: string; at: string; note: string; state: string } | null
+  confirmed?: [string, string][] // [identifier, what was heard in its place] that the verdict rests on
 }
 export interface Line {
   uid: string

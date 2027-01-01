@@ -132,6 +132,7 @@ export interface Made {
   voiced: number
   toCheck: number // recordings that the user has to hear
   toRecord: number
+  notChecked: number
   failure?: string // why a render failed
 }
 
@@ -189,10 +190,20 @@ function recordedText(job: Job, now: Made): string {
   return `All lines are recorded, ${num(now.toCheck)} of them ${now.toCheck === 1 ? 'needs' : 'need'} your ear.`
 }
 
+function checkedText(job: Job, now: Made): string {
+  if (job.state === 'cancelled') return 'Stopped. What was checked is kept.'
+  if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
+  // A check of one line leaves others unheard.
+  if (now.notChecked) return `${job.title}: done.`
+  if (!now.toCheck) return 'All recordings are checked.'
+  return `All recordings are checked: ${num(now.toCheck)} ${now.toCheck === 1 ? 'needs' : 'need'} your ear.`
+}
+
 export function endedText(job: Job, now: Made): string {
   const voices = job.kind === 'persona' ? describedText(job, now) : job.kind === 'voices' ? voicesText(job, now) : null
   if (voices) return voices
   if (job.kind === 'render') return recordedText(job, now)
+  if (job.kind === 'check_clips') return checkedText(job, now)
   if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
   const done = job.state === 'succeeded'
   if (job.kind === 'script') {

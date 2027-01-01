@@ -3,16 +3,19 @@
 export interface Field {
   name: string
   label: string
-  kind: 'text' | 'number' | 'tick'
+  kind: 'text' | 'number' | 'tick' | 'choice'
   value: string | number | boolean
   help?: string
   min?: number
   max?: number
+  options?: { value: string; text: string }[] // of a choice
+  required?: boolean // of a text
+  placeholder?: string
 }
 export interface Question {
   title: string
   text: string
-  yes: string
+  yes: string | ((values: Answers) => string) // can follow what is chosen
   no?: string
   tell?: string // stands beside the buttons: which model is started
   fields?: Field[]

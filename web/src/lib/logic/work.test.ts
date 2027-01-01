@@ -91,7 +91,7 @@ describe('texts about work', () => {
 
   it('says what is waited for', () => expect(waits(job())).toBe('Waits: making the script is running'))
 
-  const now = { lines: 1199, speakers: 19, percent: 60, voiced: 0, toCheck: 0, toRecord: 0 }
+  const now = { lines: 1199, speakers: 19, percent: 60, voiced: 0, toCheck: 0, toRecord: 0, notChecked: 0 }
   it.each([
     [job({ state: 'succeeded' }), now, 'The script is ready: 1,199 lines, 19 speakers.'],
     [job({ state: 'cancelled' }), now, 'Stopped. The lines of the first 60% of the book are kept. The next start goes on from there.'],
@@ -140,7 +140,7 @@ describe('texts about work', () => {
 })
 
 describe('how a recording ended', () => {
-  const now = { lines: 1199, speakers: 19, percent: 100, voiced: 19, toCheck: 0, toRecord: 0 }
+  const now = { lines: 1199, speakers: 19, percent: 100, voiced: 19, toCheck: 0, toRecord: 0, notChecked: 0 }
   const render = (state: Job['state'], change: Partial<Job> = {}) => job({ kind: 'render', title: 'Recording the lines', state, ...change })
 
   it.each([
@@ -156,5 +156,18 @@ describe('how a recording ended', () => {
     ],
     [render('failed', { error: 'No GPU.', outputs: { failed: 1 } }), now, '1 line was not recorded: No GPU.'],
     [render('failed', { error: 'No GPU.', outputs: {} }), now, 'No GPU.'],
+  ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
+})
+
+describe('how a check of the recordings ended', () => {
+  const now = { lines: 3, speakers: 1, percent: 100, voiced: 1, toCheck: 0, toRecord: 0, notChecked: 0 }
+  const checked = (state: Job['state']) => job({ kind: 'check_clips', title: 'Checking the recordings', state })
+
+  it.each([
+    [checked('succeeded'), now, 'All recordings are checked.'],
+    [checked('succeeded'), { ...now, toCheck: 3 }, 'All recordings are checked: 3 need your ear.'],
+    [checked('succeeded'), { ...now, toCheck: 1 }, 'All recordings are checked: 1 needs your ear.'],
+    [checked('succeeded'), { ...now, notChecked: 2 }, 'Checking the recordings: done.'],
+    [checked('cancelled'), now, 'Stopped. What was checked is kept.'],
   ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
 })

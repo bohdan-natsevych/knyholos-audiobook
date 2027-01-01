@@ -17,8 +17,8 @@
   import { voices } from '../../lib/state/voices.svelte'
   import { voicesView } from '../../lib/state/voicesView.svelte'
   import Button from '../../lib/ui/Button.svelte'
-  import AgainMenu from './AgainMenu.svelte'
-  import ChooseAgain from './ChooseAgain.svelte'
+  import MenuButton from '../../lib/ui/MenuButton.svelte'
+    import ChooseAgain from './ChooseAgain.svelte'
   import EditPanel from './edit/EditPanel.svelte'
   import OneByOne from './OneByOne.svelte'
   import VoiceRow from './VoiceRow.svelte'
@@ -153,7 +153,7 @@
         <p class="lead">{choosing ? 'Tick the voices that should get a new version.' : lead}</p>
       </div>
       {#if !choosing && rows.some(row => row.voice.has_voice)}
-        <AgainMenu items={again} disabled={!!jobs.shown} title={wait} />
+        <MenuButton label="Make again" icon="redo" items={again} disabled={!!jobs.shown} title={wait} />
       {/if}
     </header>
 
