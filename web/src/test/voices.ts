@@ -1,7 +1,9 @@
 // Voices and their lines for the tests of the screens of the voices.
 import { render, screen } from '@testing-library/svelte'
+import { expect } from 'vitest'
 import App from '../App.svelte'
 import type { Line, VoiceRow } from '../lib/api/types'
+import { lines as stored } from '../lib/state/lines.svelte'
 import { route } from '../lib/state/route.svelte'
 import { everything } from './app'
 import { Answer, fakeApi } from './fakeApi'
@@ -40,6 +42,7 @@ export async function show(voices: VoiceRow[], change: Record<string, unknown> =
   route.read()
   render(App)
   await screen.findByRole('article', { name: new RegExp(`^${lines[0]!.speaker}$`, 'i') })
+  await expect.poll(() => stored.all.length).toBe(lines.length)
   return api
 }
 

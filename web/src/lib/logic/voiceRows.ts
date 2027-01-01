@@ -118,6 +118,20 @@ export function rowsOf(voices: VoiceRow[], lines: Line[], heard: (clip: string) 
   return rows.sort((a, b) => b.lines - a.lines)
 }
 
+// Whether the aliases of `from` go through `to`: `to` cannot use its voice then.
+export function leadsTo(voices: VoiceRow[], from: string, to: string): boolean {
+  const byName = new Map(voices.map(voice => [voice.name, voice]))
+  const seen = new Set<string>()
+  for (let label = from; !seen.has(label); ) {
+    seen.add(label)
+    const voice = byName.get(label)
+    label = voice ? aliasOf(voice) : ''
+    if (label === to) return true
+    if (!label) return false
+  }
+  return false
+}
+
 // --- What comes next ------------------------------------------------------------------------------------------------
 
 // The speakers that have a voice of their own, or need one.

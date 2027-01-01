@@ -294,6 +294,7 @@ export interface VoiceDescription {
   ref_text: string
   voice_traits?: string
   edited?: boolean
+  by_model?: { description: string; ref_text: string } | null // what the model wrote
 }
 export interface VoiceConfig {
   type?: string

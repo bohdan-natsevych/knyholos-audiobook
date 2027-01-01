@@ -2,31 +2,26 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { roughly } from '../../lib/logic/numbers'
-  import { count, num } from '../../lib/logic/numbers'
-  import { createSeconds, describeSeconds } from '../../lib/logic/estimates'
+  import { num } from '../../lib/logic/numbers'
   import { describeAgainQuestion, makeAllQuestion } from '../../lib/logic/voiceQuestions'
-  import {
-    creatable, needsVoice, openingSample, own, phaseOf, undescribed, type Row,
-  } from '../../lib/logic/voiceRows'
+  import { openingSample, own, phaseOf, type Row } from '../../lib/logic/voiceRows'
   import { planNote, waits } from '../../lib/logic/work'
   import { checks } from '../../lib/state/checks.svelte'
-  import { facts } from '../../lib/state/facts.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
   import { lines } from '../../lib/state/lines.svelte'
   import { models } from '../../lib/state/models.svelte'
   import { project } from '../../lib/state/project.svelte'
   import { questions } from '../../lib/state/questions.svelte'
   import { settings } from '../../lib/state/settings.svelte'
+  import { voiceDraft } from '../../lib/state/voiceDraft.svelte'
   import { voices } from '../../lib/state/voices.svelte'
   import { voicesView } from '../../lib/state/voicesView.svelte'
   import Button from '../../lib/ui/Button.svelte'
-  import Card from '../../lib/ui/Card.svelte'
-  import Stages, { type Stage } from '../../lib/ui/Stages.svelte'
   import AgainMenu from './AgainMenu.svelte'
   import ChooseAgain from './ChooseAgain.svelte'
   import EditPanel from './edit/EditPanel.svelte'
   import VoiceRow from './VoiceRow.svelte'
+  import VoiceStages from './VoiceStages.svelte'
 
   const LEADS = {
     describe: 'The text model first writes how each speaker should sound.',
@@ -49,34 +44,8 @@
 
   const phase = $derived(phaseOf(rows))
   const owners = $derived(own(rows))
-  const toDescribe = $derived(undescribed(rows))
-  const toCreate = $derived(creatable(rows))
-  const made = $derived(owners.length - needsVoice(rows).length)
-  const described = $derived(owners.length - toDescribe.length)
-  const unheard = $derived(facts().unheard)
-  const working = $derived(jobs.active.find(job => job.kind === 'persona' || job.kind === 'voices'))
-  const other = $derived(working ? null : jobs.shown)
   const wait = $derived(jobs.shown ? waits(jobs.shown) : undefined)
   const note = (action: 'describe' | 'create') => planNote(models.planOf(action), models.reply?.models ?? [])
-
-  const about = (seconds: number) => roughly(seconds).replace(/^a/, 'A')
-  const stages = $derived.by((): Stage[] => {
-    const reading = working?.kind === 'persona' && working.progress?.step === 'discovery'
-    const describe = writeIt
-      ? 'Write how the narrator should sound'
-      : described
-        ? `${num(described)} of ${num(owners.length)} described`
-        : reading
-          ? 'Reading the lines'
-          : about(describeSeconds(owners.length))
-    const create = phase === 'describe' ? 'Opens after Describe' : made ? `${num(made)} of ${num(owners.length)} made` : about(createSeconds(toCreate.length))
-    const listen = phase !== 'listen' ? 'Opens after Create' : unheard ? `${num(unheard)} not heard yet` : 'All heard'
-    return [
-      { title: 'Describe', note: describe, state: phase === 'describe' ? 'now' : 'done' },
-      { title: 'Create', note: create, state: phase === 'describe' ? 'locked' : phase === 'create' ? 'now' : 'done' },
-      { title: 'Listen', note: listen, state: phase === 'listen' ? 'now' : 'locked' },
-    ]
-  })
 
   // Those that a new version can be made of.
   const eligible = $derived(owners.filter(row => row.description))
@@ -89,7 +58,7 @@
       note: 'New versions of the voices you tick',
       press: () => {
         chosen.clear()
-        voicesView.close()
+        void voicesView.close()
         voicesView.mode = 'choose'
       },
     },
@@ -106,12 +75,16 @@
 
   async function makeAll() {
     const labels = eligible.map(row => row.label)
-    if (await questions.ask(makeAllQuestion(labels.length, note('create')))) await voices.create(labels)
+    if (!(await questions.ask(makeAllQuestion(labels.length, note('create'))))) return
+    await voiceDraft.flush()
+    await voices.create(labels)
   }
 
   async function describeAgain() {
     const descriptions = owners.filter(row => row.description).length
-    if (await questions.ask(describeAgainQuestion(descriptions, note('describe')))) await voices.describe(true)
+    if (!(await questions.ask(describeAgainQuestion(descriptions, note('describe'))))) return
+    await voiceDraft.flush()
+    await voices.describe(true)
   }
 
   async function makeChosen() {
@@ -121,12 +94,18 @@
     await voices.create(labels)
   }
 
+  // A work that starts from the texts: what was typed in the panel is saved before it.
+  async function run(work: () => Promise<unknown>) {
+    if (!(await voiceDraft.flush()) && voiceDraft.unsaved) return
+    await work()
+  }
+
   function open(row: Row, fix = false) {
-    voicesView.open(row, { opening: row.label === narrator?.label ? openingSample(lines.all) : '', fix })
+    void voicesView.open(row, { opening: row.label === narrator?.label ? openingSample(lines.all) : '', fix })
   }
 
   function toggle(row: Row) {
-    if (voicesView.edit === row.label && !voicesView.fix) voicesView.close()
+    if (voicesView.edit === row.label && !voicesView.fix) void voicesView.close()
     else open(row)
   }
 
@@ -149,7 +128,7 @@
   onDestroy(() => {
     checks.clear()
     if (voicesView.mode === 'choose') voicesView.mode = 'list'
-    voicesView.close()
+    void voicesView.close()
   })
 </script>
 
@@ -176,29 +155,15 @@
         onmake={() => void makeChosen()}
       />
     {:else if rows.length}
-      <Card class="voice-stages" aria-label="Making the voices">
-        <Stages {stages}>
-          {#if phase === 'listen'}
-            <Button onclick={() => { voicesView.close(); voicesView.mode = 'one' }}>Listen one by one</Button>
-          {:else if !working && phase === 'describe' && writeIt}
-            <Button kind="primary" onclick={() => open(narrator!)}>Write it</Button>
-          {:else if !working && phase === 'describe'}
-            <span class="sub">{other ? wait : note('describe')}</span>
-            <Button kind="primary" disabled={!!other} title={wait} onclick={() => void voices.describe(false)}>
-              {described === 0
-                ? `Describe ${count(toDescribe.length, 'voice')}`
-                : toDescribe.length === 1 ? 'Describe the other voice' : `Describe the other ${num(toDescribe.length)} voices`}
-            </Button>
-          {:else if !working && toCreate.length}
-            <span class="sub">{other ? wait : note('create')}</span>
-            <Button kind="primary" disabled={!!other} title={wait} onclick={() => void voices.create(null)}>
-              {made === 0
-                ? `Create ${count(toCreate.length, 'voice')}`
-                : toCreate.length === 1 ? 'Create the other voice' : `Create the other ${num(toCreate.length)} voices`}
-            </Button>
-          {/if}
-        </Stages>
-      </Card>
+      <VoiceStages
+        {writeIt}
+        onwrite={() => open(narrator!)}
+        onlisten={() => {
+          void voicesView.close()
+          voicesView.mode = 'one'
+        }}
+        onwork={run}
+      />
     {/if}
 
     <div class="heads">
@@ -228,7 +193,7 @@
     </div>
   </div>
   {#if editing && !choosing}
-    <EditPanel row={editing} onclose={() => voicesView.close()} />
+    <EditPanel row={editing} onclose={() => void voicesView.close()} />
   {/if}
 </div>
 
@@ -254,11 +219,6 @@
   header > div {
     flex: 1;
     min-width: 0;
-  }
-  .main :global(.voice-stages) {
-    display: flex;
-    min-height: 44px;
-    padding: 12px 16px;
   }
   .heads {
     display: flex;

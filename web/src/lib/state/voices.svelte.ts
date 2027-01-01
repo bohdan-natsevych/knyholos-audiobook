@@ -119,6 +119,7 @@ class Voices {
       await this.failed(error)
       return false
     }
+    this.asked++ // a list that was asked for before has the texts of before
     this.listed = this.listed.map(voice => (voice.name === label ? { ...voice, description: reply.description } : voice))
     await this.refresh().catch(() => {}) // saved: the poll asks again
     return true

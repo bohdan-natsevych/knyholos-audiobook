@@ -22,6 +22,13 @@ const KINDS = {
   recording: { api: '/api/clone_voices', folder: 'clone_voices' },
 }
 
+// Where a saved voice is from, as a list of them says it.
+export const originText = (entry: Saved): string => {
+  if (entry.from === 'book') return 'From this book'
+  if (entry.from === 'other') return 'From another book'
+  return entry.kind === 'designed' ? 'Designed by you' : 'Your recording'
+}
+
 // The key of the sound of a saved voice (player.toggle).
 export const savedSound = (entry: Saved): string => `saved:${entry.kind}:${entry.id}`
 

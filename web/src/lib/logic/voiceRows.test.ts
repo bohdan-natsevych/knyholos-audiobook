@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { line, voice } from '../../test/samples'
 import type { VoiceRow } from '../api/types'
-import { clipOfKey, creatable, openingSample, phaseOf, presetName, rowsOf, samePerson, trackOf, type Row, type VoiceState } from './voiceRows'
+import { clipOfKey, creatable, leadsTo, openingSample, phaseOf, presetName, rowsOf, samePerson, trackOf, type Row, type VoiceState } from './voiceRows'
 
 const clip = 'designed_voices/k.wav'
 const described = { description: 'Low.', ref_text: 'Said to be read.' }
@@ -183,5 +183,17 @@ describe('the first sample of a narrator', () => {
     const cut = openingSample(lines(words))
     expect(cut.length).toBeLessThanOrEqual(300)
     expect(cut.endsWith('слово')).toBe(true)
+  })
+})
+
+describe('aliases', () => {
+  it('says whose alias goes through a speaker', () => {
+    const rows = [
+      bare({ name: 'A', config: { alias_of: 'B' } }), bare({ name: 'B', config: { alias_of: 'C' } }), bare({ name: 'C' }),
+      bare({ name: 'X', config: { alias_of: 'Y' } }), bare({ name: 'Y', config: { alias_of: 'X' } }),
+    ]
+    expect([leadsTo(rows, 'A', 'B'), leadsTo(rows, 'A', 'C'), leadsTo(rows, 'B', 'A'), leadsTo(rows, 'C', 'A')]).toEqual(
+      [true, true, false, false])
+    expect([leadsTo(rows, 'X', 'A'), leadsTo(rows, 'X', 'Y')]).toEqual([false, true])
   })
 })

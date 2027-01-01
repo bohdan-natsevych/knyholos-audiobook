@@ -8,15 +8,26 @@ class VoicesView {
   edit = $state<string | null>(null) // the speaker of the panel
   fix = $state(false) // the panel shows the takes of a sample to check
 
-  // `opening`: the sample of a narrator that nothing describes yet.
-  open(row: Row, { opening = '', fix = false } = {}): void {
+  // `opening`: the sample of a speaker that nothing describes yet. What was typed for another speaker is saved first.
+  async open(row: Row, { opening = '', fix = false } = {}): Promise<void> {
+    if (voiceDraft.label !== row.label) {
+      if (voiceDraft.unsaved) {
+        await voiceDraft.flush()
+        if (voiceDraft.unsaved) return // it stays on the screen until it is saved
+      }
+      voiceDraft.discard()
+    }
     voiceDraft.open(row, opening)
     this.edit = row.label
     this.fix = fix
   }
 
-  close(): void {
-    voiceDraft.close()
+  async close(): Promise<void> {
+    if (voiceDraft.unsaved) {
+      await voiceDraft.close()
+      if (voiceDraft.label) return
+    }
+    voiceDraft.discard()
     this.edit = null
     this.fix = false
   }
