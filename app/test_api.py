@@ -2919,6 +2919,35 @@ def test_project_save_unusable_name_422():
             raise TestFailure(f"Expected the reason, got {r.json()}")
 
 
+def test_project_save_overlong_and_reserved_name_422():
+    require_chunks()
+    for name in ("б" * 128, "a" * 300, "CON", "NUL", "COM1", "LPT1"):
+        r = save_project(name)
+        assert_status(r, 422, f"name {name[:16]!r}")
+        if not isinstance(r.json().get("detail"), str):
+            raise TestFailure(f"Expected the reason, got {r.json()}")
+
+
+def test_project_save_overwrite_near_limit_name():
+    require_chunks()
+    name = f"{TEST_PREFIX}" + "б" * 122  # 250 UTF-8 bytes
+    try:
+        r = save_project(name)
+        assert_status(r, 200)
+        if r.json().get("name") != name:
+            raise TestFailure(f"Expected exact name preserved, got {r.json().get('name')!r}")
+        r_dup = save_project(name)
+        assert_status(r_dup, 409)
+        if r_dup.json().get("name_taken") is not True:
+            raise TestFailure(f"Expected name_taken, got {r_dup.json()}")
+        r_over = save_project(name, overwrite=True)
+        assert_status(r_over, 200)
+        if r_over.json().get("name") != name:
+            raise TestFailure(f"Expected exact name after overwrite, got {r_over.json().get('name')!r}")
+    finally:
+        delete(f"/api/projects/{name}")
+
+
 def test_project_open_unknown_404():
     before = get("/api/projects").json()
     assert_status(post(f"/api/projects/{TEST_PREFIX}no_such_project/open"), 404)
@@ -3975,6 +4004,8 @@ def run_all_tests():
     run_test("project_save_and_open_round_trip", test_project_save_and_open_round_trip)
     run_test("project_save_existing_name_409", test_project_save_existing_name_409)
     run_test("project_save_unusable_name_422", test_project_save_unusable_name_422)
+    run_test("project_save_overlong_and_reserved_name_422", test_project_save_overlong_and_reserved_name_422)
+    run_test("project_save_overwrite_near_limit_name", test_project_save_overwrite_near_limit_name)
     run_test("project_open_unknown_404", test_project_open_unknown_404)
     run_test("project_open_damaged_422", test_project_open_damaged_422)
     run_test("project_open_resets_editor_versions", test_project_open_resets_editor_versions)

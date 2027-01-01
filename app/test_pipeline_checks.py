@@ -12149,6 +12149,109 @@ class ProjectTests(unittest.TestCase):
             with open(os.path.join(self.root, clip), "rb") as f:
                 self.assertEqual(f.read(), data)
 
+    def test_store_clip_caps_long_multibyte_and_windows_reserved_speaker_names(self):
+        def store(uid, canonical, data=b"WAV"):
+            temp = os.path.join(self.root, "temp_chunk_cap.wav")
+            with open(temp, "wb") as f:
+                f.write(data)
+            return self.pm._store_clip(temp, mock.Mock(uid=uid, canonical=canonical))
+
+        def speaker_slug(rel, uid):
+            base = os.path.basename(rel)
+            prefix = f"voiceline_{uid}_"
+            self.assertTrue(base.startswith(prefix), base)
+            self.assertRegex(base, r"_[0-9a-f]{12}\.wav$")
+            return base[len(prefix):-17]
+
+        # Ordinary short speaker names (up to the 80-byte speaker budget) keep their exact existing filename format.
+        for canonical in ("A", "NARRATOR", "Елена", "Dr. Watson", "Alice-1", "А" * 40):
+            with self.subTest(short=canonical[:16]):
+                rel = store("a1b2c3d4e5f6", canonical)
+                self.assertEqual(speaker_slug(rel, "a1b2c3d4e5f6"), tts.sanitize_filename(canonical))
+                self.assertTrue(os.path.isfile(os.path.join(self.root, rel)))
+
+        # Crossing the 80-byte boundary truncates cleanly on a UTF-8 code-point boundary with a hash suffix.
+        boundary_slug = speaker_slug(store("a1b2c3d4e5f6", "А" * 41), "a1b2c3d4e5f6")
+        self.assertLessEqual(len(boundary_slug.encode("utf-8")), 80)
+        self.assertRegex(boundary_slug, r"^а{35}_[0-9a-f]{8}$")
+
+        # Long ASCII, Cyrillic, CJK, 4-byte emoji, 4-byte Unicode word chars, and case-expanding chars fit cleanly.
+        long_speakers = {
+            "ascii_300": "A" * 300,
+            "cyrillic_100": "А" * 100,
+            "cyrillic_120": "А" * 120,
+            "cjk_100": "你" * 100,
+            "emoji_100": "😀" * 100,
+            "emoji_300": "😀" * 300,
+            "four_byte_word_100": "𠀀" * 100,
+            "expanding_lower": "İ" * 60,
+        }
+        for label, canonical in long_speakers.items():
+            with self.subTest(long=label):
+                rel = store("a1b2c3d4e5f6", canonical, label.encode("utf-8"))
+                base = os.path.basename(rel)
+                self.assertLessEqual(len(base.encode("utf-8")), 180)
+                self.assertLessEqual(len(base.encode("utf-16-le")) // 2, 180)
+                self.assertEqual(base.encode("utf-8").decode("utf-8"), base)
+                self.assertEqual(project._CLIP_NAME.fullmatch(base)[1], "a1b2c3d4e5f6")
+                self.assertRegex(rel, r"^voicelines/voiceline_[^_]+_.+_[0-9a-f]{12}\.wav$")
+                slug = speaker_slug(rel, "a1b2c3d4e5f6")
+                self.assertTrue(slug)
+                self.assertEqual(slug.rstrip(" ."), slug)
+                with open(os.path.join(self.root, rel), "rb") as f:
+                    self.assertEqual(f.read(), label.encode("utf-8"))
+
+        # Distinct long/emoji speakers sharing the same long prefix never collide on their speaker slug.
+        pairs = [
+            ("A" * 300 + "1", "A" * 300 + "2"),
+            ("А" * 100 + "Б", "А" * 100 + "В"),
+            ("你" * 100 + "甲", "你" * 100 + "乙"),
+            ("😀" * 100 + "A", "😀" * 100 + "B"),
+            ("😀" * 100, "🔥" * 100),
+            ("😀" * 30, "🔥" * 30),
+            ("😀" * 30 + "A", "🔥" * 30 + "A"),
+            ("😀😀", "🔥🔥"),
+            ("...", "   "),
+            ("𠀀" * 100 + "1", "𠀀" * 100 + "2"),
+        ]
+        for left, right in pairs:
+            with self.subTest(pair=left[:8]):
+                slug_left = speaker_slug(store("a1b2c3d4e5f6", left), "a1b2c3d4e5f6")
+                slug_right = speaker_slug(store("a1b2c3d4e5f6", right), "a1b2c3d4e5f6")
+                self.assertNotEqual(slug_left, slug_right)
+
+        # Case-expanding speakers whose raw UTF-8 fits (60B) but lowered slug exceeds 80B (90B) are still capped.
+        expanding_slug = speaker_slug(store("a1b2c3d4e5f6", "İ" * 30), "a1b2c3d4e5f6")
+        self.assertLessEqual(len(expanding_slug.encode("utf-8")), 80)
+        self.assertRegex(expanding_slug, r"_[0-9a-f]{8}$")
+
+        # Empty, None, lone-surrogate, punctuation-only, and Windows reserved names stay safe and non-reserved.
+        for canonical in (None, "", "   ", "...", "a\ud800b", "CON", "NUL", "PRN", "AUX", "COM1", "LPT9", "COM¹", "CON.", "CON ", "CON.txt"):
+            with self.subTest(special=canonical):
+                rel = store("a1b2c3d4e5f6", canonical)
+                slug = speaker_slug(rel, "a1b2c3d4e5f6")
+                self.assertTrue(slug.strip("_-"))
+                self.assertEqual(slug.rstrip(" ."), slug)
+                self.assertNotIn(slug.split(".", 1)[0].rstrip(" ").upper(), exports._RESERVED_NAMES)
+                self.assertTrue(os.path.isfile(os.path.join(self.root, rel)))
+        self.assertNotEqual(
+            speaker_slug(store("a1b2c3d4e5f6", "CON"), "a1b2c3d4e5f6"),
+            speaker_slug(store("a1b2c3d4e5f6", "_CON"), "a1b2c3d4e5f6"),
+        )
+
+        # Tight speaker budgets (<= 8 bytes) truncate the digest cleanly, and overlong uids stay within 180 bytes.
+        self.assertEqual(project._clip_speaker_slug("A" * 50, max_bytes=6), hashlib.sha256(b"A" * 50).hexdigest()[:6])
+        tight_uid = "u" * 144
+        rel_tight = store(tight_uid, "A" * 50)
+        base_tight = os.path.basename(rel_tight)
+        self.assertLessEqual(len(base_tight.encode("utf-8")), 180)
+        self.assertEqual(speaker_slug(rel_tight, tight_uid), hashlib.sha256(b"A" * 50).hexdigest()[:8])
+
+        rel_long_uid = store("u" * 250, "A" * 120)
+        base_long_uid = os.path.basename(rel_long_uid)
+        self.assertLessEqual(len(base_long_uid.encode("utf-8")), 180)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, rel_long_uid)))
+
     def test_a_new_export_never_writes_into_the_old_one(self):
         self.pm.load_chunks()
         self.pm.generate_chunks_batch(uids_at(self.pm, [0, 1, 2]), 3)
@@ -21290,6 +21393,224 @@ class ProjectRevisionTests(unittest.TestCase):
         for name in ("auto-x", "!!"):
             with self.subTest(name=name), self.assertRaises(project_store.RevisionError):
                 self._save(name)
+
+    def test_overlong_and_windows_reserved_project_names_are_refused(self):
+        bad_names = [
+            "б" * 128,   # 256 UTF-8 bytes
+            "a" * 256,   # 256 ASCII bytes
+            "a" * 300,
+            "你" * 86,   # 258 UTF-8 bytes
+            "𠀀" * 64,   # 256 UTF-8 bytes
+            "CON", "con", "NUL", "PRN", "AUX", "COM1", "LPT9", "COM¹", "CON.", "CON ",
+        ]
+        for name in bad_names:
+            with self.subTest(name=name[:16]):
+                with self.assertRaises(project_store.RevisionError):
+                    self._save(name)
+        folder = self._path("projects")
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])
+
+    def test_near_limit_project_name_saves_overwrites_and_recovers(self):
+        # Valid near-limit names keep their exact directory name on save, overwrite, and open.
+        for name in ("б" * 125, "б" * 127, "a" * 250, "a" * 255, "你" * 85, "𠀀" * 63):
+            with self.subTest(name=f"{name[:4]}({len(name.encode('utf-8'))}B)"):
+                first_chunks = [{"uid": "u1", "text": f"v1-{len(name)}"}]
+                second_chunks = [{"uid": "u1", "text": f"v2-{len(name)}"}]
+                self._write_json("chunks.json", first_chunks)
+                manifest = self._save(name)
+                self.assertEqual(manifest["name"], name)
+                self.assertTrue(os.path.isdir(self._path(f"projects/{name}")))
+                project_store.validate_revision(self.root, name)
+
+                self._write_json("chunks.json", second_chunks)
+                manifest2 = self._save(name, overwrite=True)
+                self.assertEqual(manifest2["name"], name)
+                self.assertEqual(json.loads(self._read(self._saved(name, "chunks.json"))), second_chunks)
+                self.assertEqual(os.listdir(self._path("projects")), [name])
+                self._open(name)
+                self.assertEqual(json.loads(self._read("chunks.json")), second_chunks)
+                project_store.delete_revision(self.root, name)
+
+        # Failed overwrite rolls back atomically and leaves no temp/backup folders.
+        long_name = "б" * 125
+        self._write_json("chunks.json", [{"uid": "u1", "text": "keep"}])
+        self._save(long_name)
+        saved = self._read("chunks.json")
+        self._write_json("chunks.json", [])
+        real_replace = utils.replace_with_retries
+
+        def fail_second_rename(src, dest, max_retries):
+            if os.path.basename(src).startswith(".tmp-"):
+                raise PermissionError(13, "in use")
+            real_replace(src, dest, max_retries)
+
+        with mock.patch.object(utils, "replace_with_retries", fail_second_rename), \
+                self.assertRaises(PermissionError):
+            self._save(long_name, overwrite=True)
+        project_store.validate_revision(self.root, long_name)
+        self.assertEqual(self._read(self._saved(long_name, "chunks.json")), saved)
+        self.assertEqual(os.listdir(self._path("projects")), [long_name])
+
+        # Overwrite killed between renames recovers the exact 250-byte project name.
+        self._killed_overwrite(long_name)
+        entries = os.listdir(self._path("projects"))
+        self.assertEqual(sorted(e[:5] for e in entries), [".old-", ".tmp-"])
+        self.assertTrue(all(len(e.encode("utf-8")) <= 255 for e in entries))
+        self.assertEqual(project_store.recover_interrupted_saves(self.root), [long_name])
+        self.assertEqual(os.listdir(self._path("projects")), [long_name])
+        self.assertEqual(self._read(self._saved(long_name, "chunks.json")), saved)
+
+        # Overwrite killed after the second rename discards the stale short .old- backup on startup.
+        self._write_json("chunks.json", [{"uid": "u1", "text": "newer"}])
+        with mock.patch.object(project_store, "_discard", side_effect=OSError("locked")):
+            self._save(long_name, overwrite=True)
+        self.assertTrue(any(e.startswith(".old-") for e in os.listdir(self._path("projects"))))
+        self.assertEqual(project_store.recover_interrupted_saves(self.root), [])
+        self.assertEqual(os.listdir(self._path("projects")), [long_name])
+        self.assertEqual(json.loads(self._read(self._saved(long_name, "chunks.json")))[0]["text"], "newer")
+
+        # Manually renamed near-limit folder recovers safely as recovered-<id> rather than colliding.
+        renamed = "г" * 125
+        os.rename(self._path(f"projects/{long_name}"), self._path(f"projects/{renamed}"))
+        self._killed_overwrite(renamed)
+        restored = project_store.recover_interrupted_saves(self.root)
+        self.assertEqual(len(restored), 1)
+        self.assertRegex(restored[0], r"^recovered-[0-9a-f]{8}$")
+        self.assertEqual(json.loads(self._read(self._saved(restored[0], "chunks.json")))[0]["text"], "newer")
+
+        # Staging folder padding tracks UTF-16 code units (2 per non-BMP char) within 255 bytes.
+        self.assertEqual(len(project_store._staging_folder_name("𠀀" * 63)), 126)
+
+        # Tampered short .old- backup with reserved/traversal/control/drive/surrogate manifest name never trusts manifest name.
+        tampered_names = (
+            "CON", "CON.txt", "CON .txt", "NUL.bak", "COM¹.txt",
+            "../escape", "sub/escape", "..\\escape", "sub\\escape", "C:escape", "foo:stream",
+            "a\x00b", "a\ud800b", "bad*name", "bad\nname",
+            "foo.", "foo ", ".hidden", "a" * 260, None,
+        )
+        for idx, bad_name in enumerate(tampered_names):
+            with self.subTest(tampered=bad_name):
+                tag = f"{idx:08x}"
+                digest = hashlib.sha256((bad_name or "x").encode("utf-8", "surrogatepass")).hexdigest()[:8]
+                short_old = f"projects/.old-{tag}.{digest}"
+                shutil.copytree(self._path(f"projects/{restored[0]}"), self._path(short_old))
+                manifest_rel = f"{short_old}/manifest.json"
+                if bad_name is None:
+                    self._write(manifest_rel, b"{broken")
+                else:
+                    data = json.loads(self._read(manifest_rel))
+                    data["name"] = bad_name
+                    self._write(manifest_rel, json.dumps(data).encode("ascii"))
+                recovered = project_store.recover_interrupted_saves(self.root)
+                self.assertEqual(len(recovered), 1)
+                self.assertRegex(recovered[0], r"^recovered-[0-9a-f]{8}$")
+                project_store.delete_revision(self.root, recovered[0])
+        project_store.delete_revision(self.root, restored[0])
+
+        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) and Windows MAX_PATH (ENOENT/EINVAL) fall back to short .old- name.
+        ecrypt_name = "x" * 135
+        self._save(ecrypt_name)
+
+        def short_limit_replace(src, dest, max_retries):
+            if len(os.path.basename(dest).encode("utf-8")) > 143:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", src, None, dest)
+            real_replace(src, dest, max_retries)
+
+        self._write_json("chunks.json", [{"uid": "u1", "text": "ecrypt-v2"}])
+        with mock.patch.object(utils, "replace_with_retries", short_limit_replace):
+            self._save(ecrypt_name, overwrite=True)
+        self.assertEqual(json.loads(self._read(self._saved(ecrypt_name, "chunks.json")))[0]["text"], "ecrypt-v2")
+
+        def win_max_path_replace(src, dest, max_retries):
+            if project_store._REPLACED.fullmatch(os.path.basename(dest)):
+                raise OSError(errno.ENOENT, "The system cannot find the path specified", src, None, dest)
+            real_replace(src, dest, max_retries)
+
+        self._write_json("chunks.json", [{"uid": "u1", "text": "win-v3"}])
+        with mock.patch.object(project_store.os, "name", "nt"), \
+                mock.patch.object(utils, "replace_with_retries", win_max_path_replace):
+            self._save(ecrypt_name, overwrite=True)
+        self.assertEqual(json.loads(self._read(self._saved(ecrypt_name, "chunks.json")))[0]["text"], "win-v3")
+
+    def test_link_into_place_bounds_near_limit_clip_temp_name(self):
+        long_clip = f"voicelines/voiceline_u1_{'а' * 114}.wav"
+        self.assertLessEqual(len(os.path.basename(long_clip).encode("utf-8")), 255)
+        self.assertGreater(len((os.path.basename(long_clip) + ".tmp-" + "0" * 32).encode("utf-8")), 255)
+        self._write_wav(long_clip, 2400)
+        chunks = json.loads(self._read("chunks.json"))
+        chunks[0]["audio_path"] = long_clip
+        self._write_json("chunks.json", chunks)
+        self._save("legacy_long_clip")
+
+        os.remove(self._path(long_clip))
+        seen_temps = []
+        real_link = os.link
+
+        def record_link(src, dst):
+            seen_temps.append(os.path.basename(dst))
+            real_link(src, dst)
+
+        with mock.patch.object(project_store.os, "link", record_link):
+            self._open("legacy_long_clip")
+        self.assertTrue(os.path.isfile(self._path(long_clip)))
+        self.assertTrue(seen_temps)
+        for temp_name in seen_temps:
+            self.assertLessEqual(len(temp_name.encode("utf-8")), 255)
+            self.assertTrue(project_store._LINK_TEMP.fullmatch(temp_name), temp_name)
+
+        # Short dest keeps exact {dest}.tmp-<32hex>; reserved and dot-only near-limit dests stay safe.
+        short_temp = os.path.basename(project_store._link_temp_path(self._path("voicelines/short.wav")))
+        self.assertRegex(short_temp, r"^short\.wav\.tmp-[0-9a-f]{32}$")
+        for near_name in (f"CON.{'x' * 220}.wav", f"CON .{'x' * 220}.wav", f"CON.{'a' * 212}.b{'x' * 50}"):
+            reserved_temp = os.path.basename(project_store._link_temp_path(self._path(f"voicelines/{near_name}")))
+            self.assertLessEqual(len(reserved_temp.encode("utf-8")), 255)
+            self.assertNotIn(reserved_temp.split(".", 1)[0].rstrip(" ").upper(), exports._RESERVED_NAMES)
+            self.assertNotIn("..tmp-", reserved_temp)
+            self.assertTrue(project_store._LINK_TEMP.fullmatch(reserved_temp))
+        dots_temp = os.path.basename(project_store._link_temp_path(self._path(f"voicelines/{'.' * 220}.wav")))
+        self.assertRegex(dots_temp, r"^link\.tmp-[0-9a-f]{32}$")
+
+        # Tighter filesystem NAME_MAX (e.g. eCryptfs 143B) and Windows MAX_PATH (ENOENT/EINVAL) fall back to link.tmp-<32hex>.
+        src = self._path(long_clip)
+        dst = self._path(f"voicelines/voiceline_u1_{'x' * 110}.wav")
+        fallback_temps = []
+
+        def ecrypt_link(s, d):
+            base = os.path.basename(d)
+            fallback_temps.append(base)
+            if len(base.encode("utf-8")) > 143:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", s, None, d)
+            real_link(s, d)
+
+        with mock.patch.object(project_store.os, "link", ecrypt_link):
+            project_store._link_into_place(src, dst)
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(len(fallback_temps), 2)
+        self.assertRegex(fallback_temps[1], r"^link\.tmp-[0-9a-f]{32}$")
+
+        win_temps = []
+
+        def win_link(s, d):
+            base = os.path.basename(d)
+            win_temps.append(base)
+            if not base.startswith("link.tmp-"):
+                raise OSError(errno.ENOENT, "The system cannot find the path specified", s, None, d)
+            real_link(s, d)
+
+        with mock.patch.object(project_store.os, "name", "nt"), \
+                mock.patch.object(project_store.os, "link", win_link):
+            project_store._link_into_place(src, dst)
+        self.assertEqual(len(win_temps), 2)
+        self.assertRegex(win_temps[1], r"^link\.tmp-[0-9a-f]{32}$")
+
+        # Interrupted short-fallback link temps under exports/<kind>/ are cleaned up at startup without touching user files.
+        exp_temp = f"exports/mp3/link.tmp-{'a' * 32}"
+        user_file = "exports/mp3/my_notes.txt"
+        self._write(exp_temp, b"orphan")
+        self._write(user_file, b"keep")
+        project_store.recover_interrupted_saves(self.root)
+        self.assertFalse(os.path.exists(self._path(exp_temp)))
+        self.assertTrue(os.path.exists(self._path(user_file)))
 
     def test_empty_data_root_has_nothing_to_save(self):
         root = self._temp_dir()
