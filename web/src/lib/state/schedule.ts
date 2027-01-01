@@ -10,6 +10,6 @@ export const work = { kinds: [] as Kind[] }
 export const working = (...kinds: Kind[]): boolean => kinds.some(kind => work.kinds.includes(kind))
 
 // A job began or ended, the window has focus, or the page changed something.
-export const changed = (): void => schedule.now('project', 'settings', 'lines', 'voices', 'files', 'revisions')
+export const changed = (): void => schedule.now('project', 'settings', 'lines', 'live', 'voices', 'files', 'revisions')
 
 window.addEventListener('focus', changed)

@@ -4,7 +4,7 @@ import App from '../../App.svelte'
 import { route } from '../../lib/state/route.svelte'
 import { everything, resetAll } from '../../test/app'
 import { Answer, fakeApi, Refused } from '../../test/fakeApi'
-import { config, job, jobs, status } from '../../test/samples'
+import { book, config, job, jobs, live, status } from '../../test/samples'
 
 beforeEach(resetAll)
 afterEach(() => vi.useRealTimers())
@@ -39,6 +39,31 @@ describe('the Book screen', () => {
     await screen.findByText('The book is not a UTF-8 text.')
     const [upload] = posts(api)
     expect([upload!.path, (upload!.body as FormData).get('file')]).toEqual(['/api/upload', expect.objectContaining({ name: 'example2.txt' })])
+  })
+
+  it('shows nothing of the script run of the book before', async () => {
+    const half = live({
+      guide: { done: 2, total: 2, characters: ['КЕННЕТ'] }, parts: { done: 3, total: 5 },
+      lines: { run: 'r', since: 0, total: 1, rows: [{ speaker: 'КЕННЕТ', text: 'Старая строка.', instruct: '' }] },
+    })
+    const api = await open({
+      'GET /api/project/status': status({ lines: 0 }),
+      'GET /api/chunks': new Answer([], { 'X-Chunks-Version': 'v0' }),
+      'GET /api/script/live': half,
+      'POST /api/upload': () => {
+        api.replies['GET /api/book'] = book({ name: 'example2.txt', source_id: 'def' })
+        api.replies['GET /api/script/live'] = live()
+        return { filename: 'example2.txt' }
+      },
+    })
+    await screen.findByText('Stopped')
+    await choose('example2.txt')
+    await fireEvent.click(await screen.findByRole('button', { name: 'Load it' }))
+    await screen.findByRole('heading', { name: 'example2.txt' })
+    await expect.poll(() => screen.queryByText('Stopped')).toBeNull()
+    route.go('script')
+    await screen.findByRole('button', { name: 'Make the script' })
+    expect(screen.queryByText('Старая строка.')).toBeNull()
   })
 
   it('does not load the same book twice', async () => {

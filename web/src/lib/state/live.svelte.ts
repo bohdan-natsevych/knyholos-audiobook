@@ -7,7 +7,6 @@ class Live {
   reply = $state.raw<LiveScript | null>(null)
   rows = $state.raw<LiveRow[]>([])
   private run = ''
-  private due = true // once at the start, and once more when a run has ended
 
   async refresh(): Promise<void> {
     for (;;) {
@@ -21,13 +20,6 @@ class Live {
       if (this.rows.length >= total || !rows.length) return
     }
   }
-
-  async poll(): Promise<void> {
-    const script = working('script')
-    if (!script && !this.due) return
-    await this.refresh()
-    this.due = script
-  }
 }
 
 export let live = new Live()
@@ -36,4 +28,4 @@ export function reset(): void {
   live = new Live()
 }
 
-schedule.add({ name: 'live', wait: () => 1500, run: () => live.poll() })
+schedule.add({ name: 'live', wait: () => (working('script') ? 1500 : 60000), run: () => live.refresh() })
