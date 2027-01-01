@@ -105,10 +105,25 @@ def load_for(data_dir: str, source_id: str | None, enabled: bool) -> list[dict]:
     return _characters(path, saved) if saved.get("source_id") == source_id else []
 
 
+def _valid_entry(entry):
+    """Whether a saved guide entry has usable field types for its readers."""
+    if not (isinstance(entry, dict) and isinstance(entry.get("label"), str) and entry["label"].strip()):
+        return False
+    if "also_called" in entry:
+        aliases = entry["also_called"]
+        if not (isinstance(aliases, list) and all(isinstance(a, str) for a in aliases)):
+            return False
+    if "gender" in entry and not isinstance(entry["gender"], str):
+        return False
+    if "about" in entry and not isinstance(entry["about"], str):
+        return False
+    return True
+
+
 def _characters(path, saved):
     """The guide entries of the file `saved`. Raises ProjectFileError without a list of them."""
     guide = saved.get("guide")
-    if not (isinstance(guide, list) and all(isinstance(e, dict) and e.get("label") for e in guide)):
+    if not (isinstance(guide, list) and all(_valid_entry(e) for e in guide)):
         raise ProjectFileError(path, "no list of characters with labels")
     return guide
 
@@ -178,6 +193,15 @@ def _save_progress(source_id, fingerprint, sections_done, total_sections, guide)
                        "total_sections": total_sections, "guide": guide}, GUIDE_PATH)
 
 
+def _str_list(value):
+    """Strings from a JSON field that expects a list of strings (a bare string counts as one)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
 def _normalize(raw):
     """Validate the model's changes: upper-case labels, merge duplicate labels.
     Returns a list ([] only for the reply []), or None if the reply is not a
@@ -191,21 +215,23 @@ def _normalize(raw):
     for item in raw:
         if not isinstance(item, dict):
             continue
-        label = label_text(item.get("label")).upper()
-        if label:
-            labelled += 1
+        raw_label = item.get("label")
+        label = label_text(raw_label).upper() if isinstance(raw_label, str) else ""
         if not label:
             continue
+        labelled += 1
         entry = merged.setdefault(label, {"label": label, "also_called": [], "gender": "unknown",
                                           "about": "", "replaces": []})
-        _add_aliases(entry, item.get("also_called") or [])
-        gender = str(item.get("gender") or "").strip().lower()
+        _add_aliases(entry, item.get("also_called"))
+        raw_gender = item.get("gender")
+        gender = raw_gender.strip().lower() if isinstance(raw_gender, str) else ""
         if gender in ("male", "female"):
             entry["gender"] = gender
-        about = str(item.get("about") or "").strip()
+        raw_about = item.get("about")
+        about = raw_about.strip() if isinstance(raw_about, str) else ""
         if about and len(about) > len(entry["about"]):
             entry["about"] = about
-        for old in item.get("replaces") or []:
+        for old in _str_list(item.get("replaces")):
             old = label_text(old).upper()
             if old and old != label and old not in entry["replaces"]:
                 entry["replaces"].append(old)
@@ -238,8 +264,8 @@ def _with_teller(told_by, changes, guide, language):
 
 
 def _add_aliases(entry, aliases):
-    for alias in aliases:
-        alias = str(alias).strip()
+    for alias in _str_list(aliases):
+        alias = alias.strip()
         if alias and alias.upper() != entry["label"] and alias not in entry["also_called"]:
             entry["also_called"].append(alias)
 
