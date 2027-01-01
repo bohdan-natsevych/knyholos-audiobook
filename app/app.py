@@ -290,11 +290,22 @@ def _put_right_at_startup():
         project_store.remove_write_leftovers(DATA_DIR, CONFIG_PATH)
         _resume_lines("Startup")
 
-# CORS for development
+# CORS: allow local origins and any extra origins in KNYHOLOS_CORS_ORIGINS (comma-separated).
+# Same-origin requests (Colab, Kaggle, tunnels, Docker, LAN) work without CORS headers.
+_LOCAL_CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$"
+
+
+def _cors_origins() -> list[str]:
+    """Extra allowed CORS origins from KNYHOLOS_CORS_ORIGINS (comma-separated)."""
+    raw = os.environ.get("KNYHOLOS_CORS_ORIGINS", "")
+    return [origin for part in raw.split(",") if (origin := part.strip().rstrip("/"))]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins(),
+    allow_origin_regex=_LOCAL_CORS_ORIGIN_REGEX,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
