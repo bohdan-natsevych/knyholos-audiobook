@@ -10,8 +10,8 @@
   const job = $derived(jobs.ended)
   const text = $derived.by(() => {
     if (!job) return ''
-    const { lines, speakers, percent } = facts()
-    return endedText(job, { lines, speakers, percent })
+    const { lines, speakers, percent, voiced } = facts()
+    return endedText(job, { lines, speakers, percent, voiced })
   })
 </script>
 

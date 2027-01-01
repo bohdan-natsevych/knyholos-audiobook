@@ -500,7 +500,7 @@ exports/audacity/<name>.zip
 ### Налаштування
 ```bash
 # What this release offers: the languages, clone engines, voice types and TTS modes that the
-# settings and the voices accept
+# settings and the voices accept, and the ready-made voices (preset_voices)
 curl http://127.0.0.1:4200/api/capabilities
 
 # Get every setting, with its default when config.json does not have it (an empty prompt is the
@@ -649,6 +649,10 @@ curl http://127.0.0.1:4200/api/routes
 # The library of uploaded reference clips: list, upload (.wav, .mp3, .flac or .ogg, in the book's language), delete
 curl http://127.0.0.1:4200/api/clone_voices/list
 curl -X POST http://127.0.0.1:4200/api/clone_voices/upload -F "file=@voice.wav"
+# The name of a recording and what it says, word for word (null: not known); no voice changes
+curl -X PUT http://127.0.0.1:4200/api/clone_voices/voice_id_here \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Aunt May", "sample_text": "Good day."}'
 curl -X DELETE http://127.0.0.1:4200/api/clone_voices/voice_id_here
 
 # The Fix button of a persona voice whose best take did not match its text: choose the take (its index in

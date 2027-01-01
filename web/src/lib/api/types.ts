@@ -162,6 +162,7 @@ export interface Capabilities {
   clone_engines: string[]
   voice_types: string[]
   tts_modes: string[]
+  preset_voices: string[]
 }
 
 // GET /api/project/status
@@ -294,16 +295,46 @@ export interface VoiceDescription {
   voice_traits?: string
   edited?: boolean
 }
+export interface VoiceConfig {
+  type?: string
+  alias_of?: string | null
+  ref_audio?: string | null
+  ref_text?: string | null
+  voice?: string | null // of a ready-made voice
+  character_style?: string | null
+  description?: string | null
+  ref_designer?: unknown // of a clip that was made from a description
+  text_digest?: string | null
+  not_same_as?: string[]
+  [name: string]: unknown
+}
+export interface VoiceVersion {
+  id: string
+  ref_audio: string
+  ref_text: string | null
+  description: string | null
+  made_at: string | null
+  seconds: number | null
+}
+export interface CheckTake {
+  audio: string
+  match: number // 0 to 1
+  seconds: number | null
+  text: string // what the take was to say
+  heard_text: string
+  said: [string, string][] // [word, state] of `text`
+  heard: [string, string][]
+}
 export interface VoiceRow {
   name: string
-  config: { type?: string; alias_of?: string | null; ref_audio?: string | null; [name: string]: unknown }
+  config: VoiceConfig
   similar: string[]
   lines: number
   description: VoiceDescription | null
   text_changed: boolean
   seconds: number | null
-  version: { id: string; ref_audio: string; seconds: number | null; [name: string]: unknown } | null
-  sample_check: { takes: Record<string, unknown>[] } | null
+  version: VoiceVersion | null
+  sample_check: { takes: CheckTake[] } | null
   has_voice: boolean
   type_refused: string | null
   problems: string[]
@@ -331,4 +362,17 @@ export interface ExportsReply {
   preview: Partial<Record<ExportKind, ExportEntry>>
   folder: string | null
   can_open_folder: boolean
+}
+
+// GET /api/voice_design/list and GET /api/clone_voices/list
+export interface LibraryEntry {
+  id: string
+  name: string
+  filename: string
+  description?: string | null
+  sample_text?: string | null
+  language?: string | null
+  persona?: string // of a voice that persona generation made, with the book that it was made for
+  source_id?: string
+  seconds?: number | null // of recordings
 }

@@ -4,6 +4,7 @@ import { reset as checks } from '../lib/state/checks.svelte'
 import { reset as files } from '../lib/state/files.svelte'
 import { reset as heard } from '../lib/state/heard.svelte'
 import { reset as jobs } from '../lib/state/jobs.svelte'
+import { reset as library } from '../lib/state/library.svelte'
 import { reset as lines } from '../lib/state/lines.svelte'
 import { reset as live } from '../lib/state/live.svelte'
 import { reset as log } from '../lib/state/log.svelte'
@@ -28,7 +29,7 @@ export function resetAll(): void {
   connection.lost = false
   media.sound = null
   for (const reset of [
-    checks, files, heard, jobs, lines, live, log, models, notices, player, project, questions, reader, revisions, route, scriptChecks,
+    checks, files, heard, jobs, library, lines, live, log, models, notices, player, project, questions, reader, revisions, route, scriptChecks,
     settings, voices,
   ])
     reset()
@@ -42,7 +43,7 @@ export const everything = (change: Record<string, unknown> = {}): Record<string,
   'GET /api/project/status': status(),
   'GET /api/book': book(),
   'GET /api/config': config(),
-  'GET /api/capabilities': { languages: ['English', 'Russian'], clone_engines: [], voice_types: [], tts_modes: [] },
+  'GET /api/capabilities': { languages: ['English', 'Russian'], clone_engines: [], voice_types: [], tts_modes: [], preset_voices: [] },
   'GET /api/chunks': new Answer([line({ uid: 'a' }), line({ uid: 'b', speaker: 'КЕННЕТ' })], { 'X-Chunks-Version': 'v1' }),
   'GET /api/voices': new Answer([voice(), voice({ name: 'КЕННЕТ' })], { 'X-Voices-Revision': 'r1' }),
   'GET /api/exports': { final: {}, preview: {}, folder: null, can_open_folder: false },

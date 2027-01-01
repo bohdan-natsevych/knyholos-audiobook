@@ -2,6 +2,8 @@
 import { heard } from './heard.svelte'
 import { notices } from './notices.svelte'
 
+export { clipUrl } from '../logic/clips'
+
 export interface Track {
   key: string // what is played: the button of this key shows Pause
   src: string
@@ -119,11 +121,4 @@ export let player = new Player()
 export function reset(): void {
   player.stop()
   player = new Player()
-}
-
-// The address of a clip of the project; null for a file elsewhere on this PC.
-export function clipUrl(path: string): string | null {
-  const normal = path.replaceAll('\\', '/')
-  if (/^(\/|[A-Za-z]:)/.test(normal)) return null
-  return '/' + normal.split('/').map(encodeURIComponent).join('/')
 }

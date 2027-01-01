@@ -19896,6 +19896,38 @@ class VoiceAssetTests(ProjectAppCase):
                 asyncio.run(self.app.clone_voices_upload(upload))
             self.assertEqual(project_files_of(self.root), before)
 
+    def test_a_recording_gets_a_name_and_its_words(self):
+        entry, other = [self.upload_clip(_tone_bytes(level)) for level in (1, 2)]
+        clip = f"clone_voices/{entry['filename']}"
+        self.set_voices({"A": self.clone(clip, "Old words.")})
+        voices, audio = self.content("voice_config.json"), self.content(clip)
+        url = f"/api/clone_voices/{entry['id']}"
+        reply = self.request("PUT", url, {"name": "Aunt May", "sample_text": "The words."})
+        self.assertEqual((reply.status_code, reply.json()), (200, {"status": "updated", "voice_id": entry["id"]}))
+        changed = {**entry, "name": "Aunt May", "sample_text": "The words."}
+        self.assertEqual(self.library("clone_voices"), [changed, other])
+        self.assertEqual((self.content("voice_config.json"), self.content(clip)), (voices, audio))
+        listed = self.request("GET", "/api/clone_voices/list").json()
+        self.assertEqual([(e["name"], e.get("sample_text")) for e in listed], [("Aunt May", "The words."), ("a", None)])
+        self.assertTrue(all(e["seconds"] > 0 for e in listed), listed)
+        self.assertEqual(self.library("clone_voices"), [changed, other])    # the length is not written
+
+        self.assertEqual(self.request("PUT", url, {"name": "Aunt May", "sample_text": None}).status_code, 200)
+        self.assertEqual(self.library("clone_voices"), [{**entry, "name": "Aunt May"}, other])
+        self.assertEqual(self.request("PUT", "/api/clone_voices/none", {"name": "x", "sample_text": None}).status_code, 404)
+        reply = self.request("PUT", url, {"name": "?!", "sample_text": None})
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (400, "Invalid voice name"))
+        self.assertEqual(self.library("clone_voices")[0]["name"], "Aunt May")
+
+    def test_a_recording_without_its_file_has_no_length(self):
+        entry = self.upload_clip(_tone_bytes(1))
+        os.remove(self.path(f"clone_voices/{entry['filename']}"))
+        self.assertEqual([e["seconds"] for e in self.request("GET", "/api/clone_voices/list").json()], [None])
+
+    def test_capabilities_name_the_preset_voices(self):
+        self.assertEqual(self.request("GET", "/api/capabilities").json(),
+                         {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES)})
+
     def test_a_design_is_saved_from_a_preview_only(self):
         preview = os.path.basename(self.take(1))
         self.clip("designed_voices/other.wav")

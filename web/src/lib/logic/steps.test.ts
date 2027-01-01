@@ -5,7 +5,7 @@ import { type Facts, footerOf, stepStates } from './steps'
 
 const facts = (change: Partial<Facts> = {}): Facts => ({
   book: 'example1.txt', scripted: false, single: false, lines: 0, speakers: 0, percent: 0, started: false, job: null,
-  described: 0, voiced: 0, recorded: 0, toRecord: 0, preview: false, final: false, toCheck: 0, unheard: 0, ...change,
+  aliases: 0, described: 0, voiced: 0, recorded: 0, toRecord: 0, preview: false, final: false, toCheck: 0, unheard: 0, ...change,
 })
 const scripted = { scripted: true, lines: 1199, speakers: 19, toRecord: 1199 }
 const run = (kind: 'script' | 'persona' | 'voices', step?: string, done = 0, total = 0) =>
@@ -35,6 +35,8 @@ describe('the steps', () => {
     [2, { ...scripted, job: run('persona', 'descriptions', 7, 19) }, '7 of 19 described'],
     [2, { ...scripted, described: 7 }, '7 of 19 described'],
     [2, { ...scripted, described: 19 }, 'Described'],
+    [2, { ...scripted, aliases: 2, described: 17 }, 'Described'],
+    [2, { ...scripted, aliases: 2, described: 7 }, '7 of 17 described'],
     [2, { ...scripted, described: 19, job: run('voices', 'voices', 7, 19) }, '7 of 19 voices'],
     [2, { ...scripted, described: 19, voiced: 7 }, '7 of 19 voices'],
     [2, { ...scripted, described: 19, voiced: 19 }, '19 voices'],

@@ -4,6 +4,7 @@ import { book, job, jobs as jobsReply, line, live as liveReply, stages, status, 
 import { stepStates } from '../logic/steps'
 import { facts } from './facts.svelte'
 import { files, reset as resetFiles } from './files.svelte'
+import { heard, reset as resetHeard } from './heard.svelte'
 import { jobs, reset as resetJobs } from './jobs.svelte'
 import { lines, reset as resetLines } from './lines.svelte'
 import { live, reset as resetLive } from './live.svelte'
@@ -40,6 +41,8 @@ beforeEach(() => {
   resetLive()
   resetVoices()
   resetFiles()
+  localStorage.clear()
+  resetHeard()
 })
 
 describe('the facts', () => {
@@ -48,10 +51,20 @@ describe('the facts', () => {
     await load()
     expect(facts()).toMatchObject({
       book: 'example1.txt', scripted: true, single: false, lines: 4, speakers: 3, percent: 60, started: true, job: null,
-      described: 1, voiced: 2, recorded: 1, toRecord: 2, preview: true, final: false, toCheck: null, unheard: 0,
+      aliases: 1, described: 1, voiced: 2, recorded: 1, toRecord: 2, preview: true, final: false, toCheck: null, unheard: 0,
     })
     expect(voices.revision).toBe('r1')
     expect([voices.works('КЕННЕТ'), voices.works('БЕРГ'), voices.works('nobody')]).toEqual([true, false, false])
+  })
+
+  it('counts the voices that were not heard', async () => {
+    const clip = (name: string) => voice({ name, route, has_voice: true, config: { type: 'clone', ref_audio: `designed_voices/${name}.wav` } })
+    const voicesReply = [clip('NARRATOR'), clip('БЕРГ'), voice({ name: 'КЕННЕТ', has_voice: true, config: { alias_of: 'NARRATOR' } })]
+    fakeApi({ ...replies, 'GET /api/voices': new Answer(voicesReply, { 'X-Voices-Revision': 'r1' }) })
+    await load()
+    expect(facts().unheard).toBe(2)
+    heard.add('designed_voices/NARRATOR.wav')
+    expect(facts().unheard).toBe(1)
   })
 
   it('has no script while one is made', async () => {

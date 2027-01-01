@@ -11,7 +11,8 @@ export interface Facts {
   percent: number // of the book that a script run has read
   started: boolean // a script run has done something
   job: Job | null
-  described: number
+  aliases: number // speakers that use the voice of another
+  described: number // of the others
   voiced: number
   recorded: number
   toRecord: number
@@ -57,7 +58,8 @@ function voicesLine(f: Facts): string {
   if (allVoiced(f)) return count(f.voiced, 'voice')
   if (f.voiced) return `${num(f.voiced)} of ${num(f.speakers)} voices`
   if (!f.described) return 'Not started'
-  return f.described === f.speakers ? 'Described' : `${num(f.described)} of ${num(f.speakers)} described`
+  const toDescribe = f.speakers - f.aliases
+  return f.described >= toDescribe ? 'Described' : `${num(f.described)} of ${num(toDescribe)} described`
 }
 
 function recordingLine(f: Facts): string {

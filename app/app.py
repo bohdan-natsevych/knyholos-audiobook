@@ -53,6 +53,7 @@ import review_changes
 import audiobook_folder
 import routing
 import script_live
+import stage_plan
 import text_integrity
 import tinyasr
 import tts
@@ -553,6 +554,10 @@ class VoiceDesignUpdateRequest(BaseModel):
     preview_file: Optional[str] = None  # new audio; None keeps the clip
     # The language of the preview, as in VoiceDesignSaveRequest
     language: Optional[Annotated[str, config_store.offered("languages")]] = None
+
+class RecordingUpdateRequest(BaseModel):
+    name: str
+    sample_text: Optional[str] = None   # what the recording says, word for word; None: not known
 
 class LoraTrainingRequest(BaseModel):
     name: str
@@ -1305,8 +1310,9 @@ async def get_config():
 @app.get("/api/capabilities")
 async def get_capabilities():
     """What this release offers: the languages, clone engines, voice types and TTS modes that the
-    settings and the voices accept. Everything else is refused."""
-    return config_store.CAPABILITIES
+    settings and the voices accept. Everything else is refused. `preset_voices`: the ready-made voices
+    of a voice of type custom."""
+    return {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES)}
 
 @app.get("/api/default_prompts")
 async def get_default_prompts(language: Annotated[str, config_store.offered("languages")]):
@@ -3550,8 +3556,9 @@ ALLOWED_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg"}
 
 @app.get("/api/clone_voices/list")
 async def clone_voices_list():
-    """List all uploaded clone voices."""
-    return voice_assets.read_library(DATA_DIR, voice_assets.UPLOADED)
+    """List all uploaded clone voices, each with `seconds`, the length of its clip (None when it cannot be read)."""
+    return [{**entry, "seconds": _clip_seconds(voice_assets.library_clip(voice_assets.UPLOADED, entry))}
+            for entry in voice_assets.read_library(DATA_DIR, voice_assets.UPLOADED)]
 
 @app.post("/api/clone_voices/upload")
 async def clone_voices_upload(file: UploadFile = File(...)):
@@ -3583,6 +3590,21 @@ async def clone_voices_upload(file: UploadFile = File(...)):
 
     logger.info(f"Clone voice uploaded: '{base_name}' as {entry['filename']}")
     return {"status": "uploaded", "voice_id": entry["id"], "filename": entry["filename"]}
+
+@app.put("/api/clone_voices/{voice_id}")
+async def clone_voices_update(voice_id: str, request: RecordingUpdateRequest):
+    """Change the name of an uploaded recording and the words that it says, in its library only: no clip and no voice
+    changes."""
+    _require_project_ready()
+    _voice_clip_name(request.name)      # 400 for a name that cannot be used
+    with voice_assets.changed_library(DATA_DIR, voice_assets.UPLOADED) as library:
+        entry = _library_voice(library, voice_id)
+        entry["name"] = request.name
+        if request.sample_text and request.sample_text.strip():
+            entry["sample_text"] = request.sample_text
+        else:
+            entry.pop("sample_text", None)
+    return {"status": "updated", "voice_id": voice_id}
 
 @app.delete("/api/clone_voices/{voice_id}")
 async def clone_voices_delete(voice_id: str):

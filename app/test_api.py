@@ -758,7 +758,9 @@ def test_capabilities_are_exactly_the_core_set():
     r = get("/api/capabilities")
     assert_status(r, 200)
     if r.json() != {"languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
-                    "voice_types": ["custom", "clone"], "tts_modes": ["local"]}:
+                    "voice_types": ["custom", "clone"], "tts_modes": ["local"],
+                    "preset_voices": ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu",
+                                      "Vivian"]}:
         raise TestFailure(f"Unexpected capabilities: {r.text}")
 
 
@@ -3695,6 +3697,25 @@ def test_clone_voices_delete_404():
     assert_status(r, 404)
 
 
+def test_a_recording_gets_a_name_and_its_words():
+    with tempfile.TemporaryDirectory() as tmp:
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            r = post("/api/clone_voices/upload", files={"file": (f"{TEST_PREFIX}words.wav", f, "audio/wav")})
+    assert_status(r, 200)
+    voice_id = r.json()["voice_id"]
+    try:
+        r = put(f"/api/clone_voices/{voice_id}", json={"name": "Aunt May", "sample_text": "Good day."})
+        assert_status(r, 200)
+        entry = next(v for v in get("/api/clone_voices/list").json() if v["id"] == voice_id)
+        if (entry["name"], entry["sample_text"]) != ("Aunt May", "Good day.") or not entry["seconds"] > 0:
+            raise TestFailure(f"The recording did not get its name and words: {entry}")
+        assert_status(put(f"/api/clone_voices/{voice_id}", json={"name": "?!", "sample_text": None}), 400)
+        assert_status(put(f"/api/clone_voices/{TEST_PREFIX}fake_id", json={"name": "x", "sample_text": None}), 404)
+    finally:
+        delete(f"/api/clone_voices/{voice_id}")
+
+
 def test_clone_voices_upload_and_delete():
     with tempfile.TemporaryDirectory() as tmp:
         write_wav(os.path.join(tmp, "voice.wav"))
@@ -4125,6 +4146,7 @@ def run_all_tests():
     run_test("clone_voices_upload_bad_format", test_clone_voices_upload_bad_format)
     run_test("clips_that_no_engine_can_use_are_refused", test_clips_that_no_engine_can_use_are_refused)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
+    run_test("a_recording_gets_a_name_and_its_words", test_a_recording_gets_a_name_and_its_words)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
     run_test("same_name_uploads_keep_their_bytes", test_same_name_uploads_keep_their_bytes)
     run_test("damaged_voice_libraries_are_refused", test_damaged_voice_libraries_are_refused)

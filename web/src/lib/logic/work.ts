@@ -1,5 +1,6 @@
 // The texts about work and models.
 import type { Job, Kind, ModelId, ModelRow, Plan, Screen } from '../api/types'
+import { displayName } from './names'
 import { count, gb, num } from './numbers'
 
 const SCREENS: Record<Kind, Screen> = {
@@ -123,7 +124,58 @@ export function modelNote(row: ModelRow): string {
 
 export const waits = (job: Job): string => `Waits: ${job.title.replace(/^[A-Z](?=[a-z]+ )/, c => c.toLowerCase())} is running`
 
-export function endedText(job: Job, now: { lines: number; speakers: number; percent: number }): string {
+// What the book has when a job has ended. `voiced`: the speakers whose voice works.
+export interface Made {
+  lines: number
+  speakers: number
+  percent: number
+  voiced: number
+}
+
+// A run that only describes names the speakers that it left without a description.
+function describedText(job: Job, now: Made): string | null {
+  if (job.state === 'cancelled') return 'Stopped. The descriptions made so far are kept.'
+  const without = job.outputs.without_description as string[] | undefined
+  if (without === undefined) return null
+  if (job.state === 'failed')
+    return without.length
+      ? `${count(without.length, 'speaker has', 'speakers have')} no description: ${without.map(displayName).join(', ')}.`
+      : null
+  const one = now.speakers === 1
+  const done = one ? 'The voice is described.' : `All ${num(now.speakers)} voices are described.`
+  if (now.voiced === now.speakers) return done
+  return `${done} ${one ? 'Read the text, then create the voice.' : 'Read the texts, then create the voices.'}`
+}
+
+function voicesText(job: Job, now: Made): string | null {
+  if (job.state === 'cancelled') return 'Stopped. The voices made so far are kept.'
+  const { made = [], versions = [], failed = {} } = job.outputs as {
+    made?: string[]
+    versions?: string[]
+    failed?: Record<string, string>
+  }
+  if (job.state === 'failed') {
+    const why = Object.entries(failed).map(([label, reason]) => `${displayName(label)}: ${reason}`)
+    return why.length ? `${count(why.length, 'voice')} could not be made: ${why.join('; ')}` : null
+  }
+  const texts = []
+  if (made.length) {
+    if (now.voiced === now.speakers && now.speakers > 1) texts.push(`All ${num(now.speakers)} voices are ready to listen to.`)
+    else if (made.length === 1) texts.push(`${displayName(made[0]!)} has a voice.`)
+    else texts.push(`${num(made.length)} voices are ready to listen to.`)
+  }
+  if (versions.length)
+    texts.push(
+      versions.length === 1
+        ? `A new version of ${displayName(versions[0]!)} is ready to compare.`
+        : `${num(versions.length)} new versions are ready to compare.`,
+    )
+  return texts.join(' ') || null
+}
+
+export function endedText(job: Job, now: Made): string {
+  const voices = job.kind === 'persona' ? describedText(job, now) : job.kind === 'voices' ? voicesText(job, now) : null
+  if (voices) return voices
   if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
   const done = job.state === 'succeeded'
   if (job.kind === 'script') {

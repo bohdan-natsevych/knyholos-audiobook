@@ -91,7 +91,7 @@ describe('texts about work', () => {
 
   it('says what is waited for', () => expect(waits(job())).toBe('Waits: making the script is running'))
 
-  const now = { lines: 1199, speakers: 19, percent: 60 }
+  const now = { lines: 1199, speakers: 19, percent: 60, voiced: 0 }
   it.each([
     [job({ state: 'succeeded' }), now, 'The script is ready: 1,199 lines, 19 speakers.'],
     [job({ state: 'cancelled' }), now, 'Stopped. The lines of the first 60% of the book are kept. The next start goes on from there.'],
@@ -102,4 +102,39 @@ describe('texts about work', () => {
     [job({ kind: 'render', state: 'cancelled' }), now, 'Stopped. What was finished is kept.'],
     [job({ state: 'failed', error: 'The run wrote no script.' }), now, 'The run wrote no script.'],
   ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
+
+  const described = (change: Partial<Job>) =>
+    job({ kind: 'persona', title: 'Describing the voices', state: 'succeeded', outputs: { without_description: [] }, ...change })
+  const made = (outputs: Record<string, unknown>, change: Partial<Job> = {}) =>
+    job({ kind: 'voices', title: 'Creating the voices', state: 'succeeded', outputs, ...change })
+  const all = { ...now, voiced: 19 }
+
+  it.each([
+    [described({}), now, 'All 19 voices are described. Read the texts, then create the voices.'],
+    [described({}), all, 'All 19 voices are described.'],
+    [described({}), { ...now, speakers: 1 }, 'The voice is described. Read the text, then create the voice.'],
+    [described({}), { ...now, speakers: 1, voiced: 1 }, 'The voice is described.'],
+    [described({ state: 'cancelled' }), now, 'Stopped. The descriptions made so far are kept.'],
+    [
+      described({ state: 'failed', error: 'x', outputs: { without_description: ['СОЛДАТ', 'ХИВЕЛ', 'ЦИВ'] } }), now,
+      '3 speakers have no description: Солдат, Хивел, Цив.',
+    ],
+    [described({ state: 'failed', error: 'x', outputs: { without_description: ['ЦИВ'] } }), now, '1 speaker has no description: Цив.'],
+    [described({ state: 'failed', error: 'The text model did not answer.' }), now, 'The text model did not answer.'],
+    // a run of the old page that makes the voices too
+    [described({ outputs: { without_voice: [] } }), now, 'Describing the voices: done.'],
+    [made({ made: ['A', 'B'], versions: [], failed: {} }), all, 'All 19 voices are ready to listen to.'],
+    [made({ made: ['КЕННЕТ'], versions: [], failed: {} }), { ...now, voiced: 5 }, 'Кеннет has a voice.'],
+    [made({ made: ['A', 'B', 'C'], versions: [], failed: {} }), { ...now, voiced: 5 }, '3 voices are ready to listen to.'],
+    [made({ made: [], versions: ['КЕННЕТ'], failed: {} }), all, 'A new version of Кеннет is ready to compare.'],
+    [made({ made: [], versions: ['A', 'B', 'C'], failed: {} }), all, '3 new versions are ready to compare.'],
+    [made({ made: ['КЕННЕТ'], versions: ['БЕРГ'], failed: {} }), { ...now, voiced: 5 }, 'Кеннет has a voice. A new version of Берг is ready to compare.'],
+    [made({ made: [], versions: [], failed: {} }, { state: 'cancelled' }), now, 'Stopped. The voices made so far are kept.'],
+    [
+      made({ made: [], versions: [], failed: { КЕННЕТ: 'Out of memory', БЕРГ: 'no speech' } }, { state: 'failed', error: 'x' }), now,
+      '2 voices could not be made: Кеннет: Out of memory; Берг: no speech',
+    ],
+    [made({ failed: { КЕННЕТ: 'no speech' } }, { state: 'failed', error: 'x' }), now, '1 voice could not be made: Кеннет: no speech'],
+    [made({}, { state: 'failed', error: 'Voice design does not answer.' }), now, 'Voice design does not answer.'],
+  ])('tells how the work on voices %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
 })
