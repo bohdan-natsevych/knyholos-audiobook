@@ -35,7 +35,7 @@
 </script>
 
 <div class="body">
-  <div class="lead">Listen and choose the try to use.</div>
+  <div class="intro">Listen and choose the try to use.</div>
   {#each takes as one, i (one.audio)}
     <Take track={track(i)} name="try {i + 1} of {row.name}" title="Try {i + 1}" note="{Math.round(one.match * 100)}% match">
       <label class="use"><input type="radio" name="try" value={i} aria-label="Use try {i + 1}" bind:group={picked} />Use</label>
@@ -72,7 +72,7 @@
     gap: 14px;
     padding: 14px 24px;
   }
-  .lead {
+  .intro {
     font-size: 14px;
   }
   .label {

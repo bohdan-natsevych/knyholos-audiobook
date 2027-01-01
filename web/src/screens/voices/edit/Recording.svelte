@@ -90,17 +90,19 @@
 
 <div>
   <div class="label">Your recording</div>
-  <label class="file">
-    <Icon name="folder" />{uploading ? 'Loading' : 'Choose a file'}
-    <input type="file" accept=".wav,.mp3,.flac,.ogg" disabled={uploading} onchange={upload} />
-  </label>
-  <input
-    type="text"
-    class="field"
-    aria-label="Path of a file on this PC"
-    placeholder="or the path of a file on this PC"
-    bind:value={path}
-  />
+  <div class="choose">
+    <label class="file">
+      <Icon name="folder" />{uploading ? 'Loading' : 'Choose a file'}
+      <input type="file" accept=".wav,.mp3,.flac,.ogg" disabled={uploading} onchange={upload} />
+    </label>
+    <input
+      type="text"
+      class="field"
+      aria-label="Path of a file on this PC"
+      placeholder="or the path of a file on this PC"
+      bind:value={path}
+    />
+  </div>
   <div class="help">One person, calm speech, 30 seconds at most. WAV, MP3, FLAC or OGG.</div>
 </div>
 {#if track && !path.trim()}
@@ -124,12 +126,17 @@
     font-size: 14px;
     font-weight: 600;
   }
+  .choose {
+    display: flex;
+    gap: 8px;
+  }
   .file {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 8px;
     min-height: 44px;
-    padding: 0 16px;
+    padding: 0 12px;
     border: 1px solid #aeb9c6;
     border-radius: 8px;
     font-weight: 500;
@@ -155,8 +162,11 @@
     font-size: 15px;
   }
   .field {
+    flex: 1;
+    min-width: 0;
     min-height: 44px;
-    margin-top: 8px;
+    padding: 10px;
+    font-size: 14px;
   }
   textarea {
     resize: vertical;

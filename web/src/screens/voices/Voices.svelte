@@ -186,6 +186,7 @@
         </span>
       {/if}
       <span class="says">What the sample says</span>
+      <span class="edit-space"></span>
     </div>
     <div class="list" bind:this={list}>
       {#each rows as row (row.label)}
@@ -215,6 +216,7 @@
     min-height: 0;
     display: flex;
   }
+  /* The rows follow its width: beside the panel in a small window the sample goes under the name. */
   .main {
     flex: 1;
     min-width: 0;
@@ -222,6 +224,7 @@
     flex-direction: column;
     gap: 14px;
     padding: 22px 32px 0;
+    container-type: inline-size;
   }
   header {
     display: flex;
@@ -236,6 +239,8 @@
     display: flex;
     gap: 20px;
     padding: 0 17px;
+    overflow: hidden;
+    scrollbar-gutter: stable; /* as wide as the rows */
     font-size: 13px;
     font-weight: 600;
     color: var(--sub);
@@ -248,10 +253,12 @@
     width: 246px;
   }
   .sound {
-    width: 380px;
-    flex: none;
+    flex: 0 1 380px;
+    min-width: 0;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    column-gap: 8px;
   }
   .sound :global(.full) {
     margin-left: auto;
@@ -259,15 +266,26 @@
     padding: 0;
   }
   .says {
-    flex: 1;
+    flex: 1 0 260px;
+  }
+  .edit-space {
+    width: 96px;
+    flex: none;
   }
   .list {
     flex: 1;
     min-height: 0;
     overflow: auto;
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding: 2px 2px 20px;
+  }
+  @container (max-width: 620px) {
+    .heads .says,
+    .edit-space {
+      display: none;
+    }
   }
 </style>

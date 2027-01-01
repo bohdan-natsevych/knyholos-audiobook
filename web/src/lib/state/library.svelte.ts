@@ -1,6 +1,7 @@
 // The two libraries of saved voices, which every book can use.
 import { get, send } from '../api/client'
 import type { LibraryEntry } from '../api/types'
+import { clipUrl } from '../logic/clips'
 import { displayName } from '../logic/names'
 import { notices } from './notices.svelte'
 import { player } from './player.svelte'
@@ -62,6 +63,15 @@ class Library {
       get<LibraryEntry[]>('/api/clone_voices/list'),
     ])
     this.lists = { designed, recording }
+    this.silence()
+  }
+
+  // Stop the sound of a saved voice that got other audio, or is gone.
+  private silence(): void {
+    const key = player.key
+    if (!key?.startsWith('saved:')) return
+    const entry = this.entries.find(e => savedSound(e) === key)
+    if (!entry || clipUrl(entry.clip) !== player.src) player.forget(key)
   }
 
   // Delete a voice from its library. False when it is still there; a notice says why.

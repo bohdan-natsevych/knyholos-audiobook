@@ -162,13 +162,13 @@
     color: var(--ok);
   }
   .sound {
-    width: 380px;
-    flex: none;
+    flex: 0 1 380px; /* gives room to the sample in a small window */
+    min-width: 0;
     font-size: 14px;
     overflow-wrap: anywhere;
   }
   .says {
-    flex: 1;
+    flex: 1 0 260px;
     min-width: 0;
   }
   p {
@@ -192,5 +192,17 @@
     flex: none;
     width: 96px;
     padding: 0 12px;
+  }
+  @container (max-width: 620px) {
+    article {
+      flex-wrap: wrap;
+    }
+    .says {
+      flex-basis: 100%;
+      order: 1;
+    }
+    article :global(.edit) {
+      margin-left: auto;
+    }
   }
 </style>

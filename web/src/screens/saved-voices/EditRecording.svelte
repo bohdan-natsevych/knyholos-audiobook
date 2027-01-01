@@ -48,8 +48,8 @@
 
 <style>
   :global(.recording) {
-    width: 440px;
-    flex: none;
+    flex: 0 1 440px; /* both columns give way in a small window */
+    min-width: 360px;
     display: flex;
     flex-direction: column;
     gap: 14px;

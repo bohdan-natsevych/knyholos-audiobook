@@ -69,7 +69,7 @@
   }
 </script>
 
-<div class="saved">
+<div class="library">
   <header>
     <div>
       <h1>Saved voices</h1>
@@ -107,7 +107,7 @@
 </div>
 
 <style>
-  .saved {
+  .library {
     flex: 1;
     min-height: 0;
     display: flex;
@@ -156,7 +156,7 @@
     padding-bottom: 20px;
   }
   .columns :global(.list) {
-    flex: 1;
+    flex: 1 1 440px;
     min-width: 0;
     overflow: hidden;
   }

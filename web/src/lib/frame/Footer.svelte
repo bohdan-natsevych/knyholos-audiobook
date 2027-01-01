@@ -47,6 +47,7 @@
 <style>
   footer {
     flex: none;
+    container-type: inline-size;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -68,6 +69,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    white-space: nowrap;
     padding-left: 12px;
     border: 1px solid #e0b35c;
     border-radius: 8px;
@@ -78,6 +80,15 @@
   }
   .checks span {
     margin: 0 6px;
+  }
+  /* In a small window the items to check take the place of the note. */
+  @container (max-width: 960px) {
+    .note:has(~ .checks) {
+      display: none;
+    }
+    .note ~ .checks {
+      margin-left: auto;
+    }
   }
   .checks button {
     display: inline-flex;

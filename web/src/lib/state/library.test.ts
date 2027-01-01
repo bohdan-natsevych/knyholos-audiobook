@@ -53,3 +53,23 @@ it('says why a voice was not deleted', async () => {
   expect(notices.list.map(n => n.text)).toEqual(['Wait until it has finished.'])
   expect(library.entries.length).toBe(4)
 })
+
+it('stops the sound of a voice whose audio was replaced or that is gone', async () => {
+  const api = fakeApi(replies)
+  await library.refresh()
+  player.toggle({ key: 'saved:designed:d1', src: '/designed_voices/lady.wav' })
+  await library.refresh()
+  expect(player.key).toBe('saved:designed:d1') // the same file
+  api.replies['GET /api/voice_design/list'] = [{ ...designed[0], filename: 'lady_new.wav' }, ...designed.slice(1)]
+  await library.refresh()
+  expect([player.key, player.playing]).toEqual([null, false])
+
+  player.toggle({ key: 'saved:recording:r1', src: '/clone_voices/my_voice_1.wav' })
+  api.replies['GET /api/clone_voices/list'] = []
+  await library.refresh()
+  expect(player.key).toBeNull()
+
+  player.toggle({ key: 'voice:A', src: '/designed_voices/a.wav' })
+  await library.refresh()
+  expect(player.key).toBe('voice:A') // not a saved voice
+})
