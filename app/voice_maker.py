@@ -110,7 +110,7 @@ def _version(voices, speaker, version_id) -> tuple[dict, dict]:
 
 
 def use_version(root, voices, speaker, version_id) -> list:
-    """The version becomes the voice of `speaker`, in `voices`. Returns the files that the voice had and may go: call
+    """The version becomes the voice of `speaker`, in `voices`, also when it has an alias by now. Returns the files that the voice had and may go: call
     voice_assets.delete_if_unused and library_entry after the voices are saved. ValueError without that version."""
     entry, version = _version(voices, speaker, version_id)
     del entry["version"]
@@ -118,6 +118,7 @@ def use_version(root, voices, speaker, version_id) -> list:
     entry.pop("ref_check", None)
     entry.update({k: v for k, v in version.items() if k not in ("id", "made_at")})
     entry["type"] = "clone"
+    entry.pop("alias_of", None)
     voices[speaker] = entry
     return released
 

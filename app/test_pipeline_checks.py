@@ -20433,6 +20433,16 @@ class VoiceMakerTests(ProjectAppCase):
         self.assertFalse(self.exists(first["ref_audio"]))
         self.assertEqual(self.orphans(), [])
 
+    def test_a_version_ends_the_alias_that_was_set_beside_it(self):
+        self.describe("A")
+        self.create(["A"])
+        version = self.version_of("A")
+        reply = self.request("POST", "/api/save_voice_config",
+                             {"revision": self.revision(), "voices": {"A": {"alias_of": "B"}}})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(self.use("A", version["id"]).status_code, 200)
+        self.assertEqual(routing.chosen_voice("A", self.voices())["ref_audio"], version["ref_audio"])
+
     def test_a_version_that_is_not_there_is_not_used(self):
         self.describe("A")
         self.create(["A"])
