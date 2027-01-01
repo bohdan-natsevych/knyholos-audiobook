@@ -452,14 +452,18 @@ def servers(check, fakes, work):
     app.save_voices({name: app.design(f"last {n}") for n, name in enumerate(v["name"] for v in app.get("/api/voices"))})
     page = app.lists()
 
-    def render(positions):
+    def render(positions, names=("Drama 3",)):
+        """(how the render ended, whether what it says names the server by each of `names`)"""
         reply = app.send("POST", "/api/generate_batch", {**page, "uids": [page["uids"][n] for n in positions]})
         if reply.status_code != 200:
-            return reply.status_code, "Drama 3" in reply.text
+            return reply.status_code, all(name in reply.text for name in names)
         job = app.wait(reply.json()["job_id"])
-        return job["state"], "Drama 3" in "".join([job["error"] or "", *job["logs"]])
+        said = "".join([job["error"] or "", *job["logs"]])
+        return job["state"], all(name in said for name in names)
     app.post("/api/config", {"tts": {"drama3_url": "http://127.0.0.1:9"}})
-    check("Drama 3 is not started: the render, and the lines", (render(range(3)), {line["status"] for line in app.lines()} & {"done"}),
+    # Found before the render begins, so it is said of the model and its address.
+    check("Drama 3 is not started: the render, and the lines",
+          (render(range(3), ("the speech model", "http://127.0.0.1:9")), {line["status"] for line in app.lines()} & {"done"}),
           (("failed", True), set()))
     app.post("/api/config", {"tts": {"drama3_url": f"{fakes.url}/drama3"}})
     fakes.status["drama3"] = 500

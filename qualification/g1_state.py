@@ -738,7 +738,7 @@ BY_DESIGN = {       # requests that are about the project that is open, whicheve
     "POST /api/voice_design/preview": "the library", "POST /api/voice_design/save": "the library",
     "PUT /api/voice_design/{voice_id}": "the library", "DELETE /api/voice_design/{voice_id}": "the library",
     "POST /api/clone_voices/upload": "the library", "DELETE /api/clone_voices/{voice_id}": "the library",
-    "POST /api/unload": "the models"}
+    "POST /api/unload": "the models", "POST /api/models/{model_id}/close": "the models"}
 
 
 def stale_tab(check, fakes, work):
