@@ -26,6 +26,7 @@ import time
 import unicodedata
 import queue
 import threading
+import types
 import zipfile
 import subprocess
 import aiofiles
@@ -35,10 +36,13 @@ from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock,
                    read_progress_line, read_voices, save_narration, source_id, usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
+import activity
 import config_store
 import devices
 import failed_parts
 import jobs
+import local_models
+import model_manager
 import paths
 import persona_stages
 import project_store
@@ -133,8 +137,16 @@ app.mount("/builtin_lora", StaticFiles(directory=BUILTIN_LORA_DIR), name="builti
 # Dataset builder directory for preview audio
 app.mount("/dataset_builder", StaticFiles(directory=DATASET_BUILDER_DIR), name="dataset_builder")
 
+activity_log = activity.Activity()
 # Initialize Project Manager
-project_manager = ProjectManager(DATA_DIR)
+project_manager = ProjectManager(DATA_DIR, lambda who, text: activity_log.add(who, text))
+# CLAUDE CODE: Opens and closes the model servers for the jobs; the venv is where the programs of the app are.
+models = model_manager.ModelManager(
+    local_models.LocalServers(paths.models_dir(), paths.run_dir(), os.path.dirname(os.path.dirname(sys.executable))),
+    lambda: config_store.effective(CONFIG_PATH),
+    types.SimpleNamespace(loaded=lambda: bool(tts.placements()), unload=lambda: tts.unload_models()),
+    lambda text: activity_log.add("Models", text),
+    lambda: job.running_text if (job := project_manager.jobs.active()) else "other work")
 
 @app.exception_handler(ProjectFileError)
 async def project_file_error(request: Request, e: ProjectFileError):
@@ -178,6 +190,10 @@ async def lines_not_ready(request: Request, e: LinesNotReady):
 @app.exception_handler(jobs.JobConflict)
 async def job_conflict(request: Request, e: jobs.JobConflict):
     return JSONResponse({"detail": str(e), "job": {"id": e.job.id, "kind": e.job.kind}}, status_code=409)
+
+@app.exception_handler(model_manager.ModelError)
+async def model_error(request: Request, e: model_manager.ModelError):
+    return JSONResponse({"detail": str(e)}, status_code=409)
 
 @app.exception_handler(LineGone)
 async def line_gone(request: Request, e: LineGone):
@@ -255,13 +271,15 @@ def _resume_lines(when: str):
     except (ProjectFileError, OSError) as e:
         print(f"{when}: {e}")
 
-def _follow_earlier_stage(job: jobs.Job):
-    """Wait for the stage process of `job`, which an earlier run of the app started, and end the job as it ended."""
+def _follow_earlier_stage(job: jobs.Job, release):
+    """Wait for the stage process of `job`, which an earlier run of the app started, and end the job as it ended.
+    `release` gives back the models that the process uses."""
     exit_code = None
     try:
         exit_code = jobs.wait_for_stage(DATA_DIR, job.cancel)
         _resume_lines("After the earlier run")
     finally:
+        release()
         if exit_code == 0:
             project_manager.jobs.finish(job, "succeeded")
         elif exit_code is None and job.cancel.is_set():
@@ -279,7 +297,8 @@ def _adopt_earlier_stage() -> bool:
     job = project_manager.jobs.adopt(kind, from_earlier_app=True)
     job.log("This run was started before the app was started again, so its output is not shown here.")
     print(f"Startup: {job.running_text}")
-    threading.Thread(target=_follow_earlier_stage, args=(job,), daemon=True).start()
+    release = models.hold(("text", "voice") if kind == "persona" else ("text",))
+    threading.Thread(target=_follow_earlier_stage, args=(job, release), daemon=True).start()
     return True
 
 def _put_right_at_startup():
@@ -638,21 +657,40 @@ async def _on_a_job_thread(run, *args):
     await anyio.to_thread.run_sync(run, *args, limiter=_JOB_THREADS)
 
 
+def _with_models(work, needs: tuple, not_started: dict | None, failed_before, job: jobs.Job):
+    """work(job) with the models `needs`, which stay open while it works. When they cannot be there, the job fails with
+    the outputs failed_before(error), else `not_started`, and work is not called."""
+    try:
+        release = models.acquire(needs, job)
+    except model_manager.ModelError as e:
+        job.log(f"Error: {e}")
+        raise jobs.JobFailed(str(e), failed_before(str(e)) if failed_before else not_started)
+    except jobs.JobCancelled:
+        raise jobs.JobCancelled(not_started)
+    try:
+        return work(job)
+    finally:
+        release()
+
+
 def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = "project",
-               not_started: dict | None = None) -> jobs.Job:
-    """Do work(job) after the response, as a new job (jobs.JobRegistry.run, also for `not_started`).
+               not_started: dict | None = None, needs=(), failed_before=None) -> jobs.Job:
+    """Do work(job) after the response, as a new job (jobs.JobRegistry.run, also for `not_started`) with the models
+    `needs` (_with_models), which the request checked with models.plan.
     CLAUDE CODE: Call it right after the checks of the request, without an await in between: the job excludes other
     work from now on. A check that comes before a backup or other changes needs require_free or _require_project_idle."""
     job = project_manager.jobs.reserve(kind, scope)
-    background_tasks.add_task(_on_a_job_thread, project_manager.jobs.run, job, work, not_started)
+    activity_log.add("You", jobs.KINDS[kind].title)
+    background_tasks.add_task(_on_a_job_thread, project_manager.jobs.run, job,
+                              functools.partial(_with_models, work, tuple(needs), not_started, failed_before), not_started)
     return job
 
 
 def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None,
-                 check=None, before=None) -> jobs.Job:
+                 check=None, before=None, needs=()) -> jobs.Job:
     """_start_job for a script, review or persona process (run_process)."""
     return _start_job(background_tasks, kind,
-                      functools.partial(run_process, command, after=after, check=check, before=before))
+                      functools.partial(run_process, command, after=after, check=check, before=before), needs=needs)
 
 
 def _script_written():
@@ -869,14 +907,26 @@ async def _know_devices():
         await run_in_threadpool(devices.usable)
 
 
+def _speakers_of(uids: List[str]) -> set:
+    """The speakers of the lines `uids` that have a word."""
+    asked = set(uids)
+    return {get_speaker(chunk) for chunk in project_manager.load_chunks()
+            if chunk["uid"] in asked and has_word(chunk.get("text", ""))}
+
+
+def _line_needs(uids: List[str]) -> tuple[str, ...]:
+    """The models that render the lines `uids`: Drama 3 ("speech"), and the models of a process of the app."""
+    routes = project_manager.routes(_speakers_of(uids)).values()
+    needs = ("speech",) if any(getattr(route, "engine", None) == "drama3" for route in routes) else ()
+    return (*needs, "inside") if any(getattr(route, "provider", None) == "local" for route in routes) else needs
+
+
 def _require_routes(uids: List[str]):
     """409 while nothing renders the voice of one of the lines `uids` (routing.resolve; all such
     speakers are named), the direction of one is too long (all such lines are named), or this process renders one and
     the device of the settings cannot be used (DeviceError). Call it for every render, after _require_text_integrity and
     _without_fallback_rows, and without an await before the work starts; _know_devices comes before all checks."""
-    asked = set(uids)
-    speakers = {get_speaker(chunk) for chunk in project_manager.load_chunks()
-                if chunk["uid"] in asked and has_word(chunk.get("text", ""))}
+    speakers = _speakers_of(uids)
     errors = project_manager.route_errors(speakers)
     if errors:
         named = "; ".join(str(routing.RouteError(speaker, reason)) for speaker, reason in list(errors.items())[:5])
@@ -1609,8 +1659,10 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
         ]
     if request.only_failed:
         cmd.append("--only-failed")
+    needs = () if request.single_speaker else ("text",)
+    models.plan(needs)
     backup = _backup_before("before generating the script")
-    job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written())
+    job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written(), needs=needs)
     return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
 @app.post("/api/review_script")
@@ -1624,9 +1676,10 @@ async def review_script(background_tasks: BackgroundTasks):
     _require_lines_of_this_book()
     _require_no_waiting_answers()
 
+    models.plan(("text",))
     backup = _backup_before("before reviewing the script")
     job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"],
-                       check=_script_written())
+                       check=_script_written(), needs=("text",))
     return {"status": "started", "job_id": job.id, "backup": backup}
 
 @app.post("/api/review_script_contextual")
@@ -1651,10 +1704,11 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     review_batch_size = config_store.load(CONFIG_PATH).generation.review_batch_size
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
+    models.plan(("text",))
     backup = _backup_before("before reviewing the script")
     job = _start_stage(background_tasks, "review",
                        [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)],
-                       check=_script_written())
+                       check=_script_written(), needs=("text",))
     return {
         "status": "started",
         "job_id": job.id,
@@ -1708,6 +1762,7 @@ async def cancel_job(job_id: str):
     job = _job(job_id)
     if not project_manager.jobs.cancel(job_id):
         return {"status": "ended", "job_id": job_id, "state": job.state}
+    activity_log.add("You", f"Stopped: {jobs.KINDS[job.kind].title}")
     if job.kind == "clip_check":
         project_manager.cancel_checks()
     return {"status": "cancelling", "job_id": job_id, "state": job.state}
@@ -1768,6 +1823,25 @@ async def get_routes():
             for speaker, route in project_manager.routes().items()}
 
 
+def _design_needs() -> tuple[str, ...]:
+    """The models of voice design: its server, or "inside" when it runs in a process of the app."""
+    route = routing.design_route(config_store.effective(CONFIG_PATH))
+    return ("inside",) if route.provider == "local" else ("voice",)
+
+
+def _persona_needs(request: GeneratePersonasRequest) -> tuple[str, ...]:
+    """The models of a persona run: the LLM unless the run only designs voices, and voice design unless it only writes
+    personas."""
+    if request.discovery_only or request.compile_only:
+        return ("text",)
+    if request.design_only:
+        return _design_needs()
+    # A basic run has prompts of its own, so it takes nothing that an advanced one compiled.
+    compiled = request.advanced and persona_stages.status(
+        DATA_DIR, config_store.effective(CONFIG_PATH), request.new_only, request.speakers)["compile_current"]
+    return _design_needs() if compiled else ("text", *_design_needs())
+
+
 @app.post("/api/generate_personas")
 async def generate_personas(background_tasks: BackgroundTasks, request: GeneratePersonasRequest = GeneratePersonasRequest()):
     """Generate LLM-derived voice persona descriptions and VoiceDesign previews.
@@ -1798,6 +1872,8 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
     _require_settings()
     voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)      # 409 before the backup: the run writes it
+    needs = _persona_needs(request)
+    models.plan(needs)
 
     # CLAUDE CODE: Only a run that designs voices replaces the speakers' old ones and their clips.
     partial = request.discovery_only or request.compile_only
@@ -1819,7 +1895,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     check = None if partial else _voices_made(request.speakers or known - {""})
     # CLAUDE CODE: Dropping the engine leaves the GPU memory of its models reserved. The job unloads them, since that
     # waits for a call of a model that runs (the Designer's preview).
-    job = _start_stage(background_tasks, "persona", command, check=check, before=tts.unload_models)
+    job = _start_stage(background_tasks, "persona", command, check=check, before=tts.unload_models, needs=needs)
     return {"status": "started", "job_id": job.id,
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
@@ -2176,9 +2252,12 @@ async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_t
         raise LinesNotReady("This line lost its speaker in a failed script chunk: relabel it or mark Speaker is fine, "
                             "or generate the script again.", fallback_rows=skipped)
     _require_routes([uid])
+    needs = _line_needs([uid])
+    models.plan(needs)
 
     job = _start_render(background_tasks, "line", [uid], {},
-                        lambda job, results: project_manager.generate_chunk_audio(uid, results=results), scope=uid)
+                        lambda job, results: project_manager.generate_chunk_audio(uid, results=results), scope=uid,
+                        needs=needs)
     return {"status": "started", "job_id": job.id}
 
 class ExportRequest(BaseModel):
@@ -2357,14 +2436,16 @@ def _uncertain_clips_texts(uncertain: Dict[str, str], row_numbers) -> List[str]:
             "the Editor and press Accept if the line is complete, or render them again." for kind, uids in by_kind.items()]
 
 def _start_render(background_tasks: BackgroundTasks, kind: str, requested: List[str], skipped: Dict[str, str], render,
-                  scope: str = "project") -> jobs.Job:
+                  scope: str = "project", needs=()) -> jobs.Job:
     """_start_job for _render."""
     waiting = {**project_manager.new_results(), "cancelled": [uid for uid in requested if uid not in skipped]}
-    return _start_job(background_tasks, kind, functools.partial(_render, requested=requested, skipped=skipped, render=render),
-                      scope, not_started=project_manager.line_counts(requested, skipped, waiting))
+    return _start_job(
+        background_tasks, kind, functools.partial(_render, requested=requested, skipped=skipped, render=render), scope,
+        not_started=project_manager.line_counts(requested, skipped, waiting), needs=needs,
+        failed_before=lambda error: project_manager.line_counts(requested, skipped, project_manager.new_results(), error))
 
 def _start_batch(background_tasks: BackgroundTasks, start: str, request: BatchGenerateRequest, uids: List[str],
-                 skipped: List[str], empty: List[str], batch_size: int, first_pass) -> jobs.Job:
+                 skipped: List[str], empty: List[str], batch_size: int, first_pass, needs) -> jobs.Job:
     """Start a batch render of the lines `uids` of the request, whose other lines are `skipped` and `empty`:
     first_pass(uids, progress_callback=, cancel_check=, results=) renders them, then those that fail their clip check
     are rendered again, batch_size lines at a time (ProjectManager.render_with_checks)."""
@@ -2383,7 +2464,7 @@ def _start_batch(background_tasks: BackgroundTasks, start: str, request: BatchGe
             batch_size, progress, cancel_check, log=job.log)
         job.log(f"Measured speed: {throughput_text(results)}")
 
-    return _start_render(background_tasks, "render", request.uids, _skipped_lines(skipped, empty), render)
+    return _start_render(background_tasks, "render", request.uids, _skipped_lines(skipped, empty), render, needs=needs)
 
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
@@ -2404,12 +2485,14 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
     uids, skipped = _without_fallback_rows(request.uids)
     uids, empty = _without_empty_lines(uids)
     _require_routes(uids)
+    needs = _line_needs(uids)
+    models.plan(needs)
     total = len(uids)
 
     job = _start_batch(
         background_tasks, f"Starting parallel generation of {total} chunks with {workers} workers...", request, uids,
         skipped, empty, settings.batch_lines,
-        functools.partial(project_manager.generate_chunks_parallel, max_workers=workers))
+        functools.partial(project_manager.generate_chunks_parallel, max_workers=workers), needs)
     return {"status": "started", "job_id": job.id, "workers": workers, "total_chunks": total,
             "skipped_fallback": skipped, "skipped_empty": empty}
 
@@ -2434,12 +2517,14 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     uids, skipped = _without_fallback_rows(request.uids)
     uids, empty = _without_empty_lines(uids)
     _require_routes(uids)
+    needs = _line_needs(uids)
+    models.plan(needs)
     total = len(uids)
 
     job = _start_batch(
         background_tasks, f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})...",
         request, uids, skipped, empty, batch_size,
-        functools.partial(project_manager.generate_chunks_batch, batch_size=batch_size))
+        functools.partial(project_manager.generate_chunks_batch, batch_size=batch_size), needs)
     return {"status": "started", "job_id": job.id, "batch_seed": batch_seed, "batch_size": batch_size,
             "total_chunks": total, "skipped_fallback": skipped, "skipped_empty": empty}
 
@@ -2744,14 +2829,19 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         raise HTTPException(status_code=500, detail="Failed to initialize TTS engine")
 
     language = request.language or config_store.load(CONFIG_PATH).language
+    needs = _design_needs()
+    models.plan(needs)
+
+    def design():
+        release = models.acquire(needs)
+        try:
+            return engine.generate_voice_design(
+                description=request.description, sample_text=request.sample_text, language=language)
+        finally:
+            release()
     try:
         # CLAUDE CODE: In a thread: the model in this process waits for the calls of a render.
-        wav_path, sr = await run_in_threadpool(
-            engine.generate_voice_design,
-            description=request.description,
-            sample_text=request.sample_text,
-            language=language,
-        )
+        wav_path, sr = await run_in_threadpool(design)
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
         result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
@@ -2764,7 +2854,7 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
             result["warning"] = (f"This preview cannot be saved as a voice: {'; '.join(problems)}. "
                                  "Change the sample text or the description and generate another one.")
         return result
-    except devices.DeviceError:
+    except (devices.DeviceError, model_manager.ModelError):
         raise
     except Exception as e:
         logger.error(f"Voice design preview failed: {e}")

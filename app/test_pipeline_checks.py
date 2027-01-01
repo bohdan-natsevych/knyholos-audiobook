@@ -12881,7 +12881,8 @@ def project_files_of(root):
 
 def command_of(task):
     """The command of a stage process that waits to be started (app._start_stage)."""
-    return task.args[2].args[0]
+    work = task.args[2].args[0]     # the job's work inside app._with_models
+    return work.args[0]
 
 
 def _export_path(kind, name):
@@ -12893,6 +12894,30 @@ def _export_entry(path, data):
     """The entry of the list of exports for a file with these bytes."""
     return {"path": path, "timeline": "t", "complete": True, "created_at": "2026-01-01T00:00:00", "duration_s": 1.0,
             "format": path.rsplit(".")[-1], "size": len(data)}
+
+
+class _Models:
+    """Stands for model_manager.ModelManager: opens nothing. `asked`: the needs of each job; `planned`: those that a
+    request was checked with; `error`: what acquire raises, `refusal`: what plan raises."""
+
+    def __init__(self):
+        self.asked, self.planned, self.given_back, self.error, self.refusal = [], [], 0, None, None
+
+    def plan(self, needs):
+        self.planned.append(tuple(needs))
+        if self.refusal:
+            raise self.refusal
+        return model_manager.Plan(tuple(needs))
+
+    def acquire(self, needs, job=None):
+        self.asked.append(tuple(needs))
+        if self.error:
+            raise self.error
+        return self._release
+    hold = acquire
+
+    def _release(self):
+        self.given_back += 1
 
 
 class ProjectAppCase(unittest.TestCase):
@@ -12934,6 +12959,10 @@ class ProjectAppCase(unittest.TestCase):
         self.pm = project.ProjectManager(self.root)
         self.pm.engine = _Engine()
         patcher = mock.patch.object(app_module, "project_manager", self.pm)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.models = _Models()
+        patcher = mock.patch.object(app_module, "models", self.models)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.pm.load_chunks()
@@ -13860,8 +13889,10 @@ class ProjectApiTests(ProjectAppCase):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 change_lines(self.pm, {uid: {"status": "generating"}})
                 process = self.stage_process(code)
+                given_back = self.models.given_back
                 self.assertTrue(self.app._adopt_earlier_stage())
                 job = self.pm.jobs.latest("script")
+                self.assertEqual((self.models.asked[-1], self.models.given_back), (("text",), given_back))
                 text = ("script generation is running (it was started before the app was started again): wait until it "
                         "has finished.")
                 self.assertEqual(self.status()["earlier_run"], text)
@@ -23523,6 +23554,12 @@ class ModelManagerTests(unittest.TestCase):
         m.acquire(["text", "voice"])()
         self.assertEqual(m.servers.events, [("start", "llm"), ("start", "design")])
 
+    def test_the_models_inside_beside_the_text_model(self):
+        with self.assertRaisesRegex(model_manager.ModelError, "This work needs the text model \\(10.4 GB\\) and the models "
+                                    "inside Knyholos together, and your graphics card has 12 GB. Describe the voices "
+                                    "first, then create them."):
+            self.manager().acquire(["text", "inside"])
+
     def test_two_models_on_a_card_of_unknown_size(self):
         m = self.manager(total=None)
         m.acquire(["text", "voice"])()
@@ -23594,6 +23631,123 @@ class ModelManagerTests(unittest.TestCase):
         m.close("text")
         with self.assertRaisesRegex(model_manager.ModelError, "The text model is not open."):
             m.close("text")
+
+
+class ModelNeedsTests(ProjectAppCase):
+    """Which models a job opens (app.models) and what becomes of it when they cannot be there."""
+
+    def needs(self, method, url, body=None):
+        self.models.asked.clear()
+        self.models.planned.clear()
+        reply = self.request(method, url, body)
+        self.assertLess(reply.status_code, 300, reply.text)
+        self.assertEqual(self.models.planned, self.models.asked)    # the request was checked with what the job opens
+        return self.models.asked
+
+    def clone(self, *speakers):
+        """Give `speakers` a clone voice, which Drama 3 renders; the others keep their preset voice."""
+        _write_tone(os.path.join(self.root, "ref.wav"))
+        voices = json.loads(self.read("voice_config.json"))
+        voices.update({speaker: {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."} for speaker in speakers})
+        utils.atomic_json_write(voices, os.path.join(self.root, "voice_config.json"))
+
+    def test_what_each_work_needs(self):
+        batch = self.batch([0]).model_dump()
+        voices = self.read("voice_config.json")
+        utils.atomic_json_write({}, os.path.join(self.root, "voice_config.json"))      # every voice is still to make
+        with mock.patch.object(self.app, "run_process", lambda *args, **kwargs: {}):
+            for url, body, needs in (
+                    ("/api/generate_script", {"source_id": self.source_id, "only_failed": False, "single_speaker": True}, ()),
+                    ("/api/generate_script", {"source_id": self.source_id, "only_failed": False}, ("text",)),
+                    ("/api/review_script", None, ("text",)),
+                    ("/api/review_script_contextual", {}, ("text",)),
+                    ("/api/generate_personas", {"advanced": True, "discovery_only": True}, ("text",)),
+                    ("/api/generate_personas", {"advanced": True, "compile_only": True}, ("text",)),
+                    ("/api/generate_personas", {"advanced": True, "design_only": True}, ("voice",)),
+                    ("/api/generate_personas", {"advanced": True}, ("text", "voice"))):
+                with self.subTest(url, **(body or {})):
+                    self.assertEqual(self.needs("POST", url, body), [needs])
+        utils.atomic_json_write(json.loads(voices), os.path.join(self.root, "voice_config.json"))
+        self.assertEqual(self.needs("POST", "/api/generate_batch_fast", batch), [("inside",)])      # A has a ready-made voice
+
+    def test_lines_need_the_models_of_their_voices(self):
+        self.clone("B")
+        for uids, needs in (([1], ("speech",)), ([0, 1], ("speech", "inside"))):
+            with self.subTest(uids):
+                self.assertEqual(self.needs("POST", "/api/generate_batch", self.batch(uids).model_dump()), [needs])
+        self.assertEqual(self.needs("POST", f"/api/chunks/{uid_at(self.pm, 1)}/generate", self.render_request().model_dump()),
+                         [("speech",)])
+
+    def test_compiled_personas_need_the_llm_only_when_it_writes_again(self):
+        asked = []
+
+        def status(root, config, new_only=False, named=()):
+            asked.append((new_only, tuple(named)))
+            return {"compile_current": True}
+        with mock.patch.object(self.app, "run_process", lambda *args, **kwargs: {}), \
+                mock.patch.object(self.app.persona_stages, "status", status):
+            self.assertEqual(self.needs("POST", "/api/generate_personas", {"advanced": True, "speakers": ["A"]}), [("voice",)])
+            self.assertEqual(asked, [(False, ("A",))])
+            # A basic run has prompts of its own, so it does not take what an advanced one compiled.
+            self.assertEqual(self.needs("POST", "/api/generate_personas", {}), [("text", "voice")])
+
+    def test_a_voice_design_preview_holds_the_voice_model(self):
+        self.pm.engine.generate_voice_design = lambda **kwargs: (_write_tone(os.path.join(self.root, "p.wav")), 24000)
+        self.assertEqual(self.needs("POST", "/api/voice_design/preview",
+                                    {"description": "Low.", "sample_text": "Hello."}), [("voice",)])
+        self.assertEqual(self.models.given_back, 1)
+        self.models.error = model_manager.ModelError("no voice model")
+        reply = self.request("POST", "/api/voice_design/preview", {"description": "Low.", "sample_text": "Hello."})
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "no voice model"))
+
+    def test_a_request_that_cannot_have_its_models_is_refused_before_anything_changes(self):
+        self.models.refusal = model_manager.ModelError("This work needs too much.")
+        before = self.read("chunks.json"), self.revisions()
+        for url, body in (("/api/generate_script", {"source_id": self.source_id, "only_failed": False}),
+                          ("/api/review_script", None), ("/api/review_script_contextual", {}),
+                          ("/api/generate_personas", {"advanced": True}),
+                          ("/api/generate_batch", self.batch([0]).model_dump()),
+                          ("/api/generate_batch_fast", self.batch([0]).model_dump()),
+                          (f"/api/chunks/{uid_at(self.pm, 0)}/generate", self.render_request().model_dump()),
+                          ("/api/voice_design/preview", {"description": "Low.", "sample_text": "Hello."})):
+            with self.subTest(url):
+                reply = self.request("POST", url, body)
+                self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "This work needs too much."))
+        self.assertEqual([self.pm.jobs.latest(task) for task in jobs.TASKS], [None] * len(jobs.TASKS))
+        self.assertEqual((self.read("chunks.json"), self.revisions()), before)      # and no backup
+
+    def test_a_model_that_cannot_open_fails_the_job_before_its_work(self):
+        self.models.error = model_manager.ModelError("The text model is not downloaded yet.")
+        with mock.patch.object(self.app, "run_process") as run:
+            reply = self.request("POST", "/api/review_script")
+        job = self.pm.jobs.get(reply.json()["job_id"])
+        self.assertEqual((job.state, job.error, run.called), ("failed", "The text model is not downloaded yet.", False))
+        self.assertIn("Error: The text model is not downloaded yet.", job.logs)
+
+    def test_lines_that_were_not_reached_are_counted(self):
+        self.models.error = model_manager.ModelError("no")
+        reply = self.request("POST", "/api/generate_batch_fast", self.batch([0, 1]).model_dump())
+        job = self.pm.jobs.get(reply.json()["job_id"])
+        self.assertEqual((job.state, job.outputs["requested"], job.outputs["failed"]), ("failed", 2, 2))
+        self.models.error = jobs.JobCancelled()
+        reply = self.request("POST", "/api/generate_batch_fast", self.batch([0, 1]).model_dump())
+        job = self.pm.jobs.get(reply.json()["job_id"])
+        self.assertEqual((job.state, job.outputs["cancelled"]), ("cancelled", 2))
+
+    def test_the_models_are_given_back_whatever_happens(self):
+        def breaks(*args, **kwargs):
+            raise RuntimeError("x")
+        with mock.patch.object(self.app, "run_process", breaks):
+            self.request("POST", "/api/review_script")
+        self.assertEqual(self.models.given_back, 1)
+
+    def test_what_the_user_starts_and_stops_is_in_the_log(self):
+        log = activity.Activity()
+        with mock.patch.object(self.app, "activity_log", log):
+            self.app._start_job(self.tasks, "merge", lambda job: None)
+            self.request("POST", f"/api/jobs/{self.pm.jobs.latest('audio').id}/cancel")
+        self.assertEqual([(entry["who"], entry["text"]) for entry in log.since(0)["entries"]],
+                         [("You", "Making the MP3"), ("You", "Stopped: Making the MP3")])
 
 
 class LocalModelsTests(unittest.TestCase):

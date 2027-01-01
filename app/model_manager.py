@@ -243,7 +243,9 @@ class ModelManager:
         closes = to_close(managed, open_, gb, total)
         if len(managed) > 1 and total is not None and (None in [gb[m] for m in managed] or sum(gb[m] for m in managed) > total):
             named = " and ".join(f"the {LOW[m]}" + (f" ({gb[m]:.1f} GB)" if gb[m] is not None else "") for m in managed)
-            after = " Describe the voices first, then create them." if {"text", "voice"} <= set(managed) else ""
+            # Voice design is the voice model, or a model inside.
+            after = (" Describe the voices first, then create them." if "text" in managed and {"voice", "inside"} & set(managed)
+                     else "")
             raise ModelError(f"This work needs {named} together, and your graphics card has {total:.0f} GB.{after}")
         for model in closes:
             if self._in_use(model):

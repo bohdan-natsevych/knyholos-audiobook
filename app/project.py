@@ -572,9 +572,10 @@ class _LinesLock:
 
 
 class ProjectManager:
-    def __init__(self, root_dir):
+    def __init__(self, root_dir, job_listener=None):
+        """`job_listener`: gets (who, message) of each line that a job of this project logs."""
         self.root_dir = root_dir
-        self.jobs = JobRegistry()
+        self.jobs = JobRegistry(job_listener)
         self.script_path = os.path.join(root_dir, "annotated_script.json")
         self.chunks_path = os.path.join(root_dir, "chunks.json")
         self.voicelines_dir = os.path.join(root_dir, "voicelines")

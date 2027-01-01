@@ -356,10 +356,10 @@ def stale_reason(progress: dict, personas: dict, lines_current: bool, current_fi
     return f"there is none for {', '.join(missing[:5])}{' and others' if len(missing) > 5 else ''}" if missing else None
 
 
-def status(root: str, config: dict, new_only: bool = False) -> dict:
+def status(root: str, config: dict, new_only: bool = False, named=()) -> dict:
     """{"stage": the last stage that is done for all speakers of the last run ("none", "discovered", "compiled" or
     "designed"), "speakers": those, "lines_current": they were read in the current lines, "compile_current": a
-    run (advanced) that starts now, with `new_only` or without, needs no LLM}. Writes nothing."""
+    run (advanced) that starts now, with `new_only` or for the speakers `named`, needs no LLM}. Writes nothing."""
     progress = read_progress(root)
     lines, lines_current = run_lines(root, config)
     voices = read_voices(os.path.join(root, "voice_config.json"))
@@ -368,7 +368,7 @@ def status(root: str, config: dict, new_only: bool = False) -> dict:
     names = list(dict.fromkeys(line["speaker"] for line in lines["lines"] if line["speaker"]))
     speakers, renew = select_speakers(names, voices, config, guide,
                                       progress["renew"] if progress.get("fingerprint") == fingerprint else None,
-                                      new_only=new_only, log=lambda message: None)
+                                      named=set(named), new_only=new_only, log=lambda message: None)
 
     def by_llm(speakers):
         return [speaker for speaker in speakers if not given_description(speaker, config, narration)]
