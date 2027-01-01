@@ -16,6 +16,7 @@ import errno
 import functools
 import gzip
 import hashlib
+import http.client
 import http.server
 import inspect
 import io
@@ -38,7 +39,9 @@ import tracemalloc
 import types
 import unicodedata
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 import weakref
 import zipfile
 from datetime import datetime
@@ -6793,6 +6796,60 @@ class _FakeDrama3Server:
         self.httpd.server_close()
 
 
+@contextlib.contextmanager
+def _raw_http_server(replies, hold=False, seen=None):
+    """Local TCP server that drains each HTTP request and sends raw reply bytes before closing."""
+    pending = itertools.repeat(replies) if isinstance(replies, bytes) else iter(replies)
+    stop = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(0.2)
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head, _, body = buf.partition(b"\r\n\r\n")
+                length = re.search(rb"(?im)^content-length:\s*(\d+)\s*$", head)
+                want = int(length.group(1)) if length else 0
+                while len(body) < want:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    body += chunk
+                if seen is not None:
+                    seen.append(head)
+                reply = next(pending, b"")
+                if reply:
+                    conn.sendall(reply)
+                if hold:
+                    stop.wait(5.0)
+                with contextlib.suppress(OSError):
+                    conn.shutdown(socket.SHUT_WR)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(5)
+
+
 class Drama3ClientTests(unittest.TestCase):
     def setUp(self):
         self.server = _FakeDrama3Server()
@@ -6896,6 +6953,101 @@ class Drama3ClientTests(unittest.TestCase):
         self.server.status, self.server.reply = 200, None
         self.client.probe_reference(self.ref, "Текст.")
 
+    def test_incomplete_wav_read_is_no_answer_and_clears_probed_references(self):
+        tone_a = os.path.join(self.dir, "tone_a.wav")
+        tone_b = os.path.join(self.dir, "tone_b.wav")
+        _write_tone(tone_a, seconds=1)
+        _write_tone(tone_b, seconds=1)
+        ok_wav = (b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
+                  + f"Content-Length: {len(self.server.wav)}\r\n\r\n".encode()
+                  + self.server.wav)
+        truncated_wav = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 200\r\n\r\nRIFF\xc0\x00\x00\x00WAVEfmt "
+        seen = []
+        with _raw_http_server([ok_wav, truncated_wav, truncated_wav], seen=seen) as url:
+            self.addCleanup(drama3_tts._read_references.pop, (url, "drama-3"), None)
+            client = drama3_tts.Drama3Client(url, "drama-3")
+            client.probe_reference(tone_a, "Ref.")
+            self.assertIn((url, "drama-3"), drama3_tts._read_references)
+
+            out = self._out("truncated.wav")
+            with self.assertRaises(drama3_tts.Drama3NoAnswer) as caught:
+                client.synthesize("One.", tone_a, "Ref.", 1, out)
+            self.assertIsInstance(caught.exception.__cause__, http.client.IncompleteRead)
+            self.assertFalse(os.path.exists(out))
+            self.assertNotIn((url, "drama-3"), drama3_tts._read_references)
+
+            cfg = config_store.AppConfig.model_validate({
+                "tts": {"clone_engine": "drama3", "drama3_url": url, "drama3_model": "drama-3"}
+            }).model_dump()
+            engine = tts.TTSEngine(cfg)
+            voices = {
+                "A": {"type": "clone", "ref_audio": tone_a, "ref_text": "Ref."},
+                "B": {"type": "clone", "ref_audio": tone_b, "ref_text": "Ref."},
+            }
+            rows = [
+                project.RowSnapshot(uid="u0", text="One.", instruct="", speaker="A",
+                                    lines=None, order=0, canonical="A"),
+                project.RowSnapshot(uid="u1", text="Two.", instruct="", speaker="B",
+                                    lines=None, order=1, canonical="B"),
+            ]
+            self.assertEqual(project.ProjectManager._reference_errors(rows, engine, voices), {})
+            self.assertEqual(len(seen), 3)
+
+    def test_non_http_reply_is_no_answer(self):
+        for label, payload in (("garbage status line", b"SSH-2.0-OpenSSH\r\n"),
+                               ("closed without reply", b"")):
+            with self.subTest(label), _raw_http_server(payload) as url:
+                drama3_tts._read_references[(url, "drama-3")] = {(self.ref, 1, 1)}
+                self.addCleanup(drama3_tts._read_references.pop, (url, "drama-3"), None)
+                out = self._out(f"{label.replace(' ', '_')}.wav")
+                with self.assertRaises(drama3_tts.Drama3NoAnswer) as caught:
+                    drama3_tts.Drama3Client(url, "drama-3").synthesize("One.", self.ref, "Ref.", 1, out)
+                self.assertIsInstance(caught.exception.__cause__, http.client.BadStatusLine)
+                self.assertFalse(os.path.exists(out))
+                self.assertNotIn((url, "drama-3"), drama3_tts._read_references)
+
+    def test_http_error_with_truncated_body_keeps_status_classification(self):
+        cases = (
+            ("500 truncated", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\nboom",
+             False, True, r"HTTP 500.*boom"),
+            ("400 truncated", b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nbad clip",
+             False, False, r"HTTP 400.*bad clip"),
+            ("500 body timeout", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n",
+             True, True, r"HTTP 500"),
+            ("400 body timeout", b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\n",
+             True, False, r"HTTP 400"),
+        )
+        for label, payload, hold, is_no_answer, pattern in cases:
+            with self.subTest(label), _raw_http_server(payload, hold=hold) as url:
+                client = drama3_tts.Drama3Client(url, "drama-3", timeout=0.05 if hold else 5)
+                with self.assertRaisesRegex(drama3_tts.Drama3Error, pattern) as caught:
+                    client.synthesize("One.", self.ref, "Ref.", 1, self._out())
+                self.assertEqual(isinstance(caught.exception, drama3_tts.Drama3NoAnswer), is_no_answer)
+
+        # Non-IncompleteRead HTTPException while reading an error body still keeps the HTTP status and closes fp.
+        fp = io.BytesIO(b"unused")
+        err = urllib.error.HTTPError(f"{self.server.url}/v1/audio/speech", 502, "Bad Gateway", {}, fp)
+        with mock.patch.object(err, "read", side_effect=http.client.ResponseNotReady()), \
+                mock.patch.object(urllib.request, "urlopen", side_effect=err):
+            with self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "HTTP 502"):
+                self.client.synthesize("One.", self.ref, "Ref.", 1, self._out())
+        self.assertTrue(fp.closed)
+
+        # An HTTPException with an empty message falls back to its class name.
+        with mock.patch.object(urllib.request, "urlopen", side_effect=http.client.HTTPException()):
+            with self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "HTTPException"):
+                self.client.synthesize("One.", self.ref, "Ref.", 1, self._out())
+
+    def test_non_wave_riff_reply_is_no_answer(self):
+        for i, payload in enumerate((b"RIFF\x00\x00\x00\x00WEBP", b"RIFF\x00\x00\x00\x00AVI ",
+                                     b"RIFF", b"RIFF\x00\x00\x00\x00WAV", b"XXXX\x00\x00\x00\x00WAVE")):
+            with self.subTest(payload):
+                self.server.reply = payload
+                out = self._out(f"bad_riff_{i}.wav")
+                with self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "Drama 3 server did not return WAV"):
+                    self.client.synthesize("One.", self.ref, "Ref.", 1, out)
+                self.assertFalse(os.path.exists(out))
+
 
 class VoiceDesignClientTests(unittest.TestCase):
     def setUp(self):
@@ -6959,6 +7111,45 @@ class VoiceDesignClientTests(unittest.TestCase):
             t.join()
         self.assertEqual(len(self.server.bodies), 3)
         self.assertEqual(self.server.max_active, 1)
+
+    def test_check_rejects_non_http_and_http_error_replies(self):
+        with _raw_http_server(b"SSH-2.0-OpenSSH\r\n") as url:
+            with self.assertRaisesRegex(audiocpp_design.DesignError, "speaks no HTTP") as caught:
+                audiocpp_design.DesignClient(url, "voice-design").check()
+            self.assertIsInstance(caught.exception.__cause__, http.client.BadStatusLine)
+        with _raw_http_server(b"") as url:
+            with self.assertRaises(audiocpp_design.DesignError):
+                audiocpp_design.DesignClient(url, "voice-design").check()
+        with _raw_http_server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy") as url:
+            with self.assertRaisesRegex(audiocpp_design.DesignError, "HTTP 503"):
+                audiocpp_design.DesignClient(url, "voice-design").check()
+        fp = io.BytesIO(b"busy")
+        err = urllib.error.HTTPError(f"{self.server.url}/health", 503, "Service Unavailable", {}, fp)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+            with self.assertRaisesRegex(audiocpp_design.DesignError, "HTTP 503"):
+                self.client.check()
+        self.assertTrue(fp.closed)
+
+    def test_design_wraps_http_protocol_errors_and_non_wave_riff(self):
+        truncated_wav = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 200\r\n\r\nRIFF\xc0\x00\x00\x00WAVEfmt "
+        for label, payload, pattern in (
+            ("incomplete WAV", truncated_wav, "failed"),
+            ("bad status line", b"SSH-2.0-OpenSSH\r\n", "failed"),
+            ("truncated 500", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\nboom",
+             r"HTTP 500.*boom"),
+        ):
+            with self.subTest(label), _raw_http_server(payload) as url:
+                out = self.out + ".bad"
+                with self.assertRaisesRegex(audiocpp_design.DesignError, pattern):
+                    audiocpp_design.DesignClient(url, "voice-design").design("Male.", "Ref.", "English", 1, out)
+                self.assertFalse(os.path.exists(out))
+        for i, payload in enumerate((b"RIFF\x00\x00\x00\x00WEBP", b"RIFF")):
+            with self.subTest(payload):
+                self.server.reply = payload
+                out = f"{self.out}.{i}.bad"
+                with self.assertRaisesRegex(audiocpp_design.DesignError, "did not return WAV"):
+                    self.client.design("Male.", "Ref.", "English", 1, out)
+                self.assertFalse(os.path.exists(out))
 
 
 class _FakeCuda:
@@ -23029,17 +23220,19 @@ class ReadinessTests(ProjectAppCase):
 
     def test_audio_that_nobody_can_hear(self):
         self.configure()
-        for samples, words in ((np.zeros(24000, np.int16), "silent"), (np.zeros(0, np.int16), "no audio"), (None, "not recognised")):
+        for samples, words in ((np.zeros(24000, np.int16), "silent"), (np.zeros(0, np.int16), "no audio"),
+                               (None, "Error in WAV file")):
             buffer = io.BytesIO()
             if samples is not None:
                 sf.write(buffer, samples, 24000, format="WAV")
-            self.speech = buffer.getvalue() or b"RIFF of nothing"
+            self.speech = buffer.getvalue() or b"RIFF\x00\x00\x00\x00WAVE of nothing"
             with self.subTest(words):
                 ready, failed, _ = self.ready("drama3")
                 self.assertFalse(ready)
                 self.assertIn(words, failed["drama3: test clip"])
-        self.speech = b"no wav"
-        self.assertIn("did not return WAV audio", self.ready("drama3")[1]["drama3: test clip"])
+        for bad in (b"no wav", b"RIFF of nothing"):
+            self.speech = bad
+            self.assertIn("did not return WAV audio", self.ready("drama3")[1]["drama3: test clip"])
 
     def test_without_a_voice_of_the_engine(self):
         self.configure(voices={"A": {"type": "clone", "ref_audio": "gone.wav", "ref_text": "Ref."}})

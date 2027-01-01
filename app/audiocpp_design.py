@@ -5,6 +5,7 @@ The server owns the model and its precision settings (the notebook writes its co
 this client sends the description, the text, the language and the seed.
 """
 
+import http.client
 import threading
 import urllib.error
 import urllib.request
@@ -36,10 +37,14 @@ class DesignClient:
                 if response.status == 200:
                     return
         except urllib.error.HTTPError as e:
+            e.close()
             raise DesignError(f"Voice design server at {self.url} is not ready (HTTP {e.code})") from e
         except OSError as e:
             raise DesignError(
                 f"Voice design server is not reachable at {self.url}: start it (notebook Step 7)") from e
+        except http.client.HTTPException as e:
+            raise DesignError(
+                f"What answers at {self.url} speaks no HTTP: another program has that port") from e
         raise DesignError(f"Voice design server at {self.url} is not ready")
 
     def design(self, description, text, language, seed, output_path):
