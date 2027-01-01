@@ -14,7 +14,7 @@ def runtime_stage(process=None, device=None, precision=None, detail=None) -> dic
     return {"process": process, "device": device and dataclasses.asdict(device), "precision": precision, "detail": detail}
 
 
-def _is_this_pc(host: str) -> bool:
+def is_this_pc(host: str) -> bool:
     """Whether `host` of a server's address is this PC, as far as that can be told without a name server."""
     import psutil
     addresses = (address.address.split("%")[0] for of_card in psutil.net_if_addrs().values() for address in of_card)
@@ -34,7 +34,7 @@ def _listening_process(url: str) -> tuple[dict | None, str | None]:
         host = None
     if not host:
         return None, "Its address in the settings is no URL."
-    if not _is_this_pc(host):
+    if not is_this_pc(host):
         return None, f"It is on another machine ({host}), which does not say."
     try:
         found = [c for c in psutil.net_connections("tcp") if c.status == psutil.CONN_LISTEN and c.laddr.port == port

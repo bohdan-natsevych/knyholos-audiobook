@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from typing import Literal
+from typing import Callable, Literal
 
 import paths
 from utils import atomic_json_write, file_lock, read_json
@@ -111,6 +111,9 @@ class Job:
     finished_at: float | None = None
     last_sign: float = dataclasses.field(default_factory=time.time)     # when it was accepted, started or logged last
     from_earlier_app: bool = False      # it was started before this app (running_stage)
+    # What model_manager does for it: {"needs", "closes", "opens", "why", "state"}, None when it needs no model.
+    models: dict | None = None
+    listener: Callable[[str, str], None] | None = None      # gets (who, message) of each line of the log
 
     @property
     def active(self) -> bool:
@@ -121,11 +124,13 @@ class Job:
         text = KINDS[self.kind].running
         return f"{text} (it was started before the app was started again)" if self.from_earlier_app else text
 
-    def log(self, message: str):
+    def log(self, message: str, who: str = "Work"):
         self.last_sign = time.time()
         self.logs.append(message)
         if len(self.logs) > MAX_LOG_LINES:
             self.logs.pop(0)
+        if self.listener:
+            self.listener(who, message)
 
     def summary(self) -> dict:
         """The job as the API returns it. `quiet_seconds`: how long ago it was accepted, started or wrote to its log."""

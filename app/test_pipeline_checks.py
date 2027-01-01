@@ -23198,6 +23198,315 @@ class ModelPlanTests(unittest.TestCase):
                          "How much memory the text model needs is not known, so only one model is open at a time.")
 
 
+class _Servers:
+    """local_models.LocalServers without processes. `events`: what happened, in order. `on_start`: called while a
+    server loads."""
+    drama3_cpu_expert_layers, n_cpu_moe = 32, 30
+
+    def __init__(self, open_=(), missing=()):
+        self.open, self.gone, self.events, self.commands, self.on_start = set(open_), set(missing), [], {}, None
+
+    def running(self, name):
+        return 7 if name in self.open else None
+
+    def record(self, name):
+        return {"pid": 7, "port": local_models.PORTS[name]} if name in self.open else None
+
+    def missing(self, name):
+        return "its model file" if name in self.gone else None
+
+    def command(self, name, *, port=None, model_id=None, slots=2):
+        return [name, str(port), str(model_id), str(slots)], None
+
+    def started_with(self, name, cmd, config):
+        return self.commands.get(name, cmd) == cmd
+
+    def stop(self, name):
+        self.events.append(("stop", name))
+        self.open.discard(name)
+        return True
+
+    def start(self, name, cmd, config, port, cancelled=lambda: False):
+        self.events.append(("start", name))
+        if self.on_start:
+            self.on_start()
+        if cancelled():
+            return False
+        self.open.add(name)
+        self.commands[name] = cmd
+        return True
+
+
+class ModelManagerTests(unittest.TestCase):
+    """model_manager.ModelManager: what it opens and closes for a job, with _Servers in place of the model servers."""
+
+    def manager(self, open_=(), missing=(), total=12.0, free=12.0, **settings):
+        """A manager of fake servers with the card of these GB. self.answers: the ports of servers that answer and that
+        are not ours; self.taken: ports that are held without an answer."""
+        places = {"text": "knyholos", "voice": "knyholos", "speech": "knyholos", **settings.pop("models", {})}
+        self.now, self.slept, self.said = 1000.0, [], []
+        self.answers, self.taken, self.loaded = set(), set(), False
+        servers = _Servers(open_, missing)
+
+        def unload():
+            servers.events.append(("unload", "inside"))
+            self.loaded = False
+
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.now += seconds
+        card = None if total is None else ("NVIDIA GeForce RTX 3060", total - free, total)
+        for target, name, value in (
+                (config_store, "can_open_models", lambda: True), (local_models, "gpu_memory", lambda: card),
+                (local_models, "gpu_programs", lambda: ["game.exe"]), (local_models, "healthy", lambda port: port in self.answers),
+                (local_models, "port_open", lambda port: port in self.answers | self.taken),
+                (model_manager, "_connects", lambda host, port, timeout: port in self.answers | self.taken),
+                (model_manager, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: self.now))):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.config = config_store.AppConfig(models=places, **settings).model_dump()
+        manager = model_manager.ModelManager(servers, lambda: self.config,
+                                             types.SimpleNamespace(loaded=lambda: self.loaded, unload=unload),
+                                             self.said.append, lambda: "recording")
+        manager.servers = servers
+        return manager
+
+    @staticmethod
+    def rows_by_id(manager):
+        return {row["id"]: row for row in manager.rows()}
+
+    def test_a_job_gets_its_model_and_the_other_one_closes(self):
+        m, job = self.manager(open_=["llm"]), jobs.Job("voices_test")
+        release = m.acquire(["voice"], job)
+        self.assertEqual(m.servers.events, [("stop", "llm"), ("start", "design")])
+        self.assertEqual({k: job.models[k] for k in ("needs", "closes", "opens", "state")},
+                         {"needs": ["voice"], "closes": ["text"], "opens": ["voice"], "state": "ready"})
+        self.assertEqual(job.models["why"], "The text model (10.4 GB) and the voice model (5.6 GB) do not fit together in the "
+                                            "12 GB of your graphics card.")
+        self.assertEqual(self.said[0], "Closing the text model. " + job.models["why"])
+        self.assertEqual(job.logs, ["Closing the text model. " + job.models["why"], "Text model closed.",
+                                    "Starting the voice model, needs 5.6 GB.", "Voice model is ready."])
+        with self.assertRaisesRegex(model_manager.ModelError, "in use"):
+            m.close("voice")
+        release()
+        self.assertIn("design", m.servers.open)     # it stays open after the work
+        m.close("voice")
+        self.assertNotIn("design", m.servers.open)
+
+    def test_an_open_model_is_used_as_it_is(self):
+        m = self.manager(open_=["tts"])
+        m.acquire(["speech"])()
+        self.assertEqual(m.servers.events, [])
+
+    def test_work_without_a_model_touches_nothing(self):
+        m, job = self.manager(open_=["llm"]), jobs.Job("x")
+        m.acquire([], job)()
+        self.assertEqual((m.servers.events, job.models), ([], None))
+
+    def test_two_users_open_it_once_and_hold_it_together(self):
+        m, releases = self.manager(), []
+        threads = [threading.Thread(target=lambda: releases.append(m.acquire(["speech"]))) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(m.servers.events, [("start", "tts")])
+        releases[0]()
+        releases[0]()       # giving back twice counts once
+        with self.assertRaises(model_manager.ModelError):
+            m.close("speech")
+        releases[1]()
+        m.close("speech")
+
+    def test_a_model_in_use_is_not_closed_for_another(self):
+        m = self.manager(open_=["tts"])
+        m.acquire(["speech"])
+        with self.assertRaisesRegex(model_manager.ModelError, r"The speech model is in use \(recording\), and it does not fit "
+                                    "together with the text model. Try again when that has finished."):
+            m.acquire(["text"])
+        self.assertEqual(m.servers.events, [])
+
+    def test_a_stop_while_it_loads_leaves_nothing_behind(self):
+        m, job = self.manager(), jobs.Job("x")
+        m.servers.on_start = job.cancel.set
+        with self.assertRaises(jobs.JobCancelled):
+            m.acquire(["speech"], job)
+        self.assertFalse(self.rows_by_id(m)["speech"]["in_use"])
+        m.servers.on_start = None
+        m.acquire(["speech"])()
+        self.assertIn("tts", m.servers.open)
+
+    def test_a_job_that_waits_for_its_turn_can_be_stopped(self):
+        m, job, loading, release = self.manager(), jobs.Job("x"), threading.Event(), threading.Event()
+        m.servers.on_start = lambda: (loading.set(), release.wait(10))
+        first = threading.Thread(target=lambda: m.acquire(["speech"]))
+        first.start()
+        self.addCleanup(first.join, 10)
+        self.addCleanup(release.set)
+        self.assertTrue(loading.wait(10))
+        self.assertEqual(self.rows_by_id(m)["speech"]["state"], "opening")      # rows does not wait for the load
+        job.cancel.set()
+        with self.assertRaises(jobs.JobCancelled):
+            m.acquire(["text"], job)
+        with self.assertRaisesRegex(model_manager.ModelError, "opening or closing a model"):
+            m.close("speech")
+
+    def test_a_server_that_answers_already_is_used_and_not_closed(self):
+        m = self.manager()
+        self.answers = {8080}
+        m.acquire(["text"])()
+        self.assertEqual(m.servers.events, [])
+        row = self.rows_by_id(m)["text"]
+        self.assertEqual((row["state"], row["can_close"]), ("open", False))
+        with self.assertRaisesRegex(model_manager.ModelError, "was not started by Knyholos and is in the way"):
+            m.acquire(["speech"])
+        with self.assertRaisesRegex(model_manager.ModelError, "was not started by Knyholos"):
+            m.close("text")
+        self.assertEqual(m.servers.events, [])
+
+    def test_a_port_of_another_program(self):
+        m = self.manager(open_=["llm"])
+        self.taken = {8035}
+        with self.assertRaisesRegex(model_manager.ModelError, "Port 8035 is used by another program. Close it, or change "
+                                    "the address of the speech model in Settings, Models."):
+            m.acquire(["speech"])
+        self.assertEqual(m.servers.events, [])
+
+    def test_an_address_of_another_pc(self):
+        m = self.manager(tts={"drama3_url": "http://192.0.2.1:8035"})
+        with self.assertRaisesRegex(model_manager.ModelError, "Knyholos opens the speech model only on this PC, and its "
+                                    "address is http://192.0.2.1:8035: change it in Settings, Models."):
+            m.acquire(["speech"])
+        self.assertEqual(m.servers.events, [])
+
+    def test_what_is_not_downloaded(self):
+        m = self.manager(missing=["llm"])
+        text = ("The text model is not downloaded yet: run Step 2 of the notebook, or choose where it runs in Settings, "
+                "Models.")
+        with self.assertRaises(model_manager.ModelError) as caught:
+            m.acquire(["text"])
+        self.assertEqual((str(caught.exception), self.rows_by_id(m)["text"]["problem"]), (text, text))
+
+    def test_too_little_free_memory(self):
+        m = self.manager(free=6.1)
+        with self.assertRaises(model_manager.ModelError) as caught:
+            m.acquire(["speech"])
+        for part in ("The speech model needs at least 8.3 GB", "6.1 of 12.0 GB are free", "game.exe"):
+            self.assertIn(part, str(caught.exception))
+        self.assertEqual((sum(self.slept), set(self.slept), m.servers.events), (60, {2}, []))
+        m = self.manager(total=None)
+        m.acquire(["speech"])()
+        self.assertEqual(m.servers.events, [("start", "tts")])
+
+    def test_memory_that_comes_back_is_waited_for(self):
+        m = self.manager()
+        cards = [("RTX", 9.0, 12.0)] * 3 + [("RTX", 1.0, 12.0)]
+        with mock.patch.object(local_models, "gpu_memory", lambda: cards.pop(0) if len(cards) > 1 else cards[0]):
+            m.acquire(["speech"])()
+        self.assertEqual(m.servers.events, [("start", "tts")])
+
+    def test_other_settings_start_it_again(self):
+        m = self.manager(open_=["llm"], llm={"model_name": "b"})
+        m.servers.commands["llm"] = m.servers.command("llm", port=8080, model_id="a", slots=1)[0]
+        job = jobs.Job("x")
+        release = m.acquire(["text"], job)
+        self.assertEqual(m.servers.events, [("stop", "llm"), ("start", "llm")])
+        self.assertEqual(job.models["why"], "Its settings were changed, so it is started again.")
+        self.assertIn("Its settings were changed, so it is started again.", self.said[0])
+        m.servers.events.clear()
+        self.config["llm"]["model_name"] = "c"
+        m.acquire(["text"])()       # in use: used as it is
+        self.assertEqual(m.servers.events, [])
+        release()
+
+    def test_both_together_on_a_small_card(self):
+        m = self.manager()
+        with self.assertRaises(model_manager.ModelError) as caught:
+            m.acquire(["text", "voice"])
+        self.assertEqual(str(caught.exception), "This work needs the text model (10.4 GB) and the voice model (5.6 GB) "
+                         "together, and your graphics card has 12 GB. Describe the voices first, then create them.")
+        self.assertEqual(m.servers.events, [])
+        m = self.manager(open_=["llm", "design"])
+        m.acquire(["text", "voice"])()
+        self.assertEqual(m.servers.events, [])
+        m = self.manager(total=24.0)
+        m.acquire(["text", "voice"])()
+        self.assertEqual(m.servers.events, [("start", "llm"), ("start", "design")])
+
+    def test_two_models_on_a_card_of_unknown_size(self):
+        m = self.manager(total=None)
+        m.acquire(["text", "voice"])()
+        self.assertEqual(m.servers.events, [("start", "llm"), ("start", "design")])
+
+    def test_models_that_the_user_opens(self):
+        m = self.manager(models={"text": "self"})
+        with self.assertRaisesRegex(model_manager.ModelError, r"Nothing answers at http://127.0.0.1:8080/v1. Open the text "
+                                    r"model there, or let Knyholos open it \(Settings, Models\)."):
+            m.acquire(["text"])
+        with mock.patch.object(config_store, "can_open_models", lambda: False):
+            with self.assertRaisesRegex(model_manager.ModelError, "Open the text model there\\.$"):
+                m.acquire(["text"])
+        self.answers = {8080}
+        m.acquire(["text"])()
+        self.answers = set()
+        m = self.manager(models={"text": "online"})
+        job = jobs.Job("x")
+        with mock.patch.object(model_manager, "_connects", mock.Mock(side_effect=AssertionError("asked"))):
+            m.acquire(["text"], job)()
+        self.assertEqual((m.servers.events, job.models), ([], None))
+
+    def test_the_models_inside(self):
+        m = self.manager()
+        self.loaded = True
+        release = m.acquire(["speech"])
+        self.assertEqual(m.servers.events, [("unload", "inside"), ("start", "tts")])
+        release()
+        m.servers.events.clear()
+        m.acquire(["inside"])()
+        self.assertEqual(m.servers.events, [("stop", "tts")])
+
+    def test_the_rows(self):
+        m = self.manager()
+        self.assertEqual([row["id"] for row in m.rows()], ["text", "voice", "speech"])
+        m = self.manager(tts={"clone_engine": "qwen"})
+        self.assertEqual([row["id"] for row in m.rows()], ["text", "voice", "inside"])
+        m = self.manager(open_=["tts"])
+        self.assertEqual(self.rows_by_id(m)["speech"],
+                         {"id": "speech", "name": "Speech model", "uses": "Recording", "where": "knyholos", "state": "open",
+                          "gb": 11.8, "program": "audio.cpp, drama-3", "address": "http://127.0.0.1:8035", "in_use": False,
+                          "can_close": True, "problem": None})
+
+    def test_the_rows_ask_the_system_at_most_every_3_seconds(self):
+        m = self.manager()
+        self.assertEqual(self.rows_by_id(m)["speech"]["state"], "closed")
+        m.servers.open.add("tts")
+        self.assertEqual(self.rows_by_id(m)["speech"]["state"], "closed")
+        self.now += 3
+        self.assertEqual(self.rows_by_id(m)["speech"]["state"], "open")
+        m.close("speech")       # a change by the manager shows at once
+        self.assertEqual(self.rows_by_id(m)["speech"]["state"], "closed")
+
+    def test_a_plan_changes_nothing(self):
+        m = self.manager(open_=["llm"])
+        plan = m.plan(["voice"])
+        self.assertEqual((plan.needs, plan.closes, plan.opens), (("voice",), ("text",), ("voice",)))
+        self.assertEqual((m.servers.events, self.said), ([], []))
+        m = self.manager(models={"text": "self"})
+        self.assertEqual(m.plan(["text"]), model_manager.Plan(("text",)))     # no connection is asked for
+
+    def test_a_run_of_the_earlier_app_holds_its_model(self):
+        m = self.manager(open_=["llm"])
+        release = m.hold(["text"])
+        with self.assertRaisesRegex(model_manager.ModelError, "in use"):
+            m.close("text")
+        self.assertEqual(m.servers.events, [])
+        release()
+        m.close("text")
+        with self.assertRaisesRegex(model_manager.ModelError, "The text model is not open."):
+            m.close("text")
+
+
 class LocalModelsTests(unittest.TestCase):
     """local_models: the three model servers, with empty files for their programs and models; none is started."""
 
