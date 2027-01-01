@@ -66,6 +66,26 @@ describe('the Book screen', () => {
     expect(screen.queryByText('Старая строка.')).toBeNull()
   })
 
+  it('does not tell how the work on the book before ended', async () => {
+    const ended = { script: job({ state: 'succeeded', finished_at: 2 }) }
+    const mine = { name: 'Mine', kind: 'manual', reason: '', saved_at: '2026-12-31T13:02:00' }
+    const opened = { status: 'opened', config_damaged: false, skipped_outputs: [], left_files: [], changed_clips: 0 }
+    const api = await open({
+      'GET /api/jobs': jobs({ ended }), 'GET /api/projects': [mine],
+      'POST /api/upload': { filename: 'example2.txt' }, 'POST /api/projects/Mine/open': opened,
+    })
+    await screen.findByText(/^The script is ready/)
+    await choose('example2.txt')
+    await fireEvent.click(await screen.findByRole('button', { name: 'Load it' }))
+    await expect.poll(() => screen.queryByText(/^The script is ready/)).toBeNull()
+
+    api.replies['GET /api/jobs'] = jobs({ ended: { script: { ...ended.script, id: 'j2' } } })
+    await screen.findByText(/^The script is ready/, {}, { timeout: 4000 })
+    await fireEvent.click(screen.getByRole('button', { name: 'Open' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Open it' }))
+    await expect.poll(() => screen.queryByText(/^The script is ready/)).toBeNull()
+  }, 10000)
+
   it('does not load the same book twice', async () => {
     const api = await open({ 'GET /api/config': config({ uploaded_sha256: SHA_OF_X }) })
     await choose('copy.txt')

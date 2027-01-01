@@ -38,6 +38,7 @@
       const data = new FormData()
       data.append('file', file)
       await send('POST', '/api/upload', data)
+      jobs.dismiss() // it was about the book before
       changed()
       await project.refresh().catch(() => {}) // the poll asks again
       await settings.refresh().catch(() => {})

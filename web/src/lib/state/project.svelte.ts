@@ -2,6 +2,7 @@
 import { ApiError, get, send } from '../api/client'
 import type { Book, OpenReply, ProjectStatus } from '../api/types'
 import { count } from '../logic/numbers'
+import { jobs } from './jobs.svelte'
 import { notices } from './notices.svelte'
 import { changed, schedule, work } from './schedule'
 
@@ -50,6 +51,7 @@ class Project {
       notices.failed(error)
       return false
     }
+    jobs.dismiss() // it was about the lines that are replaced
     for (const text of openNotes(reply)) notices.show({ text, tone: 'plain', buttons: [] })
     changed()
     await this.refresh().catch(() => {}) // the poll asks again
