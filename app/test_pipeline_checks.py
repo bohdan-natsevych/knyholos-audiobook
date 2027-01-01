@@ -6269,10 +6269,13 @@ class PersonaTests(unittest.TestCase):
             '<REASONING>Draft: {"description": "WRONG"}</REASONING>\n' + json.dumps(expected),
             '<think>{"a": 1}</think> prose <think>{"b": 2}</think>\n' + json.dumps(expected),
             '<reflection><think></reflection>\n' + json.dumps(expected),
-            'İstanbul <THINK>{"a": 0}</THINK>\n' + json.dumps(expected),
+            'İstanbul <THINK>{"a": 0}</THINK>' + json.dumps(expected),
             'Note: {"draft": "unclosed\n' + json.dumps(expected),
             '{"draft1": {"draft2": ' + json.dumps(expected),
             'Note: {"outer": {"inner": "unclosed\n' + json.dumps(expected),
+            '{"a": "oops\n<think>{"description": "WRONG"}</think>\n' + json.dumps(expected),
+            '{"a": "oops\n<THINK>{"description": "WRONG"}</THINK>\n' + json.dumps(expected),
+            '{"a": "oops\n{  \n  ' + json.dumps(expected)[1:],
             'Using {description, voice_traits, ref_text} (or {} if empty):\n```json\n' + json.dumps(expected) + '\n```',
             json.dumps(expected) + '\nNote: an empty object is {}.',
         ]
@@ -6281,6 +6284,61 @@ class PersonaTests(unittest.TestCase):
                 self.assertEqual(generate_personas.extract_json_object(reply), expected)
                 persona = generate_personas._persona_from_reply(reply, "OWEN", {"name": "OWEN"})
                 self.assertEqual(persona["ref_text"], "Hello there, friend.")
+        # Unclosed outer wrappers (including >=4 and >recursionlimit) preserve nested objects and braces inside strings.
+        nested = {"ANNA": {"features": ["tall"], "sample_lines": [12]}}
+        self.assertEqual(
+            generate_personas.extract_json_object(
+                '{"w1": {"w2": {"w3": {"w4": ' + json.dumps(nested)),
+            nested,
+        )
+        self.assertEqual(
+            generate_personas.extract_json_object('{"a": ' * 1200 + json.dumps(nested)),
+            nested,
+        )
+        brace_in_str = {"ref_text": "He said {wait} now", "description": "Male."}
+        self.assertEqual(
+            generate_personas.extract_json_object(
+                '{"w1": {"w2": {"w3": {"w4": ' + json.dumps(brace_in_str)),
+            brace_in_str,
+        )
+        # Unclosed quote followed by a key starting with a JSON atom or empty string still recovers.
+        self.assertEqual(
+            generate_personas.extract_json_object('{"a": "oops\n{"true": 1, "1984": "ok"}'),
+            {"true": 1, "1984": "ok"},
+        )
+        self.assertEqual(
+            generate_personas.extract_json_object('{"a": "oops\n{"": 1}'),
+            {"": 1},
+        )
+        self.assertEqual(
+            generate_personas.extract_json_object('{"a": 1\n{"b": 2}'),
+            {"b": 2},
+        )
+        # Malformed outer objects stop at the first grammar violation and recover valid inner/following objects.
+        for malformed, expected_inner in (
+            ('{"a": 1 {"b": 2}}', {"b": 2}),
+            ('{"a": 1 [2], "b": {"c": 3}}', {"c": 3}),
+            ('{"a": 1] {"b": 2}', {"b": 2}),
+            ('{"a": [1, 2} {"b": 2}', {"b": 2}),
+            ('{"a": {"b": 2}, "c": }', {"b": 2}),
+            ('{"a": {"b": 2}, "c": 1 : 2}', {"b": 2}),
+            ('{"a": {"b": 2}, "c": "x" "y"}', {"b": 2}),
+            ('{"a":\u00a01, "b": {"c": 2}}', {"c": 2}),
+            ('{"a": [1, 2, {"d": 2,}], "b": "unclosed', {"d": 2}),
+            ('{"a": "hello\\x", "b": {"c": 1,}}', {"c": 1}),
+            ('{"good": {"description": "Male."}, "big": ' + '9' * 5000 + '}', {"description": "Male."}),
+        ):
+            with self.subTest(malformed=malformed[:40]):
+                self.assertEqual(generate_personas.extract_json_object(malformed), expected_inner)
+        self.assertEqual(
+            generate_personas.extract_json_object('{"good": {"description": "Male."}, "deep": '
+                                                  + '{"a":' * 1200 + '1' + '}' * 1200 + '}'),
+            {"description": "Male."},
+        )
+        self.assertEqual(
+            generate_personas.extract_json_object('{"a": ' + '[' * 2000 + '{"b": 1}' + ']' * 2000 + '}'),
+            {"b": 1},
+        )
         # Literal thinking tag text inside a JSON string field must stay intact.
         for literal_reply, expected_ref in (
             ('{"ref_text": "He thought <think> what if?"}', "He thought <think> what if?"),
@@ -6304,6 +6362,15 @@ class PersonaTests(unittest.TestCase):
             '<thinking>Draft: {"description": "WRONG", "ref_text": "bad"}',
             '<reasoning>Draft: {"description": "WRONG", "ref_text": "bad"}',
             '<reflection>Draft: {"description": "WRONG", "ref_text": "bad"}',
+            '{"a": "oops\n<think>{"description": "WRONG", "ref_text": "bad"}',
+            '{1: 2}',
+            '{"a" 1}',
+            '{"a": 1 : 2}',
+            '{"a": 01}',
+            '{"a":\u00a01}',
+            '{"a": "hi\\\n"}',
+            '{"a": ' + '[' * 2000 + '1' + ']' * 2000 + '}',
+            '{"big": ' + '9' * 5000 + '}',
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(generate_personas.extract_json_object(bad))
@@ -6315,6 +6382,10 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(parsed["ref_text"], "Line one.\nLine two.\tEnd.")
         persona = generate_personas._persona_from_reply(multiline, "OWEN", {"name": "OWEN"})
         self.assertEqual(persona["ref_text"], "Line one. Line two. End.")
+        self.assertEqual(
+            generate_personas.extract_json_object('{"ref_text": "Line one.\nLine two.",}'),
+            {"ref_text": "Line one.\nLine two."},
+        )
 
         trailing = '{"description": "Male, 40.", "voice_traits": "Low.", "ref_text": "Hello.",}'
         self.assertEqual(generate_personas.extract_json_object(trailing)["ref_text"], "Hello.")
@@ -6380,6 +6451,15 @@ class PersonaTests(unittest.TestCase):
             ('{"x": [1,], "y": ' + '{"a":' * 1500 + "}", None),
             ('{"a":' * 900 + "[" + "1," * 22000 + "1]!}", None),
             ('{"a": [1,], "b": ' * 1000 + "!}", None),
+            ('{"a": [1,], "b": {}, "c": ' * 600 + "[" + "1," * 30000 + "1]!}", {}),
+            ('{"a": [1,], "s": "}", "c": ' * 600 + "[" + "1," * 30000 + "1]!}", None),
+            ('{"a": {}, "b": ' * 800 + "[" + "1," * 50000 + "1]!}", {}),
+            ('{"a": {}, "b": ' * 4000 + "!}", {}),
+            ('{"s": "}", "b": ' * 4000 + "!}", None),
+            ('{"a": "{' * 10000 + '"}', {"a": "{"}),
+            ('{"a":x}' * 10000, None),
+            ('{"a":[,],"b":' * 4000 + '{"x":1}' + "}" * 4000, {"x": 1}),
+            ('{"a":' * 800 + '{"x":[' + "1," * 20000 + '1],"big":' + "9" * 5000 + "}" + "}" * 800, None),
             ("<think>" * 10000 + "{}", None),
             ("<think>" * 10000 + "<reflection></reflection>{}", None),
             ("<reasoning>" * 10000 + "{}", None),
@@ -6390,6 +6470,10 @@ class PersonaTests(unittest.TestCase):
         started = time.monotonic()
         for payload, expected in adversarial:
             self.assertEqual(generate_personas.extract_json_object(payload), expected)
+        # Deeply nested valid JSON beyond Python's recursion limit still returns a decodable sub-object quickly.
+        deep_result = generate_personas.extract_json_object('{"a":' * 5000 + '1' + '}' * 5000)
+        self.assertIsInstance(deep_result, dict)
+        self.assertIn("a", deep_result)
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_llm_replies_with_none_content_or_empty_choices_do_not_crash(self):

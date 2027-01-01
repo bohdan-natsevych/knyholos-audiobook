@@ -4,6 +4,7 @@ import json
 import time
 import re
 import argparse
+from bisect import bisect_left
 import contextlib
 import copy
 import filecmp
@@ -56,102 +57,171 @@ def _response_text(response):
 
 _THINK_TAGS = ("think", "thinking", "reflection", "reasoning")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-_SCAN_TOKEN_RE = re.compile(r'<(think|thinking|reflection|reasoning)>|\{(?=\s*["}])', re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<(think|thinking|reflection|reasoning)>", re.IGNORECASE)
+_SCAN_TOKEN_RE = re.compile(r'<(think|thinking|reflection|reasoning)>|\{(?=[ \t\r\n]*["}])', re.IGNORECASE)
 _JSON_TOKEN_RE = re.compile(
-    r'\s*(?:'
-    r'(?P<str>"[^"\\]*(?:\\.[^"\\]*)*")'
+    r'[ \t\r\n]*(?:'
+    r'(?P<str>"[^"\\]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\]*)*")'
     r'|(?P<punct>[{}\[\]:,])'
     r'|(?P<atom>true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
     r')',
-    re.DOTALL,
 )
 
 
-def _is_trailing_comma(text, pos):
-    """Whether `pos` points to a closing '}' or ']' preceded only by whitespace and a trailing comma."""
-    if not 0 <= pos < len(text) or text[pos] not in "}]":
-        return False
-    i = pos - 1
-    while i >= 0 and text[i] in " \t\r\n":
-        i -= 1
-    if i < 0 or text[i] != ",":
-        return False
-    j = i - 1
-    while j >= 0 and text[j] in " \t\r\n":
+def _resume_from_string(text, str_start, str_end):
+    """When an unclosed quote in a broken object swallowed a thinking tag or the '{' of a
+    following JSON object, return the earlier position to resume scanning from, or None."""
+    if text.find("<", str_start + 1, str_end - 1) != -1:
+        think = _THINK_OPEN_RE.search(text, str_start + 1, str_end - 1)
+        if think is not None:
+            return think.start()
+    j = str_end - 2
+    while j > str_start and text[j] in " \t\r\n":
         j -= 1
-    return j >= 0 and text[j] not in "{[:,"
+    return j if j > str_start and text[j] == "{" else None
 
 
-def _strip_object_trailing_commas(text, pos):
-    """Extract the candidate JSON object starting at `pos` with trailing commas outside strings
-    replaced by spaces, stopping at the closing '}' or first invalid token.
-    Returns (repaired_slice, err_pos)."""
+def _scan_json_region(text, pos):
+    """Single-pass iterative RFC 8259 scanner (with trailing-comma tolerance) starting at '{' (`pos`).
+    Returns (nodes, comma_positions, saw_empty, stop_pos, resume_pos), where each node is
+    [start, end, depth, children] for a complete valid non-empty JSON object."""
     i = pos
-    depth = 0
-    prev = ""
-    prev_comma = -1
+    stack = []
     comma_positions = []
+    saw_empty = False
+    prev_comma = -1
+    last_str = None
+    resume_pos = None
+    int_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+
     while i < len(text):
         match = _JSON_TOKEN_RE.match(text, i)
         if match is None:
-            return None, i
-        i = match.end()
+            break
         punct = match.group("punct")
+        if not stack:
+            i = match.end()
+            stack.append(["{", i - 1, "K0", 0, []])
+            continue
+        frame = stack[-1]
+        state = frame[2]
         if punct == "{":
-            depth += 1
-            prev = "{"
+            if state not in ("V", "A0", "A"):
+                break
+            i = match.end()
+            frame[2] = ","
+            stack.append(["{", i - 1, "K0", 0, []])
             prev_comma = -1
+            last_str = None
+        elif punct == "[":
+            if state not in ("V", "A0", "A"):
+                break
+            i = match.end()
+            frame[2] = ","
+            stack.append(["[", i - 1, "A0", 0, []])
+            prev_comma = -1
+            last_str = None
         elif punct == "}":
-            if prev == "," and prev_comma >= 0:
+            if frame[0] != "{" or state not in ("K0", "K", ","):
+                break
+            i = match.end()
+            if state == "K":
                 comma_positions.append(prev_comma)
-            depth -= 1
-            if depth == 0:
-                chars = list(text[pos:i])
-                for idx in comma_positions:
-                    chars[idx - pos] = " "
-                return "".join(chars), -1
-            prev = "}"
+            _, start, _, child_depth, children = stack.pop()
+            depth = child_depth + 1
+            if state == "K0":
+                saw_empty = True
+                if not stack:
+                    return [], comma_positions, True, i, None
+                stack[-1][3] = max(stack[-1][3], depth)
+            else:
+                node = [start, i, depth, children]
+                if not stack:
+                    return [node], comma_positions, saw_empty, i, None
+                stack[-1][3] = max(stack[-1][3], depth)
+                stack[-1][4].append(node)
             prev_comma = -1
+            last_str = None
         elif punct == "]":
-            if prev == "," and prev_comma >= 0:
+            if frame[0] != "[":
+                break
+            i = match.end()
+            if state == "A":
                 comma_positions.append(prev_comma)
-            prev = "]"
+            _, _, _, child_depth, children = stack.pop()
+            stack[-1][3] = max(stack[-1][3], child_depth + 1)
+            stack[-1][4].extend(children)
             prev_comma = -1
+            last_str = None
+        elif punct == ":":
+            if state != ":":
+                break
+            i = match.end()
+            frame[2] = "V"
+            prev_comma = -1
+            last_str = None
         elif punct == ",":
-            prev_comma = match.end() - 1 if prev not in ("", "{", "[", ":", ",") else -1
-            prev = ","
-        elif punct:
-            prev = punct
+            if state != ",":
+                break
+            i = match.end()
+            frame[2] = "K" if frame[0] == "{" else "A"
+            prev_comma = i - 1
+            last_str = None
+        elif match.group("str") is not None:
+            if state in ("K0", "K"):
+                frame[2] = ":"
+            elif state in ("V", "A0", "A"):
+                frame[2] = ","
+            else:
+                break
+            i = match.end()
             prev_comma = -1
+            last_str = match.span("str")
         else:
-            prev = "val"
+            if state not in ("V", "A0", "A"):
+                break
+            atom_start, atom_end = match.span("atom")
+            if int_limit and atom_end - atom_start > int_limit:
+                atom = text[atom_start:atom_end]
+                if "." not in atom and "e" not in atom and "E" not in atom:
+                    break
+            i = match.end()
+            frame[2] = ","
             prev_comma = -1
-    return None, len(text)
+            last_str = None
+
+    if i < len(text) and last_str is not None:
+        resume_pos = _resume_from_string(text, *last_str)
+    nodes = [node for frame in stack for node in frame[4]]
+    return nodes, comma_positions, saw_empty, max(i, pos + 1), resume_pos
 
 
-def _decode_object(decoder, text, pos):
-    """Try decoding a JSON object at `pos`, repairing trailing commas on demand.
-    Returns (found, end, err_pos, is_recursion)."""
-    try:
-        found, end = decoder.raw_decode(text, pos)
-        return found, end, -1, False
-    except RecursionError:
-        return None, pos, -1, True
-    except ValueError as err:
-        err_pos = getattr(err, "pos", -1)
-        if not _is_trailing_comma(text, err_pos):
-            return None, pos, err_pos, False
-        repaired, scan_err = _strip_object_trailing_commas(text, pos)
-        if repaired is None:
-            return None, pos, scan_err, False
+def _decode_candidates(decoder, text, nodes, comma_positions):
+    """Decode the first decodable non-empty JSON object in `nodes`, or None."""
+    max_depth = max(1, sys.getrecursionlimit() - 100)
+    pending = list(reversed(nodes))
+    while pending:
+        start, end, depth, children = pending.pop()
+        if depth > max_depth:
+            pending.extend(reversed(children))
+            continue
+        lo = bisect_left(comma_positions, start)
+        hi = bisect_left(comma_positions, end)
         try:
-            found, rel_end = decoder.raw_decode(repaired, 0)
-            return found, pos + rel_end, -1, False
+            if lo == hi:
+                found, _ = decoder.raw_decode(text, start)
+            else:
+                chars = list(text[start:end])
+                for idx in comma_positions[lo:hi]:
+                    chars[idx - start] = " "
+                found, _ = decoder.raw_decode("".join(chars), 0)
+            return found
         except RecursionError:
-            return None, pos, -1, True
-        except ValueError as err2:
-            rel_err = getattr(err2, "pos", -1)
-            return None, pos, (pos + rel_err if rel_err >= 0 else -1), False
+            max_depth = min(max_depth, max(1, depth // 2))
+            pending.extend(reversed(children))
+        except ValueError:
+            pass
+    return None
 
 
 def extract_json_object(text):
@@ -166,7 +236,6 @@ def extract_json_object(text):
     last_close_tag = {tag: lower.rfind(f"</{tag}>") for tag in _THINK_TAGS} if lower else None
     decoder = json.JSONDecoder(strict=False)
     empty = None
-    failed_at = {}
     skip_until = 0
     for match in _SCAN_TOKEN_RE.finditer(text, 0, last_close + 1):
         pos = match.start()
@@ -180,27 +249,13 @@ def extract_json_object(text):
             close_pos = lower.find(f"</{tag_lower}>", match.end())
             skip_until = close_pos + len(tag_lower) + 3
             continue
-        found, end, err_pos, is_recursion = _decode_object(decoder, text, pos)
-        if isinstance(found, dict):
-            if found:
-                return found
-            if empty is None:
-                empty = found
-            skip_until = max(skip_until, end)
-        elif is_recursion:
-            next_close = text.find("}", pos)
-            last_open = text.rfind("{", pos + 1, next_close)
-            skip_until = max(skip_until, last_open if last_open != -1 else next_close)
-        elif err_pos >= 0:
-            hits = failed_at.get(err_pos, 0) + 1
-            failed_at[err_pos] = hits
-            next_close = text.find("}", pos, err_pos)
-            if next_close == -1 and hits >= 2:
-                last_open = text.rfind("{", pos + 1, err_pos)
-                skip_until = max(skip_until, last_open if last_open != -1 else err_pos)
-            elif next_close != -1 and hits >= 4:
-                last_open = text.rfind("{", pos + 1, next_close)
-                skip_until = max(skip_until, last_open if last_open != -1 else next_close)
+        nodes, comma_positions, saw_empty, stop_pos, resume_pos = _scan_json_region(text, pos)
+        if saw_empty and empty is None:
+            empty = {}
+        found = _decode_candidates(decoder, text, nodes, comma_positions)
+        if found:
+            return found
+        skip_until = max(skip_until, resume_pos if resume_pos is not None else stop_pos)
     return empty
 
 
