@@ -5960,6 +5960,119 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("Check: Holmes may be MRS. HOLMES (", out.getvalue())
         self.assertNotRegex(prompts[0], "(?i)darcy|bennet|lizzy")
 
+    def _run_llm_aliases(self, speakers, answer, voice_config=None, guide=None):
+        """(found aliases, stdout) of generate_personas.llm_aliases when the LLM returns `answer`."""
+        voices = json.loads(json.dumps(voice_config or {}))
+        before = json.loads(json.dumps(voices))
+        out = io.StringIO()
+        client = FakeClient(lambda messages: (json.dumps(answer), "stop"))
+        with contextlib.redirect_stdout(out):
+            found = generate_personas.llm_aliases(
+                speakers, {s: ["A line."] for s in speakers}, {}, voices, client, "m", guide)
+        self.assertEqual(voices, before)
+        return found, out.getvalue()
+
+    @staticmethod
+    def _applied_voices(voice_config, found):
+        combined = json.loads(json.dumps(voice_config or {}))
+        for speaker, target in found.items():
+            combined[speaker] = {"seed": -1, **(combined.get(speaker) or {}), "alias_of": target}
+        return combined
+
+    def test_llm_aliases_ignores_self_aliases(self):
+        speakers = ["OWEN", "MRS. HOLMES", "АРТЁМ"]
+        answer = {"OWEN": " OWEN ", "mrs. holmes": "Mrs. Holmes", "артем": "Артем"}
+        found, log = self._run_llm_aliases(speakers, answer)
+        self.assertEqual(found, {})
+        self.assertNotIn("couldn't resolve", log)
+        combined = self._applied_voices({}, found)
+        for speaker in speakers:
+            self.assertEqual(routing.canonical_speaker(speaker, combined), speaker)
+
+        # An invented name still logs that it could not be resolved, unlike a self-alias.
+        found, log = self._run_llm_aliases(["OWEN"], {"OWEN": "NOBODY"})
+        self.assertEqual(found, {})
+        self.assertIn("couldn't resolve", log)
+
+    def test_llm_aliases_breaks_cycles_and_keeps_canonical_speaker(self):
+        cases = (
+            ("mutual 2-cycle", ["OWEN", "HARTLEY"], {"OWEN": "HARTLEY", "HARTLEY": "OWEN"},
+             {"OWEN": "HARTLEY"}, "HARTLEY"),
+            ("case-normalized 2-cycle", ["OWEN", "HARTLEY"], {"owen": "hartley", "hartley": "owen"},
+             {"OWEN": "HARTLEY"}, "HARTLEY"),
+            ("cyrillic yo/ye 2-cycle", ["АРТЁМ", "ВАСЯ"], {"артем": "ВАСЯ", "вася": "Артём"},
+             {"АРТЁМ": "ВАСЯ"}, "ВАСЯ"),
+            ("3-cycle", ["A", "B", "C"], {"A": "B", "B": "C", "C": "A"},
+             {"A": "C", "B": "C"}, "C"),
+            ("3-cycle with tail", ["D", "A", "B", "C"], {"D": "A", "A": "B", "B": "C", "C": "A"},
+             {"D": "C", "A": "C", "B": "C"}, "C"),
+        )
+        for name, speakers, answer, expected, root in cases:
+            with self.subTest(name):
+                found, log = self._run_llm_aliases(speakers, answer)
+                self.assertEqual(found, expected)
+                self.assertNotIn(root, found)
+                self.assertIn("in a circle", log)
+                combined = self._applied_voices({}, found)
+                for speaker in speakers:
+                    self.assertEqual(routing.canonical_speaker(speaker, combined), root)
+
+    def test_llm_aliases_rejects_cycles_against_existing_voice_config(self):
+        for name, voices, speakers, answer, expected in (
+                ("existing alias_of", {"BOB": {"alias_of": "ROBERT"}}, ["ROBERT"], {"ROBERT": "BOB"}, {}),
+                ("existing alias_of case-normalized", {"BOB": {"alias_of": "ROBERT"}}, ["ROBERT"], {"robert": "Bob."}, {}),
+                ("existing legacy alias", {"BOB": {"alias": "ROBERT"}}, ["ROBERT"], {"ROBERT": "BOB"}, {}),
+                ("existing padded alias_of", {"BOB": {"alias_of": " ROBERT "}}, ["ROBERT"], {"ROBERT": "BOB"}, {}),
+                ("mixed existing and new 3-cycle", {"X": {"alias_of": "Y"}}, ["Y", "Z"], {"Y": "Z", "Z": "X"},
+                 {"Y": "Z"})):
+            with self.subTest(name):
+                found, log = self._run_llm_aliases(speakers, answer, voices)
+                self.assertEqual(found, expected)
+                self.assertIn("in a circle", log)
+                combined = self._applied_voices(voices, found)
+                for speaker in {*voices, *speakers}:
+                    self.assertTrue(routing.canonical_speaker(speaker, combined))
+
+        # Pre-existing corrupt cycle in voice_config: new speakers must not attach to it, in either order,
+        # and a rejected alias for a cycle member must not erase its existing cycle edge for later speakers.
+        corrupt = {"X": {"alias_of": "Y"}, "Y": {"alias_of": "X"}}
+        for speakers in (["NEW", "OTHER"], ["OTHER", "NEW"]):
+            with self.subTest(corrupt_order=speakers):
+                found, log = self._run_llm_aliases(speakers, {"NEW": "X", "OTHER": "NEW"}, corrupt)
+                self.assertEqual(found, {"OTHER": "NEW"})
+                self.assertIn("in a circle", log)
+                combined = self._applied_voices(corrupt, found)
+                self.assertEqual(routing.canonical_speaker("NEW", combined), "NEW")
+                self.assertEqual(routing.canonical_speaker("OTHER", combined), "NEW")
+        with self.subTest("rejected cycle member stays cyclic for later speakers"):
+            found, log = self._run_llm_aliases(["X", "NEW"], {"X": "Y", "NEW": "X"}, corrupt)
+            self.assertEqual(found, {})
+            self.assertEqual(log.count("in a circle"), 2, log)
+
+    def test_llm_aliases_flattens_chains_in_either_order(self):
+        cases = (
+            ("A->B then B->C", {}, ["A", "B", "C"], {"A": "B", "B": "C"}, {"A": "C", "B": "C"}, "C"),
+            ("B->C then A->B", {}, ["B", "A", "C"], {"B": "C", "A": "B"}, {"B": "C", "A": "C"}, "C"),
+            ("middle-last 4-chain", {}, ["A", "C", "B", "D"], {"A": "B", "C": "D", "B": "C"},
+             {"A": "D", "C": "D", "B": "D"}, "D"),
+            ("existing voice_config chain", {"B": {"alias_of": "C"}, "C": {"type": "custom", "voice": "Ryan"}},
+             ["A"], {"A": "B"}, {"A": "C"}, "C"),
+            ("existing padded chain extended", {"B": {"alias_of": " C "}},
+             ["A", "C", "D"], {"A": "B", "C": "D"}, {"A": "D", "C": "D"}, "D"),
+        )
+        for name, voices, speakers, answer, expected, root in cases:
+            with self.subTest(name):
+                found, _ = self._run_llm_aliases(speakers, answer, voices)
+                self.assertEqual(found, expected)
+                self.assertTrue(all(target == root for target in found.values()))
+                combined = self._applied_voices(voices, found)
+                for speaker in {*voices, *speakers}:
+                    self.assertEqual(routing.canonical_speaker(speaker, combined), root)
+
+    def test_llm_aliases_prefers_exact_key_over_normalized_collision(self):
+        found, _ = self._run_llm_aliases(["Owen", "OWEN", "HARTLEY"], {"Owen": "HARTLEY", "OWEN": "OWEN"})
+        self.assertEqual(found, {"Owen": "HARTLEY"})
+
     def test_discovery_quotes_are_copied_from_the_numbered_entries(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
@@ -20443,6 +20556,55 @@ class PersonaStageTests(ProjectAppCase):
             os.remove(self.path(name))
         self.open("whole")
         self.assertTrue(self.status()["compile_current"])
+
+    def test_alias_check_breaks_cycles_flattens_chains_and_voices_canonical_speakers(self):
+        config = config_store.effective(self.path("config.json"))
+        # Mutual cycle: OWEN -> HARTLEY is kept, HARTLEY -> OWEN is dropped so HARTLEY stays selected and gets a voice.
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in (
+            ("NARRATOR", "It was late."), ("OWEN", "Hello."), ("HARTLEY", "Good evening."))])
+        with mock.patch.object(generate_personas, "_resolve_aliases_batch",
+                               return_value={"OWEN": "HARTLEY", "HARTLEY": "OWEN"}):
+            run = self.run_personas("--alias-check")
+        self.assertEqual(run.code, 0, run.output)
+        voices = self.read("voice_config.json")
+        self.assertEqual(voices["OWEN"]["alias_of"], "HARTLEY")
+        self.assertNotIn("alias_of", voices["HARTLEY"])
+        self.assertEqual(voices["HARTLEY"]["type"], "clone")
+        self.assertEqual(run.designs, self.voice_of("NARRATOR", "HARTLEY"))
+        for speaker in ("NARRATOR", "OWEN", "HARTLEY"):
+            self.assertEqual(routing.resolve(speaker, voices, config).engine, "drama3")
+
+        # Chain flattening + cycle against existing voice_config: A -> B -> C flattens to C, ROBERT -> BOB is rejected.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.path("persona_progress.json"))
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in (
+            ("NARRATOR", "It was late."), ("A", "One."), ("B", "Two."), ("C", "Three."), ("ROBERT", "Four."))])
+        self.write("voice_config.json", {"BOB": {"alias_of": "ROBERT"}})
+        with mock.patch.object(generate_personas, "_resolve_aliases_batch",
+                               return_value={"A": "B", "B": "C", "ROBERT": "BOB"}):
+            run = self.run_personas("--alias-check")
+        self.assertEqual(run.code, 0, run.output)
+        voices = self.read("voice_config.json")
+        self.assertEqual((voices["A"]["alias_of"], voices["B"]["alias_of"]), ("C", "C"))
+        self.assertNotIn("alias_of", voices["C"])
+        self.assertNotIn("alias_of", voices["ROBERT"])
+        self.assertEqual(run.designs, self.voice_of("NARRATOR", "C", "ROBERT"))
+        for speaker, expected in (("A", "C"), ("B", "C"), ("C", "C"), ("BOB", "ROBERT"), ("ROBERT", "ROBERT")):
+            self.assertEqual(routing.canonical_speaker(speaker, voices), expected)
+            self.assertEqual(routing.resolve(speaker, voices, config).engine, "drama3")
+
+        # Resumed checkpoint whose saved alias would now close a cycle after a Voices tab edit.
+        progress = self.read("persona_progress.json")
+        progress["aliases"] = {"checked": ["ROBERT"], "found": {"ROBERT": "BOB"}}
+        self.write("persona_progress.json", progress)
+        self.write("voice_config.json", {**voices, "ROBERT": {}})
+        with mock.patch.object(generate_personas, "_resolve_aliases_batch", side_effect=AssertionError("should reuse")):
+            run = self.run_personas("--alias-check", "--speakers", "ROBERT")
+        self.assertEqual(run.code, 0, run.output)
+        voices = self.read("voice_config.json")
+        self.assertNotIn("alias_of", voices["ROBERT"])
+        self.assertEqual(run.designs, self.voice_of("ROBERT"))
+        self.assertEqual(routing.canonical_speaker("BOB", voices), "ROBERT")
 
     def test_the_lines_digest_does_not_know_the_grouping(self):
         def digest(*lines):
