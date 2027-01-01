@@ -286,6 +286,28 @@ describe('another source', () => {
     expect(posts(api)[2]![1]).toEqual({ name: 'me', sample_text: 'These words.' })
   })
 
+  it('asks before a recording is deleted', async () => {
+    const own = made(K, 2, { config: { type: 'clone', ref_audio: 'clone_voices/me.wav', ref_text: 'These words.' } })
+    const api = await show([own], {
+      'GET /api/clone_voices/list': [{ id: 'r1', name: 'Me', filename: 'me.wav', sample_text: 'These words.', seconds: 9 }],
+      'DELETE /api/clone_voices/r1': { status: 'deleted' },
+    })
+    await edit('Кеннет')
+    await expect.poll(() => inPanel().queryByRole('button', { name: 'Delete the recording' })).not.toBeNull()
+    await press('Delete the recording')
+    let dialog = await screen.findByRole('dialog')
+    expect(dialog.textContent).toContain('Delete Me?')
+    expect(dialog.textContent).toContain('Voices of this book that use it keep their sound. This cannot be undone.')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(posts(api)).toEqual([])
+    expect(inPanel().queryByRole('button', { name: 'Play the recording' })).not.toBeNull()
+    await press('Delete the recording')
+    dialog = await screen.findByRole('dialog')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+    await expect.poll(() => posts(api).map(p => p[0])).toEqual(['DELETE /api/clone_voices/r1'])
+    await expect.poll(() => inPanel().queryByRole('button', { name: 'Play the recording' })).toBeNull()
+  })
+
   it('takes the path of a file on this PC', async () => {
     const api = await show([made(K, 2)], { ...saved, 'GET /api/clone_voices/list': [], 'GET /api/voice_design/list': [] })
     await edit('Кеннет')

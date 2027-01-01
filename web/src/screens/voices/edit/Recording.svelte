@@ -3,9 +3,11 @@
   import { onMount, untrack } from 'svelte'
   import { send } from '../../../lib/api/client'
   import { clipUrl } from '../../../lib/logic/clips'
+  import { deleteSavedQuestion } from '../../../lib/logic/voiceQuestions'
   import type { Row } from '../../../lib/logic/voiceRows'
   import { library } from '../../../lib/state/library.svelte'
   import { player } from '../../../lib/state/player.svelte'
+  import { questions } from '../../../lib/state/questions.svelte'
   import Icon from '../../../lib/ui/Icon.svelte'
   import type { Change } from './change'
   import Take from './Take.svelte'
@@ -75,9 +77,10 @@
   }
 
   async function remove() {
-    if (!known) return
+    const recording = known
+    if (!recording || !(await questions.ask(deleteSavedQuestion(recording.name)))) return
     try {
-      await send('DELETE', `/api/clone_voices/${encodeURIComponent(known.id)}`)
+      await send('DELETE', `/api/clone_voices/${encodeURIComponent(recording.id)}`)
     } catch (error) {
       return refused(error)
     }
