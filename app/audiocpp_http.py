@@ -8,12 +8,15 @@ import urllib.request
 from jobs import stop_if_dropped
 
 
+_MAX_ERROR_BODY_BYTES = 4096
+
+
 def _read_error_body(error):
-    """Best-effort read of an HTTPError body so a broken stream does not hide the status."""
+    """Best-effort bounded read of an HTTPError body so a broken or huge stream does not hide the status."""
     try:
-        return error.read()
+        return error.read(_MAX_ERROR_BODY_BYTES)
     except http.client.IncompleteRead as e:
-        return e.partial
+        return e.partial[:_MAX_ERROR_BODY_BYTES]
     except (OSError, http.client.HTTPException):
         return b""
     finally:

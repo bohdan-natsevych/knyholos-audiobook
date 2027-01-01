@@ -60,6 +60,7 @@ import character_guide
 import clip_check
 import config_store
 import audiocpp_design
+import audiocpp_http
 import default_prompts
 import devices
 import drama3_tts
@@ -6834,7 +6835,8 @@ def _raw_http_server(replies, hold=False, seen=None):
                     seen.append(head)
                 reply = next(pending, b"")
                 if reply:
-                    conn.sendall(reply)
+                    with contextlib.suppress(OSError):
+                        conn.sendall(reply)
                 if hold:
                     stop.wait(5.0)
                 with contextlib.suppress(OSError):
@@ -7012,6 +7014,14 @@ class Drama3ClientTests(unittest.TestCase):
              False, True, r"HTTP 500.*boom"),
             ("400 truncated", b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nbad clip",
              False, False, r"HTTP 400.*bad clip"),
+            ("500 chunked truncated",
+             b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nboom\r\n64\r\nmore",
+             False, True, r"HTTP 500.*boom"),
+            ("500 non-utf8", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 6\r\n\r\n\xff\xfebad!",
+             False, True, "HTTP 500.*\ufffd\ufffdbad!"),
+            ("500 stalled after limit",
+             b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 1000000\r\n\r\nstalled detail!" + b"x" * 8192,
+             True, True, r"HTTP 500.*stalled detail!"),
             ("500 body timeout", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n",
              True, True, r"HTTP 500"),
             ("400 body timeout", b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\n",
@@ -7023,6 +7033,19 @@ class Drama3ClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(drama3_tts.Drama3Error, pattern) as caught:
                     client.synthesize("One.", self.ref, "Ref.", 1, self._out())
                 self.assertEqual(isinstance(caught.exception, drama3_tts.Drama3NoAnswer), is_no_answer)
+
+        # Error-body reads stay bounded to _MAX_ERROR_BODY_BYTES even on huge bodies or oversized IncompleteRead.partial.
+        fp_huge = io.BytesIO(b"E" * 65536)
+        err_huge = urllib.error.HTTPError(f"{self.server.url}/v1/audio/speech", 500, "Err", {}, fp_huge)
+        self.assertEqual(len(audiocpp_http._read_error_body(err_huge)), audiocpp_http._MAX_ERROR_BODY_BYTES)
+        self.assertTrue(fp_huge.closed)
+
+        fp_partial = io.BytesIO(b"unused")
+        err_partial = urllib.error.HTTPError(f"{self.server.url}/v1/audio/speech", 500, "Err", {}, fp_partial)
+        with mock.patch.object(err_partial, "read",
+                               side_effect=http.client.IncompleteRead(b"P" * 10000, 5000)):
+            self.assertEqual(len(audiocpp_http._read_error_body(err_partial)), audiocpp_http._MAX_ERROR_BODY_BYTES)
+        self.assertTrue(fp_partial.closed)
 
         # Non-IncompleteRead HTTPException while reading an error body still keeps the HTTP status and closes fp.
         fp = io.BytesIO(b"unused")
@@ -7037,6 +7060,12 @@ class Drama3ClientTests(unittest.TestCase):
         with mock.patch.object(urllib.request, "urlopen", side_effect=http.client.HTTPException()):
             with self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "HTTPException"):
                 self.client.synthesize("One.", self.ref, "Ref.", 1, self._out())
+
+        # Plain OSError (not URLError/TimeoutError/HTTPException) also maps to Drama3NoAnswer.
+        with mock.patch.object(urllib.request, "urlopen", side_effect=ConnectionResetError("reset by peer")):
+            with self.assertRaisesRegex(drama3_tts.Drama3NoAnswer, "failed.*reset by peer") as caught:
+                self.client.synthesize("One.", self.ref, "Ref.", 1, self._out())
+            self.assertIsInstance(caught.exception.__cause__, ConnectionResetError)
 
     def test_non_wave_riff_reply_is_no_answer(self):
         for i, payload in enumerate((b"RIFF\x00\x00\x00\x00WEBP", b"RIFF\x00\x00\x00\x00AVI ",
@@ -7118,8 +7147,9 @@ class VoiceDesignClientTests(unittest.TestCase):
                 audiocpp_design.DesignClient(url, "voice-design").check()
             self.assertIsInstance(caught.exception.__cause__, http.client.BadStatusLine)
         with _raw_http_server(b"") as url:
-            with self.assertRaises(audiocpp_design.DesignError):
+            with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable") as caught:
                 audiocpp_design.DesignClient(url, "voice-design").check()
+            self.assertIsInstance(caught.exception.__cause__, http.client.RemoteDisconnected)
         with _raw_http_server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy") as url:
             with self.assertRaisesRegex(audiocpp_design.DesignError, "HTTP 503"):
                 audiocpp_design.DesignClient(url, "voice-design").check()
