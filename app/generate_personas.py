@@ -974,10 +974,41 @@ def _reply(client, model_name, system_prompt, user_prompt, temperature, max_toke
     return response.choices[0].message.content.strip()
 
 
+def _flatten_aliases(proposed, voice_config):
+    """{speaker: canonical target} of `proposed` with every multi-hop chain flattened and every
+    alias that would close or enter a circle against `voice_config` or earlier entries left out."""
+    effective = dict(voice_config)
+    aliases = {}
+    for speaker, target in proposed.items():
+        speaker_key = speaker.strip()
+        target_key = target.strip() if isinstance(target, str) else ""
+        if not speaker_key or not target_key or target_key == speaker_key:
+            continue
+        had_entry = speaker_key in effective
+        previous = effective.get(speaker_key)
+        effective[speaker_key] = {"alias_of": target_key}
+        try:
+            root = routing.canonical_speaker(speaker_key, effective)
+        except routing.RouteError as e:
+            if had_entry:
+                effective[speaker_key] = previous
+            else:
+                effective.pop(speaker_key, None)
+            print(f"Skipping alias {speaker} -> {target}: {e.reason}; {speaker} gets its own voice.")
+            continue
+        aliases[speaker] = root
+        effective[speaker_key] = {"alias_of": root}
+        for existing, dest in aliases.items():
+            if dest == speaker_key:
+                aliases[existing] = root
+                effective[existing.strip()] = {"alias_of": root}
+    return aliases
+
+
 def llm_aliases(speakers, samples, narrator_context, voice_config, client, model_name, guide=None):
     """--alias-check: {speaker: the label of the script or the voices that the LLM says is the same person}."""
     print(f"Running one-shot batch alias resolution for {len(speakers)} candidates...")
-    aliases, remaining_speakers = {}, list(speakers)
+    remaining_speakers = list(speakers)
     # Split remaining speakers into chunks of 25 to prevent context/output token exhaustion
     chunk_size = 25
     batch_mapping = {}
@@ -1005,19 +1036,22 @@ def llm_aliases(speakers, samples, narrator_context, voice_config, client, model
             normalized_mapping[spelling_key(k)] = v
 
     owners = _persona_owners(dict.fromkeys([*voice_config, *remaining_speakers]), voice_config, guide)
+    proposed = {}
     for speaker in remaining_speakers:
-        resolved_name = normalized_mapping.get(spelling_key(speaker), speaker)
+        resolved_name = batch_mapping.get(speaker) or normalized_mapping.get(spelling_key(speaker), speaker)
         if resolved_name != speaker:
             # LLM identified this as an alias!
             canonical_target, similar = _speaker_of_reply(resolved_name, owners)
             if similar:
                 print(f"Check: {resolved_name} may be {' or '.join(similar)} (the LLM's name for {speaker}); "
                       f"{speaker} gets its own voice.")
-            elif canonical_target and canonical_target != speaker:
-                print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
-                aliases[speaker] = canonical_target
-            else:
+            elif canonical_target and canonical_target.strip() != speaker.strip():
+                proposed[speaker] = canonical_target
+            elif not canonical_target:
                 print(f"Batch LLM mapped '{speaker}' to '{resolved_name}' but couldn't resolve canonical spelling. Treating as new.")
+    aliases = _flatten_aliases(proposed, voice_config)
+    for speaker, canonical_target in aliases.items():
+        print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
     return aliases
 
 
@@ -1194,9 +1228,10 @@ def main():
                 progress["aliases"] = {"checked": selected_speakers, "found": llm_aliases(
                     selected_speakers, samples, narrator_context, voice_config, client, model_name, guide)}
                 checkpoint()
-            found = progress["aliases"]["found"]
-            for speaker in [s for s in selected_speakers if s in found]:
-                voice_config[speaker] = {"seed": -1, **(voice_config.get(speaker) or {}), "alias_of": found[speaker]}
+            found = _flatten_aliases({s: progress["aliases"]["found"][s]
+                                      for s in selected_speakers if s in progress["aliases"]["found"]}, voice_config)
+            for speaker, target in found.items():
+                voice_config[speaker] = {"seed": -1, **(voice_config.get(speaker) or {}), "alias_of": target}
             selected_speakers = [s for s in selected_speakers if s not in found]
             if renew:
                 renew["left"] = [s for s in renew["left"] if s not in found]
