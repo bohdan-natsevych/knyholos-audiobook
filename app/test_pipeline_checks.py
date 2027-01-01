@@ -7863,13 +7863,16 @@ class SpokenFormTests(unittest.TestCase):
                           "English", "misses words")
 
     def test_quoted_and_dash_led_stammers(self):
-        # Quoted, bracketed, ellipsis- and dash-led stammers unstammer like bare ones and keep their punctuation.
+        # Quoted, bracketed, ellipsis-, dash-led, and inter-word-punctuated stammers unstammer and keep punctuation.
         for token, expected in (
                 ("No-o-o!", "No!"),
                 ("“No-o-o!”", "“No!”"),
+                ("“No-o-o”", "“No”"),
+                ("“No-o-o.”", "“No.”"),
                 ('"N-n-no!"', '"no!"'),
                 ('"D-don\'t!"', '"don\'t!"'),
                 ("“D-don’t!”", "“don’t!”"),
+                ("“Y-you'd've!”", "“you'd've!”"),
                 ("‘W-what?’", "‘what?’"),
                 ("—W-wait!", "—wait!"),
                 ("(W-wait!)", "(wait!)"),
@@ -7878,16 +7881,33 @@ class SpokenFormTests(unittest.TestCase):
                 ("«О-о-ох!»", "«ох!»"),
                 ("«О-о-о!»", "«О!»"),
                 ("«Не-е-ет!»", "«Нет!»"),
+                ("«П-п\u02bcять!»", "«п\u02bcять!»"),
                 ("—Н-нет!", "—нет!"),
                 ("-Н-нет!", "-нет!"),
-                ("“No\u2010o\u2011o!”", "“No!”")):
+                ("“No\u2010o\u2011o!”", "“No!”"),
+                ("N-no—wait!", "no—wait!"),
+                ("“N-no—wait!”", "“no—wait!”"),
+                ("“W-w-wait—d-don't!”", "“wait—don't!”"),
+                ("No-o-o!—he", "No!—he"),
+                ("“No-o-o!”—he", "“No!”—he"),
+                ("W-wait...no!", "wait...no!"),
+                ("“W-wait..no!”", "“wait..no!”"),
+                ("“N-no…wait!”", "“no…wait!”"),
+                ("“W-wait--don't!”", "“wait--don't!”"),
+                ("«Н-нет—подожди!»", "«нет—подожди!»"),
+                ("«Не-е-ет...стой!»", "«Нет...стой!»"),
+                ("N-n-no!_", "no!_"),
+                ("W-what?No!", "what?No!"),
+                ("N-no,wait", "no,wait"),
+                ("N-no;wait", "no;wait")):
             with self.subTest(token=token):
                 self.assertEqual(spoken_forms.unstammered(token), expected)
         for token in (
                 "mother-in-law", "“mother-in-law”", "self-aware", "well-known",
-                "“re-enter”", "“co-op”",
+                "“re-enter”", "“co-op”", "no-no", "so-so", "ha-ha", "uh-uh", "mm-hmm",
                 "«что-то»", "«кто-нибудь»", "«из-за»", "«по-русски»", "«кое-как»",
-                "--foo", "-a", "A-B-C", "A-B", "A-A1", "“A-A1”", "N-N/A", "1-12", "a-a_b", "No-o\n-o", "", "---"):
+                "--foo", "-a", "A-B-C", "A-B", "A-A1", "“A-A1”", "N-N/A", "1-12", "a-a_b",
+                "A-A\u201312", "A-A-(1)", "(A-A)-1", "a-a.txt", "A-A.B", "N-n''o", "No-o\n-o", "", "---"):
             with self.subTest(unchanged=token):
                 self.assertEqual(spoken_forms.unstammered(token), token)
         for language, line, heard in (
@@ -7898,10 +7918,18 @@ class SpokenFormTests(unittest.TestCase):
                 ("English", "—W-wait!", "Wait!"),
                 ("English", "(W-wait!)", "Wait!"),
                 ("English", "“Twenty-y-y!” Two men walked in.", "Twenty! Two men walked in."),
+                ("English", "N-no—wait!", "No, wait!"),
+                ("English", "“N-no—wait!”", "No, wait!"),
+                ("English", "“W-w-wait—d-don't!”", "Wait, don't!"),
+                ("English", "W-wait...no!", "Wait, no!"),
+                ("English", "“No-o-o!”—he shouted.", "No! he shouted."),
+                ("English", "_Oh, N-n-no!_", "Oh, no!"),
                 ("Russian", "«Н-нет, прошу!»", "Нет, прошу!"),
                 ("Russian", "«О-о-ох!»", "Ох!"),
                 ("Russian", "—Н-нет!", "Нет!"),
-                ("Russian", "«Не-е-ет!»", "Нет!")):
+                ("Russian", "«Не-е-ет!»", "Нет!"),
+                ("Russian", "«Н-нет—подожди!»", "Нет, подожди!"),
+                ("Russian", "«Не-е-ет...стой!»", "Нет, стой!")):
             with self.subTest(language=language, line=line):
                 self.assertIsNone(clip_check.judge(line, heard, language, True))
         self.assertIsNone(clip_check.judge(
