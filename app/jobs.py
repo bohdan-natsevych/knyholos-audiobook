@@ -295,13 +295,18 @@ def running_stage(data_dir: str) -> str | None:
         return kind if kind in STAGES else "script"     # the one that changes most
 
 
+def _valid_pid(pid) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
 def stage_pid(data_dir: str, kind: str) -> int | None:
     """The pid of the process of the stage `kind` that works on the data root, else None, also while it has not
     said it yet."""
     if running_stage(data_dir) != kind:
         return None
     run = _read_stage_run(os.path.join(data_dir, STAGE_RUN_FILE))
-    return run.get("pid") if run.get("kind") == kind and run.get("exit_code") is None else None
+    pid = run.get("pid")
+    return pid if run.get("kind") == kind and run.get("exit_code") is None and _valid_pid(pid) else None
 
 
 def wait_for_stage(data_dir: str, cancel: threading.Event) -> int | None:
@@ -311,8 +316,9 @@ def wait_for_stage(data_dir: str, cancel: threading.Event) -> int | None:
     while running_stage(data_dir):
         if cancel.is_set() and not stopped:
             pid = _read_stage_run(path).get("pid")
-            with contextlib.suppress(OSError, TypeError):
-                os.kill(pid, signal.SIGTERM)
-                stopped = True
+            if _valid_pid(pid):
+                with contextlib.suppress(OSError, OverflowError):
+                    os.kill(pid, signal.SIGTERM)
+                    stopped = True
         time.sleep(0.2)
     return _read_stage_run(path).get("exit_code")
