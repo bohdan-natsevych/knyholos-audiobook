@@ -1964,6 +1964,115 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(generate_script.split_into_chunks(book, 32),
                          ["Один два.\n\nТри\nчетыре.", "Пять шесть семь. Восемь девять!", "Десять?\n\nКонец."])
 
+    def test_chunks_and_halves_split_quoted_dialogue_and_ellipsis(self):
+        cases = (
+            ("en_dialogue", "\n".join(f'"This is spoken dialogue line {i}!"' for i in range(40)), 500),
+            ("ru_guillemets", "\n".join(f"«Это реплика номер {i}!»" for i in range(30)), 300),
+            ("ellipsis", " ".join(f"Он медленно шагнул вперёд {i}…" for i in range(30)), 300),
+            ("same_line_quotes", " ".join(f'"Sentence {i} ends here."' for i in range(30)), 200),
+        )
+        for name, text, limit in cases:
+            with self.subTest(name):
+                chunks = generate_script.split_into_chunks(text, limit)
+                self.assertGreater(len(chunks), 1)
+                self.assertLessEqual(max(map(len, chunks)), limit)
+                self.assertEqual("".join("".join(c.split()) for c in chunks), "".join(text.split()))
+                end = 0
+                for chunk in chunks:
+                    start = text.index(chunk, end)
+                    self.assertEqual(text[end:start].strip(), "")
+                    end = start + len(chunk)
+                self.assertEqual(end, len(text))
+                halves = generate_script.split_in_half(text)
+                self.assertIsNotNone(halves)
+                left, right = halves
+                self.assertEqual("".join(left.split()) + "".join(right.split()), "".join(text.split()))
+                self.assertTrue(left == left.strip() and right == right.strip())
+
+        for sample, expected in (
+            ('"A." "B."', ('"A."', '"B."')),
+            ('“One!” “Two?”', ('“One!”', '“Two?”')),
+            ("'Wait.' 'Now.'", ("'Wait.'", "'Now.'")),
+            ('«Он сказал: „Да!“» Она кивнула.', ('«Он сказал: „Да!“»', 'Она кивнула.')),
+            ('(Note!) [Ref.] {End!} ‹Hey!› 「本当？」 「うん！」', ('(Note!) [Ref.] {End!}', '‹Hey!› 「本当？」 「うん！」')),
+            ('He said "Really?". Next.', ('He said "Really?".', 'Next.')),
+            ('He was 6\'2" tall. Next.', ('He was 6\'2" tall.', 'Next.')),
+            ('"Wait…" "Really…"', ('"Wait…"', '"Really…"')),
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(generate_script.split_in_half(sample), expected)
+
+    def test_attributed_dialogue_lines_are_not_split_mid_quote(self):
+        ru_attr = "\n".join(f"«Реплика {i}! — сказал он?»" for i in range(30))
+        chunks = generate_script.split_into_chunks(ru_attr, 300)
+        self.assertGreater(len(chunks), 1)
+        self.assertLessEqual(max(map(len, chunks)), 300)
+        self.assertTrue(all(c.startswith("«") and c.endswith("?»") for c in chunks))
+        left, right = generate_script.split_in_half(ru_attr)
+        self.assertTrue(left.endswith("?»") and right.startswith("«"))
+        self.assertEqual("".join(left.split()) + "".join(right.split()), "".join(ru_attr.split()))
+
+        self.assertEqual(generate_script.split_in_half("A.\nB.\n\nC.\nD."), ("A.\nB.", "C.\nD."))
+        self.assertEqual(generate_script.split_in_half("He paused:\n«Done!»\n«Next!»"),
+                         ("He paused:\n«Done!»", "«Next!»"))
+        self.assertEqual(generate_script.split_in_half("He shouted:\n«Run! Hide!»"),
+                         ("He shouted:", "«Run! Hide!»"))
+        self.assertEqual(generate_script.split_in_half("She began,\n«First clause,\nsecond clause»"),
+                         ("She began,\n«First clause,", "second clause»"))
+        self.assertIsNone(generate_script.split_in_half('"Just one single sentence!"'))
+        self.assertIsNone(generate_script.split_in_half("   \n\t  "))
+
+    def test_crlf_and_mixed_line_lengths_preserve_exact_whitespace(self):
+        crlf = "\r\n".join(f'"Line {i} with CRLF!"' for i in range(40))
+        chunks = generate_script.split_into_chunks(crlf, 300)
+        self.assertGreater(len(chunks), 1)
+        self.assertLessEqual(max(map(len, chunks)), 300)
+        self.assertEqual("".join("".join(c.split()) for c in chunks), "".join(crlf.split()))
+        left, right = generate_script.split_in_half(crlf)
+        self.assertFalse(left.endswith("\r") or right.startswith("\r"))
+        self.assertEqual("".join(left.split()) + "".join(right.split()), "".join(crlf.split()))
+        self.assertEqual(generate_script.split_in_half("First.\r\n \r\nSecond."), ("First.", "Second."))
+        self.assertEqual(generate_script.split_in_half("First.  \r\n  Second."), ("First.", "Second."))
+
+        long_line = " ".join(f'"Sentence {i}!"' for i in range(8))
+        mixed = f"Short one. \n\t{long_line} \n\tTail line.\n\r\r\nAfter."
+        mixed_chunks = generate_script.split_into_chunks(mixed, 45)
+        self.assertGreater(len(mixed_chunks), 3)
+        end = 0
+        for chunk in mixed_chunks:
+            start = mixed.index(chunk, end)
+            self.assertEqual(mixed[end:start].strip(), "")
+            end = start + len(chunk)
+        self.assertEqual(end, len(mixed))
+        self.assertEqual("".join("".join(c.split()) for c in mixed_chunks), "".join(mixed.split()))
+
+    def test_quoted_dialogue_chunk_marks_and_single_speaker_limit(self):
+        for lang, book, limit in (
+            ("English", "\n".join(f'"This is spoken line {i}!"' for i in range(40)), 500),
+            ("Russian", "\n".join(f"«Реплика номер {i}! — сказал он?»" for i in range(30)), 300),
+        ):
+            with self.subTest(lang=lang):
+                items = generate_script.book_items(book, limit, lang)
+                marks = generate_script.chunk_marks(book, items, lang)
+                chunks = [value for kind, value in items if kind == "text"]
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual(len(chunks), len(marks))
+                for chunk, cm in zip(chunks, marks):
+                    self.assertEqual(len(cm), len("".join(chunk.split())))
+                    left, right = generate_script.split_in_half(chunk)
+                    cut = len("".join(left.split()))
+                    self.assertEqual(len(cm[:cut]), cut)
+                    self.assertEqual(len(cm[cut:]), len("".join(right.split())))
+
+        en_book = "\n".join(f'"This is spoken dialogue line {i}!"' for i in range(40))
+        with contextlib.redirect_stdout(io.StringIO()):
+            generate_script.run_single_speaker(en_book, "Narrator", "", "English", 3000, "book")
+        with open(paths.data_path("annotated_script.json"), encoding="utf-8") as f:
+            entries = [e for e in json.load(f) if not book_structure.is_structure(e)]
+        self.assertGreater(len(entries), 1)
+        self.assertLessEqual(max(len(e["text"]) for e in entries), generate_script.SINGLE_SPEAKER_MAX_CHARS)
+        self.assertEqual("".join("".join(e["text"].split()) for e in entries), "".join(en_book.split()))
+
     def test_rejected_chunk_is_retried_in_halves(self):
         chunk = "\n\n".join(f"Paragraph {i} has several words in it." for i in range(4))
 
@@ -3138,7 +3247,7 @@ class BookMarkTests(unittest.TestCase):
                     client, "m", chunk, 1, 1, language="Russian", marks=marks, max_retries=0, **SAMPLING)
                 failed = [e["text"] for e in entries if e.get("_script_failed")]
                 self.assertEqual([text for text in failed if words in text],
-                                 [] if put_back else ["– Где Ясарик? – сразу спросил Вальдор."])
+                                 [] if put_back else ["– Где Ясарик? – сразу спросил Вальдор. – Отвечай!"])
                 self.assertEqual(bool(failed), not put_back)
 
     def test_the_script_stage_judges_by_the_book(self):
