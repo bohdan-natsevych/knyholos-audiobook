@@ -19713,6 +19713,69 @@ class VoiceDescriptionTests(ProjectAppCase):
             raise KeyError("A")
         self.assertFalse(os.path.exists(os.path.join(self.root, voice_descriptions.FILE)))
 
+    def describe(self, **body):
+        """What POST /api/voices/describe starts: (the arguments of generate_personas.py, the reply)."""
+        self.end_jobs()
+        reply = asyncio.run(self.app.describe_voices(self.tasks, self.app.DescribeVoicesRequest(**body)))
+        command = command_of(self.tasks.tasks[-1])
+        self.assertEqual(command[:3], [sys.executable, "-u", "generate_personas.py"])
+        return command[3:], reply
+
+    def test_describing_starts_a_persona_run(self):
+        command, reply = self.describe()
+        self.assertEqual(command, ["--describe", "--advanced", "--batch-size", "40"])
+        self.assertEqual((reply["status"], reply["backup"], self.models.planned[-1]), ("started", None, ("text",)))
+        command, reply = self.describe(again=True, speakers=["A"])
+        self.assertEqual(command, ["--describe", "--anew", "--advanced", "--batch-size", "40", "--speakers", "A"])
+        self.assertEqual({r["name"]: r["reason"] for r in project_store.list_revisions(self.root)},
+                         {reply["backup"]: "before the voices were described again"})
+        config_store.save(self.config, {"generation": {"persona_from_all_lines": False}})
+        self.assertEqual(self.describe()[0], ["--describe"])
+        self.end_jobs()
+        with self.assertRaises(self.app.HTTPException) as caught:
+            self.describe(speakers=["X"])
+        self.assertEqual((caught.exception.status_code, caught.exception.detail), (400, "Not speakers of the script lines: X"))
+
+    def test_one_narrator_is_described_only_with_a_text_in_the_settings(self):
+        utils.save_narration(self.root, "single", "A")
+        with self.assertRaises(self.app.HTTPException) as caught:
+            self.describe()
+        self.assertEqual((caught.exception.status_code, caught.exception.detail),
+                         (409, "This book has one narrator: write how the voice should sound."))
+        config_store.save(self.config, {"generation": {"narrator_voice_description": "Warm."}})
+        self.assertEqual((self.describe()[0][0], self.models.planned[-1]), ("--describe", ()))
+
+    def test_the_job_names_who_has_no_text(self):
+        def process(command, cwd, log, cancelled, log_prefix=""):
+            with voice_descriptions.changed(self.root) as entries:
+                entries["A"] = voice_descriptions.by_model(self.PERSONA)
+            return 0
+        with mock.patch.object(self.app, "_stream_subprocess_to_logs", process), \
+                mock.patch.object(self.app, "TASK_LOGS_DIR", os.path.join(self.root, "logs")):
+            reply = self.request("POST", "/api/voices/describe", {})
+        job = self.pm.jobs.get(reply.json()["job_id"])
+        self.assertEqual((job.kind, job.state, job.outputs, job.error),
+                         ("persona", "failed", {"without_description": ["B"]}, "1 speaker(s) have no description: B."))
+
+    def test_the_user_writes_a_text(self):
+        entry = voice_descriptions.edited(None, "High.", "Two.")
+        with self.running("persona"):
+            reply = self.request("PUT", "/api/voices/A/description", {"description": " High. ", "ref_text": "Two."})
+        self.assertEqual((reply.status_code, reply.json()), (200, {"description": entry}))
+        self.assertEqual(voice_descriptions.read(self.root), {"A": entry})
+        reply = self.request("PUT", "/api/voices/NOBODY/description", {"description": "High.", "ref_text": "Two."})
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (404, "NOBODY is no speaker of the lines"))
+        for body in ({"description": "", "ref_text": "x"}, {"description": "x", "ref_text": "  "}, {"description": "x"}):
+            with self.subTest(body):
+                self.assertEqual(self.request("PUT", "/api/voices/A/description", body).status_code, 422)
+        self.assertEqual(voice_descriptions.read(self.root), {"A": entry})
+
+    def test_an_edit_keeps_the_traits_of_the_voice(self):
+        utils.atomic_json_write({"A": {"type": "clone", "description": "Old.", "ref_text": "One.",
+                                       "character_style": "Female."}}, os.path.join(self.root, "voice_config.json"))
+        reply = self.request("PUT", "/api/voices/A/description", {"description": "New.", "ref_text": "One."})
+        self.assertEqual((reply.json()["description"]["voice_traits"], reply.json()["description"]["edited"]), ("Female.", True))
+
     def test_a_damaged_file_stops_no_backup_and_is_named(self):
         for content in ("{", '{"A": 5}', '{"A": {"description": 5}}'):
             with self.subTest(content):
@@ -19988,10 +20051,12 @@ class PersonaStageTests(ProjectAppCase):
     # What the LLM says of a speaker's voice, and the sample text that it copies.
     descriptions, texts = {}, {}
 
-    def run_personas(self, *arguments, llm=True, design=lambda description: None, at_start=lambda: None):
+    def run_personas(self, *arguments, llm=True, design=lambda description: None, at_start=lambda: None,
+                     on_reply=lambda speaker: None):
         """A run of generate_personas.py: `code`, `output`, `llm` (what it asked the LLM: "discover" or the
         speaker whose persona it compiled) and `designs` (the description of each take). Without `llm` that server
-        is down; design(description) can raise. at_start() is called when the run has read the voices."""
+        is down; design(description) can raise. at_start() is called when the run has read the voices.
+        on_reply(speaker or "discover") is called before the LLM's answer."""
         run = types.SimpleNamespace(code=0, output="", llm=[], designs=[], checks=0)
         said = []
 
@@ -20002,9 +20067,11 @@ class PersonaStageTests(ProjectAppCase):
                 raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
             if "Script batch:" in prompt:
                 run.llm.append("discover")
+                on_reply("discover")
                 return json.dumps({speaker: {"features": ["calm"]} for speaker, _ in self.LINES}), "stop"
             run.llm.append(next(filter(None, re.search(
                 r'"name": "([^"]+)"|by character \'([^\']+)\'|SPEAKER: (\S+)', prompt).groups())))
+            on_reply(run.llm[-1])
             description = self.descriptions.get(run.llm[-1], f"The voice of {run.llm[-1]}.")
             return json.dumps({"description": description, "ref_text": self.texts.get(run.llm[-1], "Good evening, everyone."),
                                "voice_traits": "Calm."}), "stop"
@@ -20037,6 +20104,124 @@ class PersonaStageTests(ProjectAppCase):
     def edit_line(self, speaker, text):
         line = next(c for c in self.pm.load_chunks() if c["speaker"] == speaker)
         self.pm.update_chunk(line["uid"], {"text": text})
+
+    def describe(self, *arguments, **run):
+        """A --describe run that reads all lines (--advanced)."""
+        return self.run_personas("--describe", self.ADVANCED, *arguments, **run)
+
+    def entries(self):
+        return voice_descriptions.read(self.root)
+
+    def user_writes(self, speaker, description="Mine.", ref_text="My text."):
+        with voice_descriptions.changed(self.root) as entries:
+            entries[speaker] = voice_descriptions.edited(entries.get(speaker), description, ref_text)
+
+    def test_describing_makes_texts_and_no_voice(self):
+        before = self.read("voice_config.json")
+        run = self.describe()
+        self.assertEqual((run.code, run.designs, run.checks), (0, [], 0), run.output)
+        self.assertEqual(sorted(self.entries()), ["ANNA", "BORIS", "NARRATOR"])
+        self.assertEqual(self.entries()["ANNA"], voice_descriptions.by_model(
+            {"description": "The voice of ANNA.", "ref_text": "Good evening, everyone.", "voice_traits": "Calm."}))
+        self.assertEqual(self.read("voice_config.json"), before)
+        marks = [(mark["done"], mark["total"]) for mark in progress_marks(run.output) if mark["step"] == "descriptions"]
+        self.assertEqual(marks, [(0, 3), (1, 3), (2, 3), (3, 3)])
+
+    def test_describing_from_the_lines_around_a_speaker(self):
+        run = self.run_personas("--describe")
+        self.assertEqual((run.code, sorted(run.llm)), (0, ["ANNA", "BORIS", "NARRATOR"]), run.output)
+        self.assertEqual(sorted(self.entries()), ["ANNA", "BORIS", "NARRATOR"])
+
+    def test_describing_is_no_run_that_makes_voices(self):
+        for flags in (("--describe", "--discovery-only"), ("--describe", "--compile-only"), ("--describe", "--design-only"),
+                      ("--describe", "--new-only"), ("--describe", "--alias-check"), ("--anew",)):
+            with self.subTest(flags):
+                run = self.run_personas(self.ADVANCED, *flags)
+                self.assertEqual((run.code, run.llm, run.designs), (1, [], []), run.output)
+                self.assertIn("Error: ", run.output)
+
+    def test_a_second_run_describes_only_who_has_no_text(self):
+        self.describe()
+        anna = self.entries()["ANNA"]
+        with voice_descriptions.changed(self.root) as entries:
+            del entries["BORIS"]
+        # What is compiled already needs no LLM.
+        run = self.describe()
+        self.assertEqual((run.code, run.llm, sorted(self.entries())), (0, [], ["ANNA", "BORIS", "NARRATOR"]), run.output)
+        with voice_descriptions.changed(self.root) as entries:
+            del entries["BORIS"]
+        progress = self.read("persona_progress.json")
+        del progress["compiled"]["BORIS"]
+        self.write("persona_progress.json", progress)
+        run = self.describe()
+        self.assertEqual((run.code, run.llm), (0, ["BORIS"]), run.output)
+        self.assertEqual(self.entries()["ANNA"], anna)
+
+    def test_describing_again_replaces_every_text(self):
+        self.describe()
+        self.user_writes("ANNA")
+        self.descriptions = {"ANNA": "Another.", "BORIS": "New.", "NARRATOR": "Third."}
+        run = self.describe("--anew")
+        self.assertEqual((run.code, sorted(run.llm)), (0, ["ANNA", "BORIS", "NARRATOR"]), run.output)   # no discovery again
+        self.assertEqual({s: (e["description"], e["edited"]) for s, e in self.entries().items()},
+                         {"ANNA": ("Another.", False), "BORIS": ("New.", False), "NARRATOR": ("Third.", False)})
+        self.descriptions = {}
+        run = self.describe("--anew", "--speakers", "ANNA")
+        self.assertEqual((run.llm, self.entries()["ANNA"]["description"], self.entries()["BORIS"]["description"]),
+                         (["ANNA"], "The voice of ANNA.", "New."), run.output)
+
+    def test_an_edit_during_the_run_stays(self):
+        for arguments, mine in (((), "Mine."), (("--anew",), "Mine too.")):
+            with self.subTest(arguments):
+                run = self.describe(*arguments, on_reply=lambda speaker: speaker == "BORIS" and self.user_writes("BORIS", mine))
+                self.assertEqual(run.code, 0, run.output)
+                self.assertEqual((self.entries()["BORIS"]["description"], self.entries()["ANNA"]["description"]),
+                                 (mine, "The voice of ANNA."))
+                self.assertIn("The text of BORIS was edited during this run and stays.", run.output)
+
+    def test_the_narrator_has_the_text_of_the_settings(self):
+        self.settings(narrator_voice_description="Warm and slow.")
+        run = self.describe()
+        self.assertEqual((run.code, sorted(run.llm)), (0, ["ANNA", "BORIS", "discover"]), run.output)
+        entry = self.entries()["NARRATOR"]
+        self.assertEqual((entry["description"], entry["ref_text"], entry["voice_traits"], entry["edited"]),
+                         ("Warm and slow.", "It was late. She came in.", "", False))
+
+    def test_another_form_of_a_name_gets_an_alias_when_described(self):
+        lines = self.LINES + [("КОНСТАНТИН ВАЛЬДОР", "Go now."), ("ВАЛЬДОР", "I said go.")]
+        self.write("annotated_script.json", [{"speaker": s, "text": t, "instruct": ""} for s, t in lines])
+        self.write("character_guide.json", {"source_id": utils.project_book(self.root)[1],
+                                            "guide": [{"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор"]}]})
+        self.settings(character_guide_section_chars=1000)
+        run = self.describe()
+        self.assertEqual(run.code, 0, run.output)
+        voice = self.read("voice_config.json")["ВАЛЬДОР"]
+        self.assertEqual((voice["alias_of"], voice["alias_source"]), ("КОНСТАНТИН ВАЛЬДОР", "guide"))
+        self.assertNotIn("ВАЛЬДОР", self.entries())
+        self.assertIn("КОНСТАНТИН ВАЛЬДОР", self.entries())
+
+    def test_one_failure_does_not_stop_the_other_descriptions(self):
+        self.texts = {"ANNA": ""}
+        run = self.describe()
+        self.assertEqual(run.code, 1, run.output)
+        self.assertEqual(sorted(self.entries()), ["BORIS", "NARRATOR"])
+        self.assertEqual(run.output.strip().splitlines()[-1], "Error: 1 speaker(s) have no description: ANNA.")
+
+    def test_a_stopped_description_run_goes_on_where_it_was(self):
+        def stops(speaker):
+            if speaker == "BORIS":
+                raise openai.APIError("server is down", httpx.Request("POST", "http://llm"), body=None)
+        run = self.describe(on_reply=stops)
+        self.assertEqual((run.code, sorted(self.entries())), (1, ["ANNA", "NARRATOR"]), run.output)
+        run = self.describe()
+        self.assertEqual((run.code, run.llm, sorted(self.entries())), (0, ["BORIS"], ["ANNA", "BORIS", "NARRATOR"]), run.output)
+
+    def test_describing_after_the_voices_asks_no_llm(self):
+        self.run_personas(self.ADVANCED)
+        run = self.describe()
+        self.assertEqual((run.code, run.llm, run.designs), (0, [], []), run.output)
+        self.assertEqual(self.entries()["ANNA"]["description"], "The voice of ANNA.")
+        self.assertEqual(self.status()["stage"], "designed")
 
     def test_the_run_tells_its_progress(self):
         run = self.run_personas(self.ADVANCED)

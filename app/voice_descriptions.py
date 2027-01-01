@@ -33,11 +33,11 @@ def read(root: str) -> dict:
 
 
 @contextlib.contextmanager
-def changed(root: str):
+def changed(root: str, timeout: float = 10):
     """The dict of read(), to change in place; it is saved at the end, unless that raises. One holder at a time, of all
     threads and processes. Raises TimeoutError and what read() raises."""
     path = os.path.join(root, FILE)
-    with utils.file_lock(path):
+    with utils.file_lock(path, timeout):
         descriptions = read(root)
         yield descriptions
         utils.atomic_json_write(descriptions, path)

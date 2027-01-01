@@ -17,6 +17,7 @@ import persona_prompts
 import persona_stages
 import routing
 import voice_assets
+import voice_descriptions
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, chat_request, file_lock, get_speaker,
                    multi_voice_or_exit, read_narration, read_or_exit, read_voices, report_progress)
@@ -835,6 +836,138 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     return True
 
 
+def _given_persona(speaker, description, lines, language):
+    """The persona of a speaker whose description is set in the settings: the LLM is not asked."""
+    return {"description": description, "voice_traits": "",
+            "ref_text": pick_ref_text(lines) or _LAST_REF_TEXT[language].format(speaker=speaker)}
+
+
+def _compile_persona(speaker, lines, narrator_context, advanced, client, model_name, root, max_tokens, prompts, guide):
+    """The persona that the LLM makes of `speaker`: from its reference file when `advanced`, else from a few lines."""
+    print(f"Compiling persona for: {speaker} ({len(lines)} lines)")
+    system, user, from_reference = prompts
+    if advanced:
+        return compile_from_reference(speaker, lines, client, model_name, root, max_tokens, system, from_reference, guide)
+    return compile_from_samples(speaker, lines, narrator_context, client, model_name, max_tokens, system, user, guide)
+
+
+def _discover(progress, digest, guide, config, speakers, batch_size, script, samples, voice_config, client, root,
+              checkpoint):
+    """Write the reference files of those of `speakers` that have none for these lines and settings."""
+    fingerprint = persona_stages.discovery_fingerprint(digest, guide, config)
+    if persona_stages.start_discovery(progress, fingerprint, speakers, max(1, int(batch_size or 40))):
+        discover_characters(script, samples, voice_config, client, config["llm"]["model_name"], root,
+                            progress["discovery"], checkpoint, config["generation"]["max_tokens"], guide)
+        checkpoint()
+
+
+def _taken_over(progress, fingerprint):
+    """(the checkpoint that a run with this compile fingerprint works on, whether it replaces that of another run)."""
+    if progress.get("fingerprint") == fingerprint:
+        return progress, False
+    if progress:
+        print("The lines, the character guide, the model, the prompts or the language changed since the last run: "
+              "the personas are compiled again.")
+    # What the reference files are made from can be the same: start_discovery decides it.
+    return {**persona_stages.new_progress(fingerprint), "discovery": progress.get("discovery", {})}, bool(progress)
+
+
+class _Checkpoint:
+    """persona_progress.json of a run, and persona_lines.json before it. What an earlier run made with other settings
+    or lines (`replaces`) stays until this run has something of its own, so a mistyped model name, a stopped LLM server
+    or an edit that is undone does not lose it."""
+
+    def __init__(self, root, lines, lines_current, progress, replaces):
+        self.root, self.lines, self.progress, self.replaces = root, lines, progress, replaces
+        self.lines_saved = lines_current
+
+    def save(self, done=True):
+        """`done`: this run has the first answer of the LLM, or a voice that needed none."""
+        if self.replaces and not done:
+            return
+        self.replaces = False
+        if not self.lines_saved:
+            _atomic_json_write(self.lines, os.path.join(self.root, persona_stages.LINES_FILE))
+            self.lines_saved = True
+        _atomic_json_write(self.progress, os.path.join(self.root, persona_stages.PROGRESS_FILE))
+
+
+def describe_speakers(root, config, args, lines, lines_current, samples, narrator_context, client, prompts,
+                      voice_saver, voice_config, guide, narration, progress, fingerprint):
+    """--describe: write the entries of voice_descriptions.json, with the LLM only. No voice is made or changed; only a
+    speaker that is another name of one that speaks gets an alias. Exits 1 when a speaker got no description."""
+    def aliased(speaker):
+        return (voice_config.get(speaker) or {}).get("alias_of")
+
+    named = {s.strip() for s in args.speakers.split(",") if s.strip()}
+    speakers = [s for s in samples if (not named or s in named) and not aliased(s)]
+    # What the user writes during the run differs from this.
+    before = read_or_exit(voice_descriptions.read, root)
+    if narration["mode"] == "single":
+        speakers = [s for s in speakers if persona_stages.given_description(s, config, narration)]
+    else:
+        new = [s for s in speakers if s not in before and not routing.chosen_voice(s, voice_config)]
+        left, _ = persona_stages.apply_guide_aliases(new, list(samples), voice_config, guide)
+        persona_stages.report_same_person_candidates(left, list(samples), guide)
+        persona_stages.apply_same_spelling_aliases(left, list(dict.fromkeys([*voice_config, *samples])), voice_config)
+        if any(map(aliased, new)):
+            voice_saver.save(voice_config)
+            speakers = [s for s in speakers if not aliased(s)]
+    todo = speakers if args.anew else [s for s in speakers if s not in before]
+    if not todo:
+        print("No speakers to describe.")
+        return
+
+    progress, replaces = _taken_over(progress, fingerprint)
+    record = _Checkpoint(root, lines, lines_current, progress, replaces)
+    ready = {} if args.anew else persona_stages.ready_personas(progress, None)
+    to_compile = [s for s in todo if s not in ready and not persona_stages.given_description(s, config, narration)]
+    progress["speakers"] = list(dict.fromkeys([*progress["speakers"], *todo]))
+    progress["voiced"] = [s for s in progress["voiced"] if s not in to_compile]
+    record.save(done=False)
+
+    failed, done = [], 0
+    report_progress("descriptions", done, len(todo))
+    try:
+        if args.advanced and to_compile:
+            _discover(progress, lines["digest"], guide, config, to_compile, args.batch_size, lines["lines"], samples,
+                      voice_config, client, root, record.save)
+        for speaker in todo:
+            try:
+                given = persona_stages.given_description(speaker, config, narration)
+                if given:
+                    persona = _given_persona(speaker, given, samples[speaker], config["language"])
+                elif speaker in to_compile:
+                    persona = progress["compiled"][speaker] = _compile_persona(
+                        speaker, samples[speaker], narrator_context[speaker], args.advanced, client,
+                        config["llm"]["model_name"], root, config["generation"]["max_tokens"], prompts, guide)
+                    record.save()
+                    time.sleep(0.5)
+                else:
+                    persona = ready[speaker]
+                with voice_descriptions.changed(root) as entries:
+                    if entries.get(speaker) != before.get(speaker):
+                        print(f"The text of {speaker} was edited during this run and stays.")
+                    else:
+                        entries[speaker] = voice_descriptions.by_model(persona)
+                done += 1
+                report_progress("descriptions", done, len(todo))
+            except (LLMUnavailableError, ProjectFileError, OSError):
+                raise       # the LLM, the descriptions or the checkpoint: the other speakers would fail too
+            except Exception as e:
+                failed.append(speaker)
+                print(f"No description for {speaker}: {e}")
+    except LLMUnavailableError as e:
+        record.save(done=False)
+        print(f"\nError: LLM API unavailable: {e}")
+        print("The personas of the last run are kept." if record.replaces else
+              "Progress is saved; describe the voices again to go on.")
+        sys.exit(1)
+    if failed:
+        print(f"Error: {len(failed)} speaker(s) have no description: {', '.join(failed)}.")
+        sys.exit(1)
+
+
 def discover_characters(script, samples, voice_config, client, model_name, root, discovery, checkpoint, max_tokens,
                         guide=None):
     """Write the reference files of the speakers discovery["speakers"] (persona_stages.start_discovery) from what
@@ -1044,7 +1177,21 @@ def main():
     parser.add_argument("--design-only", action="store_true",
                         help="With --advanced: design the voices of the compiled personas; an error when that "
                              "would need the LLM")
+    parser.add_argument("--describe", action="store_true",
+                        help="Only write how each voice should sound and what its sample says (voice_descriptions.json), "
+                             "with the LLM; no voice is made")
+    parser.add_argument("--anew", action="store_true",
+                        help="With --describe: describe also the speakers that have a description")
     args = parser.parse_args()
+    voice_flags = [name for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only"),
+                                           (args.design_only, "--design-only"), (args.new_only, "--new-only"),
+                                           (args.alias_check, "--alias-check")) if flag]
+    if args.describe and voice_flags:
+        print(f"Error: --describe makes no voice: it goes without {voice_flags[0]}.")
+        sys.exit(1)
+    if args.anew and not args.describe:
+        print("Error: --anew needs --describe.")
+        sys.exit(1)
     partial = [name for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only"),
                                        (args.design_only, "--design-only")) if flag]
     if partial and not args.advanced:
@@ -1059,8 +1206,9 @@ def main():
     voice_config_path = os.path.join(root, "voice_config.json")
     config = read_or_exit(config_store.effective, config_path())
     read_or_exit(read_voices, voice_config_path)
-    read_or_exit(voice_assets.read_library, root, voice_assets.DESIGNED)
-    multi_voice_or_exit(root)
+    if not args.describe:       # a book with one narrator is described with the text of the settings
+        read_or_exit(voice_assets.read_library, root, voice_assets.DESIGNED)
+        multi_voice_or_exit(root)
 
     # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
     lines, lines_current = read_or_exit(persona_stages.run_lines, root, config)
@@ -1088,23 +1236,26 @@ def main():
     model_name = config["llm"]["model_name"]
     client = OpenAI(base_url=config["llm"]["base_url"], api_key=config["llm"]["api_key"])
 
-    persona_system, persona_user, persona_advanced = read_or_exit(
-        config_store.stage_prompts, config, persona_prompts)
+    prompts = read_or_exit(config_store.stage_prompts, config, persona_prompts)
 
     # Load existing voice_config (preserve other fields)
     voice_saver = VoiceConfigSaver(voice_config_path)
     voice_config = voice_saver.load()
+
+    guide = read_or_exit(persona_stages.guide_of, root, config)
+    narration = read_or_exit(read_narration, root)
+    fingerprint = persona_stages.compile_fingerprint(lines["digest"], guide, config, args.advanced, window)
+    progress = read_or_exit(persona_stages.read_progress, root)
+    if args.describe:
+        describe_speakers(root, config, args, lines, lines_current, samples, narrator_context, client, prompts,
+                          voice_saver, voice_config, guide, narration, progress, fingerprint)
+        return
 
     # Disable compile_codec for persona previews: compilation overhead
     # outweighs benefit for single generations, and subprocess context
     # can trigger HIP kernel errors on ROCm.
     config["tts"]["compile_codec"] = False
     engine = TTSEngine(config)
-
-    guide = read_or_exit(persona_stages.guide_of, root, config)
-    narration = read_or_exit(read_narration, root)
-    fingerprint = persona_stages.compile_fingerprint(lines["digest"], guide, config, args.advanced, window)
-    progress = read_or_exit(persona_stages.read_progress, root)
     usable_progress = progress.get("fingerprint") == fingerprint
     named = {s.strip() for s in args.speakers.split(",") if s.strip()}
     aliased = {s for s, voice in voice_config.items() if voice.get("alias_of")}
@@ -1132,35 +1283,20 @@ def main():
         print(f"ERROR: {e}")
         sys.exit(1)
 
-    progress_path = os.path.join(root, persona_stages.PROGRESS_FILE)
-    # CLAUDE CODE: What an earlier run made with other settings or lines stays until this run has something of its
-    # own, so a mistyped model name, a stopped LLM server or an edit that is undone does not lose it.
-    replaces = bool(progress) and not usable_progress
+    progress, replaces = _taken_over(progress, fingerprint)
     if not usable_progress:
-        if progress:
-            print("The lines, the character guide, the model, the prompts or the language changed since the last run: "
-                  "the personas are compiled again.")
-        # What the reference files are made from can be the same: start_discovery decides it.
-        progress = {**persona_stages.new_progress(fingerprint), "discovery": progress.get("discovery", {})}
         personas = {}
-    lines_saved = lines_current
+    record = _Checkpoint(root, lines, lines_current, progress, replaces)
 
     def checkpoint(done=True):
         """`done`: this run has the first answer of the LLM, or a voice that needed none."""
-        nonlocal replaces, lines_saved
         # CLAUDE CODE: voice_config is written first. If the process dies
         # between the two writes, the checkpoint lags behind and that speaker
         # is redone; it can never claim a speaker whose voice was not saved.
         # A run that designs no voices has no backup, so it leaves the voices and their aliases alone.
         if stop_after is None:
             voice_saver.save(voice_config)
-        if replaces and not done:
-            return
-        replaces = False
-        if not lines_saved:
-            _atomic_json_write(lines, os.path.join(root, persona_stages.LINES_FILE))
-            lines_saved = True
-        _atomic_json_write(progress, progress_path)
+        record.save(done)
 
     def skip(speaker):
         """The user gave the speaker another voice during this run: there is nothing left to do for it."""
@@ -1206,12 +1342,8 @@ def main():
         checkpoint(done=False)
 
         if args.advanced and to_compile:
-            batch_size = max(1, int(args.batch_size or 40))
-            if persona_stages.start_discovery(progress, persona_stages.discovery_fingerprint(lines["digest"], guide, config),
-                                              to_compile, batch_size):
-                discover_characters(script, samples, voice_config, client, model_name, root, progress["discovery"],
-                                    checkpoint, max_tokens, guide)
-                checkpoint()
+            _discover(progress, lines["digest"], guide, config, to_compile, args.batch_size, script, samples, voice_config,
+                      client, root, checkpoint)
         if stop_after == "discovery":
             print("Discovery done. Run Generate Personas (Advanced) again to compile the personas and design their voices.")
             return
@@ -1223,14 +1355,9 @@ def main():
                 report_progress("voices", number, len(selected_speakers))
             try:
                 if speaker in to_compile:
-                    print(f"Compiling persona for: {speaker} ({len(lines_of_speaker)} lines)")
-                    if args.advanced:
-                        persona = compile_from_reference(speaker, lines_of_speaker, client, model_name, root,
-                                                         max_tokens, persona_system, persona_advanced, guide)
-                    else:
-                        persona = compile_from_samples(speaker, lines_of_speaker, narrator_context[speaker], client,
-                                                       model_name, max_tokens, persona_system, persona_user, guide)
-                    progress["compiled"][speaker] = persona
+                    progress["compiled"][speaker] = _compile_persona(
+                        speaker, lines_of_speaker, narrator_context[speaker], args.advanced, client, model_name, root,
+                        max_tokens, prompts, guide)
                     checkpoint()
                     report_progress("descriptions", sum(s in progress["compiled"] for s in described), len(described))
                     time.sleep(0.5)
@@ -1245,8 +1372,7 @@ def main():
                     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
                     # LLM-written description is vague and voice design varies run to run.
                     print(f"Using generation.narrator_voice_description for {speaker}")
-                    persona = {"description": description, "voice_traits": "", "ref_text": pick_ref_text(lines_of_speaker)
-                               or _LAST_REF_TEXT[config["language"]].format(speaker=speaker)}
+                    persona = _given_persona(speaker, description, lines_of_speaker, config["language"])
                 asked_for = renew is not None and speaker in renew["left"]
                 if not asked_for and persona_stages.voice_is_current(speaker, voice_config, config, persona):
                     print(f"The voice of {speaker} is up to date.")
@@ -1280,7 +1406,7 @@ def main():
     except LLMUnavailableError as e:
         checkpoint(done=False)
         print(f"\nError: LLM API unavailable: {e}")
-        print("The personas of the last run are kept: with its settings and lines the next run goes on with them." if replaces
+        print("The personas of the last run are kept: with its settings and lines the next run goes on with them." if record.replaces
               else f"Progress is saved; {again} to resume.")
         sys.exit(1)
 

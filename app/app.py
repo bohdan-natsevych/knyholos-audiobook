@@ -616,6 +616,14 @@ class GeneratePersonasRequest(BaseModel):
     compile_only: bool = False  # CLAUDE CODE: advanced discovery and compilation, no voice design (--compile-only)
     design_only: bool = False  # CLAUDE CODE: advanced voice design of the compiled personas, no LLM (--design-only)
 
+class DescribeVoicesRequest(BaseModel):
+    again: bool = False         # also the speakers that have a description (--anew), after a backup
+    speakers: List[str] = []    # only these speakers; empty = every speaker
+
+class VoiceTextRequest(BaseModel):
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    ref_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
 class PreparerConfig(BaseModel):
     audio_filename: str
     output_filename: str = "knyholos_dataset.zip"
@@ -1917,12 +1925,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if request.new_only and request.speakers:
         raise HTTPException(status_code=400, detail="use either new_only or speakers: named speakers get a new voice")
 
-    # CLAUDE CODE: generate_personas.py takes the list comma-separated and
-    # silently skips names that are not speakers of the script lines.
-    known = {line["speaker"] for line in load_speaker_lines(DATA_DIR)}
-    unknown = [s for s in request.speakers if s not in known or "," in s]
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
+    known = _require_speakers(request.speakers)
     _require_settings()
     voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)      # 409 before the backup: the run writes it
     needs = _persona_needs(request)
@@ -1953,6 +1956,74 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
             "discovery_only": request.discovery_only, "compile_only": request.compile_only,
             "design_only": request.design_only, "backup": backup}
+
+def _require_speakers(names) -> set:
+    """The speakers of the lines; 400 when `names` has another one."""
+    # CLAUDE CODE: generate_personas.py takes the list comma-separated and
+    # silently skips names that are not speakers of the script lines.
+    known = {line["speaker"] for line in load_speaker_lines(DATA_DIR)}
+    unknown = [s for s in names if s not in known or "," in s]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
+    return known
+
+
+def _voices_described(speakers):
+    """run_process's `check` of a run that describes the voices of these speakers."""
+    def check():
+        voices, entries = read_voices(VOICE_CONFIG_PATH), voice_descriptions.read(DATA_DIR)
+        missing = sorted(s for s in speakers if s not in entries and not (voices.get(s) or {}).get("alias_of"))
+        return ({"without_description": missing},
+                f"{len(missing)} speaker(s) have no description: {', '.join(missing)}." if missing else None)
+    return check
+
+
+@app.post("/api/voices/describe")
+async def describe_voices(background_tasks: BackgroundTasks, request: DescribeVoicesRequest = DescribeVoicesRequest()):
+    """Write how each speaker's voice should sound and what its sample says (voice_descriptions.json), with the LLM only
+    (generate_personas.py --describe); no voice is made. Speakers that have a description keep it, unless `again`."""
+    _require_project_ready()
+    _require_project_idle()
+    narration = _narration()
+    single = narration["mode"] == "single"
+    if single and not config_store.load(CONFIG_PATH).generation.narrator_voice_description.strip():
+        raise HTTPException(status_code=409, detail="This book has one narrator: write how the voice should sound.")
+    _require_settings()
+    known = _require_speakers(request.speakers)
+    needs = () if single else ("text",)
+    models.plan(needs)
+    backup = _backup_before("before the voices were described again") if request.again else None
+    generation = config_store.load(CONFIG_PATH).generation
+    command = [sys.executable, "-u", "generate_personas.py", "--describe"]
+    if request.again:
+        command.append("--anew")
+    if generation.persona_from_all_lines:
+        command.extend(["--advanced", "--batch-size", str(generation.persona_batch_size)])
+    if request.speakers:
+        command.extend(["--speakers", ",".join(request.speakers)])
+    speakers = set(request.speakers or known - {""})
+    if single:
+        speakers = {s for s in speakers if persona_stages.is_narrator(s, narration)}
+    job = _start_stage(background_tasks, "persona", command, check=_voices_described(speakers), needs=needs)
+    return {"status": "started", "job_id": job.id, "speakers": request.speakers, "backup": backup}
+
+
+@app.put("/api/voices/{speaker}/description")
+async def save_description(speaker: str, request: VoiceTextRequest):
+    """The user's own texts for a speaker's voice. Allowed while a run describes the voices: what the user writes stays."""
+    _require_project_ready()
+    if speaker not in {line["speaker"] for line in load_speaker_lines(DATA_DIR)}:
+        raise HTTPException(status_code=404, detail=f"{speaker} is no speaker of the lines")
+    voices = read_voices(VOICE_CONFIG_PATH)
+    try:
+        with voice_descriptions.changed(DATA_DIR, timeout=2) as entries:     # a short wait: no other request is served
+            current = voice_descriptions.text_of(speaker, entries, voices)
+            entry = entries[speaker] = voice_descriptions.edited(current, request.description, request.ref_text)
+    except TimeoutError as e:
+        raise HTTPException(status_code=409, detail="Another process is saving the descriptions, so nothing was saved: "
+                                                    "try again.") from e
+    return {"description": entry}
+
 
 @app.get("/api/personas/status")
 async def get_personas_status(new_only: bool = False):
