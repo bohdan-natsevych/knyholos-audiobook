@@ -1418,6 +1418,22 @@ class ProjectManager:
         atomic_json_write(check, self.text_check_path)
         return self._text_check_result(lines, check)
 
+    def put_back(self, discrepancy_id):
+        """Correct the lines by the book where they differ from it in `discrepancy_id` (text_integrity.corrected_rows);
+        returns the uids of the corrected lines. Raises KeyError for an id that the check does not have (any more) and
+        ValueError when it has to be corrected by hand, and changes nothing then."""
+        self.load_chunks()
+        lines, check = self._compare_with_book() or ([], {"discrepancies": []})
+        if discrepancy_id not in {d["id"] for d in check["discrepancies"]}:
+            raise KeyError(discrepancy_id)
+        corrected = text_integrity.corrected_rows(self._book_text(project_book(self.root_dir)[0]), lines,
+                                                  self._load_config()["language"], discrepancy_id)
+        if corrected is None:
+            raise ValueError("This one has to be corrected by hand: edit the line.")
+        for row, text in corrected.items():
+            self.update_chunk(lines[row]["uid"], {"text": text})
+        return [lines[row]["uid"] for row in corrected]
+
     def _compare_with_book(self, force=False):
         """(lines, content of text_check.json) for text_check; None without lines. The file keeps
         the last comparison and the approvals: {discrepancy id: {"rows_digest", "note",
@@ -1468,7 +1484,8 @@ class ProjectManager:
         for d in check["discrepancies"]:
             approval = check["approvals"].get(d["id"])
             approved = approval is not None and approval["rows_digest"] == self._rows_digest(lines, d)
-            discrepancies.append({**d, "approved": approved, "note": approval["note"] if approved else ""})
+            discrepancies.append({**d, "approved": approved, "note": approval["note"] if approved else "",
+                                  "can_put_back": text_integrity.can_put_back(d)})
         lost = text_integrity.fallback_lines(lines)
         return {**{key: check[key] for key in ("source_id", "lines_digest", "checked_at", "seconds")},
                 "discrepancies": discrepancies, "unresolved": sum(not d["approved"] for d in discrepancies),
@@ -1632,9 +1649,10 @@ class ProjectManager:
             changed = after - before if passed else before - after
             return [c["uid"] for c in chunks if c["uid"] in changed]
 
-    def check_existing_clips(self, uids=None, cancel_check=None, log=print):
+    def check_existing_clips(self, uids=None, cancel_check=None, log=print, again=False):
         """Check up-to-date clips that nobody has heard (all, or those of the lines `uids`): "pending", "checking" and
-        "unverified" takes, whatever made them so.
+        "unverified" takes, whatever made them so. With `again` also those whose check has ended, except the clips that
+        the user accepted and those that need no check.
 
         Lines whose clip fails the check have a failed check; Render Pending re-renders
         them. Returns {"checked": how many clips were heard, "failed" and "uncertain": {uid: reason} of them that failed
@@ -1658,8 +1676,12 @@ class ProjectManager:
             for chunk in chunks:
                 if ((wanted is not None and chunk["uid"] not in wanted)
                         or chunk.get("status") != "done"
-                        or not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes"))
-                        or check_state(chunk) not in ("pending", "checking", "unverified")):
+                        or not self._is_intact(chunk.get("audio_path"), chunk.get("clip_bytes"))):
+                    continue
+                check = take_check(chunk) or {}
+                heard_before = (again and check.get("state") in ("passed", "failed", "uncertain")
+                                and (check.get("accepted") or {}).get("take") != check["take"])
+                if check_state(chunk) not in ("pending", "checking", "unverified") and not heard_before:
                     continue
                 if (chunk["uid"], chunk["clip_version"]) in waiting:
                     queued += 1

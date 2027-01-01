@@ -181,6 +181,68 @@ def _kinds(book, read, language):
     return sorted(found, key=lambda record: record[1:])
 
 
+def _compared(book_text, lines, language):
+    """(the _Text of the book, that of the lines, whether they are of different books, [(id, kind, (first, end) word of
+    the book, (first, end) word of the lines)])."""
+    book, read = _Text([book_text]), _Text([line.get("text") for line in lines])
+    other_book = _are_different_books(book.words, read.words)
+    found = ([("changed", (0, len(book.words)), (0, len(read.words)))] if other_book
+             else _kinds(book, read, language))
+    records = []
+    for kind, (i1, i2), (j1, j2) in found:
+        identity = json.dumps([kind, [i1, i2], book.words[i1:i2], read.words[j1:j2]], ensure_ascii=False)
+        records.append((hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16], kind, (i1, i2), (j1, j2)))
+    return book, read, other_book, records
+
+
+def can_put_back(discrepancy: dict) -> bool:
+    """Whether corrected_rows can correct this record of book_discrepancies, judged by its kind and rows only."""
+    return not discrepancy.get("other_book") and (
+        discrepancy["kind"] == "missing" or discrepancy["kind"] != "moved" and len(discrepancy["rows"]) == 1)
+
+
+def corrected_rows(book_text: str, lines: list[dict], language: str | None, discrepancy_id: str) -> dict[int, str] | None:
+    """{row: its new text} that takes the discrepancy `discrepancy_id` of book_discrepancies away: missing words go
+    behind the word before them (without one: in front of the first word), changed words become those of the book, extra
+    and repeated ones are cut out. None when it has to be corrected by hand: for "moved", for lines of another book, for
+    changed, extra and repeated words in more than one row, and when the corrected lines do not have exactly this
+    difference less."""
+    book, read, other_book, found = _compared(book_text, lines, language)
+    match = next((record for record in found if record[0] == discrepancy_id), None)
+    if other_book or not match or match[1] == "moved":
+        return None
+    _, kind, (i1, i2), (j1, j2) = match
+    words = None
+    if i2 > i1:
+        [(_, start, end)] = book.spans(i1, i2)
+        words = " ".join(book.texts[0][start:end].split())
+    if kind == "missing":
+        if j1:
+            [(row, _, at)] = read.spans(j1 - 1, j1)
+            insert = f" {words}"
+        elif read.words:
+            row, at, _ = read.places[0]
+            insert = f"{words} "
+        else:
+            return None
+        text = read.texts[row]
+        corrected = {row: text[:at] + insert + text[at:]}
+    else:
+        spans = read.spans(j1, j2)
+        if len(spans) != 1:
+            return None
+        [(row, start, end)] = spans
+        text = read.texts[row]
+        if kind == "changed":
+            corrected = {row: text[:start] + words + text[end:]}
+        else:
+            head = text[:start].rstrip()
+            corrected = {row: head + text[end:] if head else text[end:].lstrip()}
+    new = [{**line, "text": corrected.get(n, line.get("text"))} for n, line in enumerate(lines)]
+    left = Counter(record[0] for record in _compared(book_text, new, language)[3])
+    return corrected if left == Counter(record[0] for record in found) - Counter([discrepancy_id]) else None
+
+
 def book_discrepancies(book_text: str, lines: list[dict], language: str | None) -> list[dict]:
     """Every place where the words of `lines` (Editor rows or script entries, in order) are not
     those of the book, in book order; the allowed differences are those of
@@ -200,13 +262,10 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
     Lines made from another book (_are_different_books) are one "changed" record of all words,
     with "other_book": True. It quotes only the first CONTEXT_CHARS characters of both texts, and
     `book` is the range of that quotation."""
-    book, read = _Text([book_text]), _Text([line.get("text") for line in lines])
+    book, read, other_book, found = _compared(book_text, lines, language)
     book_text = book.texts[0]
-    other_book = _are_different_books(book.words, read.words)
-    found = ([("changed", (0, len(book.words)), (0, len(read.words)))] if other_book
-             else _kinds(book, read, language))
     discrepancies = []
-    for kind, (i1, i2), (j1, j2) in found:
+    for identity, kind, (i1, i2), (j1, j2) in found:
         line_text = read.quote(j1, j2)
         if i2 > i1:
             [(_, start, end)] = book.spans(i1, i2)
@@ -217,9 +276,8 @@ def book_discrepancies(book_text: str, lines: list[dict], language: str | None) 
         # CLAUDE CODE: Without a word in any line, the first line stands for all of them.
         rows = read.rows(j1, j2) or read.rows(max(0, j1 - 1), j1 + 1) or [0][:len(lines)]
         before, words = book_text[max(0, start - CONTEXT_CHARS):start], _shortened(book_text[start:end])
-        identity = json.dumps([kind, [i1, i2], book.words[i1:i2], read.words[j1:j2]], ensure_ascii=False)
         discrepancies.append({
-            "id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16],
+            "id": identity,
             "kind": kind,
             **({"other_book": True} if other_book else {}),
             "book": [start, end] if i2 > i1 else None,

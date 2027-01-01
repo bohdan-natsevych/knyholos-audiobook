@@ -521,6 +521,7 @@ class BatchGenerateRequest(RenderRequest):
 class CheckClipsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     uids: Optional[LineUids] = None  # None = every line
+    again: bool = False              # also clips whose check has ended, except the accepted ones
 
 class VoiceDesignPreviewRequest(BaseModel):
     description: str
@@ -1611,7 +1612,7 @@ async def upload_file(file: UploadFile = File(...)):
             if another_book:    # what _clear_voices reads: 409 before anything changes
                 read_voices(VOICE_CONFIG_PATH)
             if current is None or current[1] != book_id:
-                backup = _backup_before(f"before uploading {name}")
+                backup = _backup_before("before another book was loaded")
             # CLAUDE CODE: A folder per content id: a new text never overwrites another book,
             # even under the same name.
             book_dir = os.path.join(UPLOADS_DIR, book_id)
@@ -1685,7 +1686,8 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
         cmd.append("--only-failed")
     needs = () if request.single_speaker else ("text",)
     models.plan(needs)
-    backup = _backup_before("before generating the script")
+    backup = _backup_before("before the missing speakers were asked for" if request.only_failed
+                            else "before the script was made again")
     job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written(), needs=needs)
     return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
@@ -1701,7 +1703,7 @@ async def review_script(background_tasks: BackgroundTasks):
     _require_no_waiting_answers()
 
     models.plan(("text",))
-    backup = _backup_before("before reviewing the script")
+    backup = _backup_before("before the speakers were checked")
     job = _start_stage(background_tasks, "review", [sys.executable, "-u", "review_script.py"],
                        check=_script_written(), needs=("text",))
     return {"status": "started", "job_id": job.id, "backup": backup}
@@ -1729,7 +1731,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
     from review_script import plan_review_batches
     estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     models.plan(("text",))
-    backup = _backup_before("before reviewing the script")
+    backup = _backup_before("before the speakers were checked")
     job = _start_stage(background_tasks, "review",
                        [sys.executable, "-u", "review_script.py", "--context-window", str(request.window_size)],
                        check=_script_written(), needs=("text",))
@@ -2024,7 +2026,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
 
     # CLAUDE CODE: Only a run that designs voices replaces the speakers' old ones and their clips.
     partial = request.discovery_only or request.compile_only
-    backup = None if partial else _backup_before("before generating personas")
+    backup = None if partial else _backup_before("before the voices were made")
 
     # Unload TTS engine to free GPU for the subprocess
     if project_manager.reset_engine():
@@ -2859,7 +2861,8 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
 
     def work(job):
         job.log("Checking rendered clips with speech recognition...")
-        result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set, log=job.log)
+        result = project_manager.check_existing_clips(request.uids, cancel_check=job.cancel.is_set, log=job.log,
+                                                      again=request.again)
         checked, failed, uncertain, unchecked, gone = (
             result[key] for key in ("checked", "failed", "uncertain", "unchecked", "invalidated"))
         outputs = {"checked": checked, "failed": len(failed), "uncertain": len(uncertain), "unchecked": len(unchecked),
@@ -2928,6 +2931,22 @@ async def approve_text_discrepancies(request: TextApprovalRequest):
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
+class PutBackRequest(BaseModel):
+    id: str
+
+@app.post("/api/text_check/put_back")
+async def put_back_text(request: PutBackRequest):
+    """Correct the line of one difference from the book by the book (ProjectManager.put_back)."""
+    _require_lines_kept()
+    try:
+        uids = project_manager.put_back(request.id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"There is no text discrepancy {request.id} (any more): "
+                                                    "load the text check again.")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"uids": uids, "text_check": project_manager.text_check()}
+
 class SpeakerOkRequest(BaseModel):
     ok: bool = True
 
@@ -2942,16 +2961,73 @@ class RelabelRequest(BaseModel):
     new: str
     uids: LineUids      # the lines labelled `old` that the user saw
 
+def _takes_the_voice(old, new, uids, voices) -> bool:
+    """Whether giving the lines `uids` of `old` the label `new` is a new name for `old`, which takes its voice along:
+    no line keeps the label `old`, `new` is no speaker yet and has no voice, alias or description, and `old` has one of
+    these or others use its voice."""
+    # Without chunks.json there is no line to rename, and load_chunks would make the file.
+    lines = project_manager.load_chunks() if os.path.exists(CHUNKS_PATH) else []
+    named = set(uids)
+    speakers = {line["speaker"] for line in lines}
+    if (not new or new == old or named - {line["uid"] for line in lines} or old not in speakers or new in speakers
+            or any(line["speaker"] == old and line["uid"] not in named for line in lines)):
+        return False
+    descriptions = voice_descriptions.read(DATA_DIR)
+    if ((voices.get(new) or {}).get("alias_of") or routing.chosen_voice(new, voices)
+            or voice_descriptions.text_of(new, descriptions, voices)):
+        return False
+    return old in voices or old in descriptions or any((v or {}).get("alias_of") == old for v in voices.values())
+
+
+@contextlib.contextmanager
+def _changed_descriptions():
+    """voice_descriptions.changed; 409 while another process saves them."""
+    try:
+        with voice_descriptions.changed(DATA_DIR, timeout=2) as descriptions:
+            yield descriptions
+    except TimeoutError as e:
+        raise HTTPException(status_code=409, detail="Another process is saving the voices, so nothing was saved: "
+                                                    "try again.") from e
+
+
 @app.post("/api/speakers/relabel")
 async def relabel_speaker(request: RelabelRequest):
     """CLAUDE CODE: Give those of the lines `uids` that are labelled `old` the label `new`. The uids tell these lines
-    from those of another book, which can have the same labels."""
+    from those of another book, which can have the same labels. A new name takes the voice along (_takes_the_voice)."""
     _require_lines_kept()
+    old, new = request.old.strip(), request.new.strip()
+    voices = read_voices(VOICE_CONFIG_PATH)
+    moves = _takes_the_voice(old, new, request.uids, voices)
+    described = moves and old in voice_descriptions.read(DATA_DIR)
+    if moves:
+        running = project_manager.jobs.active("persona", "voices")
+        if running:
+            raise jobs.JobConflict(running)
+        # Written under both names until the lines have the new one: a stop leaves a voice too many, never a line
+        # without one.
+        with _changed_voices() as saved:
+            if old in saved:
+                saved[new] = dict(saved[old] or {})
+                if saved[new].get("alias_of") == new:
+                    del saved[new]["alias_of"]
+        if described:
+            with _changed_descriptions() as descriptions:
+                descriptions[new] = descriptions[old]
     try:
-        changed = project_manager.relabel_speaker(request.old, request.new, request.uids)
+        changed = project_manager.relabel_speaker(old, new, request.uids)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"status": "ok", "changed": changed}
+    if moves:
+        with _changed_voices() as saved:
+            saved.pop(old, None)
+            for voice in saved.values():
+                if (voice or {}).get("alias_of") == old:
+                    voice["alias_of"] = new
+        if described:
+            with _changed_descriptions() as descriptions:
+                descriptions.pop(old, None)
+    return {"status": "ok", "changed": changed, "voice_moved": moves,
+            "voice_revision": project_manager.voices_revision()}
 
 ## ── Projects ───────────────────────────────────────────────────
 
@@ -2996,7 +3072,7 @@ async def open_project(name: str):
         project_store.validate_revision(DATA_DIR, name)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    backup = _backup_before(f"before opening {name}", protect=name)
+    backup = _backup_before(f'before "{name}" was opened', protect=name)
     try:
         opened = project_store.open_revision(DATA_DIR, CONFIG_PATH, name, backup=backup)
     except OSError as e:
@@ -3093,7 +3169,7 @@ async def set_narration(request: NarrationRequest):
     narration, backup = _narration(), None
     if narration["mode"] != request.mode:
         _require_settings()
-        backup = _backup_before("before converting to a multi-voice book")
+        backup = _backup_before("before every character got a voice")
         voices = read_voices(VOICE_CONFIG_PATH)
         voice = routing.chosen_voice(narration.get("relabelled", narration["narrator"]), voices)
         if voice and not routing.chosen_voice("NARRATOR", voices):
@@ -3261,7 +3337,7 @@ async def voice_design_update(voice_id: str, request: VoiceDesignUpdateRequest):
                  if voice and voice.get("type") == "clone" and voice.get("ref_audio")
                  and voice_assets.clip_key(DATA_DIR, voice["ref_audio"]) == voice_assets.clip_key(DATA_DIR, old_clip)]
         if moved:
-            backup = _backup_before("before updating a designed voice")
+            backup = _backup_before("before a voice was changed")
         for speaker in moved:
             voice = voices[speaker]
             released += voice_assets.voice_files(voice)

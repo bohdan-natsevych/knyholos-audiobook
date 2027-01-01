@@ -1345,7 +1345,7 @@ def test_conversion_allows_review():
     assert_status(r, 200)
     narration = {"mode": "multi", "narrator": "narrator", "unreviewed": True}
     listed = listed_project(r.json()["backup"])
-    if r.json()["narration"] != narration or not listed or listed["reason"] != "before converting to a multi-voice book":
+    if r.json()["narration"] != narration or not listed or listed["reason"] != "before every character got a voice":
         raise TestFailure(f"Unexpected answer: {r.json()}, its backup: {listed}")
     if get("/api/project/status").json()["narration"] != narration or get("/api/chunks").json() != lines:
         raise TestFailure("The conversion must change the mode and no line")
@@ -3093,7 +3093,7 @@ def test_generate_script_saves_a_backup():
     ended_job(r)
     backup = r.json().get("backup")
     listed = listed_project(backup)
-    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before generating the script":
+    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before the script was made again":
         raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
 
 
@@ -3125,7 +3125,7 @@ def test_generate_personas_saves_a_backup():
         raise TestFailure(f"Unexpected reason: {second.json()}")
     backup = r.json().get("backup")
     listed = listed_project(backup)
-    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before generating personas":
+    if not str(backup).startswith("auto-") or not listed or listed["reason"] != "before the voices were made":
         raise TestFailure(f"Expected a listed backup, got {backup!r}: {listed}")
 
 

@@ -15601,7 +15601,7 @@ class ProjectApiTests(ProjectAppCase):
             with self.subTest(fields=fields):
                 backup = self.personas(**fields)["backup"]
                 saved[backup] = True
-                self.assertEqual(project_store.list_revisions(self.root)[0]["reason"], "before generating personas")
+                self.assertEqual(project_store.list_revisions(self.root)[0]["reason"], "before the voices were made")
                 files = os.path.join(self.root, "projects", backup, "files")
                 self.assertTrue(os.path.isfile(os.path.join(files, "designed_voices", "A.wav")))
                 self.assertTrue(os.path.isfile(os.path.join(files, "voice_config.json")))
@@ -16050,7 +16050,7 @@ class ProjectApiTests(ProjectAppCase):
         with mock.patch.object(project_store, "save_auto_revision", return_value="auto-x") as backup, \
                 mock.patch.object(project_store, "open_revision", wraps=project_store.open_revision) as opened:
             self.open()
-        self.assertEqual((backup.call_args.args[2], backup.call_args.kwargs), ("before opening a", {"protect": "a"}))
+        self.assertEqual((backup.call_args.args[2], backup.call_args.kwargs), ('before "a" was opened', {"protect": "a"}))
         self.assertEqual(opened.call_args.kwargs, {"backup": "auto-x"})
 
     def test_open_stopped_by_a_file_in_use_can_be_repeated(self):
@@ -16145,6 +16145,98 @@ class ProjectApiTests(ProjectAppCase):
         self.assertRegex(run.stdout.decode("utf-8"), r"Startup: .*\ba\b")
         self.assertEqual(self.revisions(), ["a"])
 
+
+    def relabel(self, old, new, uids):
+        return self.request("POST", "/api/speakers/relabel", {"old": old, "new": new, "uids": uids})
+
+    def voices_of_a_and_its_alias(self):
+        """voice_config.json with A, B and C that uses the voice of A; A also has a description."""
+        voices = {"A": {"type": "custom", "voice": "Ryan"}, "B": {"type": "custom", "voice": "Serena"},
+                  "C": {"alias_of": "A"}}
+        utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+        entry = voice_descriptions.by_model({"description": "Deep.", "voice_traits": "", "ref_text": "Hello."})
+        utils.atomic_json_write({"A": entry}, os.path.join(self.root, voice_descriptions.FILE))
+        return voices, entry
+
+    def test_a_new_name_takes_the_voice_along(self):
+        voices, entry = self.voices_of_a_and_its_alias()
+        uid = uid_at(self.pm, 0)
+        rendered = self.request("POST", f"/api/chunks/{uid}/generate", {"voice_revision": self.revision()})
+        self.assertEqual((rendered.status_code, self.pm.line(uid)[1]["status"]), (200, "done"), rendered.text)
+        reply = self.relabel("A", " Д ", [uid]).json()
+        self.assertEqual(reply, {"status": "ok", "changed": 1, "voice_moved": True, "voice_revision": self.revision()})
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH),
+                         {"Д": voices["A"], "B": voices["B"], "C": {"alias_of": "Д"}})
+        self.assertEqual(voice_descriptions.read(self.root), {"Д": entry})
+        cards = self.request("GET", "/api/voices").json()
+        self.assertEqual({card["name"]: card["config"] for card in cards}, {"B": voices["B"], "Д": voices["A"]})
+        self.assertEqual([c["status"] for c in self.request("GET", "/api/chunks").json()], ["done", "pending"])
+
+    def test_giving_lines_to_another_speaker_keeps_its_voice(self):
+        voices, entry = self.voices_of_a_and_its_alias()
+        reply = self.relabel("A", "B", [uid_at(self.pm, 0)]).json()
+        self.assertEqual((reply["changed"], reply["voice_moved"]), (1, False))
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH), voices)
+        self.assertEqual(voice_descriptions.read(self.root), {"A": entry})
+
+    def test_a_name_with_a_voice_of_its_own_takes_none(self):
+        voices, entry = self.voices_of_a_and_its_alias()
+        voices["Д"] = {"type": "custom", "voice": "Aiden"}
+        utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+        self.assertFalse(self.relabel("A", "Д", [uid_at(self.pm, 0)]).json()["voice_moved"])
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH), voices)
+
+    def test_renaming_some_lines_moves_no_voice(self):
+        voices, _ = self.voices_of_a_and_its_alias()
+        write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": "A", "text": text, "instruct": "",
+                               "status": "pending", "audio_path": None} for n, text in enumerate(("One.", "Two."))])
+        reply = self.relabel("A", "Д", ["u0"]).json()
+        self.assertEqual((reply["changed"], reply["voice_moved"]), (1, False))
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH), voices)
+
+    def test_no_move_while_voices_are_made(self):
+        voices, _ = self.voices_of_a_and_its_alias()
+        uid = uid_at(self.pm, 0)
+        before = self.read("chunks.json")
+        for kind in ("persona", "voices"):
+            with self.subTest(kind), self.running(kind) as job:
+                reply = self.relabel("A", "Д", [uid])
+                self.assertEqual((reply.status_code, reply.json()["job"]["id"]), (409, job.id), reply.text)
+                self.assertEqual(self.read("chunks.json"), before)
+                self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH), voices)
+        with self.running("persona"):       # a relabel that moves no voice is not held up
+            self.assertEqual(self.relabel("A", "B", [uid]).status_code, 200)
+
+    def book_and_lines(self, book, texts):
+        """A book with this text, and lines of A with these texts."""
+        with open(os.path.join(self.root, "uploads", "x", "book.txt"), "w", encoding="utf-8") as f:
+            f.write(book)
+        write_lines(self.pm, [{"id": n, "uid": f"u{n}", "speaker": "A", "text": text, "instruct": "",
+                               "status": "pending", "audio_path": None} for n, text in enumerate(texts)])
+
+    def put_back(self):
+        """The one difference of the text check, and the reply to putting it back by its id."""
+        [found] = self.request("GET", "/api/text_check").json()["discrepancies"]
+        return found, self.request("POST", "/api/text_check/put_back", {"id": found["id"]})
+
+    def test_a_line_is_corrected_by_the_book(self):
+        for text, kind in (("Один три.", "missing"), ("два три.", "missing"), ("Один пять три.", "changed"),
+                           ("Один два два три.", "repeated"), ("Один два пять три.", "extra")):
+            with self.subTest(text):
+                self.book_and_lines("Один два три. Четыре.", [text, "Четыре."])
+                found, reply = self.put_back()
+                self.assertEqual((found["kind"], found["can_put_back"]), (kind, True))
+                self.assertEqual((reply.status_code, reply.json()["uids"]), (200, ["u0"]), reply.text)
+                self.assertEqual(reply.json()["text_check"]["discrepancies"], [])
+                self.assertEqual([c["text"] for c in self.pm.load_chunks()], ["Один два три.", "Четыре."])
+
+        self.book_and_lines("Один два три. Четыре пять шесть семь восемь.",
+                            ["Четыре пять шесть семь восемь.", "Один два три."])
+        found, reply = self.put_back()
+        self.assertEqual((found["kind"], found["can_put_back"]), ("moved", False))
+        self.assertEqual((reply.status_code, reply.json()["detail"]),
+                         (409, "This one has to be corrected by hand: edit the line."))
+        self.assertEqual(self.request("POST", "/api/text_check/put_back", {"id": "gone"}).status_code, 404)
 
 class _TakeEngine(_Engine):
     """Every take is a WAV of its own. `takes` {level of the WAV: the render signature of what it was made from};
@@ -18843,6 +18935,29 @@ class RenderByUidTests(ProjectAppCase):
         job = self.render_job("/api/generate_batch_fast", ["u0"])
         self.assertEqual(self.pm.line("u0")[1]["status"], "error")
         self.assertFalse([line for line in job.logs if "press Accept" in line], job.logs)
+
+    def test_checked_clips_are_heard_again(self):
+        heard = []
+
+        def check(text):
+            heard.append(text)
+            return (False, "This is", _failed("ends early")) if "1" in text else (True, text, None)
+        self.hears(check)
+        self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
+        self.assertEqual(self.accept(["u1"]).json()["accepted"], ["u1"])
+        take = self.pm.line("u2")[1]["clip_version"]
+        change_lines(self.pm, {"u2": {"check": project.new_check("exempt", take)}})
+        heard.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pm.check_existing_clips()["checked"], 0)
+            self.assertEqual(self.pm.check_existing_clips(again=True)["checked"], 1)
+        self.assertEqual(set(heard), {"This is line number 0."})
+        self.assertEqual([self.state(uid)[1] for uid in ("u0", "u1", "u2")], ["passed", "failed", "exempt"])
+        heard.clear()
+        reply = self.request("POST", "/api/check_clips", {"again": True}).json()
+        job = self.pm.jobs.get(reply["job_id"])
+        self.assertEqual((job.state, job.outputs["checked"]), ("succeeded", 1), job.error)
+        self.assertEqual(set(heard), {"This is line number 0."})
 
     def test_check_clips_says_how_many_wait_in_the_queue_already(self):
         go = threading.Event()
