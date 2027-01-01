@@ -32,7 +32,7 @@ import subprocess
 import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, audio_duration_seconds, file_lock, file_sha256,
-                   get_speaker, load_speaker_lines, project_book, read_json, read_json_list, read_json_object,
+                   get_speaker, load_speaker_lines, project_book, read_book, read_json, read_json_list, read_json_object,
                    read_narration, read_progress_line, read_voices, remove_with_retries, save_narration, source_id,
                    usable_lines)
 from html.parser import HTMLParser
@@ -50,6 +50,7 @@ import persona_stages
 import project_store
 import readiness
 import routing
+import script_live
 import text_integrity
 import tinyasr
 import tts
@@ -1946,6 +1947,24 @@ def _route_of(speaker: str, voice_config: dict, settings: dict) -> Optional[dict
         return dataclasses.asdict(routing.resolve(speaker, voice_config, settings))
     except routing.RouteError:
         return None
+
+
+@app.get("/api/book")
+async def get_book():
+    """The project's book as the text that the script is made from (utils.read_book)."""
+    source = _current_source()
+    if not source:
+        raise HTTPException(status_code=404, detail="No book is loaded.")
+    path, book_id = source
+    text = read_book(path)
+    return {"name": os.path.basename(path), "source_id": book_id, "characters": len(text), "text": text}
+
+
+@app.get("/api/script/live")
+async def get_script_live(run: str = "", since: int = 0):
+    """The script while it is made (script_live.read): the characters and lines so far and where in the book the run
+    reads. `run` and `since` of the last reply leave out the lines that the caller has."""
+    return script_live.read(DATA_DIR, project_manager.jobs.active("script"), run, since)
 
 
 @app.get("/api/routes")

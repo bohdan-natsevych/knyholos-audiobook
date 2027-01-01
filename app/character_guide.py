@@ -16,6 +16,7 @@ load_for(), which has none for another book or when the guide is switched off.
 import collections
 import difflib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -324,7 +325,15 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
     print(f"Building character guide from the whole book: {len(sections)} section(s) of up to "
           f"{max(len(s) for s in sections)} chars.")
     spelling = _BookSpelling(book_content, language)
+    # The sections follow each other in the book, so their characters that are no whitespace add up.
+    starts = list(itertools.accumulate((len("".join(s.split())) for s in sections), initial=0))
 
+    def report(read):
+        """`read` sections are read, and the next one is read now."""
+        passage = {"book": [starts[read], starts[read + 1]]} if read < len(sections) else {}
+        report_progress("guide", read, len(sections), **passage)
+
+    report(done)
     for i, section in enumerate(sections, 1):
         if i <= done:
             continue
@@ -395,7 +404,7 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
         print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
               f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
         _save_progress(source_id, fingerprint, i, len(sections), guide)
-        report_progress("guide", i, len(sections))
+        report(i)
 
     print(f"Character guide: {len(guide)} characters: {', '.join(e['label'] for e in guide)}")
     return guide

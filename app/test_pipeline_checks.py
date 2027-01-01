@@ -1907,6 +1907,36 @@ class ScriptGenerationTests(unittest.TestCase):
         _, output = self.script_run(client, items)
         self.assertEqual(progress_marks(output), [{"step": "lines", "done": n, "total": 2} for n in range(3)])
 
+    BOOK = "Глава 1\n\nОдин два.\n\n* * *\n\nТри  четыре.\n"
+
+    def test_the_place_of_each_part_in_the_book(self):
+        items = generate_script.book_items(self.BOOK, 3000, "Russian")
+        letters = "".join(self.BOOK.split())
+        spans = generate_script.text_spans(self.BOOK, items, "Russian")
+        self.assertEqual([letters[a:b] for a, b in filter(None, spans)], ["Одиндва.", "Тричетыре."])
+        self.assertEqual(len(spans), len(items))
+
+    def test_each_mark_names_the_passage_that_is_read_now(self):
+        items = generate_script.book_items(self.BOOK, 3000, "Russian")
+        spans = generate_script.text_spans(self.BOOK, items, "Russian")
+        client = FakeClient(lambda messages: (json.dumps(_entries(_source(messages)), ensure_ascii=False), "stop"))
+        _, output = self.script_run(client, items, spans=spans)
+        first, second = [list(span) for span in spans if span]
+        # Of the four parts, the heading and the scene break are no passage that the LLM reads.
+        self.assertEqual([mark.get("book") for mark in progress_marks(output)], [first, first, second, second, None])
+
+    def test_a_retried_part_is_the_passage_that_is_read(self):
+        items = generate_script.book_items(self.BOOK, 3000, "Russian")
+        spans = generate_script.text_spans(self.BOOK, items, "Russian")
+
+        def reply(messages):
+            source = _source(messages)
+            return "[]" if "Один" in source else json.dumps(_entries(source), ensure_ascii=False), "stop"
+        self.script_run(FakeClient(reply), items, spans=spans)
+        client = FakeClient(lambda messages: (json.dumps(_entries(_source(messages)), ensure_ascii=False), "stop"))
+        _, output = self.script_run(client, items, spans=spans)
+        self.assertEqual([mark.get("book") for mark in progress_marks(output)], [list(spans[1]), None])
+
     def test_a_corrected_misprint_is_put_back_without_another_reply(self):
         items = [("text", self.MISPRINT), ("text", "Beta two goes here.")]
 
@@ -1989,14 +2019,15 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(client.calls, 3)   # the whole chunk, then its halves
         self.assertEqual(" ".join(e["text"] for e in out).split(), chunk.split())
 
-    def script_run(self, client, items, fingerprint="fingerprint"):
+    def script_run(self, client, items, fingerprint="fingerprint", **kwargs):
         """(entries, output) of script_items with its checkpoint in self.progress_path; entries
         is None when the run exits."""
         out, entries = io.StringIO(), None
         with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", self.progress_path), \
                 contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
             entries = generate_script.script_items(
-                client, "m", items, fingerprint, None, *default_prompts.load("Russian"), SAMPLING, "Russian")
+                client, "m", items, fingerprint, None, *default_prompts.load("Russian"), SAMPLING, "Russian",
+                **kwargs)
         return entries, out.getvalue()
 
     def stats(self, output):
@@ -3427,7 +3458,11 @@ class CharacterGuideTests(unittest.TestCase):
             # A section can be 2000 characters over its share, so each block has more than that.
             character_guide.build_character_guide(client, "m", "id", ("Some text. " * 200 + "\n\n") * 3,
                                                   generate_script.split_into_chunks, 1000, 8192, "English")
-        self.assertEqual(progress_marks(out.getvalue()), [{"step": "guide", "done": n, "total": 3} for n in (1, 2, 3)])
+        # Each mark names the section that is read now, in characters of the book that are no whitespace.
+        section = len("".join(("Some text. " * 200).split()))
+        self.assertEqual(progress_marks(out.getvalue()), [
+            *({"step": "guide", "done": n, "total": 3, "book": [n * section, (n + 1) * section]} for n in range(3)),
+            {"step": "guide", "done": 3, "total": 3}])
 
     def test_the_guide_is_read_with_the_settings_of_the_script(self):
         root = _fresh_data_dir(self)
@@ -20145,6 +20180,111 @@ class VoiceMakerTests(ProjectAppCase):
         self.assertEqual((job.outputs["language"], job.outputs["duration"]), ("English", 12.0))
         self.assertTrue(job.outputs["audio_url"].startswith("/designed_voices/previews/"))
         self.assertEqual(self.models.asked[-1], ("voice",))
+
+
+class LiveScriptTests(ProjectAppCase):
+    """What the page shows of the book, and of its script while it is made."""
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    @staticmethod
+    def entry(n):
+        return {"speaker": "NARRATOR", "text": f"Line {n}.", "instruct": ""}
+
+    def progress(self, rows, completed=1, total=4, **more):
+        utils.atomic_json_write({"fingerprint": "f", "source_id": self.source_id, "total_items": total,
+                                 "completed_items": completed, "entries": rows, "stats": {}, **more},
+                                self.path("script_progress.json"))
+
+    def guide(self, source_id=None, done=1, total=3):
+        utils.atomic_json_write({"source_id": source_id or self.source_id, "fingerprint": "f", "sections_done": done,
+                                 "total_sections": total, "guide": [{"label": "ANNA"}]},
+                                self.path("character_guide.json"))
+
+    def live(self, run="", since=0):
+        reply = self.request("GET", f"/api/script/live?run={run}&since={since}")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply.json()
+
+    def test_only_new_lines_are_sent(self):
+        rows = [self.entry(n) for n in range(7)]
+        self.progress(rows[:5])
+        with self.running("script"):
+            first = self.live()["lines"]
+            self.assertEqual((first["since"], first["total"], first["rows"]), (0, 5, rows[:5]))
+            self.progress(rows)
+            more = self.live(first["run"], 5)["lines"]
+            self.assertEqual((more["since"], more["total"], more["rows"]), (5, 7, rows[5:]))
+            rows[2] = self.entry(20)        # a retried part replaced a line that the page has
+            self.progress(rows)
+            again = self.live(more["run"], 7)["lines"]
+            self.assertEqual((again["since"], again["rows"]), (0, rows))
+
+    def test_a_long_script_comes_in_parts(self):
+        rows = [self.entry(n) for n in range(450)]
+        self.progress(rows)
+        first = self.live()["lines"]
+        self.assertEqual((first["total"], first["rows"]), (450, rows[:400]))
+        rest = self.live(first["run"], 400)["lines"]
+        self.assertEqual((rest["since"], rest["rows"]), (400, rows[400:]))
+
+    def test_headings_are_lines_and_scene_breaks_are_not(self):
+        self.progress([book_structure.structure_entry(book_structure.HEADING, "Chapter 1"),
+                       book_structure.structure_entry(book_structure.SCENE_BREAK), self.entry(0)])
+        self.assertEqual([row["text"] for row in self.live()["lines"]["rows"]], ["Chapter 1", "Line 0."])
+
+    def test_the_stages(self):
+        rows = [self.entry(0)]
+        self.progress(rows)
+        self.guide()
+        guide = {"done": 1, "total": 3, "characters": ["ANNA"]}
+        with self.running("script") as job:
+            reply = self.live()
+            self.assertEqual((reply["stage"], reply["book"]), ("guide", None))
+            job.report("guide", 1, 3, book=[10, 20])
+            reply = self.live()
+            self.assertEqual((reply["stage"], reply["book"], reply["guide"], reply["parts"]),
+                             ("guide", [10, 20], guide, {"done": 1, "total": 4}))
+            job.report("lines", 1, 4, book=[20, 30])
+            reply = self.live()
+            self.assertEqual((reply["stage"], reply["book"]), ("lines", [20, 30]))
+        reply = self.live()     # stopped: what the next start goes on with
+        self.assertEqual((reply["stage"], reply["book"], reply["guide"], reply["parts"], reply["lines"]["rows"]),
+                         (None, None, guide, {"done": 1, "total": 4}, rows))
+        for finish in (lambda: self.progress(rows, script_written=True),
+                       lambda: os.remove(self.path("script_progress.json"))):
+            finish()
+            reply = self.live()
+            self.assertEqual((reply["parts"], reply["lines"]["total"], reply["lines"]["rows"]),
+                             ({"done": 0, "total": 0}, 0, []))
+
+    def test_a_file_that_is_being_replaced(self):
+        self.progress([self.entry(0)])
+        self.assertEqual(len(self.live()["lines"]["rows"]), 1)
+        with open(self.path("script_progress.json"), "w", encoding="utf-8") as f:
+            f.write('{"entries": [')
+        reply = self.live()
+        self.assertEqual((reply["parts"], len(reply["lines"]["rows"])), ({"done": 1, "total": 4}, 1))
+
+    def test_what_is_of_another_book_is_not_shown(self):
+        self.guide(source_id="other")
+        self.progress([self.entry(0)], source_id="other")
+        reply = self.live()
+        self.assertEqual((reply["guide"], reply["parts"], reply["lines"]["rows"]),
+                         ({"done": 0, "total": 0, "characters": []}, {"done": 0, "total": 0}, []))
+
+    def test_the_book(self):
+        book = utils.project_book(self.root)[0]
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("Мир и\u0306.")
+        reply = self.request("GET", "/api/book")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"name": "book.txt", "source_id": utils.source_id(book), "characters": 6,
+                                        "text": utils.read_book(book)})
+        os.remove(self.path("state.json"))
+        reply = self.request("GET", "/api/book")
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (404, "No book is loaded."))
 
 
 class ReferenceCheckTests(ProjectAppCase):

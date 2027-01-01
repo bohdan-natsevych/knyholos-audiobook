@@ -4,6 +4,7 @@ import json
 import re
 import argparse
 import hashlib
+import bisect
 import itertools
 from typing import NamedTuple
 import config_store
@@ -570,6 +571,35 @@ def chunk_marks(book_content, items, language):
     return result
 
 
+def text_spans(book_content, items, language):
+    """For each item of `items` (book_items of book_content in `language`), the (start, end) of its text in the book,
+    counted in characters that are no whitespace; None for a structure record."""
+    # The runs of text lines: where each starts among the characters of the text, and where that is in the book.
+    starts, places, in_text, in_book = [], [], 0, 0
+    for line, kind, _ in structure_lines(book_content, language):
+        length = len("".join(line.split()))
+        if kind == "text" and length:
+            starts.append(in_text)
+            places.append(in_book)
+            in_text += length
+        in_book += length
+
+    def place(n):
+        """Where the n-th character of the text is in the book."""
+        run = bisect.bisect_right(starts, n) - 1
+        return places[run] + n - starts[run]
+
+    spans, start = [], 0
+    for kind, chunk in items:
+        if kind != "text":
+            spans.append(None)
+            continue
+        end = start + len("".join(chunk.split()))
+        spans.append((place(start), place(end - 1) + 1))
+        start = end
+    return spans
+
+
 SCRIPT_PROGRESS_PATH = data_path(failed_parts.CHECKPOINT)
 
 
@@ -742,11 +772,12 @@ class _Scripter:
 
 
 def script_items(client, model_name, items, fingerprint, character_guide, system_prompt,
-                 user_prompt_template, sampling, language, marks=None):
+                 user_prompt_template, sampling, language, marks=None, spans=None, book_id=None):
     """Script the book's items (book_items) in reading order and return all entries,
     resuming from a matching checkpoint. The checkpoint is saved after every item, one that
     does not match is replaced only when a text chunk is done. `marks` is chunk_marks of
-    the book.
+    the book. With `spans` (text_spans) each progress mark names the passage that is read then, as `book`; `book_id`
+    (utils.source_id) goes into the checkpoint.
 
     Parts of a chunk that stay rejected do not stop the run: their text becomes NARRATOR
     entries marked _FAILED_MARK, and a later run with the same checkpoint retries only these
@@ -771,6 +802,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         stats["unscripted_chunks"] = len({e["src"] for e in all_entries if e.get(_FAILED_MARK)})
         atomic_json_write({
             "fingerprint": fingerprint,
+            **({"source_id": book_id} if book_id else {}),
             "total_items": len(items),
             "completed_items": completed_items,
             "entries": all_entries,
@@ -778,6 +810,14 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         }, SCRIPT_PROGRESS_PATH)
         return True
 
+    def passage(span):
+        return {"book": list(span)} if span else {}
+
+    def next_passage():
+        """The passage of the next chunk that the LLM reads."""
+        return passage(next((span for span in (spans or [])[completed_items:] if span), None))
+
+    chunk_spans = [span for span in spans or [] if span]
     chunk_num = 0
     try:
         failed = failed_parts.groups(all_entries, lambda e: e.get(_FAILED_MARK))
@@ -789,6 +829,8 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
             part, before, behind = all_entries[first:end], all_entries[:first], all_entries[end:]
             chunk_num = part[0]["src"] + 1
             print(f"Retrying a part of chunk {chunk_num}/{len(chunks)}: {failed_parts.quoted(part)}")
+            report_progress("lines", completed_items, len(items),
+                            **passage(chunk_spans[part[0]["src"]] if chunk_spans else None))
             entries, left = scripter.retry(part, (before, behind), before, all_entries)
             if left:
                 print(f"  {left}")
@@ -799,7 +841,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
 
         chunk_num = sum(1 for kind, _ in items[:completed_items] if kind == "text")
         numerals = chapter_numerals(items)
-        report_progress("lines", completed_items, len(items))
+        report_progress("lines", completed_items, len(items), **next_passage())
         for n, (kind, value) in enumerate(items[completed_items:], completed_items):
             if kind == "text":
                 chunk_num += 1
@@ -810,7 +852,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                 all_entries.append(structure_entry(kind, value, chapter_numeral=n in numerals))
             completed_items += 1
             save_progress()
-            report_progress("lines", completed_items, len(items))
+            report_progress("lines", completed_items, len(items), **next_passage())
     except LLMCallError as e:
         saved = save_progress()
         print(f"Validation stats: {json.dumps(stats)}")
@@ -1065,7 +1107,8 @@ def main():
     fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
                                       user_prompt_template, sampling, character_guide, language)
     all_entries = script_items(client, model_name, items, fingerprint, character_guide,
-                               system_prompt, user_prompt_template, sampling, language, marks=marks)
+                               system_prompt, user_prompt_template, sampling, language, marks=marks,
+                               spans=text_spans(book_content, items, language), book_id=book_id)
 
     if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")
