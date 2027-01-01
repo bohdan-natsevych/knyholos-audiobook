@@ -26,4 +26,4 @@ export function reset(): void {
   log = new Log()
 }
 
-schedule.add({ name: 'log', wait: () => (work.active || log.open ? 1000 : 5000), run: () => log.refresh() })
+schedule.add({ name: 'log', wait: () => (work.kinds.length || log.open ? 1000 : 5000), run: () => log.refresh() })

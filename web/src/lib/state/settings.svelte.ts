@@ -55,4 +55,4 @@ export function reset(): void {
   settings = new Settings()
 }
 
-schedule.add({ name: 'settings', wait: () => (work.active ? 10000 : 60000), run: () => settings.refresh() })
+schedule.add({ name: 'settings', wait: () => (work.kinds.length ? 10000 : 60000), run: () => settings.refresh() })

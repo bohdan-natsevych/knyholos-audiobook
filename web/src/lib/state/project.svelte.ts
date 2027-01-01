@@ -26,4 +26,4 @@ export function reset(): void {
   project = new Project()
 }
 
-schedule.add({ name: 'project', wait: () => (work.active ? 10000 : 60000), run: () => project.refresh() })
+schedule.add({ name: 'project', wait: () => (work.kinds.length ? 10000 : 60000), run: () => project.refresh() })

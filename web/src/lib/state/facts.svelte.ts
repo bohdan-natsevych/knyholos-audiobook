@@ -1,0 +1,36 @@
+// What the sidebar and the footer stand on, from the stores.
+import type { Facts } from '../logic/steps'
+import { checks } from './checks.svelte'
+import { files } from './files.svelte'
+import { jobs } from './jobs.svelte'
+import { lines } from './lines.svelte'
+import { live } from './live.svelte'
+import { project } from './project.svelte'
+import { voices } from './voices.svelte'
+
+export function facts(): Facts {
+  const status = project.status
+  const otherBook = !!status?.stages?.other_book
+  const scripted = !!status?.lines && !otherBook && !jobs.active.some(job => job.kind === 'script')
+  const parts = live.reply?.parts
+  const spoken = lines.all.filter(line => line.has_word)
+  const recorded = spoken.filter(line => line.status === 'done').length
+  return {
+    book: project.book?.name ?? null,
+    scripted,
+    single: status?.narration?.mode === 'single',
+    lines: otherBook ? 0 : lines.all.length || (status?.lines ?? 0),
+    speakers: lines.labels.length,
+    percent: parts?.total ? Math.floor((100 * parts.done) / parts.total) : 0,
+    started: !!parts?.done || !!live.reply?.guide.done,
+    job: jobs.shown,
+    described: voices.rows.filter(voice => voice.description).length,
+    voiced: lines.labels.filter(label => voices.works(label)).length,
+    recorded,
+    toRecord: spoken.length - recorded,
+    preview: Object.keys(files.reply?.preview ?? {}).length > 0,
+    final: Object.keys(files.reply?.final ?? {}).length > 0,
+    toCheck: checks.items.length,
+    unheard: 0,
+  }
+}

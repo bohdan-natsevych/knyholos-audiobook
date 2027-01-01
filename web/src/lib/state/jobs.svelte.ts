@@ -45,7 +45,7 @@ class Jobs {
     const now = new Set(reply.active.map(job => job.id))
     this.active = reply.active
     this.ends = reply.ended
-    work.active = reply.active.length
+    work.kinds = reply.active.map(job => job.kind)
     const over = before.filter(id => !now.has(id))
     for (const id of this.stopping) if (!now.has(id)) this.stopping.delete(id)
     if (over.length || reply.active.some(job => !before.includes(job.id))) {
@@ -108,7 +108,7 @@ export let jobs = new Jobs()
 
 export function reset(): void {
   jobs = new Jobs()
-  work.active = 0
+  work.kinds = []
 }
 
-schedule.add({ name: 'jobs', wait: () => (work.active ? 1000 : 3000), run: () => jobs.refresh() })
+schedule.add({ name: 'jobs', wait: () => (work.kinds.length ? 1000 : 3000), run: () => jobs.refresh() })
