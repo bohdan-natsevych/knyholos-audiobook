@@ -1,0 +1,41 @@
+// What App needs in a test: a reply for every request that it makes, and stores that are new.
+import { connection } from '../lib/state/connection.svelte'
+import { reset as checks } from '../lib/state/checks.svelte'
+import { reset as files } from '../lib/state/files.svelte'
+import { reset as jobs } from '../lib/state/jobs.svelte'
+import { reset as lines } from '../lib/state/lines.svelte'
+import { reset as live } from '../lib/state/live.svelte'
+import { reset as log } from '../lib/state/log.svelte'
+import { reset as models } from '../lib/state/models.svelte'
+import { reset as notices } from '../lib/state/notices.svelte'
+import { reset as project } from '../lib/state/project.svelte'
+import { reset as questions } from '../lib/state/questions.svelte'
+import { reset as route } from '../lib/state/route.svelte'
+import { reset as settings } from '../lib/state/settings.svelte'
+import { reset as voices } from '../lib/state/voices.svelte'
+import { Answer } from './fakeApi'
+import { book, config, jobs as jobsReply, line, live as liveReply, models as modelsReply, status, voice } from './samples'
+
+export function resetAll(): void {
+  location.hash = ''
+  localStorage.clear()
+  connection.lost = false
+  for (const reset of [checks, files, jobs, lines, live, log, models, notices, project, questions, route, settings, voices])
+    reset()
+}
+
+// A project with a script and no voices; `change` replaces replies.
+export const everything = (change: Record<string, unknown> = {}): Record<string, unknown> => ({
+  'GET /api/jobs': jobsReply(),
+  'GET /api/models': modelsReply(),
+  'GET /api/activity': { last: 0, entries: [] },
+  'GET /api/project/status': status(),
+  'GET /api/book': book(),
+  'GET /api/config': config(),
+  'GET /api/capabilities': { languages: ['English', 'Russian'], clone_engines: [], voice_types: [], tts_modes: [] },
+  'GET /api/chunks': new Answer([line({ uid: 'a' }), line({ uid: 'b', speaker: 'КЕННЕТ' })], { 'X-Chunks-Version': 'v1' }),
+  'GET /api/voices': new Answer([voice(), voice({ name: 'КЕННЕТ' })], { 'X-Voices-Revision': 'r1' }),
+  'GET /api/exports': { final: {}, preview: {}, folder: null, can_open_folder: false },
+  'GET /api/script/live': liveReply(),
+  ...change,
+})

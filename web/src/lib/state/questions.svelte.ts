@@ -14,7 +14,7 @@ export interface Question {
   text: string
   yes: string
   no?: string
-  tell?: boolean // only tells: there is nothing to cancel
+  tell?: string // stands beside the buttons: which model is started
   fields?: Field[]
 }
 

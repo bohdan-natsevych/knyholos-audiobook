@@ -211,6 +211,15 @@ export interface Revision {
   clips?: number
 }
 
+// POST /api/projects/{name}/open
+export interface OpenReply {
+  name: string
+  skipped_outputs: string[]
+  left_files: string[]
+  config_damaged: boolean
+  changed_clips: number
+}
+
 // GET /api/book
 export interface Book {
   name: string

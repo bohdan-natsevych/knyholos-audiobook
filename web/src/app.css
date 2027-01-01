@@ -30,16 +30,44 @@ body {
   line-height: 1.45;
 }
 
-.app > nav {
-  width: 232px;
-  flex: none;
-  box-sizing: border-box;
-  background: var(--navy);
-}
-
 .app > main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+
+.app .screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid #7C9BF2;
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--blue);
+}
+
+h1 {
+  margin: 0 0 4px;
+  font-size: 26px;
+  line-height: 1.25;
+  font-weight: 700;
 }

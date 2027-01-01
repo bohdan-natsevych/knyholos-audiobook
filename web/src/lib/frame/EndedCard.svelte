@@ -1,0 +1,56 @@
+<!-- How the last work ended, until it is closed. -->
+<script lang="ts">
+  import { endedText } from '../logic/work'
+  import { facts } from '../state/facts.svelte'
+  import { jobs } from '../state/jobs.svelte'
+  import { log } from '../state/log.svelte'
+  import Button from '../ui/Button.svelte'
+  import Icon from '../ui/Icon.svelte'
+
+  const job = $derived(jobs.ended)
+  const text = $derived.by(() => {
+    if (!job) return ''
+    const { lines, speakers, percent } = facts()
+    return endedText(job, { lines, speakers, percent })
+  })
+</script>
+
+{#if job}
+  <section role="status" class={{ bad: job.state === 'failed' }}>
+    <strong>{text}</strong>
+    {#if job.state === 'failed'}<Button onclick={() => (log.open = true)}>Show log</Button>{/if}
+    <button type="button" aria-label="Hide this message" onclick={() => jobs.dismiss()}><Icon name="close" /></button>
+  </section>
+{/if}
+
+<style>
+  section {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 20px 8px 32px;
+    background: var(--ok-bg);
+    color: #084c3e;
+    font-size: 14px;
+  }
+  .bad {
+    background: #fbe3e1;
+    color: #8a1c12;
+  }
+  strong {
+    flex: 1;
+    font-weight: 600;
+  }
+  button {
+    width: 40px;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+  }
+</style>

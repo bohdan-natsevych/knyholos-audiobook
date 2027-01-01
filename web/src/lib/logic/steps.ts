@@ -21,6 +21,11 @@ export interface Facts {
   unheard: number // voices
 }
 
+export const SCREEN_NAMES: Record<Screen, string> = {
+  book: 'Book', script: 'Script', voices: 'Voices', recording: 'Recording', audiobook: 'Audiobook',
+  'saved-voices': 'Saved voices', settings: 'Settings',
+}
+
 export interface Step {
   id: Screen
   name: string
@@ -61,12 +66,13 @@ function recordingLine(f: Facts): string {
 }
 
 export function stepStates(f: Facts): Step[] {
+  const step = (id: Screen, line: string, done: boolean): Step => ({ id, name: SCREEN_NAMES[id], line, done })
   return [
-    { id: 'book', name: 'Book', line: f.book ?? 'No book', done: !!f.book },
-    { id: 'script', name: 'Script', line: scriptLine(f), done: f.scripted },
-    { id: 'voices', name: 'Voices', line: voicesLine(f), done: allVoiced(f) },
-    { id: 'recording', name: 'Recording', line: recordingLine(f), done: f.scripted && f.recorded > 0 && !f.toRecord },
-    { id: 'audiobook', name: 'Audiobook', line: f.final ? 'Ready' : f.preview ? 'Preview made' : 'Not made yet', done: f.final },
+    step('book', f.book ?? 'No book', !!f.book),
+    step('script', scriptLine(f), f.scripted),
+    step('voices', voicesLine(f), allVoiced(f)),
+    step('recording', recordingLine(f), f.scripted && f.recorded > 0 && !f.toRecord),
+    step('audiobook', f.final ? 'Ready' : f.preview ? 'Preview made' : 'Not made yet', f.final),
   ]
 }
 
