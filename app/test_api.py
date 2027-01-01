@@ -757,11 +757,15 @@ def test_saved_prompts_follow_the_language():
 def test_capabilities_are_exactly_the_core_set():
     r = get("/api/capabilities")
     assert_status(r, 200)
-    if r.json() != {"languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
-                    "voice_types": ["custom", "clone"], "tts_modes": ["local"],
-                    "preset_voices": ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu",
-                                      "Vivian"]}:
+    reply = r.json()
+    limits = reply.pop("limits", {})
+    if reply != {"languages": ["English", "Russian"], "clone_engines": ["drama3", "qwen"],
+                 "voice_types": ["custom", "clone"], "tts_modes": ["local"],
+                 "preset_voices": ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu",
+                                   "Vivian"]}:
         raise TestFailure(f"Unexpected capabilities: {r.text}")
+    if limits.get("tts.check_retry_passes") != {"min": 0, "max": 3} or limits.get("generation.chunk_size") != {"min": 500}:
+        raise TestFailure(f"Unexpected limits: {limits}")
 
 
 def refused_settings(name, bodies):
@@ -2085,6 +2089,20 @@ def test_accept_clips():
             raise TestFailure(f"The acceptance is not that of the takes: {[c['check'] for c in shown]}")
         if post("/api/chunks/accept", json={"takes": takes, "note": "x"}).json() != {"accepted": [], "already": uids}:
             raise TestFailure("Accepting again changed something")
+        url, take = f"/api/chunks/{uids[0]}/accept", takes[uids[0]]["take"]
+        assert_status(delete(url, json={}), 422, "taking back without a take")
+        r = delete(url, json={"take": "an older take"})
+        assert_status(r, 409, "taking back the acceptance of another take")
+        if r.json().get("detail") != "The line has another recording now.":
+            raise TestFailure(f"Unexpected refusal: {r.text}")
+        r = delete(url, json={"take": take})
+        assert_status(r, 200)
+        if r.json() != {"state": "unverified"}:
+            raise TestFailure(f"Unexpected reply: {r.json()}")
+        r = delete(url, json={"take": take})
+        assert_status(r, 409, "taking back an acceptance that is not there")
+        if r.json().get("detail") != "This recording was not accepted.":
+            raise TestFailure(f"Unexpected refusal: {r.text}")
     finally:
         with open(chunks_path, "wb") as f:
             f.write(original)

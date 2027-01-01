@@ -5534,6 +5534,18 @@ class ConfigStoreTests(unittest.TestCase):
             with self.subTest(model), self.assertRaises(ValueError):
                 config_store.AppConfig(models={model: "online"})
 
+    def test_the_limits_of_the_settings(self):
+        limits = config_store.limits()
+        self.assertEqual(limits["tts.check_retry_passes"], {"min": 0, "max": 3})
+        self.assertEqual(limits["generation.chunk_size"], {"min": 500})
+        config = config_store.AppConfig().model_dump()
+        for name, limit in limits.items():
+            with self.subTest(name):
+                section, field = name.split(".")
+                self.assertIn(field, config[section])
+                self.assertTrue(limit)
+                self.assertLessEqual(set(limit), {"min", "max"})
+
     def test_the_audiobook_folder_is_a_full_path(self):
         self.assertEqual(config_store.AppConfig().files.audiobook_folder, "")
         for folder in ("", os.path.abspath(self.dir)):
@@ -15410,6 +15422,7 @@ class ProjectApiTests(ProjectAppCase):
             "delete": lambda: app.delete_chunk(uid),
             "restore": lambda: app.restore_chunk(app.ChunkRestoreRequest(chunk={"text": "x"}, after_uid=uid)),
             "accept": lambda: app.accept_clips(app.AcceptRequest(takes={uid: {"take": "t2", "state": "failed"}}, note="fine")),
+            "take back acceptance": lambda: app.take_back_acceptance(uid, app.AcceptedTake(take="t2")),
             "confirm hearing": lambda: app.confirm_hearing(uid, seen),
             "take back hearing": lambda: app.take_back_hearing(uid, seen),
             "speaker ok": lambda: app.set_chunk_speaker_ok(uid, app.SpeakerOkRequest()),
@@ -15427,6 +15440,7 @@ class ProjectApiTests(ProjectAppCase):
                 "insert": ("POST", f"{line}/insert", None), "render": ("POST", f"{line}/generate", {"voice_revision": self.revision()}),
                 "check review": ("GET", f"{line}/check_review", None),
                 "accept": ("POST", "/api/chunks/accept", {"takes": {uid: {"take": "t2", "state": "failed"}}, "note": "fine"}),
+                "take back acceptance": ("DELETE", f"{line}/accept", {"take": "t2"}),
                 "speaker ok": ("POST", f"{line}/speaker_ok", {"ok": True}),
                 "restore": ("POST", "/api/chunks/restore", {"chunk": {"text": "Back."}, "after_uid": uid}),
                 "relabel": ("POST", "/api/speakers/relabel", {"old": "A", "new": "C", "uids": [uid]})}
@@ -15462,7 +15476,10 @@ class ProjectApiTests(ProjectAppCase):
                                                  language="English", policy="ending"))
         uid = rows[1]["uid"]
         changes = {"edit": {"text": "Edited."}, "render": {"status": "done"}, "accept": {"status": "done"},
+                   "take back acceptance": {"status": "done"},
                    "speaker ok": {"speaker_ok": True}, "check review": {}, "relabel": {"speaker": rows[1]["speaker"]}}
+        accepted = {**rows[1], "check": {**rows[1]["check"], "accepted": {"take": "t2", "at": "x", "note": "fine",
+                                                                          "state": "failed"}}}
 
         def contents(lines):
             return [{k: v for k, v in line.items() if k != "id"} for line in lines]
@@ -15471,7 +15488,8 @@ class ProjectApiTests(ProjectAppCase):
                 clip = os.path.join(self.root, "voicelines", "two.wav")
                 _write_tone(clip)
                 rows[1]["clip_bytes"] = os.path.getsize(clip)
-                write_lines(self.pm, rows)
+                accepted["clip_bytes"] = rows[1]["clip_bytes"]
+                write_lines(self.pm, [rows[0], accepted if name == "take back acceptance" else rows[1], *rows[2:]])
                 self.pm.insert_chunk(rows[0]["uid"])
                 before = self.pm.load_chunks()
                 self.assertEqual(before[2]["uid"], uid)
@@ -15487,6 +15505,8 @@ class ProjectApiTests(ProjectAppCase):
                         self.assertEqual((reply.json()["id"], after), (2, before))
                     if name == "accept":
                         self.assertTrue(project.check_satisfied(after[2]))
+                    if name == "take back acceptance":
+                        self.assertFalse(project.check_satisfied(after[2]))
                 elif name == "delete":
                     self.assertEqual((len(after), reply.json()["after_uid"]), (2, before[1]["uid"]))
                 else:
@@ -18878,6 +18898,37 @@ class RenderByUidTests(ProjectAppCase):
                                         None, _failed("repeats words"))
             self.assertEqual(self.state(uid), ("done", "failed", True))
         self.assertEqual(self.final_export(), ["u0", "u1", "u2"])
+
+    def take_back(self, uid, take=None):
+        take = take or self.pm.line(uid)[1]["clip_version"]
+        return self.request("DELETE", f"/api/chunks/{uid}/accept", {"take": take})
+
+    def test_an_acceptance_can_be_taken_back(self):
+        self.hears(lambda text: (False, "This is", _failed("ends early")) if "0" in text else (True, text, None))
+        self.render_job("/api/generate_batch_fast", ["u0", "u1"])
+        before = self.read("chunks.json")
+        reply = self.take_back("u0")        # it was not accepted yet
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "This recording was not accepted."))
+        self.assertEqual(self.read("chunks.json"), before)
+        self.assertEqual(self.accept(["u0"]).json()["accepted"], ["u0"])
+        self.assertFalse(project.check_blocks(self.pm.line("u0")[1], True))
+        accepted = self.read("chunks.json")
+        reply = self.take_back("u0", "an older take")
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "The line has another recording now."))
+        self.assertEqual(self.read("chunks.json"), accepted)
+        reply = self.take_back("u0")
+        self.assertEqual((reply.status_code, reply.json()), (200, {"state": "failed"}))
+        row = self.pm.line("u0")[1]
+        self.assertTrue(project.check_blocks(row, True))
+        self.assertNotIn("accepted", row["check"])
+        # A clip that nobody had heard: the check that the acceptance made stays, unheard.
+        utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 1, "sub_batch_max_items": 1}}, self.config)
+        self.render_job("line", ["u2"])
+        self.assertEqual(self.accept(["u2"]).json()["accepted"], ["u2"])
+        self.assertEqual(self.take_back("u2").json(), {"state": "unverified"})
+        self.assertNotIn("accepted", self.pm.line("u2")[1]["check"])
+        reply = self.request("DELETE", "/api/chunks/gone/accept", {"take": "t"})
+        self.assertEqual((reply.status_code, reply.json()["line_gone"]), (409, True))
 
     def test_no_check_stays_checking_without_a_job(self):
         text = "This is line number 0."

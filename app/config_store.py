@@ -260,6 +260,26 @@ def effective(path: str) -> dict:
     return load(path).model_dump()
 
 
+def limits() -> dict[str, dict]:
+    """{"section.name": {"min": ..., "max": ...}} of every number of the settings that has a limit, for the page. The
+    limits are the `ge` and `le` of the fields; a limit that there is none of has no key."""
+    found = {}
+    for section, field in AppConfig.model_fields.items():
+        model = field.annotation
+        if not (isinstance(model, type) and issubclass(model, BaseModel)):
+            continue
+        for name, info in model.model_fields.items():
+            bounds = {}
+            for constraint in info.metadata:
+                if hasattr(constraint, "ge"):
+                    bounds["min"] = constraint.ge
+                if hasattr(constraint, "le"):
+                    bounds["max"] = constraint.le
+            if bounds:
+                found[f"{section}.{name}"] = bounds
+    return found
+
+
 def shipped_prompts(language: str) -> dict[str, str]:
     """{setting: prompt} of every prompt shipped for `language`."""
     return {setting: prompt for module in (default_prompts, review_prompts, persona_prompts)

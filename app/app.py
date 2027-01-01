@@ -67,7 +67,7 @@ from script_check import has_word
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import (AcceptRefused, HearingRefused, LineGone, ProjectManager, check_blocks, editor_lines,
+from project import (AcceptRefused, HearingRefused, LineGone, NotAccepted, ProjectManager, check_blocks, editor_lines,
                      invalidated_texts, throughput_text)
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
@@ -1311,8 +1311,9 @@ async def get_config():
 async def get_capabilities():
     """What this release offers: the languages, clone engines, voice types and TTS modes that the
     settings and the voices accept. Everything else is refused. `preset_voices`: the ready-made voices
-    of a voice of type custom."""
-    return {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES)}
+    of a voice of type custom. `limits`: the smallest and largest value of each number in the settings."""
+    return {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES),
+            "limits": config_store.limits()}
 
 @app.get("/api/default_prompts")
 async def get_default_prompts(language: Annotated[str, config_store.offered("languages")]):
@@ -2612,6 +2613,22 @@ async def accept_clips(request: AcceptRequest):
     except AcceptRefused as e:
         return JSONResponse({"detail": str(e), "refused": e.refused}, status_code=409)
     return {"accepted": accepted, "already": already}
+
+class AcceptedTake(BaseModel):
+    """The take (clip_version) of a line that the user accepted."""
+    model_config = ConfigDict(extra="forbid")
+    take: Annotated[str, StringConstraints(min_length=1)]
+
+@app.delete("/api/chunks/{uid}/accept")
+async def take_back_acceptance(uid: str, request: AcceptedTake):
+    """CLAUDE CODE: Take back the acceptance of the line's take: its check says again what it said before. `state`: that
+    check state. 409 (nothing changed) when the line has another take or this one was not accepted."""
+    _require_lines_kept()
+    try:
+        state = project_manager.take_back_acceptance(uid, request.take)
+    except NotAccepted as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"state": state}
 
 class SeenHearing(BaseModel):
     """A hearing of an identifier, as the review of a line's take (clip_version) showed it."""

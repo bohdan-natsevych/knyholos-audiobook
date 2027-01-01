@@ -508,6 +508,10 @@ _CHANGED_MEANWHILE = "The book changed during the export, so its result is outda
 TEST_LINE = {"Russian": "Это проверка голоса.", "English": "This is a test of the voice."}
 
 
+class NotAccepted(Exception):
+    """There is no acceptance of that take to take back."""
+
+
 class LineGone(Exception):
     """No line has the uid that a request names: it was deleted, or its script was replaced."""
 
@@ -1328,6 +1332,21 @@ class ProjectManager:
             if accepted:
                 self._write_lines(chunks)
             return accepted, already
+
+    def take_back_acceptance(self, uid, take):
+        """Take back the user's acceptance of the take of the line, and return the check state that the line has then.
+        Raises LineGone, or NotAccepted with nothing changed."""
+        with self._chunks_lock:
+            chunks, index = self._find_line(uid)
+            chunk = chunks[index]
+            if chunk.get("clip_version") != take:
+                raise NotAccepted("The line has another recording now.")
+            check = take_check(chunk)
+            if not check or not check.get("accepted"):
+                raise NotAccepted("This recording was not accepted.")
+            chunk["check"] = {key: value for key, value in check.items() if key != "accepted"}
+            self._write_lines(chunks)
+            return check_state(chunk)
 
     def _why_not_acceptable(self, chunk, take=None, state=None):
         """Why the current take of the line cannot be accepted (accept_clips), None when it can; with `take` and
