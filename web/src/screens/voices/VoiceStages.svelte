@@ -3,10 +3,9 @@
   import { createSeconds, describeSeconds } from '../../lib/logic/estimates'
   import { count, num, roughly } from '../../lib/logic/numbers'
   import { creatable, needsVoice, own, phaseOf, trackOf, undescribed } from '../../lib/logic/voiceRows'
-  import { planNote, waits } from '../../lib/logic/work'
+  import { waits } from '../../lib/logic/work'
   import { facts } from '../../lib/state/facts.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
-  import { models } from '../../lib/state/models.svelte'
   import { voices } from '../../lib/state/voices.svelte'
   import Button from '../../lib/ui/Button.svelte'
   import Card from '../../lib/ui/Card.svelte'
@@ -14,11 +13,13 @@
 
   let {
     writeIt,
+    note,
     onwrite,
     onlisten,
     onwork,
   }: {
     writeIt: boolean // a narrator whose voice only the user can describe
+    note(action: 'describe' | 'create'): string // which models it closes and opens
     onwrite(): void
     onlisten(): void
     onwork(work: () => Promise<unknown>): void
@@ -35,8 +36,6 @@
   const working = $derived(jobs.active.find(job => job.kind === 'persona' || job.kind === 'voices'))
   const other = $derived(working ? null : jobs.shown)
   const wait = $derived(jobs.shown ? waits(jobs.shown) : undefined)
-  const note = (action: 'describe' | 'create') => planNote(models.planOf(action), models.reply?.models ?? [])
-
   const about = (seconds: number) => roughly(seconds).replace(/^a/, 'A')
   const stages = $derived.by((): Stage[] => {
     const reading = working?.kind === 'persona' && working.progress?.step === 'discovery'

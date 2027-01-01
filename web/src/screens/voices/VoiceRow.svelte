@@ -78,7 +78,7 @@
     <div class="sound">
       {#if row.description}
         <p class={{ clamp, 'sub-text': row.source === 'same' }}>{row.description}</p>
-      {:else if row.state === 'waiting'}
+      {:else if row.state === 'waiting' && !single}
         <p class="sub-text">The text model will write how this speaker should sound.</p>
       {/if}
     </div>
@@ -86,7 +86,7 @@
   <div class="says">
     {#if row.sample}
       <Sample text={row.sample} trackKey={key} length={row.length} {words} {clamp} />
-    {:else if row.state === 'waiting'}
+    {:else if row.state === 'waiting' && !single}
       <p class="sub-text">It will also pick a passage of the book for the sample.</p>
     {/if}
     {#if current}<div class="position"><Position trackKey={key} length={row.length} /></div>{/if}

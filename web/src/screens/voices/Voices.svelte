@@ -46,7 +46,12 @@
   const phase = $derived(phaseOf(rows))
   const owners = $derived(own(rows))
   const wait = $derived(jobs.shown ? waits(jobs.shown) : undefined)
-  const note = (action: 'describe' | 'create') => planNote(models.planOf(action), models.reply?.models ?? [])
+  // The text model has nothing to do in a book of one narrator: its description is that of the settings or the user's.
+  const note = (action: 'describe' | 'create') =>
+    single && action === 'describe' ? 'Needs no model' : planNote(models.planOf(action), models.reply?.models ?? [])
+  const lead = $derived(
+    !single || phase !== 'describe' ? LEADS[phase] : writeIt ? 'Write how the narrator should sound.' : '',
+  )
 
   // Those that a new version can be made of.
   const eligible = $derived(owners.filter(row => row.description))
@@ -145,7 +150,7 @@
     <header>
       <div>
         <h1>Voices</h1>
-        <p class="lead">{choosing ? 'Tick the voices that should get a new version.' : LEADS[phase]}</p>
+        <p class="lead">{choosing ? 'Tick the voices that should get a new version.' : lead}</p>
       </div>
       {#if !choosing && rows.some(row => row.voice.has_voice)}
         <AgainMenu items={again} disabled={!!jobs.shown} title={wait} />
@@ -165,6 +170,7 @@
     {:else if rows.length}
       <VoiceStages
         {writeIt}
+        {note}
         onwrite={() => open(narrator!)}
         onlisten={() => {
           void voicesView.close()

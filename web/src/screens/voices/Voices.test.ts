@@ -207,6 +207,8 @@ describe('the book of one narrator', () => {
     expect(stages().textContent).toContain('Write how the narrator should sound')
     expect(screen.queryByRole('button', { name: /^Describe/ })).toBeNull()
     expect((button('Edit Narrator') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByText('Write how the narrator should sound.')).not.toBeNull()
+    expect(document.querySelector('.voices')!.textContent).not.toMatch(/text model|It will also pick/)
     await fireEvent.click(button('Write it'))
     const panel = screen.getByRole('complementary', { name: 'Edit voice' })
     expect((within(panel).getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement).value).toBe('')
@@ -218,6 +220,8 @@ describe('the book of one narrator', () => {
     const settings = config({ generation: { character_guide_section_chars: 0, narrator_voice_description: 'Warm.' } })
     await show([bare('NARRATOR', 2)], { 'GET /api/project/status': single, 'GET /api/config': settings })
     expect(await screen.findByRole('button', { name: 'Describe 1 voice' })).not.toBeNull()
+    expect(stages().textContent).toContain('Needs no model')
+    expect(document.querySelector('.voices')!.textContent).not.toMatch(/text model|It will also pick/)
   })
 })
 
