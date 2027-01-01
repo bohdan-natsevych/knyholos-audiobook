@@ -1139,6 +1139,74 @@ def test_failed_upload_keeps_current_source():
             raise TestFailure(f"A failed upload left files behind: {left}")
 
 
+def test_upload_strips_path_separators_and_saves_project():
+    cases = [
+        (r"dir\novel.txt", "novel.txt"),
+        (r"sub\..\evil.txt", "evil.txt"),
+        (r"C:\books\novel.txt", "novel.txt"),
+        ("C:novel.txt", "novel.txt"),
+        ("C:D:novel.txt", "novel.txt"),
+        ("../../novel.txt", "novel.txt"),
+        ("..txt", "..txt"),
+        (r"папка\книга.txt", "книга.txt"),
+    ]
+    saved_projects = []
+    try:
+        for idx, (raw_name, expected) in enumerate(cases):
+            r = upload_text(raw_name, f"Chapter One\nUpload separator test {idx}.".encode("utf-8"))
+            assert_status(r, 200, raw_name)
+            data = r.json()
+            if data["filename"] != expected or "/" in data["filename"] or "\\" in data["filename"]:
+                raise TestFailure(f"{raw_name!r}: expected filename {expected!r}, got {data['filename']!r}")
+            proj = f"{TEST_PREFIX}sep_{idx}"
+            saved_projects.append(proj)
+            s = save_project(proj, overwrite=True)
+            assert_status(s, 200, f"save after {raw_name!r}")
+            listed = listed_project(proj)
+            if not listed or listed["source_name"] != expected:
+                raise TestFailure(f"{raw_name!r}: saved project dropped source_name: {listed}")
+            if shared["local"]:
+                manifest_path = os.path.join(shared["data_dir"], "projects", proj, "manifest.json")
+                with open(manifest_path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+                expected_rel = f"uploads/{data['source_id']}/{expected}"
+                if not manifest.get("source") or manifest["source"].get("name") != expected:
+                    raise TestFailure(f"{raw_name!r}: manifest source missing or wrong: {manifest.get('source')}")
+                if manifest["source"].get("path") != expected_rel or expected_rel not in manifest.get("files", {}):
+                    raise TestFailure(f"{raw_name!r}: book missing from manifest files: {manifest.get('source')}, "
+                                      f"{list(manifest.get('files', {}))}")
+    finally:
+        for proj in saved_projects:
+            delete(f"/api/projects/{proj}")
+
+
+def test_upload_rejects_unusable_filenames():
+    before, projects = current_source_id(), get("/api/projects").json()
+    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..", "C:D:", "C:C:..", "C:D:..")
+    for raw_name in no_name:
+        r = upload_text(raw_name, b"Unusable filename.")
+        assert_status(r, 400, f"upload {raw_name!r}")
+        if r.json().get("detail") != "The uploaded file has no name.":
+            raise TestFailure(f"upload {raw_name!r}: unexpected refusal detail: {r.json()}")
+    for raw_name in ("bad\x00.txt", "bad\x01.txt", "bad\x7f.txt"):
+        r = upload_text(raw_name, b"Unusable filename.")
+        assert_status(r, 400, f"upload {raw_name!r}")
+        if "null or control character" not in r.json().get("detail", ""):
+            raise TestFailure(f"upload {raw_name!r}: unexpected refusal detail: {r.json()}")
+    body = (b'--b\r\nContent-Disposition: form-data; name="file"; filename="bad\n.txt"\r\n'
+            b'Content-Type: text/plain\r\n\r\nUnusable filename.\r\n--b--\r\n')
+    r = post("/api/upload", data=body, headers={"Content-Type": "multipart/form-data; boundary=b"})
+    assert_status(r, 400, "upload literal newline filename")
+    if "null or control character" not in r.json().get("detail", ""):
+        raise TestFailure(f"upload literal newline: unexpected refusal detail: {r.json()}")
+    if current_source_id() != before or get("/api/projects").json() != projects:
+        raise TestFailure("A refused upload changed the current book or projects")
+    if shared["local"]:
+        left = os.listdir(os.path.join(shared["data_dir"], "uploads", ".incoming"))
+        if left:
+            raise TestFailure(f"A refused upload left files behind: {left}")
+
+
 # ── Section: Project setup ──────────────────────────────────
 
 def test_upload_book():
@@ -3612,6 +3680,68 @@ def test_clone_voices_upload_and_delete():
         raise TestFailure(f"Deleted voice {voice_id} still in list")
 
 
+def test_clone_voices_upload_strips_path_separators():
+    with tempfile.TemporaryDirectory() as tmp:
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            wav_bytes = f.read()
+
+    cases = [
+        ("../../dir/voice.wav", "voice"),
+        (r"C:\voices\alice.wav", "alice"),
+        (r"voices\bob.wav", "bob"),
+        ("C:carol.wav", "carol"),
+        ("C:D:dave.wav", "dave"),
+    ]
+    created = []
+    try:
+        for raw_name, expected in cases:
+            r = post("/api/clone_voices/upload", files={"file": (raw_name, io.BytesIO(wav_bytes), "audio/wav")})
+            assert_status(r, 200, raw_name)
+            voice_id = r.json()["voice_id"]
+            created.append(voice_id)
+            entry = next((v for v in get("/api/clone_voices/list").json() if v["id"] == voice_id), None)
+            if not entry or entry["name"] != expected:
+                raise TestFailure(f"{raw_name!r}: expected voice name {expected!r}, got {entry}")
+            if ("/" in entry["name"] or "\\" in entry["name"]
+                    or not entry["filename"].startswith(f"{expected}_")):
+                raise TestFailure(f"{raw_name!r}: unexpected stored entry: {entry}")
+    finally:
+        for voice_id in created:
+            delete(f"/api/clone_voices/{voice_id}")
+
+
+def test_clone_voices_upload_rejects_unusable_filenames():
+    with tempfile.TemporaryDirectory() as tmp:
+        write_wav(os.path.join(tmp, "voice.wav"))
+        with open(os.path.join(tmp, "voice.wav"), "rb") as f:
+            wav_bytes = f.read()
+
+    before = get("/api/clone_voices/list").json()
+    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..", "C:D:", "C:C:..", "C:D:..")
+    for raw_name in no_name:
+        r = post("/api/clone_voices/upload", files={"file": (raw_name, io.BytesIO(wav_bytes), "audio/wav")})
+        assert_status(r, 400, f"clone upload {raw_name!r}")
+        if r.json().get("detail") != "The uploaded file has no name.":
+            raise TestFailure(f"clone upload {raw_name!r}: unexpected refusal detail: {r.json()}")
+    for raw_name in ("bad\x00.wav", "bad\x01.wav", "bad\x7f.wav"):
+        r = post("/api/clone_voices/upload", files={"file": (raw_name, io.BytesIO(wav_bytes), "audio/wav")})
+        assert_status(r, 400, f"clone upload {raw_name!r}")
+        if "null or control character" not in r.json().get("detail", ""):
+            raise TestFailure(f"clone upload {raw_name!r}: unexpected refusal detail: {r.json()}")
+    for raw_name in ("dir/.wav", r"dir\.wav"):
+        r = post("/api/clone_voices/upload", files={"file": (raw_name, io.BytesIO(wav_bytes), "audio/wav")})
+        assert_status(r, 400, f"clone upload {raw_name!r}")
+    body = (b'--b\r\nContent-Disposition: form-data; name="file"; filename="bad\n.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n' + wav_bytes + b'\r\n--b--\r\n')
+    r = post("/api/clone_voices/upload", data=body, headers={"Content-Type": "multipart/form-data; boundary=b"})
+    assert_status(r, 400, "clone upload literal newline filename")
+    if "null or control character" not in r.json().get("detail", ""):
+        raise TestFailure(f"clone upload literal newline: unexpected refusal detail: {r.json()}")
+    if get("/api/clone_voices/list").json() != before:
+        raise TestFailure("A refused clone voice upload changed the library")
+
+
 def test_same_name_uploads_keep_their_bytes():
     uploads = {}
     import numpy as np
@@ -3886,6 +4016,8 @@ def run_all_tests():
     run_test("upload_of_another_book_clears_the_voices", test_upload_of_another_book_clears_the_voices)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
+    run_test("upload_strips_path_separators_and_saves_project", test_upload_strips_path_separators_and_saves_project)
+    run_test("upload_rejects_unusable_filenames", test_upload_rejects_unusable_filenames)
     run_test("refused_uploads_keep_the_book", test_refused_uploads_keep_the_book)
 
     section("Project setup")
@@ -4010,6 +4142,8 @@ def run_all_tests():
     run_test("clips_that_no_engine_can_use_are_refused", test_clips_that_no_engine_can_use_are_refused)
     run_test("clone_voices_delete_404", test_clone_voices_delete_404)
     run_test("clone_voices_upload_and_delete", test_clone_voices_upload_and_delete)
+    run_test("clone_voices_upload_strips_path_separators", test_clone_voices_upload_strips_path_separators)
+    run_test("clone_voices_upload_rejects_unusable_filenames", test_clone_voices_upload_rejects_unusable_filenames)
     run_test("same_name_uploads_keep_their_bytes", test_same_name_uploads_keep_their_bytes)
     run_test("damaged_voice_libraries_are_refused", test_damaged_voice_libraries_are_refused)
     run_test("deleted_upload_keeps_playing_for_its_voice", test_deleted_upload_keeps_playing_for_its_voice)

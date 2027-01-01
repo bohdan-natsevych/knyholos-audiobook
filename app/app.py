@@ -1496,13 +1496,31 @@ def _clear_voices():
         atomic_json_write({}, VOICE_CONFIG_PATH)
 
 
+def _upload_basename(filename: str | None) -> str:
+    """The file name of an upload, without POSIX or Windows folder or drive prefixes.
+
+    On POSIX, os.path.basename keeps Windows separators and drive prefixes ("dir\\novel.txt",
+    "C:novel.txt"), which later breaks project_store._project_rel (it normalizes "\\" to "/").
+    Stripping every leading "<char>:" prefix also keeps Windows os.path.join inside the target
+    folder (ntpath.splitdrive treats any second-character colon as a drive prefix).
+    """
+    if not filename:
+        raise HTTPException(status_code=400, detail="The uploaded file has no name.")
+    if any(unicodedata.category(ch) == "Cc" for ch in filename):
+        raise HTTPException(status_code=400, detail="The uploaded file name contains a null or control character.")
+    name = posixpath.basename(filename.replace("\\", "/"))
+    while len(name) >= 2 and name[1] == ":":
+        name = name[2:]
+    if not name.strip(" ."):
+        raise HTTPException(status_code=400, detail="The uploaded file has no name.")
+    return name
+
+
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
     _require_project_ready()
     _require_project_idle()
-    name = os.path.basename(file.filename)
-    if name in ("", ".", ".."):
-        raise HTTPException(status_code=400, detail="The uploaded file has no name.")
+    name = _upload_basename(file.filename)
     # CLAUDE CODE: Not splitext for these two: a name such as ".epub" has no extension to it.
     ext = next((e for e in (".epub", ".txt") if name.lower().endswith(e)), os.path.splitext(name)[1])
     stored_name = name[:-len(ext)] + ".txt" if ext == ".epub" else name
@@ -2886,11 +2904,12 @@ async def clone_voices_list():
 async def clone_voices_upload(file: UploadFile = File(...)):
     """Upload an audio file for voice cloning; it is recorded as speech in the book's language. One that the
     engine of clone voices cannot use is refused; what it says is asked for when a voice gets it."""
-    ext = os.path.splitext(file.filename)[1].lower()
+    name = _upload_basename(file.filename)
+    base_name, ext = os.path.splitext(name)
+    ext = ext.lower()
     if ext not in ALLOWED_AUDIO_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported format. Use: {', '.join(ALLOWED_AUDIO_EXTS)}")
 
-    base_name = os.path.splitext(file.filename)[0]
     safe_name = project_store.sanitize_name(base_name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid filename")
