@@ -4,7 +4,7 @@
   import { send } from '../../../lib/api/client'
   import { clipUrl } from '../../../lib/logic/clips'
   import type { Row } from '../../../lib/logic/voiceRows'
-  import { library, originText, savedSound, type Saved } from '../../../lib/state/library.svelte'
+  import { library, originText, savedName, savedSound, type Saved } from '../../../lib/state/library.svelte'
   import type { Change } from './change'
   import Take from './Take.svelte'
 
@@ -50,12 +50,12 @@
 
 <div class="list">
   {#each library.entries as entry (savedSound(entry))}
-    <Take track={track(entry)} name={entry.name} title={entry.name} note={originText(entry)}>
+    <Take track={track(entry)} name={savedName(entry)} title={savedName(entry)} note={originText(entry)}>
       <label class="use">
         <input
           type="radio"
           name="saved-voice"
-          aria-label="Use {entry.name}"
+          aria-label="Use {savedName(entry)}"
           checked={selected === entry}
           onchange={() => pick(entry)}
         />Use

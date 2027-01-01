@@ -15,6 +15,7 @@
   import Question from './lib/ui/Question.svelte'
   import Book from './screens/book/Book.svelte'
   import OldPage from './screens/OldPage.svelte'
+  import SavedVoices from './screens/saved-voices/SavedVoices.svelte'
   import Script from './screens/script/Script.svelte'
   import Voices from './screens/voices/Voices.svelte'
 
@@ -57,6 +58,8 @@
           />
         {:else if route.screen === 'voices'}<Voices />
         {:else}<OldPage />{/if}
+      {:else if route.screen === 'saved-voices'}
+        <SavedVoices />
       {:else}
         <OldPage />
       {/if}

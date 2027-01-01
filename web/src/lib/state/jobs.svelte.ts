@@ -16,6 +16,7 @@ class Jobs {
   stopping = new SvelteSet<string>()
   private ends = $state.raw<Partial<Record<Kind, Job>>>({})
   private dismissed = $state(localStorage.getItem(DISMISSED))
+  told = $state<string | null>(null) // what the page says itself, in the place of the work that ended
   private starting = false
   private listeners = new Set<(job: Job) => void>()
 
@@ -29,11 +30,12 @@ class Jobs {
 
   // How the last work ended, until its card is closed.
   ended: Job | null = $derived.by(() => {
-    if (this.shown) return null
+    if (this.shown || this.told) return null
     let last: Job | null = null
     for (const job of Object.values(this.ends)) {
       if (job.kind === 'clip_check' || job.kind === 'lora_training') continue
       if (job.kind === 'line' && job.state === 'succeeded') continue
+      if (job.kind === 'voices' && job.state === 'succeeded' && job.outputs.audio_url) continue // a sample of the Designer
       if (!last || (job.finished_at ?? 0) > (last.finished_at ?? 0)) last = job
     }
     return last && last.id !== this.dismissed ? last : null
@@ -45,6 +47,7 @@ class Jobs {
     const now = new Set(reply.active.map(job => job.id))
     this.active = reply.active
     this.ends = reply.ended
+    if (reply.active.length) this.told = null
     work.kinds = reply.active.map(job => job.kind)
     const over = before.filter(id => !now.has(id))
     for (const id of this.stopping) if (!now.has(id)) this.stopping.delete(id)
@@ -59,7 +62,17 @@ class Jobs {
     }
   }
 
+  // Say how something of the page ended, until it is closed or work starts.
+  tell(text: string): void {
+    this.dismiss()
+    this.told = text
+  }
+
   dismiss(): void {
+    if (this.told) {
+      this.told = null
+      return
+    }
     const job = this.ended
     if (!job) return
     localStorage.setItem(DISMISSED, job.id)
@@ -72,6 +85,7 @@ class Jobs {
     this.starting = true
     try {
       const reply = await send<StartReply>('POST', path, body)
+      this.told = null
       this.dismiss()
       await this.refresh().catch(() => {}) // the poll asks again
       return reply

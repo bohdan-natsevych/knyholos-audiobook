@@ -4,7 +4,7 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { num } from '../../lib/logic/numbers'
   import { describeAgainQuestion, makeAllQuestion } from '../../lib/logic/voiceQuestions'
-  import { openingSample, own, phaseOf, type Row } from '../../lib/logic/voiceRows'
+  import { openingSample, own, phaseOf, trackOf, type Row } from '../../lib/logic/voiceRows'
   import { planNote, waits } from '../../lib/logic/work'
   import { checks } from '../../lib/state/checks.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
@@ -20,6 +20,7 @@
   import AgainMenu from './AgainMenu.svelte'
   import ChooseAgain from './ChooseAgain.svelte'
   import EditPanel from './edit/EditPanel.svelte'
+  import OneByOne from './OneByOne.svelte'
   import VoiceRow from './VoiceRow.svelte'
   import VoiceStages from './VoiceStages.svelte'
 
@@ -52,6 +53,7 @@
   const choosing = $derived(voicesView.mode === 'choose')
   const ticked = $derived(eligible.filter(row => chosen.has(row.label)))
   const editing = $derived(rows.find(row => row.label === voicesView.edit))
+  const hearable = $derived(owners.filter(row => trackOf(row)))
   const again = $derived([
     {
       title: 'Choose voices to make again',
@@ -132,6 +134,15 @@
   })
 </script>
 
+{#if voicesView.mode === 'one' && hearable.length}
+  <OneByOne
+    rows={hearable}
+    onedit={row => {
+      voicesView.mode = 'list'
+      open(row)
+    }}
+  />
+{:else}
 <div class="voices">
   <div class="main">
     <header>
@@ -196,6 +207,7 @@
     <EditPanel row={editing} onclose={() => void voicesView.close()} />
   {/if}
 </div>
+{/if}
 
 <style>
   .voices {

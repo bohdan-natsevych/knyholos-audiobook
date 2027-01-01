@@ -15,7 +15,12 @@
   })
 </script>
 
-{#if job}
+{#if jobs.told}
+  <section role="status">
+    <strong>{jobs.told}</strong>
+    <button type="button" aria-label="Hide this message" onclick={() => jobs.dismiss()}><Icon name="close" /></button>
+  </section>
+{:else if job}
   <section role="status" class={{ bad: job.state === 'failed' }}>
     <strong>{text}</strong>
     {#if job.state === 'failed'}<Button onclick={() => (log.open = true)}>Show log</Button>{/if}

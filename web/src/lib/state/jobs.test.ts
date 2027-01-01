@@ -60,6 +60,26 @@ describe('jobs', () => {
     expect(jobs.ended).toBeNull()
   })
 
+  it('shows no card for a sample that was made', async () => {
+    const sample = job({ id: 's', kind: 'voices', state: 'succeeded', outputs: { audio_url: '/x.wav' }, finished_at: 20 })
+    fakeApi({ 'GET /api/jobs': reply({ ended: { voices: sample } }) })
+    await jobs.refresh()
+    expect(jobs.ended).toBeNull()
+  })
+
+  it('has what the page says itself until it is closed or work starts', async () => {
+    const api = fakeApi({ 'GET /api/jobs': reply({ ended: { merge: job({ id: 'm', kind: 'merge', state: 'succeeded', finished_at: 1 }) } }) })
+    await jobs.refresh()
+    jobs.tell('All 3 voices are heard.')
+    expect([jobs.told, jobs.ended]).toEqual(['All 3 voices are heard.', null])
+    jobs.dismiss()
+    expect([jobs.told, jobs.ended]).toEqual([null, null]) // what ended before it stays closed
+    jobs.tell('All 3 voices are heard.')
+    api.replies['GET /api/jobs'] = reply({ active: [job()] })
+    await jobs.refresh()
+    expect(jobs.told).toBeNull()
+  })
+
   it('shows no ended work while work runs', async () => {
     fakeApi({ 'GET /api/jobs': reply({ active: [job()], ended: { merge: job({ id: 'm', kind: 'merge', state: 'succeeded' }) } }) })
     await jobs.refresh()

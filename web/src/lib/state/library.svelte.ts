@@ -1,6 +1,7 @@
 // The two libraries of saved voices, which every book can use.
 import { get, send } from '../api/client'
 import type { LibraryEntry } from '../api/types'
+import { displayName } from '../logic/names'
 import { notices } from './notices.svelte'
 import { player } from './player.svelte'
 import { project } from './project.svelte'
@@ -21,6 +22,9 @@ const KINDS = {
   designed: { api: '/api/voice_design', folder: 'designed_voices' },
   recording: { api: '/api/clone_voices', folder: 'clone_voices' },
 }
+
+// A voice that persona generation made has the label of its speaker as its name.
+export const savedName = (entry: Saved): string => (entry.from === 'you' ? entry.name : displayName(entry.name))
 
 // Where a saved voice is from, as a list of them says it.
 export const originText = (entry: Saved): string => {

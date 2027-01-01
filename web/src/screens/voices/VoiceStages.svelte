@@ -62,7 +62,7 @@
 
 <Card class="voice-stages" aria-label="Making the voices">
   <Stages {stages}>
-    {#if phase === 'listen'}
+    {#if phase === 'listen' && owners.some(row => row.clip)}
       <Button onclick={onlisten}>Listen one by one</Button>
     {:else if !working && phase === 'describe' && writeIt}
       <Button kind="primary" onclick={onwrite}>Write it</Button>

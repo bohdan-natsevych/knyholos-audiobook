@@ -1,6 +1,7 @@
 // What App needs in a test: a reply for every request that it makes, and stores that are new.
 import { connection } from '../lib/state/connection.svelte'
 import { reset as checks } from '../lib/state/checks.svelte'
+import { reset as designer } from '../lib/state/designer.svelte'
 import { reset as files } from '../lib/state/files.svelte'
 import { reset as heard } from '../lib/state/heard.svelte'
 import { reset as jobs } from '../lib/state/jobs.svelte'
@@ -32,7 +33,7 @@ export function resetAll(): void {
   media.sound = null
   for (const reset of [
     checks, files, heard, jobs, library, lines, live, log, models, notices, player, project, questions, reader, revisions, route, scriptChecks,
-    settings, voiceDraft, voices, voicesView,
+    settings, voiceDraft, voices, voicesView, designer,
   ])
     reset()
 }
@@ -51,6 +52,8 @@ export const everything = (change: Record<string, unknown> = {}): Record<string,
   'GET /api/exports': { final: {}, preview: {}, folder: null, can_open_folder: false },
   'GET /api/script/live': liveReply(),
   'GET /api/projects': [],
+  'GET /api/voice_design/list': [],
+  'GET /api/clone_voices/list': [],
   'GET /api/text_check': { source_id: 'abc', checked_at: '', discrepancies: [], unresolved: 0, fallback_lines: 0, fallback_rows: [] },
   'GET /api/speaker_checks': { available: true, flags: [] },
   'GET /api/script/review_changes': { speakers: {} },
