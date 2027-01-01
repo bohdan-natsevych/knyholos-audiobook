@@ -33,6 +33,32 @@ it('stays where the reader scrolled', async () => {
   delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
 })
 
+it('follows each run from its start, also after the book was scrolled before', async () => {
+  const scroll = vi.fn()
+  HTMLElement.prototype.scrollTo = scroll
+  project.book = book()
+  live.reply = liveReply()
+  render(BookText)
+  const text = screen.getByRole('region', { name: 'The text of the book' })
+  await fireEvent.wheel(text)
+  live.reply = liveReply({ stage: 'guide' })
+  await settle()
+  await fireEvent.wheel(text)
+  live.reply = liveReply({ stage: 'lines', book: [0, 6], parts: { done: 1, total: 4 } })
+  await settle()
+  expect(scroll).toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: 'Back to the current place' })).toBeNull()
+
+  await fireEvent.wheel(text) // stays there in this run only
+  live.reply = liveReply({ parts: { done: 1, total: 4 } })
+  await settle()
+  scroll.mockClear()
+  live.reply = liveReply({ stage: 'lines', book: [14, 24], parts: { done: 2, total: 4 } })
+  await settle()
+  expect(scroll).toHaveBeenCalled()
+  delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
+})
+
 it('marks a passage of several paragraphs as one block', async () => {
   project.book = book()
   live.reply = liveReply({ stage: 'lines', book: [0, 24], parts: { done: 1, total: 4 } })

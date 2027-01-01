@@ -23,8 +23,12 @@
   )
   const lang = $derived(settings.config?.language === 'English' ? 'en' : 'ru')
 
-  let following = $state(true)
+  let following = $state(true) // until the reader scrolls, in each run anew
   let view = $state<VirtualList<Piece>>()
+
+  $effect(() => {
+    if (!stage) following = true
+  })
 
   $effect(() => {
     const index = at
@@ -48,7 +52,7 @@
     estimate={58}
     startAt={90}
     label="The text of the book"
-    onuserscroll={() => (following = false)}
+    onuserscroll={() => place && (following = false)}
   >
     {#snippet row(piece: Piece, i: number)}
       {const now = $derived(!!place && i >= place.first && i <= place.last)}
