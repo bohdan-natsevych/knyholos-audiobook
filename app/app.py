@@ -32,7 +32,7 @@ import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
                    load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
-                   read_voices, save_narration, source_id, usable_lines)
+                   read_progress_line, read_voices, save_narration, source_id, usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -984,6 +984,9 @@ def run_process(command: List[str], job: jobs.Job, after=None, check=None, befor
     log_file, errors, log_errors = None, [], []
 
     def log_line(message):
+        if progress := read_progress_line(message):
+            job.report(**progress)
+            return
         job.log(message)
         if log_file:
             log_file.write(_log_line(message))
@@ -2368,6 +2371,7 @@ def _start_batch(background_tasks: BackgroundTasks, start: str, request: BatchGe
     def render(job, results):
         def progress(results, total):
             done, failed, left_out = (len(results[key]) for key in ("completed", "failed", "invalidated"))
+            job.report("record", done + failed + left_out, total)
             job.log(f"Progress: {done + failed + left_out}/{total} ({done} done, {failed} failed"
                     + (f", {left_out} changed meanwhile)" if left_out else ")"))
 

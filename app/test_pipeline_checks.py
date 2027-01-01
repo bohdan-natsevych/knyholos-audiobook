@@ -53,6 +53,7 @@ import soundfile as sf
 from num2words import num2words
 from pydub import AudioSegment
 
+import activity
 import book_structure
 import character_guide
 import clip_check
@@ -1899,6 +1900,12 @@ class ScriptGenerationTests(unittest.TestCase):
     MISPRINT = ("Они шли священным и одобренным путями, пока над крепостью не стих ветер. Стражи молча стояли у ворот "
                 "и смотрели на пустую дорогу, а за их спинами догорал старый город.")
 
+    def test_the_run_tells_its_progress(self):
+        items = [("text", "Alpha one goes here."), ("text", "Beta two goes here.")]
+        client = FakeClient(lambda messages: (json.dumps(_entries(_source(messages))), "stop"))
+        _, output = self.script_run(client, items)
+        self.assertEqual(progress_marks(output), [{"step": "lines", "done": n, "total": 2} for n in range(3)])
+
     def test_a_corrected_misprint_is_put_back_without_another_reply(self):
         items = [("text", self.MISPRINT), ("text", "Beta two goes here.")]
 
@@ -3412,6 +3419,15 @@ class CharacterGuideTests(unittest.TestCase):
                 character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args, max_retries=0)
         self.assertFalse(os.path.exists(path))
 
+    def test_the_guide_tells_its_progress(self):
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        client = FakeClient(lambda messages: (_guide_reply({"label": "ANNA"}), "stop"))
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()) as out:
+            # A section can be 2000 characters over its share, so each block has more than that.
+            character_guide.build_character_guide(client, "m", "id", ("Some text. " * 200 + "\n\n") * 3,
+                                                  generate_script.split_into_chunks, 1000, 8192, "English")
+        self.assertEqual(progress_marks(out.getvalue()), [{"step": "guide", "done": n, "total": 3} for n in (1, 2, 3)])
+
     def test_the_guide_is_read_with_the_settings_of_the_script(self):
         root = _fresh_data_dir(self)
         book, config = os.path.join(root, "book.txt"), os.path.join(root, "config.json")
@@ -4796,6 +4812,11 @@ class ReviewRunTests(unittest.TestCase):
 
     def lines(self, batch):
         return self.LINES[2 * batch - 2:2 * batch]
+
+    def test_the_run_tells_its_progress(self):
+        code, output = self.review(self.lines)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(progress_marks(output), [{"step": "review", "done": n, "total": 3} for n in (1, 2, 3)])
 
     def shown(self, prompts):
         """The entries that the newest of the prompts asks to review."""
@@ -6378,9 +6399,63 @@ class TaskLogTests(unittest.TestCase):
                         "failed", error if name == "raised" else "the step failed"))
 
 
+def progress_marks(output):
+    """The progress that a stage script printed (utils.report_progress)."""
+    return [mark for line in output.splitlines() if (mark := utils.read_progress_line(line))]
+
+
+class ActivityTests(unittest.TestCase):
+    def test_who_asks_again_gets_only_what_is_new(self):
+        log = activity.Activity()
+        log.add("You", "a")
+        log.add("Work", "b")
+        first = log.since(0)
+        self.assertEqual([(e["n"], e["who"], e["text"]) for e in first["entries"]], [(1, "You", "a"), (2, "Work", "b")])
+        self.assertRegex(first["entries"][0]["time"], r"^\d\d:\d\d:\d\d$")
+        self.assertEqual(log.since(first["last"]), {"last": 2, "entries": []})
+        log.add("Models", "c")
+        self.assertEqual([e["text"] for e in log.since(2)["entries"]], ["c"])
+        self.assertEqual(len(log.since(99)["entries"]), 3)      # the app was started again: its numbers begin anew
+
+    def test_it_keeps_the_last_ones(self):
+        log = activity.Activity()
+        for n in range(activity.KEPT + 5):
+            log.add("Work", str(n))
+        self.assertEqual((len(log.since(0)["entries"]), log.since(0)["entries"][0]["n"]), (activity.KEPT, 6))
+
+
 class JobTests(unittest.TestCase):
     def setUp(self):
         self.jobs = jobs.JobRegistry()
+
+    def test_a_process_tells_its_progress_beside_its_log(self):
+        import app
+        job = self.jobs.reserve("script")
+        code = "import utils; print('a'); utils.report_progress('lines', 5, 51); print('b')"
+        with mock.patch.object(app, "TASK_LOGS_DIR", tempfile.mkdtemp()):
+            self.jobs.run(job, functools.partial(app.run_process, [sys.executable, "-c", code]))
+        self.assertEqual(job.progress, {"step": "lines", "done": 5, "total": 51})
+        self.assertIn("a", job.logs)
+        self.assertFalse([line for line in job.logs if "@@" in line])
+        self.assertEqual(job.summary()["title"], "Making the script")
+
+    def test_the_overview_has_no_logs(self):
+        registry = jobs.JobRegistry()
+        ended = registry.reserve("merge")
+        registry.start(ended)
+        registry.finish(ended, "succeeded")
+        running = registry.reserve("line", "u1")
+        overview = registry.overview()
+        self.assertEqual([j["id"] for j in overview["active"]], [running.id])
+        self.assertEqual({k: j["id"] for k, j in overview["ended"].items()}, {"merge": ended.id})
+        self.assertNotIn("logs", overview["active"][0])
+
+    def test_a_new_job_tells_its_log_to_the_listener_of_the_registry(self):
+        said = []
+        job = jobs.JobRegistry(lambda who, text: said.append((who, text))).reserve("merge")
+        job.log("a")
+        job.log("b", "Models")
+        self.assertEqual(said, [("Work", "a"), ("Models", "b")])
 
     def test_the_api_tests_take_no_other_end_for_success(self):
         import requests
@@ -13734,6 +13809,10 @@ class ProjectApiTests(ProjectAppCase):
                                  (state, error, {} if without is None else {"without_voice": without}), job.logs)
                 self.assertEqual(any("completed successfully" in line for line in job.logs), state == "succeeded")
 
+    def test_a_render_tells_its_progress(self):
+        self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
+        self.assertEqual(self.pm.jobs.latest("audio").progress, {"step": "record", "done": 2, "total": 2})
+
     def test_an_encoder_that_writes_no_file_is_no_merge(self):
         self.request("POST", "/api/generate_batch", dict(self.batch([0, 1])))
         for url in ("/api/merge", "/api/merge_m4b"):
@@ -19859,6 +19938,16 @@ class PersonaStageTests(ProjectAppCase):
     def edit_line(self, speaker, text):
         line = next(c for c in self.pm.load_chunks() if c["speaker"] == speaker)
         self.pm.update_chunk(line["uid"], {"text": text})
+
+    def test_the_run_tells_its_progress(self):
+        run = self.run_personas(self.ADVANCED)
+        self.assertEqual(run.code, 0, run.output)
+        marks = progress_marks(run.output)
+        for step, total in (("discovery", 1), ("descriptions", 3), ("voices", 3)):
+            done = [mark["done"] for mark in marks if mark["step"] == step]
+            self.assertEqual((done, sorted(done), {mark["total"] for mark in marks if mark["step"] == step}),
+                             (done, done, {total}), step)
+            self.assertEqual(done[-1:], [total], step)
 
     def test_compile_then_design_makes_no_llm_call(self):
         self.assertEqual(self.status(), {"stage": "none", "speakers": [], "lines_current": False,

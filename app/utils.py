@@ -523,3 +523,24 @@ def load_speaker_lines(root_dir):
 def audio_duration_seconds(path):
     import soundfile as sf
     return sf.info(path).duration
+
+
+PROGRESS_MARK = "@@progress "
+
+
+def report_progress(step: str, done: int, total: int, **more) -> None:
+    """Say on stdout how far a stage process is. The app keeps it as the progress of its job (jobs.Job.report) and not
+    as a line of its log."""
+    progress = {"step": step, "done": done, "total": total, **more}
+    print(PROGRESS_MARK + json.dumps(progress, separators=(",", ":")), flush=True)
+
+
+def read_progress_line(line: str) -> dict | None:
+    """What report_progress printed on this line; None for any other line."""
+    if not line.startswith(PROGRESS_MARK):
+        return None
+    try:
+        progress = json.loads(line[len(PROGRESS_MARK):])
+    except ValueError:
+        return None
+    return progress if isinstance(progress, dict) and {"step", "done", "total"} <= progress.keys() else None

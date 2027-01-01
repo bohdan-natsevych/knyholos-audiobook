@@ -20,8 +20,8 @@ from script_stages import SCRIPT_SOURCES
 from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, chat_request, clear_lines_or_exit,
-                   fix_mixed_script_speakers, get_speaker, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
-                   source_id, without_thinking)
+                   fix_mixed_script_speakers, get_speaker, lines_lock, read_book, read_json_object, read_or_exit,
+                   report_progress, save_narration, source_id, without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -799,6 +799,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
 
         chunk_num = sum(1 for kind, _ in items[:completed_items] if kind == "text")
         numerals = chapter_numerals(items)
+        report_progress("lines", completed_items, len(items))
         for n, (kind, value) in enumerate(items[completed_items:], completed_items):
             if kind == "text":
                 chunk_num += 1
@@ -809,6 +810,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
                 all_entries.append(structure_entry(kind, value, chapter_numeral=n in numerals))
             completed_items += 1
             save_progress()
+            report_progress("lines", completed_items, len(items))
     except LLMCallError as e:
         saved = save_progress()
         print(f"Validation stats: {json.dumps(stats)}")

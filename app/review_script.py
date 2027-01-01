@@ -18,7 +18,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_differences, word_spans, words, words_beyond)
 from utils import (atomic_json_write, chat_request, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker,
-                   lines_lock, multi_voice_or_exit, read_or_exit, read_voices, save_narration)
+                   lines_lock, multi_voice_or_exit, read_or_exit, read_voices, report_progress, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
 from script_stages import REVIEW_RESULT, SCRIPT_SOURCES, digest, script_digest
@@ -738,6 +738,7 @@ def main():
                     stats[name] += batch_stats[name]
                 may_save = True
             saved = save_progress()
+            report_progress("review", len(results) + len(finished), total_batches)
     if failure:
         print(f"Validation stats: {json.dumps(stats)}")
         _stop_for_unavailable_llm(failure[0], total_batches, failure[1], len(results) + 1 if saved else None)

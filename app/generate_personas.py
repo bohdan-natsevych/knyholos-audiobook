@@ -19,7 +19,7 @@ import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, chat_request, file_lock, get_speaker,
-                   multi_voice_or_exit, read_narration, read_or_exit, read_voices)
+                   multi_voice_or_exit, read_narration, read_or_exit, read_voices, report_progress)
 from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from jobs import stage_run
@@ -919,6 +919,7 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
 
         discovery["batches_done"] = batch_number
         checkpoint()
+        report_progress("discovery", batch_number, len(batches))
 
     # CLAUDE CODE: In one step with the next checkpoint: without it the run goes on from the last batch.
     discovery.update(done=[*discovery["done"], *selected_speakers], speakers=[], batches_done=0)
@@ -1215,8 +1216,11 @@ def main():
             print("Discovery done. Run Generate Personas (Advanced) again to compile the personas and design their voices.")
             return
 
-        for speaker in selected_speakers:
+        described = by_llm(selected_speakers)
+        for number, speaker in enumerate(selected_speakers):
             lines_of_speaker = samples[speaker]
+            if not stop_after:
+                report_progress("voices", number, len(selected_speakers))
             try:
                 if speaker in to_compile:
                     print(f"Compiling persona for: {speaker} ({len(lines_of_speaker)} lines)")
@@ -1228,6 +1232,7 @@ def main():
                                                        model_name, max_tokens, persona_system, persona_user, guide)
                     progress["compiled"][speaker] = persona
                     checkpoint()
+                    report_progress("descriptions", sum(s in progress["compiled"] for s in described), len(described))
                     time.sleep(0.5)
                 if stop_after == "compile":
                     continue
@@ -1270,6 +1275,8 @@ def main():
             except Exception as e:
                 failed.append(speaker)
                 print(f"Unhandled error for {speaker}: {e}")
+        if not stop_after:
+            report_progress("voices", len(selected_speakers), len(selected_speakers))
     except LLMUnavailableError as e:
         checkpoint(done=False)
         print(f"\nError: LLM API unavailable: {e}")

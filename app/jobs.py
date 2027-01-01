@@ -26,20 +26,21 @@ logger = logging.getLogger("KnyholosUI")
 class Kind:
     task: str       # the name of the job's task in GET /api/status/{task}
     running: str    # what is said while one runs
+    title: str      # what the page calls the work
 
 
 KINDS = {
-    "script": Kind("script", "script generation is running"),
-    "review": Kind("review", "script review is running"),
-    "persona": Kind("persona", "persona generation is running"),
-    "render": Kind("audio", "audio rendering is running"),
-    "check_clips": Kind("audio", "a check of the rendered clips is running"),
-    "merge": Kind("audio", "merging is running"),
-    "audacity_export": Kind("audacity_export", "Audacity export is running"),
-    "m4b_export": Kind("m4b_export", "M4B export is running"),
-    "line": Kind("line", "a line is being rendered or checked"),     # its scope is the line's uid
-    "clip_check": Kind("clip_check", "clips are being checked"),    # the clips that wait for ClipChecker
-    "lora_training": Kind("lora_training", "LoRA training is running"),
+    "script": Kind("script", "script generation is running", "Making the script"),
+    "review": Kind("review", "script review is running", "Checking the speakers"),
+    "persona": Kind("persona", "persona generation is running", "Describing the voices"),
+    "render": Kind("audio", "audio rendering is running", "Recording the lines"),
+    "check_clips": Kind("audio", "a check of the rendered clips is running", "Checking the recordings"),
+    "merge": Kind("audio", "merging is running", "Making the MP3"),
+    "audacity_export": Kind("audacity_export", "Audacity export is running", "Making the Audacity tracks"),
+    "m4b_export": Kind("m4b_export", "M4B export is running", "Making the audiobook"),
+    "line": Kind("line", "a line is being rendered or checked", "Recording one line"),     # its scope is the line's uid
+    "clip_check": Kind("clip_check", "clips are being checked", "Checking recordings"),    # the clips that wait for ClipChecker
+    "lora_training": Kind("lora_training", "LoRA training is running", "LoRA training"),
 }
 TASKS = {kind.task for kind in KINDS.values()}
 STAGES = ("script", "review", "persona")
@@ -113,6 +114,7 @@ class Job:
     from_earlier_app: bool = False      # it was started before this app (running_stage)
     # What model_manager does for it: {"needs", "closes", "opens", "why", "state"}, None when it needs no model.
     models: dict | None = None
+    progress: dict | None = None        # {"step", "done", "total", ...}: how far the work is (report)
     listener: Callable[[str, str], None] | None = None      # gets (who, message) of each line of the log
 
     @property
@@ -132,11 +134,21 @@ class Job:
         if self.listener:
             self.listener(who, message)
 
-    def summary(self) -> dict:
-        """The job as the API returns it. `quiet_seconds`: how long ago it was accepted, started or wrote to its log."""
-        return {"id": self.id, "kind": self.kind, "scope": self.scope, "state": self.state, "error": self.error,
-                "outputs": self.outputs, "logs": list(self.logs), "started_at": self.started_at,
-                "finished_at": self.finished_at, "quiet_seconds": max(0, time.time() - self.last_sign)}
+    def report(self, step: str, done: int, total: int, **more):
+        """How far the work is: `done` of `total` of the step `step`."""
+        self.last_sign = time.time()
+        self.progress = {"step": step, "done": done, "total": total, **more}
+
+    def summary(self, logs: bool = True) -> dict:
+        """The job as the API returns it. `quiet_seconds`: how long ago it was accepted, started, wrote to its log or
+        reported its progress."""
+        summary = {"id": self.id, "kind": self.kind, "scope": self.scope, "title": KINDS[self.kind].title,
+                   "state": self.state, "error": self.error, "outputs": self.outputs, "progress": self.progress,
+                   "models": self.models, "started_at": self.started_at, "finished_at": self.finished_at,
+                   "quiet_seconds": max(0, time.time() - self.last_sign)}
+        if logs:
+            summary["logs"] = list(self.logs)
+        return summary
 
 
 class JobConflict(Exception):
@@ -150,9 +162,11 @@ class JobRegistry:
     """All jobs of one project. Only in memory: work that threads do ends with the app, and a stage process that
     goes on is found by running_stage."""
 
-    def __init__(self):
+    def __init__(self, listener: Callable[[str, str], None] | None = None):
+        """`listener`: gets (who, message) of each line that a job of this registry logs."""
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}     # in the order of their acceptance
+        self._listener = listener
 
     def reserve(self, kind: str, scope: str = "project") -> Job:
         """A new job, which excludes others from now on, before it has started. Raises JobConflict."""
@@ -167,6 +181,7 @@ class JobRegistry:
                                  from_earlier_app=from_earlier_app))
 
     def _add(self, job: Job) -> Job:
+        job.listener = self._listener
         self._jobs[job.id] = job
         latest = {KINDS[j.kind].task: j for j in self._jobs.values()}
         ended = [j for j in self._jobs.values() if not j.active and latest[KINDS[j.kind].task] is not j]
@@ -236,6 +251,13 @@ class JobRegistry:
         """A job of one of `kinds` (default: of any) that has not ended, the oldest."""
         with self._lock:
             return next((job for job in self._jobs.values() if job.active and (not kinds or job.kind in kinds)), None)
+
+    def overview(self) -> dict:
+        """{"active": the jobs that have not ended, "ended": {kind: the one of it that ended last}}, without logs."""
+        with self._lock:
+            ended = sorted((job for job in self._jobs.values() if not job.active), key=lambda job: job.finished_at)
+            return {"active": [job.summary(logs=False) for job in self._jobs.values() if job.active],
+                    "ended": {job.kind: job.summary(logs=False) for job in ended}}
 
     def cancel(self, job_id: str) -> bool:
         """Ask the job to stop; False when there is none or it has ended. Its owner ends it."""

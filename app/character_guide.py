@@ -24,7 +24,7 @@ import re
 from paths import data_path
 from script_check import located_words, words
 from speaker_names import label_text, same_spelling, spelling_key
-from utils import ProjectFileError, atomic_json_write, chat_request, read_json_object, without_thinking
+from utils import ProjectFileError, atomic_json_write, chat_request, read_json_object, report_progress, without_thinking
 
 GUIDE_PATH = data_path("character_guide.json")
 
@@ -395,6 +395,7 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
         print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
               f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
         _save_progress(source_id, fingerprint, i, len(sections), guide)
+        report_progress("guide", i, len(sections))
 
     print(f"Character guide: {len(guide)} characters: {', '.join(e['label'] for e in guide)}")
     return guide
