@@ -7862,6 +7862,57 @@ class SpokenFormTests(unittest.TestCase):
                           "Doctor Brown met Mister Grey at noon after a long and very difficult journey home.",
                           "English", "misses words")
 
+    def test_quoted_and_dash_led_stammers(self):
+        # Quoted, bracketed, ellipsis- and dash-led stammers unstammer like bare ones and keep their punctuation.
+        for token, expected in (
+                ("No-o-o!", "No!"),
+                ("“No-o-o!”", "“No!”"),
+                ('"N-n-no!"', '"no!"'),
+                ('"D-don\'t!"', '"don\'t!"'),
+                ("“D-don’t!”", "“don’t!”"),
+                ("‘W-what?’", "‘what?’"),
+                ("—W-wait!", "—wait!"),
+                ("(W-wait!)", "(wait!)"),
+                ("…N-no!", "…no!"),
+                ("«Н-нет,", "«нет,"),
+                ("«О-о-ох!»", "«ох!»"),
+                ("«О-о-о!»", "«О!»"),
+                ("«Не-е-ет!»", "«Нет!»"),
+                ("—Н-нет!", "—нет!"),
+                ("-Н-нет!", "-нет!"),
+                ("“No\u2010o\u2011o!”", "“No!”")):
+            with self.subTest(token=token):
+                self.assertEqual(spoken_forms.unstammered(token), expected)
+        for token in (
+                "mother-in-law", "“mother-in-law”", "self-aware", "well-known",
+                "“re-enter”", "“co-op”",
+                "«что-то»", "«кто-нибудь»", "«из-за»", "«по-русски»", "«кое-как»",
+                "--foo", "-a", "A-B-C", "A-B", "A-A1", "“A-A1”", "N-N/A", "1-12", "a-a_b", "No-o\n-o", "", "---"):
+            with self.subTest(unchanged=token):
+                self.assertEqual(spoken_forms.unstammered(token), token)
+        for language, line, heard in (
+                ("English", "“No-o-o!”", "No"),
+                ("English", '"N-n-no!"', "No"),
+                ("English", '"D-don\'t!"', "Don't"),
+                ("English", "‘W-what?’", "What?"),
+                ("English", "—W-wait!", "Wait!"),
+                ("English", "(W-wait!)", "Wait!"),
+                ("English", "“Twenty-y-y!” Two men walked in.", "Twenty! Two men walked in."),
+                ("Russian", "«Н-нет, прошу!»", "Нет, прошу!"),
+                ("Russian", "«О-о-ох!»", "Ох!"),
+                ("Russian", "—Н-нет!", "Нет!"),
+                ("Russian", "«Не-е-ет!»", "Нет!")):
+            with self.subTest(language=language, line=line):
+                self.assertIsNone(clip_check.judge(line, heard, language, True))
+        self.assertIsNone(clip_check.judge(
+            "He stood up and shouted, “No-o-o!”", "He stood up and shouted no", "English", False))
+        for language, line, heard in (
+                ("English", "“No-o-o!”", "Yes"),
+                ("English", '"D-don\'t go there!"', "Go there!"),
+                ("Russian", "«Н-нет, прошу!»", "Прошу!")):
+            with self.subTest(rejected=line, heard=heard):
+                self.assertIsNotNone(clip_check.judge(line, heard, language, True))
+
 
 class ClipSampleTests(unittest.TestCase):
     """Real Drama 3 clips of sentences of our own (test_data/checks/README.txt): the whole clip passes, the clip cut

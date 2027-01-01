@@ -1173,16 +1173,19 @@ def _says_glued(num, heard, lang):
 
 
 def unstammered(token):
-    """A word with a stammer or a drawn sound joined ("Н-нет", "Не-е-ет", "d-don't", "No-o-o"): a first part that
-    begins the next one, and parts of one letter that repeat the last letter before them, are left out."""
-    parts = re.split(r"[-\u2010\u2011]", token)
-    if len(parts) < 2 or not all(re.fullmatch(r"[^\W\d_]+['\u2019]?[^\W\d_]*[^\w]*", p) for p in parts[:-1]):
+    """A word with a stammer or a drawn sound joined ("Н-нет", "Не-е-ет", "d-don't", "No-o-o"), keeping any leading
+    and trailing punctuation: a first part that begins the next one, and parts of one letter that repeat the last
+    letter before them, are left out."""
+    m = re.search(r"\w.*\w", token, re.DOTALL)
+    if not m:
+        return token
+    prefix, core, suffix = token[:m.start()], m.group(), token[m.end():]
+    parts = re.split(r"[-\u2010\u2011]", core)
+    if len(parts) < 2 or not all(re.fullmatch(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*", p) for p in parts):
         return token
     word = parts[0]
     for part in parts[1:]:
         letters = re.sub(r"\W", "", part)
-        if not letters:
-            return token
         if len(word) < len(letters) and letters.lower().startswith(word.lower()):
             word = part
         elif re.fullmatch(rf"(?i){re.escape(word[-1])}+", letters):
@@ -1191,4 +1194,4 @@ def unstammered(token):
             word += part[1:]
         else:
             return token
-    return word
+    return f"{prefix}{word}{suffix}"
