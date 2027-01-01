@@ -48,7 +48,7 @@ describe('the facts', () => {
     await load()
     expect(facts()).toMatchObject({
       book: 'example1.txt', scripted: true, single: false, lines: 4, speakers: 3, percent: 60, started: true, job: null,
-      described: 1, voiced: 2, recorded: 1, toRecord: 2, preview: true, final: false, toCheck: 0, unheard: 0,
+      described: 1, voiced: 2, recorded: 1, toRecord: 2, preview: true, final: false, toCheck: null, unheard: 0,
     })
     expect(voices.revision).toBe('r1')
     expect([voices.works('КЕННЕТ'), voices.works('БЕРГ'), voices.works('nobody')]).toEqual([true, false, false])

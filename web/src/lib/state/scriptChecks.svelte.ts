@@ -22,7 +22,6 @@ async function asked<T>(path: string): Promise<T | null> {
 
 class ScriptChecks {
   text = $state.raw<TextCheck | null>(null)
-  loaded = $state(false)
   changed = $state.raw<Record<string, string>>({}) // uid: the speaker before the last check of the speakers
   private flags = $state.raw<SpeakerFlag[]>([])
   private seen: string | null = null // the version of the lines that was checked
@@ -53,7 +52,6 @@ class ScriptChecks {
       this.flags = speakers?.flags ?? []
       this.changed = review?.speakers ?? {}
       this.seen = version
-      this.loaded = true
     } finally {
       this.asking = false
     }

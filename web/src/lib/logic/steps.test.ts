@@ -66,6 +66,7 @@ describe('the footer', () => {
     ['script', {}, 'book', 'Voices opens when the script is ready.', 'voices', 'Continue to Voices', false],
     ['script', scripted, 'book', 'Nothing left to check.', 'voices', 'Continue to Voices', true],
     ['script', { ...scripted, toCheck: 2 }, 'book', '', 'voices', 'Continue to Voices', true],
+    ['script', { ...scripted, toCheck: null }, 'book', '', 'voices', 'Continue to Voices', true],
     ['voices', scripted, 'script', 'Recording opens when every speaker has a voice.', 'recording', 'Continue to Recording', false],
     ['voices', { ...voiced, unheard: 3 }, 'script', '3 voices not heard yet.', 'recording', 'Continue to Recording', true],
     ['voices', { ...voiced, unheard: 1 }, 'script', '1 voice not heard yet.', 'recording', 'Continue to Recording', true],

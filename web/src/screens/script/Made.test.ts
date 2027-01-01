@@ -172,6 +172,18 @@ describe('the finished script', () => {
     await expect.poll(() => posts(api)).toEqual([['POST /api/review_script_contextual', { window_size: 4 }]])
   })
 
+  it('says that nothing is left to check only when the lines were checked', async () => {
+    const NOTHING = 'Nothing left to check.'
+    let answer!: (reply: unknown) => void
+    const api = await show({ 'GET /api/text_check': new Promise(resolve => (answer = resolve)) })
+    expect(screen.queryByText(NOTHING)).toBeNull()
+    api.replies['GET /api/text_check'] = textCheck([])
+    answer(textCheck([]))
+    await screen.findByText(NOTHING)
+    api.replies['GET /api/jobs'] = jobs({ active: [job({ kind: 'review', title: 'Checking the speakers' })] })
+    await expect.poll(() => screen.queryByText(NOTHING), { timeout: 4000 }).toBeNull()
+  }, 10000)
+
   it('asks before the script is made again', async () => {
     const api = await show({ 'POST /api/generate_script': { status: 'started', job_id: 's1' } })
     await fireEvent.click(screen.getByRole('button', { name: 'Make the script again' }))

@@ -6,6 +6,7 @@ import { jobs } from './jobs.svelte'
 import { lines } from './lines.svelte'
 import { live } from './live.svelte'
 import { project } from './project.svelte'
+import { scriptChecks } from './scriptChecks.svelte'
 import { voices } from './voices.svelte'
 
 export function facts(): Facts {
@@ -31,7 +32,7 @@ export function facts(): Facts {
     toRecord: spoken.length - recorded,
     preview: Object.keys(files.reply?.preview ?? {}).length > 0,
     final: Object.keys(files.reply?.final ?? {}).length > 0,
-    toCheck: checks.items.length,
+    toCheck: scriptChecks.text && !jobs.active.some(job => job.kind === 'review') ? checks.items.length : null,
     unheard: 0,
   }
 }

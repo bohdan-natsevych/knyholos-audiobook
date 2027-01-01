@@ -17,7 +17,7 @@ export interface Facts {
   toRecord: number
   preview: boolean
   final: boolean
-  toCheck: number
+  toCheck: number | null // null while the lines are not checked
   unheard: number // voices
 }
 
@@ -98,7 +98,7 @@ export function footerOf(screen: Screen, f: Facts): Footer {
       return footer(null, note, 'script', 'Continue to Script', !!f.book)
     }
     case 'script': {
-      const note = !f.scripted ? 'Voices opens when the script is ready.' : f.toCheck ? '' : 'Nothing left to check.'
+      const note = !f.scripted ? 'Voices opens when the script is ready.' : f.toCheck === 0 ? 'Nothing left to check.' : ''
       return footer('book', note, 'voices', 'Continue to Voices', f.scripted)
     }
     case 'voices': {
