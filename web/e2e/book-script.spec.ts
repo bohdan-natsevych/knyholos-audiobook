@@ -160,6 +160,13 @@ test.describe('while the app is away', () => {
   })
 })
 
+test('the smallest window shows the whole sidebar', async ({ page, app }) => {
+  await go(page, app, 'book')
+  await expect(page.getByText(/^Disk /)).toBeVisible()
+  const nav = page.getByRole('navigation', { name: 'Steps' })
+  expect(await nav.evaluate(e => e.scrollHeight - e.clientHeight)).toBe(0)
+})
+
 test('a long book', async ({ page, app }) => {
   await app.control('/project', { lines: 5000 })
   await page.addInitScript(() => {

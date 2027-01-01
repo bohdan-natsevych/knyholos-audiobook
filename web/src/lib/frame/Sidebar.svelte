@@ -152,11 +152,13 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  section .text {
+  section .text,
+  .steps .state {
     line-height: 1.3;
   }
   .name {
     font-weight: 500;
+    line-height: 20px;
   }
   .state {
     font-size: 13px;
@@ -166,7 +168,6 @@
     margin-top: auto;
     display: flex;
     flex-direction: column;
-    gap: 2px;
   }
   section {
     display: flex;
@@ -244,7 +245,7 @@
     background: #9db2ec;
   }
   .link {
-    min-height: 24px;
+    line-height: 24px;
     font-size: 15px;
   }
 </style>
