@@ -228,10 +228,19 @@ def _decode_dict_list(json_text, *, warn=True):
     return None
 
 
+def _dump_json_array(objs):
+    """Serialize salvaged dict entries into a JSON array string, or None on RecursionError."""
+    if not objs:
+        return None
+    try:
+        return json.dumps(objs, ensure_ascii=False)
+    except RecursionError:
+        return None
+
+
 def _extract_bare_objects_json(text):
     """Wrap bare top-level JSON objects (when the model omitted `[` `]`) into a JSON array string."""
-    objs = salvage_json_entries(text)
-    return json.dumps(objs, ensure_ascii=False) if objs else None
+    return _dump_json_array(salvage_json_entries(text))
 
 
 def clean_json_string(text):
@@ -276,8 +285,8 @@ def clean_json_string(text):
             next_start = end if (closed and '[' not in text[pos + 1:end]) else pos + 1
             pos = text.find('[', next_start)
             continue
-        candidate = text[pos:end] if closed else text[pos:end] + ']'
-        candidate = _escape_control_chars(candidate)
+        raw_candidate = text[pos:end] if closed else text[pos:end] + ']'
+        candidate = _escape_control_chars(raw_candidate)
         if _decode_dict_list(candidate, warn=False) is not None:
             return candidate
         repaired = _repair_outside_strings(candidate)
@@ -285,14 +294,16 @@ def clean_json_string(text):
             return candidate
         score = (text[k] == '{', closed)
         if score > best_fallback_score:
-            best_fallback = candidate
+            best_fallback = raw_candidate
             best_fallback_score = score
         pos = text.find('[', pos + 1)
 
-    if best_fallback and salvage_json_entries(best_fallback):
-        return best_fallback
+    if best_fallback:
+        salvaged = _dump_json_array(salvage_json_entries(best_fallback))
+        if salvaged:
+            return salvaged
 
-    return None if tried_bare else _extract_bare_objects_json(text)
+    return None if (tried_bare or best_fallback == text) else _extract_bare_objects_json(text)
 
 
 def repair_json_array(json_text):
@@ -342,32 +353,32 @@ def salvage_json_entries(json_text):
             continue
         if failed_scanned >= max_failed_scan:
             break
+        obj_end, scanned = _scan_object_span(json_text, pos)
+        if obj_end == -1:
+            failed_scanned += scanned
+            pos = json_text.find('{', pos + 1)
+            continue
+        segment = json_text[pos:obj_end]
+        obj = None
         try:
-            obj, end = _JSON_DECODER.raw_decode(json_text, pos)
+            obj = _JSON_DECODER.decode(segment)
         except RecursionError:
             failed_scanned += max(4096, n // 2)
+        except json.JSONDecodeError:
+            repaired = _repair_outside_strings(segment)
+            if repaired != segment:
+                try:
+                    obj = _JSON_DECODER.decode(repaired)
+                except RecursionError:
+                    failed_scanned += max(4096, n // 2)
+                except json.JSONDecodeError:
+                    pass
+        if isinstance(obj, dict):
+            entries.append(obj)
+            pos = json_text.find('{', obj_end)
+        else:
+            failed_scanned += scanned
             pos = json_text.find('{', pos + 1)
-            continue
-        except json.JSONDecodeError as err:
-            failed_scanned += max(1, err.pos - pos)
-            if (failed_scanned < max_failed_scan and err.pos < n
-                    and json_text[err.pos] in ',]}'):
-                obj_end, scanned = _scan_object_span(json_text, pos)
-                failed_scanned += scanned
-                if obj_end != -1:
-                    repaired = _repair_outside_strings(json_text[pos:obj_end])
-                    try:
-                        obj = _JSON_DECODER.decode(repaired)
-                    except (json.JSONDecodeError, RecursionError):
-                        pass
-                    else:
-                        entries.append(obj)
-                        pos = json_text.find('{', obj_end)
-                        continue
-            pos = json_text.find('{', pos + 1)
-            continue
-        entries.append(obj)
-        pos = json_text.find('{', end)
     return entries if entries else None
 
 

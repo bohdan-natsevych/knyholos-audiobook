@@ -2623,6 +2623,28 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(generate_script.repair_json_array(nested_missing_comma), [
             {"speaker": "A", "meta": [{"x": 1}, {"y": 2}], "text": "Keep a} {b.", "instruct": "Calm."},
         ])
+        # Escaped quotes immediately after opening quote and consecutive `\"\"` must stay inside the string.
+        leading_escaped_quote = (
+            '[{"speaker": "A", "text": "\\"a,]b\\"\\"c} {d", "instruct": "Calm.",},]'
+        )
+        self.assertEqual(generate_script.repair_json_array(leading_escaped_quote), [
+            {"speaker": "A", "text": '"a,]b""c} {d', "instruct": "Calm."},
+        ])
+        bare_nested_missing_comma = (
+            '{"speaker": "A", "meta": [{"x": 1} {"y": 2}], "text": "Keep outer.", "instruct": "Calm."}'
+        )
+        self.assertEqual(generate_script.parse_script_reply(bare_nested_missing_comma), [
+            {"speaker": "A", "meta": [{"x": 1}, {"y": 2}], "text": "Keep outer.", "instruct": "Calm."},
+        ])
+
+        # Stray `}` before a top-level object inside an array must not break brace depth tracking.
+        stray_brace_in_array = (
+            'Note {"prose": 1}\n'
+            '[1, }, {"speaker": "A", "text": "After stray brace.", "instruct": "Calm."}]'
+        )
+        self.assertEqual(generate_script.parse_script_reply(stray_brace_in_array), [
+            {"speaker": "A", "text": "After stray brace.", "instruct": "Calm."},
+        ])
         bare_nested = '{"speaker": "A", "meta": [{"k": 1}], "text": "Keep outer.", "instruct": "Calm."}'
         self.assertEqual(generate_script.parse_script_reply(bare_nested), [
             {"speaker": "A", "meta": [{"k": 1}], "text": "Keep outer.", "instruct": "Calm."},
@@ -2684,13 +2706,55 @@ class ScriptGenerationTests(unittest.TestCase):
         ])
 
         # Salvaging a nested object with trailing commas preserves the full outer object,
-        # and a closed `[{...` broken array outranks an earlier unclosed `[1 {...` fragment.
-        ranked_broken = (
-            '[1 {"prose": 1}\n'
+        # and fallback ranking prefers `[{...` over `[1 {...` and closed arrays over unclosed ones.
+        ranked_by_brace = (
+            '[1 {"prose": 1} BROKEN]\n'
             '[{"speaker": "ANNA", "meta": {"n": 1,}, "text": "One.", "instruct": "Calm.",}, BROKEN]'
         )
-        self.assertEqual(generate_script.parse_script_reply(ranked_broken), [
+        self.assertEqual(generate_script.parse_script_reply(ranked_by_brace), [
             {"speaker": "ANNA", "meta": {"n": 1}, "text": "One.", "instruct": "Calm."},
+        ])
+        ranked_by_closed = (
+            '[{"prose": 1}, BROKEN, {"prose": 2}\n'
+            '[{"speaker": "BOB", "text": "Closed wins.", "instruct": "Warm."}, BROKEN]'
+        )
+        self.assertEqual(generate_script.parse_script_reply(ranked_by_closed), [
+            {"speaker": "BOB", "text": "Closed wins.", "instruct": "Warm."},
+        ])
+
+        # Unsalvageable fallback array must still fall through to valid bare objects outside it.
+        unsalvageable_then_bare = (
+            '[1 {"bad": x}]\n'
+            '{"speaker": "ANNA", "text": "Bare survives.", "instruct": "Calm."}'
+        )
+        self.assertEqual(generate_script.parse_script_reply(unsalvageable_then_bare), [
+            {"speaker": "ANNA", "text": "Bare survives.", "instruct": "Calm."},
+        ])
+
+        # Unescaped quotes in broken entries must not cause _escape_control_chars to corrupt
+        # valid pretty-printed entries between them during fallback salvage.
+        inverted_quotes_broken = (
+            '[\n'
+            '  {"speaker": "A", "text": "He was 5" tall.", "instruct": "Calm."},\n'
+            '  {\n'
+            '    "speaker": "B",\n'
+            '    "text": "Valid middle entry.",\n'
+            '    "instruct": "Warm."\n'
+            '  },\n'
+            '  {"speaker": "C", "text": "She was 6" tall.", "instruct": "Calm."},\n'
+            '  {"speaker": "D", "text": "Final valid entry.", "instruct": "Firm."}\n'
+            ']'
+        )
+        self.assertEqual(generate_script.parse_script_reply(inverted_quotes_broken), [
+            {"speaker": "B", "text": "Valid middle entry.", "instruct": "Warm."},
+            {"speaker": "D", "text": "Final valid entry.", "instruct": "Firm."},
+        ])
+
+        # Broken array with raw control chars in a valid entry produces valid JSON from clean_json_string.
+        broken_with_ctrl = '[{"speaker": "ANNA", "text": "Line 1\nLine 2", "instruct": "Calm."}, BROKEN]'
+        cleaned_broken = generate_script.clean_json_string(broken_with_ctrl)
+        self.assertEqual(json.loads(cleaned_broken), [
+            {"speaker": "ANNA", "text": "Line 1\nLine 2", "instruct": "Calm."},
         ])
 
     def test_parse_script_reply_review_compatibility_and_pathological_bounds(self):
@@ -2716,16 +2780,29 @@ class ScriptGenerationTests(unittest.TestCase):
             {"instruct": "Steady.", "speaker": "ANNA", "text": "Keep a} {b \u2014 always."},
         ])
 
-        # Missing required field stays visible to entry_problems for actionable retry feedback.
+        # Missing required field and non-string speaker stay visible to entry_problems for retry feedback.
         missing_instruct = generate_script.parse_script_reply('[{"speaker": "ANNA", "text": "Hello."}]')
         self.assertEqual(missing_instruct, [{"speaker": "ANNA", "text": "Hello."}])
         self.assertEqual(script_check.entry_problems(missing_instruct), ['entry 0 has no "instruct"'])
+        non_string_speaker = generate_script.parse_script_reply('[{"speaker": 123, "text": "Hello.", "instruct": "Calm."}]')
+        self.assertEqual(non_string_speaker, [{"speaker": 123, "text": "Hello.", "instruct": "Calm."}])
+        self.assertEqual(script_check.entry_problems(non_string_speaker), ['entry 0 has no "speaker"'])
+
+        # Bare objects nested right at the recursion limit must never crash json.dumps with RecursionError.
+        limit = sys.getrecursionlimit()
+        for depth in (limit - 5, limit, limit + 5):
+            deep_bare = '{"a":' * depth + '1' + '}' * depth
+            res = generate_script.parse_script_reply(deep_bare)
+            self.assertTrue(res is None or isinstance(res, list))
+        with mock.patch.object(generate_script.json, "dumps", side_effect=RecursionError("too deep")):
+            self.assertIsNone(generate_script.parse_script_reply('{"speaker": "A", "text": "x", "instruct": "y"}'))
 
         # Pathological / deeply nested inputs stay linear-time and never raise RecursionError.
         start = time.monotonic()
         for bad in (
                 "[" * 20000,
                 "{" * 20000,
+                '{"' * 20000 + "}",
                 "[{" * 10000,
                 "[{" * 10000 + "}]",
                 '[{"a":' * 4000 + "}]",
@@ -2733,6 +2810,9 @@ class ScriptGenerationTests(unittest.TestCase):
                 '{"a":' * 700 + "[" + "1," * 60000 + "x}",
                 '{"a": 1, ' * 4000 + "x}",
                 '{"a": 1, ]' * 8000 + "}",
+                '{"a": X}' * 16000,
+                '[' + '{"a": X},' * 16000 + ']',
+                '{"a": X,}' * 16000,
         ):
             with self.subTest(bad_prefix=bad[:16], length=len(bad)):
                 self.assertIsNone(generate_script.parse_script_reply(bad))
