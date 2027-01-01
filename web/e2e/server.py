@@ -3,12 +3,19 @@ ends, removing its data root, when its standard input closes. Run with the app's
 
 POST to `control`:
   /project {"book": true, "script": false, "lines": 0}  a new project, the app on the same port: with the Russian book of
-                                                        the qualification, with its script too, or with a book of `lines`
-                                                        lines and the lines of it
+                                                        the qualification, with its script too ({"stage": "script"}
+                                                        says the same), or with a book of `lines` lines and the lines
+                                                        of it
   /delay {"llm": 0.3}, /hold {"server": "llm"}, /release, /status {"llm": 500}, /wrong {"text": "heard"}
-  /stop, /start                                         the app, on the same port and data root"""
+  /seconds {"design": 8}                                how long a clip of the voice design server is (0: as the fakes)
+  /stop, /start                                         the app, on the same port and data root
+GET from `control`:
+  /asked                                                what the voice design server was asked for since the project
+                                                        began, as [{"text", "description"}]"""
 import http.server
+import io
 import json
+import os
 import shutil
 import socket
 import sys
@@ -17,13 +24,38 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "qualification"))
+QUALIFICATION = Path(__file__).resolve().parents[2] / "qualification"
+sys.path.insert(0, str(QUALIFICATION))
 from harness import App, Fakes, RU_BOOK
+
+# The app and its stages, as in the qualification: no graphics card, no download, and the fake hearing.
+os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", PYTHONPATH=str(QUALIFICATION / "fake_hearing"),
+                  PYTHONDONTWRITEBYTECODE="1")
+
+import numpy as np
+import soundfile as sf
+
+
+class LongerFakes(Fakes):
+    """The fakes of the qualification, whose voice design server can make clips of `seconds` seconds."""
+    seconds = 0
+
+    def _answer(self, server, body):
+        status, kind, data = super()._answer(server, body)
+        if server != "design" or status != 200 or not self.seconds:
+            return status, kind, data
+        with self._lock:        # each clip has a length of its own, which the fake hearing knows it by
+            frames = int(24000 * self.seconds) + len(self.asked)
+            self.said[frames] = body["input"]
+        wav = io.BytesIO()
+        sf.write(wav, (8000 * np.sin(np.arange(frames, dtype=np.float32) / 16)).astype(np.int16), 24000, format="WAV")
+        return status, kind, wav.getvalue()
 
 work = Path(tempfile.mkdtemp(prefix="knyholos-e2e-"))
 root = work / "data"
-fakes = Fakes()
+fakes = LongerFakes()
 held = []           # the fakes.hold() blocks that are open
+began = 0           # how many requests the fakes had when the project began
 with socket.socket() as probe:
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
@@ -62,11 +94,12 @@ def long_book(count):
     app.start()
 
 
-def project(book=True, script=False, lines=0):
-    global app
+def project(book=True, script=False, lines=0, stage=None):
+    global app, began
     release()
     for kept in (fakes.delay, fakes.status, fakes.wrong):
         kept.clear()
+    fakes.seconds = 0
     app.kill()
     removed(root)
     app = App(root, fakes, port=port)
@@ -74,8 +107,9 @@ def project(book=True, script=False, lines=0):
         long_book(lines)
     elif book:
         app.upload(RU_BOOK)
-        if script:
+        if script or stage == "script":
             app.make_script()
+    began = len(fakes.asked)
 
 
 def hold(server):
@@ -91,12 +125,25 @@ ACTIONS = {
     "/release": lambda body: release(),
     "/status": lambda body: (fakes.status.clear(), fakes.status.update(body)),
     "/wrong": fakes.wrong.update,
+    "/seconds": lambda body: setattr(fakes, "seconds", body["design"]),
     "/stop": lambda body: app.kill(),
     "/start": lambda body: app.start(),
 }
 
 
 class Control(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        asked = [{"text": a["text"], "description": a["body"].get("options", {}).get("instruct")}
+                 for a in fakes.asked[began:] if a["server"] == "design"]
+        self.reply(200, asked)
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         status, reply = 200, {}
@@ -104,11 +151,7 @@ class Control(http.server.BaseHTTPRequestHandler):
             ACTIONS[self.path](body)
         except Exception as e:
             status, reply = 500, {"error": f"{type(e).__name__}: {e}"}
-        data = json.dumps(reply).encode()
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.reply(status, reply)
 
     def log_message(self, *args):
         pass

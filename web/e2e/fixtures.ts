@@ -10,6 +10,8 @@ const python = path.join(repo, 'app', 'env', process.platform === 'win32' ? 'Scr
 export interface TestApp {
   url: string
   control(path: string, body?: object): Promise<void>
+  // What the voice design server was asked for since the project began.
+  asked(): Promise<{ text: string; description: string }[]>
   get<T>(path: string): Promise<T>
 }
 
@@ -31,6 +33,7 @@ export const test = base.extend<{ allowed: RegExp[] }, { app: TestApp }>({
       const { url, control } = JSON.parse(first) as { url: string; control: string }
       await use({
         url,
+        asked: async () => (await (await fetch(control + '/asked')).json()) as { text: string; description: string }[],
         async control(action, body = {}) {
           const reply = await fetch(control + action, { method: 'POST', body: JSON.stringify(body) })
           if (!reply.ok) throw new Error(`${action}: ${await reply.text()}`)
