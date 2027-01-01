@@ -1705,7 +1705,9 @@ class ProjectManager:
                     chunk["check"] = new_check("exempt", chunk["clip_version"])
                     continue
                 jobs.append(self._check_job(chunk, route))
-                chunk["check"] = self._with_state(chunk, "checking")
+                # CLAUDE CODE: What was heard before counts until the new hearing has ended: a stop must not lose it.
+                if not heard_before:
+                    chunk["check"] = self._with_state(chunk, "checking")
             if changed:
                 self._write_lines(chunks)
             self._submit_checks(jobs, batch)

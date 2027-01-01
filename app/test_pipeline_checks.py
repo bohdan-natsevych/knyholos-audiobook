@@ -19131,6 +19131,15 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual((job.state, job.outputs["checked"]), ("succeeded", 1), job.error)
         self.assertEqual(set(heard), {"This is line number 0."})
 
+    def test_a_stopped_second_check_keeps_what_the_first_one_heard(self):
+        self.hears(lambda text: (False, "This is", _failed("ends early")) if "1" in text else (True, text, None))
+        self.render_job("/api/generate_batch_fast", ["u0", "u1", "u2"])
+        before = [self.state(uid) for uid in ("u0", "u1", "u2")]
+        self.assertEqual([state for _, state, _ in before], ["passed", "failed", "passed"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.pm.check_existing_clips(again=True, cancel_check=lambda: True)["stopped"])
+        self.assertEqual([self.state(uid) for uid in ("u0", "u1", "u2")], before)
+
     def test_check_clips_says_how_many_wait_in_the_queue_already(self):
         go = threading.Event()
         self.addCleanup(go.set)
