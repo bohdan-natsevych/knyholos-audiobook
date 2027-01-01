@@ -126,7 +126,7 @@ def unload_models() -> list[str]:
     if unloaded:
         print(f"Unloaded TTS models: {', '.join(unloaded)}")
     # CLAUDE CODE: PyTorch keeps the memory of dropped models for itself, also when their engine is gone.
-    if "torch" in sys.modules:
+    if sys.modules.get("torch") is not None:
         TTSEngine._clear_gpu_cache()
     return unloaded
 
@@ -249,8 +249,9 @@ class TTSEngine:
         """Free GPU memory: garbage-collect Python objects, then clear CUDA cache."""
         import gc
         gc.collect()
-        import torch
-        torch.cuda.empty_cache()
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @staticmethod
     def _reset_compile_cache():
@@ -268,8 +269,8 @@ class TTSEngine:
         benchmarking cost scales with tensor size — causing worse slowdown
         than the guard accumulation it prevents.
         """
-        import torch
-        if not (hasattr(torch.version, "hip") and torch.version.hip):
+        torch = sys.modules.get("torch")
+        if torch is None or not (hasattr(torch.version, "hip") and torch.version.hip):
             return  # skip on NVIDIA/CPU — recompilation cost outweighs benefit
         torch._dynamo.reset()
 
