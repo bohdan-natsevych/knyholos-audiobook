@@ -185,8 +185,9 @@ _running = []       # the processes of the apps that a case started
 class App:
     """An app of this checkout on the data root `root` (made when it is missing), whose model servers are `fakes`."""
 
-    def __init__(self, root, fakes, language="Russian", **tts):
+    def __init__(self, root, fakes, language="Russian", port=0, **tts):
         self.root, self.fakes, self.process = str(Path(root).resolve()), fakes, None
+        self.port = port        # 0: a free one at each start
         if not os.path.isdir(self.root):
             os.makedirs(self.root)
             self.write(paths.TEST_MARKER, b"")
@@ -200,7 +201,7 @@ class App:
         self.start()
 
     def start(self):
-        self.process, self.url = test_api.launch_server(self.root)
+        self.process, self.url = test_api.launch_server(self.root, port=self.port)
         _running.append(self.process)
         self.http = requests.Session()
         return self

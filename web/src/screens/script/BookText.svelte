@@ -53,7 +53,11 @@
     {#snippet row(piece: Piece, i: number)}
       {const now = $derived(!!place && i >= place.first && i <= place.last)}
       <p
-        class={['book-type', { now, done: place && i < place.first, heading: piece.heading }]}
+        class={[
+          'book-type',
+          { now, from: now && i === place!.first, to: now && i === place!.last },
+          { done: place && i < place.first, heading: piece.heading },
+        ]}
         data-now={now ? 'yes' : 'no'}
         {lang}>{piece.text}</p>
     {/snippet}
@@ -69,7 +73,14 @@
   }
   .now {
     background: var(--mark);
-    border-radius: 6px;
+  }
+  .from {
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+  }
+  .to {
+    border-bottom-left-radius: 6px;
+    border-bottom-right-radius: 6px;
   }
   .done {
     border-left-color: #6fd3b4;

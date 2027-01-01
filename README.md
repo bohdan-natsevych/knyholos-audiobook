@@ -258,6 +258,8 @@ Each character detected in the script gets a voice card. For each speaker:
 
 ## Web Interface
 
+A new page is being built at `http://127.0.0.1:4200/next/`; to change it, see [web/README.md](web/README.md).
+
 ### Setup Tab
 Configure connections to your LLM and TTS engine. If `config.json` has settings that are unknown or invalid, the tab names them and shows the valid ones, with defaults in place of the rest; check them and click **Save Configuration**. Until then everything that needs the settings is refused.
 

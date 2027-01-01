@@ -175,14 +175,15 @@ def start_test_server(config_src, real_models=False):
         raise
 
 
-def launch_server(data_dir, real_models: bool = False):
-    """Start app.py on the data root `data_dir` and a free port. Returns (process, base URL).
+def launch_server(data_dir, real_models: bool = False, port: int = 0):
+    """Start app.py on the data root `data_dir` and `port`, else a free one. Returns (process, base URL).
 
     Without real_models the server sees no models and no model servers of this PC, so it cannot open, use as its own
     or close any."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    if not port:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
     env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir,
            paths.CONFIG_PATH_ENV: os.path.join(data_dir, "config.json"),
            "KNYHOLOS_HOST": "127.0.0.1", "KNYHOLOS_PORT": str(port), "PYTHONUTF8": "1"}

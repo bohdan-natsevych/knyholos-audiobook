@@ -33,6 +33,18 @@ it('stays where the reader scrolled', async () => {
   delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
 })
 
+it('marks a passage of several paragraphs as one block', async () => {
+  project.book = book()
+  live.reply = liveReply({ stage: 'lines', book: [0, 24], parts: { done: 1, total: 4 } })
+  render(BookText)
+  await settle()
+  const marked = [...document.querySelectorAll('[data-now=yes]')]
+  expect(marked.length).toBeGreaterThan(1)
+  expect(marked.map(p => [p.classList.contains('from'), p.classList.contains('to')])).toEqual(
+    marked.map((_, i) => [i === 0, i === marked.length - 1]),
+  )
+})
+
 it('says that the whole book is read first', () => {
   project.book = book()
   live.reply = liveReply({ stage: 'guide' })
