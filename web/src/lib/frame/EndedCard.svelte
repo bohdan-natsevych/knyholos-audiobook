@@ -1,8 +1,10 @@
 <!-- How the last work ended, until it is closed. -->
 <script lang="ts">
+  import { countsOf, failureOf } from '../logic/recording'
   import { endedText } from '../logic/work'
   import { facts } from '../state/facts.svelte'
   import { jobs } from '../state/jobs.svelte'
+  import { lines as list } from '../state/lines.svelte'
   import { log } from '../state/log.svelte'
   import Button from '../ui/Button.svelte'
   import Icon from '../ui/Icon.svelte'
@@ -11,7 +13,9 @@
   const text = $derived.by(() => {
     if (!job) return ''
     const { lines, speakers, percent, voiced } = facts()
-    return endedText(job, { lines, speakers, percent, voiced })
+    const { toCheck, waiting: toRecord } = countsOf(list.all)
+    const failure = job.kind === 'render' ? failureOf(job, list.all) : undefined
+    return endedText(job, { lines, speakers, percent, voiced, toCheck, toRecord, failure })
   })
 </script>
 

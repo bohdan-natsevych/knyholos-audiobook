@@ -12,6 +12,7 @@ import { reset as log } from '../lib/state/log.svelte'
 import { reset as models } from '../lib/state/models.svelte'
 import { reset as notices } from '../lib/state/notices.svelte'
 import { reset as player } from '../lib/state/player.svelte'
+import { reset as playLines } from '../lib/state/playLines.svelte'
 import { reset as project } from '../lib/state/project.svelte'
 import { reset as questions } from '../lib/state/questions.svelte'
 import { reset as reader } from '../lib/state/reader.svelte'
@@ -32,7 +33,7 @@ export function resetAll(): void {
   connection.lost = false
   media.sound = null
   for (const reset of [
-    checks, files, heard, jobs, library, lines, live, log, models, notices, player, project, questions, reader, revisions, route, scriptChecks,
+    checks, files, heard, jobs, library, lines, live, log, models, notices, player, playLines, project, questions, reader, revisions, route, scriptChecks,
     settings, voiceDraft, voices, voicesView, designer,
   ])
     reset()

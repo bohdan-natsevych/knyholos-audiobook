@@ -11,6 +11,7 @@
     label,
     stickToEnd = false,
     startAt = 0,
+    keepPlace = false,
     onuserscroll,
   }: {
     items: T[]
@@ -20,6 +21,7 @@
     label: string
     stickToEnd?: boolean // follow new rows while the view is at the end
     startAt?: number // how far below the top `show(key, 'start')` puts a row
+    keepPlace?: boolean // the rows in view stay where they are when items above them are added or removed
     onuserscroll?: () => void // the person scrolls, not the list
   } = $props()
 
@@ -34,6 +36,7 @@
   let atEnd = true
 
   const known = new Map<string, number>() // the measured heights, by key
+  let seen: { key: string; at: number }[] = [] // the rows in view, with their places in it
   const heights = $derived(new Heights(items.map(item => known.get(String(key(item))) ?? estimate)))
 
   const view = $derived.by(() => {
@@ -64,6 +67,7 @@
     }
     if (!changes) return
     box.scrollTop += heights.offset(anchor) - before
+    remember()
     measured++
     follow()
   }
@@ -89,11 +93,48 @@
     untrack(follow)
   })
 
+  $effect(() => {
+    void items
+    untrack(restore)
+  })
+
+  function inView(): { first: number; end: number } {
+    if (!box || !items.length) return { first: 0, end: 0 }
+    const first = heights.indexAt(box.scrollTop)
+    return { first, end: Math.max(first, heights.indexAt(box.scrollTop + box.clientHeight - 1)) + 1 }
+  }
+
+  function remember() {
+    if (!keepPlace || !box) return
+    const { first, end } = inView()
+    const top = box.scrollTop
+    seen = items.slice(first, end).map((item, i) => ({ key: String(key(item)), at: heights.offset(first + i) - top }))
+  }
+
+  // The first row that was in view and is still there goes back to its place.
+  function restore() {
+    if (!keepPlace || !box || !box.scrollTop) return remember()
+    const places = new Map(items.map((item, index) => [String(key(item)), index]))
+    const row = seen.find(row => places.has(row.key))
+    if (row) {
+      box.scrollTop = heights.offset(places.get(row.key)!) - row.at
+      top = box.scrollTop
+    }
+    remember()
+  }
+
   function scrolled() {
     if (!box) return
     top = box.scrollTop
     height = box.clientHeight
     atEnd = box.scrollHeight - box.scrollTop - box.clientHeight <= AT_END
+    remember()
+  }
+
+  // The keys of the rows in view.
+  export function visible(): (string | number)[] {
+    const { first, end } = inView()
+    return items.slice(first, end).map(key)
   }
 
   // Scroll to a row. `smooth` holds for a short way only: a long one would draw every row of it.

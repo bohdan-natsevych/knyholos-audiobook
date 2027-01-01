@@ -130,6 +130,9 @@ export interface Made {
   speakers: number
   percent: number
   voiced: number
+  toCheck: number // recordings that the user has to hear
+  toRecord: number
+  failure?: string // why a render failed
 }
 
 // A run that only describes names the speakers that it left without a description.
@@ -173,9 +176,23 @@ function voicesText(job: Job, now: Made): string | null {
   return texts.join(' ') || null
 }
 
+function recordedText(job: Job, now: Made): string {
+  if (job.state === 'cancelled') return 'Paused. The recorded lines are kept.'
+  if (job.state === 'failed') {
+    const failed = Number(job.outputs.failed ?? 0)
+    if (failed) return `${count(failed, 'line was', 'lines were')} not recorded: ${now.failure ?? job.error}`
+    return job.error ?? `${job.title}: failed.`
+  }
+  // Lines that were changed while they were recorded wait for the next start.
+  if (now.toRecord) return `${job.title}: done.`
+  if (!now.toCheck) return 'All lines are recorded.'
+  return `All lines are recorded, ${num(now.toCheck)} of them ${now.toCheck === 1 ? 'needs' : 'need'} your ear.`
+}
+
 export function endedText(job: Job, now: Made): string {
   const voices = job.kind === 'persona' ? describedText(job, now) : job.kind === 'voices' ? voicesText(job, now) : null
   if (voices) return voices
+  if (job.kind === 'render') return recordedText(job, now)
   if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
   const done = job.state === 'succeeded'
   if (job.kind === 'script') {

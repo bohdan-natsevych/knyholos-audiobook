@@ -4,7 +4,13 @@
   import { lines, pauseText, type Draft } from '../state/lines.svelte'
   import Button from '../ui/Button.svelte'
 
-  let { line, more }: { line: Line; more?: { text: string; press(): void } } = $props()
+  interface More {
+    text: string
+    press(): void
+    disabled?: boolean
+    title?: string
+  }
+  let { line, more }: { line: Line; more?: More } = $props()
 
   const draft = $derived(lines.drafts.get(line.uid))
   let form = $state<HTMLFormElement>()
@@ -72,7 +78,11 @@
       <span class="space"></span>
       <Button onclick={close}>Cancel</Button>
       <Button type="submit">Save</Button>
-      {#if more}<Button kind="primary" onclick={async () => (await save()) && more.press()}>{more.text}</Button>{/if}
+      {#if more}
+        <Button kind="primary" disabled={more.disabled} title={more.title} onclick={async () => (await save()) && more.press()}>
+          {more.text}
+        </Button>
+      {/if}
     </div>
   </form>
 {/if}

@@ -60,7 +60,7 @@ class ScriptChecks {
   // Asked again only for other lines: the comparison takes a while for a long book.
   async poll(): Promise<void> {
     const scripted = !!project.status?.lines && !project.status.stages?.other_book
-    if (route.screen !== 'script' || !scripted || lines.version === null || lines.version === this.seen) return
+    if ((route.screen !== 'script' && route.screen !== 'recording') || !scripted || lines.version === null || lines.version === this.seen) return
     await this.refresh()
   }
 

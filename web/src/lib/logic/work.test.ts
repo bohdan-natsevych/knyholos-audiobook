@@ -91,7 +91,7 @@ describe('texts about work', () => {
 
   it('says what is waited for', () => expect(waits(job())).toBe('Waits: making the script is running'))
 
-  const now = { lines: 1199, speakers: 19, percent: 60, voiced: 0 }
+  const now = { lines: 1199, speakers: 19, percent: 60, voiced: 0, toCheck: 0, toRecord: 0 }
   it.each([
     [job({ state: 'succeeded' }), now, 'The script is ready: 1,199 lines, 19 speakers.'],
     [job({ state: 'cancelled' }), now, 'Stopped. The lines of the first 60% of the book are kept. The next start goes on from there.'],
@@ -99,7 +99,7 @@ describe('texts about work', () => {
     [job({ kind: 'review', state: 'succeeded' }), now, 'The speakers are checked.'],
     [job({ kind: 'review', state: 'cancelled' }), now, 'Stopped. What was checked is kept. The next start goes on from there.'],
     [job({ kind: 'merge', title: 'Making the MP3', state: 'succeeded' }), now, 'Making the MP3: done.'],
-    [job({ kind: 'render', state: 'cancelled' }), now, 'Stopped. What was finished is kept.'],
+    [job({ kind: 'line', state: 'cancelled' }), now, 'Stopped. What was finished is kept.'],
     [job({ state: 'failed', error: 'The run wrote no script.' }), now, 'The run wrote no script.'],
   ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
 
@@ -137,4 +137,24 @@ describe('texts about work', () => {
     [made({ failed: { КЕННЕТ: 'no speech' } }, { state: 'failed', error: 'x' }), now, '1 voice could not be made: Кеннет: no speech'],
     [made({}, { state: 'failed', error: 'Voice design does not answer.' }), now, 'Voice design does not answer.'],
   ])('tells how the work on voices %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
+})
+
+describe('how a recording ended', () => {
+  const now = { lines: 1199, speakers: 19, percent: 100, voiced: 19, toCheck: 0, toRecord: 0 }
+  const render = (state: Job['state'], change: Partial<Job> = {}) => job({ kind: 'render', title: 'Recording the lines', state, ...change })
+
+  it.each([
+    [render('succeeded'), now, 'All lines are recorded.'],
+    [render('succeeded'), { ...now, toCheck: 3 }, 'All lines are recorded, 3 of them need your ear.'],
+    [render('succeeded'), { ...now, toCheck: 1 }, 'All lines are recorded, 1 of them needs your ear.'],
+    [render('succeeded'), { ...now, toRecord: 1 }, 'Recording the lines: done.'],
+    [render('cancelled'), now, 'Paused. The recorded lines are kept.'],
+    [
+      render('failed', { error: '12 of 12 line(s) failed: No GPU.', outputs: { failed: 12 } }),
+      { ...now, failure: 'No GPU.' },
+      '12 lines were not recorded: No GPU.',
+    ],
+    [render('failed', { error: 'No GPU.', outputs: { failed: 1 } }), now, '1 line was not recorded: No GPU.'],
+    [render('failed', { error: 'No GPU.', outputs: {} }), now, 'No GPU.'],
+  ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
 })

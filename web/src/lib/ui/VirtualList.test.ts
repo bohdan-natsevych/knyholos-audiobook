@@ -41,3 +41,14 @@ it('does not glide to a row when the person wants less motion', async () => {
   delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
   vi.unstubAllGlobals()
 })
+
+it('keeps the rows in view where they are when rows above them go', async () => {
+  const { rerender } = render(VirtualList<string>, { items, key: (item: string) => item, estimate: 60, label: 'Rows', row, keepPlace: true })
+  const box = screen.getByRole('region', { name: 'Rows' })
+  box.scrollTop = 60030
+  await fireEvent.scroll(box)
+  await rerender({ items: items.slice(10) })
+  expect(box.scrollTop).toBe(59430)
+  await rerender({ items: items.slice(10).filter(item => item !== 'row 1000') }) // the first row in view went
+  expect(box.scrollTop).toBe(59370) // the one behind it stays at its place
+})

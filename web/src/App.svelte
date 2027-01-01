@@ -9,12 +9,14 @@
   import Sidebar from './lib/frame/Sidebar.svelte'
   import { connection } from './lib/state/connection.svelte'
   import { facts } from './lib/state/facts.svelte'
+  import { voices } from './lib/state/voices.svelte'
   import { project } from './lib/state/project.svelte'
   import { route } from './lib/state/route.svelte'
   import { schedule } from './lib/state/schedule'
   import Question from './lib/ui/Question.svelte'
   import Book from './screens/book/Book.svelte'
   import OldPage from './screens/OldPage.svelte'
+  import Recording from './screens/recording/Recording.svelte'
   import SavedVoices from './screens/saved-voices/SavedVoices.svelte'
   import Script from './screens/script/Script.svelte'
   import Voices from './screens/voices/Voices.svelte'
@@ -41,7 +43,7 @@
         <Script />
       {:else if route.screen === 'voices' || route.screen === 'recording'}
         <!-- Nothing until the project is known: else one screen would flash before the other. -->
-        {#if !loaded}<span></span>
+        {#if !loaded || (route.screen === 'recording' && f.scripted && voices.revision === null)}<span></span>
         {:else if !f.scripted}
           <NeedsFirst
             title={route.screen === 'voices' ? 'Voices need the script' : 'Recording needs the voices'}
@@ -49,7 +51,7 @@
             screen="script"
             button="Go to Script"
           />
-        {:else if route.screen === 'recording' && f.voiced < f.speakers}
+        {:else if route.screen === 'recording' && f.voiced < f.speakers && !f.recorded}
           <NeedsFirst
             title="Recording needs the voices"
             text="{f.voiced} of {f.speakers} speakers have a voice."
@@ -57,7 +59,7 @@
             button="Go to Voices"
           />
         {:else if route.screen === 'voices'}<Voices />
-        {:else}<OldPage />{/if}
+        {:else}<Recording />{/if}
       {:else if route.screen === 'saved-voices'}
         <SavedVoices />
       {:else}

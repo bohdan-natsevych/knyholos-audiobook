@@ -79,12 +79,21 @@ class Jobs {
     this.dismissed = job.id
   }
 
-  // Null when no job was started; a notice says why. Null too while an earlier call is under way.
-  async start(path: string, body?: unknown): Promise<StartReply | null> {
+  // Null when no job was started; a notice says why. Null too while an earlier call is under way. `renewed` gives the
+  // body to send once more after a refusal, null for none.
+  async start(
+    path: string,
+    body?: unknown,
+    renewed?: (error: ApiError) => Promise<object | null>,
+  ): Promise<StartReply | null> {
     if (this.starting) return null
     this.starting = true
     try {
-      const reply = await send<StartReply>('POST', path, body)
+      const reply = await send<StartReply>('POST', path, body).catch(async error => {
+        const next = error instanceof ApiError && renewed ? await renewed(error) : null
+        if (!next) throw error
+        return send<StartReply>('POST', path, next)
+      })
       this.told = null
       this.dismiss()
       await this.refresh().catch(() => {}) // the poll asks again

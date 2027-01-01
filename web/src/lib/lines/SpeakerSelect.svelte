@@ -5,7 +5,7 @@
   import { lines } from '../state/lines.svelte'
   import { questions } from '../state/questions.svelte'
 
-  let { line }: { line: Line } = $props()
+  let { line, disabled = false, title }: { line: Line; disabled?: boolean; title?: string } = $props()
 
   const ANOTHER = '\u0000' // no label can be this
   const labels = $derived(lines.speakers.map(s => s.label))
@@ -36,6 +36,8 @@
   style:color={inkOf(line.speaker, lines.labels)}
   value={line.speaker}
   onchange={choose}
+  {disabled}
+  {title}
 >
   {#each offered as label (label)}<option value={label}>{displayName(label)}</option>{/each}
   <option value={ANOTHER}>Another name...</option>
