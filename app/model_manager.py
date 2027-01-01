@@ -332,6 +332,8 @@ class ModelManager:
             self._close(model)
         if plan.opens:
             state("opening")
+            if not self._in_use("inside"):      # PyTorch keeps the memory of an engine that a save of the settings dropped
+                self.inside.unload()
             self._wait_for_room(plan.opens, gb, cancel)
         why = "" if plan.closes else f" {plan.why}"
         for model in plan.opens:

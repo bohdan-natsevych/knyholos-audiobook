@@ -23369,7 +23369,8 @@ class ModelManagerTests(unittest.TestCase):
         servers = _Servers(open_, missing)
 
         def unload():
-            servers.events.append(("unload", "inside"))
+            if self.loaded:
+                servers.events.append(("unload", "inside"))
             self.loaded = False
 
         def sleep(seconds):
@@ -23538,6 +23539,22 @@ class ModelManagerTests(unittest.TestCase):
         with mock.patch.object(local_models, "gpu_memory", lambda: cards.pop(0) if len(cards) > 1 else cards[0]):
             m.acquire(["speech"])()
         self.assertEqual(m.servers.events, [("start", "tts")])
+
+    def test_memory_of_an_engine_that_was_dropped_is_given_back_first(self):
+        """A save of the settings drops the engine: no model is loaded any more, and PyTorch keeps its memory."""
+        for model, events in (("speech", [("start", "tts")]), ("inside", [])):
+            with self.subTest(model):
+                m, emptied = self.manager(), []
+                m.inside.unload = lambda: emptied.append(True)
+                with mock.patch.object(local_models, "gpu_memory", lambda: ("RTX", 1.0 if emptied else 9.0, 12.0)):
+                    m.acquire([model])()
+                self.assertEqual((m.servers.events, self.slept), (events, []))
+        m, emptied = self.manager(total=None), []       # not while work uses them: it would wait for that work
+        m.inside.unload = lambda: emptied.append(True)
+        m.acquire(["inside"])
+        emptied.clear()
+        m.acquire(["inside", "speech"])
+        self.assertEqual((m.servers.events, emptied), ([("start", "tts")], []))
 
     def test_other_settings_start_it_again(self):
         m = self.manager(open_=["llm"], llm={"model_name": "b"})
