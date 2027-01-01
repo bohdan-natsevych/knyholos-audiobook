@@ -23447,6 +23447,19 @@ class ModelManagerTests(unittest.TestCase):
             m.acquire(["text"])
         self.assertEqual(m.servers.events, [])
 
+    def test_models_inside_that_work_holds_are_protected_before_they_are_loaded(self):
+        """The engine loads its model in the middle of the work, and that of a persona process is never seen here."""
+        m = self.manager()
+        release = m.acquire(["inside"])
+        with self.assertRaisesRegex(model_manager.ModelError, r"The models inside Knyholos are in use \(recording\), and they do "
+                                    "not fit together with the speech model. Try again when that has finished."):
+            m.acquire(["speech"])
+        m.acquire(["inside"])()     # others use them too
+        self.assertEqual(m.servers.events, [])
+        release()
+        m.acquire(["speech"])()
+        self.assertEqual(m.servers.events, [("start", "tts")])
+
     def test_a_stop_while_it_loads_leaves_nothing_behind(self):
         m, job = self.manager(), jobs.Job("x")
         m.servers.on_start = job.cancel.set

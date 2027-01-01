@@ -68,6 +68,10 @@ def _named(models, gb) -> str:
     return " and ".join(f"the {LOW[model]}" + (f" ({gb[model]:.1f} GB)" if gb is not None else "") for model in models)
 
 
+def _in_use_by(model, busy_text) -> str:
+    return f"The {LOW[model]} {'are' if model == 'inside' else 'is'} in use ({busy_text()})"
+
+
 def _sentence(text) -> str:
     return text[0].upper() + text[1:]
 
@@ -211,7 +215,8 @@ class ModelManager:
         nothing."""
         served = [model for model in needs if model in SERVERS and cfg["models"][model] == "knyholos"]
         managed = [model for model in needs if model == "inside" or model in served]
-        loaded, opens, restarts = self.inside.loaded(), [], []
+        # In use counts as loaded: the engine loads its model only when the work needs it, a persona process loads its own.
+        loaded, opens, restarts = self.inside.loaded() or self._in_use("inside"), [], []
         facts = dict(seen) if seen is not None else self._looks(served, cfg)
         for model in managed:
             if model == "inside":
@@ -226,7 +231,7 @@ class ModelManager:
                 continue
             if server.ours:
                 if in_use:
-                    raise ModelError(f"The {LOW[model]} is in use ({self.busy_text()}): try again when that has finished.")
+                    raise ModelError(f"{_in_use_by(model, self.busy_text)}: try again when that has finished.")
                 restarts.append(model)
             if server.taken:
                 raise ModelError(_port_taken(server))
@@ -251,7 +256,8 @@ class ModelManager:
             raise ModelError(f"This work needs {named} together, and your graphics card has {total:.0f} GB.{after}")
         for model in closes:
             if self._in_use(model):
-                raise ModelError(f"The {LOW[model]} is in use ({self.busy_text()}), and it does not fit together with the "
+                do = "they do" if model == "inside" else "it does"
+                raise ModelError(f"{_in_use_by(model, self.busy_text)}, and {do} not fit together with the "
                                  f"{LOW[opens[0]]}. Try again when that has finished.")
             if model != "inside" and not facts[model].ours:
                 raise ModelError(f"The {LOW[model]} was not started by Knyholos and is in the way: close it where it was "
@@ -419,7 +425,7 @@ class ModelManager:
         try:
             low = LOW[model_id]
             if self._in_use(model_id):
-                raise ModelError(f"The {low} is in use ({self.busy_text()}): close it when that has finished.")
+                raise ModelError(f"{_in_use_by(model_id, self.busy_text)}: close it when that has finished.")
             if model_id == "inside":
                 if not self.inside.loaded():
                     raise ModelError(f"The {low} are not open.")
