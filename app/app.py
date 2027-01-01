@@ -1084,6 +1084,12 @@ def _stream_subprocess_to_logs(
         env=paths.child_env(),
     )
 
+    kill_timeout = float(kill_timeout)
+    if kill_timeout == float("inf"):
+        kill_timeout = _SUBPROCESS_KILL_TIMEOUT
+    elif not (kill_timeout > 0):
+        kill_timeout = 0.0
+
     log_queue: queue.Queue = queue.Queue()
 
     def _reader(stream, q):
@@ -1097,11 +1103,15 @@ def _stream_subprocess_to_logs(
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
 
-    reader = threading.Thread(target=_reader, args=(process.stdout, log_queue), daemon=True)
-    reader.start()
+    reader = None
+    if process.stdout is not None:
+        reader = threading.Thread(target=_reader, args=(process.stdout, log_queue), daemon=True)
+        reader.start()
+    else:
+        log_queue.put(None)
 
     terminated_at = None
-    killed = False
+    killed_at = None
     exited_at = None
 
     def _terminate_once():
@@ -1113,15 +1123,15 @@ def _stream_subprocess_to_logs(
             terminated_at = time.monotonic()
 
     def _kill_once():
-        nonlocal killed
-        if not killed:
+        nonlocal killed_at
+        if killed_at is None:
             if process.poll() is None:
                 with contextlib.suppress(OSError):
                     process.kill()
-            killed = True
+            killed_at = time.monotonic()
 
     def _wait_stopped():
-        if process.poll() is None and not killed:
+        if process.poll() is None and killed_at is None:
             remaining = max(0.0, kill_timeout - (time.monotonic() - terminated_at))
             try:
                 process.wait(timeout=remaining)
@@ -1133,12 +1143,15 @@ def _stream_subprocess_to_logs(
 
     try:
         while True:
-            if cancelled():
+            if cancelled() or terminated_at is not None:
                 if terminated_at is None:
                     _terminate_once()
-                elif not killed and time.monotonic() - terminated_at >= kill_timeout:
-                    _kill_once()
-            if process.poll() is not None and reader.is_alive():
+                elif killed_at is None:
+                    if time.monotonic() - terminated_at >= kill_timeout:
+                        _kill_once()
+                elif time.monotonic() - killed_at >= _SUBPROCESS_DRAIN_TIMEOUT:
+                    break
+            if process.poll() is not None and reader is not None and reader.is_alive():
                 if exited_at is None:
                     exited_at = time.monotonic()
                 elif time.monotonic() - exited_at >= _SUBPROCESS_DRAIN_TIMEOUT:
@@ -1152,6 +1165,15 @@ def _stream_subprocess_to_logs(
             log_line = line.strip()
             if log_line:
                 log(f"{log_prefix}{log_line}")
+        if terminated_at is None and exited_at is None:
+            while process.poll() is None:
+                if cancelled():
+                    _terminate_once()
+                    break
+                try:
+                    process.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
     except BaseException:
         # CLAUDE CODE: The task ends here (its log cannot be written), so its process must
         # not go on changing the project's files.
@@ -1160,18 +1182,12 @@ def _stream_subprocess_to_logs(
     finally:
         if terminated_at is not None:
             _wait_stopped()
-        else:
-            while process.poll() is None:
-                if cancelled():
-                    _terminate_once()
-                    _wait_stopped()
-                    break
-                try:
-                    process.wait(timeout=0.05)
-                except subprocess.TimeoutExpired:
-                    continue
-        reader.join(timeout=_SUBPROCESS_READER_JOIN_TIMEOUT)
-        if not reader.is_alive():
+        if reader is not None:
+            reader.join(timeout=_SUBPROCESS_READER_JOIN_TIMEOUT)
+            if not reader.is_alive() and process.stdout is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    process.stdout.close()
+        elif process.stdout is not None:
             with contextlib.suppress(OSError, ValueError):
                 process.stdout.close()
     return process.returncode

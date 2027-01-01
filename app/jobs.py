@@ -317,7 +317,7 @@ def wait_for_stage(data_dir: str, cancel: threading.Event) -> int | None:
         if cancel.is_set() and not stopped:
             pid = _read_stage_run(path).get("pid")
             if _valid_pid(pid):
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, OverflowError):
                     os.kill(pid, signal.SIGTERM)
                     stopped = True
         time.sleep(0.2)

@@ -6574,14 +6574,21 @@ class TaskLogTests(unittest.TestCase):
                         raise subprocess.TimeoutExpired(["x"], timeout or 0)
                     return self.returncode
 
+            now = [100.0]
             proc = FakeProc()
-            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+
+            def failing_log(_line):
+                now[0] = 100.06
+                raise RuntimeError("log failed")
+
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(app_module.time, "monotonic", side_effect=lambda: now[0]):
                 with self.assertRaises(RuntimeError):
                     app_module._stream_subprocess_to_logs(
-                        ["x"], paths.APP_DIR, lambda _line: (_ for _ in ()).throw(RuntimeError("log failed")),
-                        lambda: True, kill_timeout=0.1)
+                        ["x"], paths.APP_DIR, failing_log, lambda: True, kill_timeout=0.1)
             self.assertEqual((proc.terminate_count, proc.kill_count, proc.stdout.closed), (1, 1, True))
-            self.assertTrue(proc.wait_timeouts and proc.wait_timeouts[0] <= 0.1)
+            self.assertTrue(proc.wait_timeouts)
+            self.assertAlmostEqual(proc.wait_timeouts[0], 0.04, places=3)
 
     def test_subprocess_returns_when_grandchild_holds_stdout_open(self):
         import gc
@@ -7040,11 +7047,6 @@ class TaskLogTests(unittest.TestCase):
 
                 def terminate(self):
                     self.terminate_count += 1
-                    def _finish():
-                        time.sleep(0.01)
-                        self.returncode = -15
-                        exited.set()
-                    threading.Thread(target=_finish, daemon=True).start()
 
                 def kill(self):
                     self.kill_count += 1
@@ -7056,10 +7058,225 @@ class TaskLogTests(unittest.TestCase):
                     return self.returncode
 
             proc = FakeProc()
+            ticks = [0]
+
+            def cancelled():
+                ticks[0] += 1
+                if ticks[0] == 2:
+                    proc.returncode = -15
+                    exited.set()
+                return True
+
             with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
                 rc = app_module._stream_subprocess_to_logs(
-                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.0)
+                    ["x"], paths.APP_DIR, lambda _line: None, cancelled, kill_timeout=0.0)
             self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-15, 1, 0, True))
+
+        with self.subTest("kill_raises_oserror_while_stdout_stays_open"):
+            release_stream = threading.Event()
+            self.addCleanup(release_stream.set)
+
+            class OpenStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    release_stream.wait(timeout=5.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class UnkillableProc:
+                def __init__(self):
+                    self.stdout = OpenStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.wait_calls = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    raise PermissionError("access denied")
+
+                def wait(self, timeout=None):
+                    self.wait_calls += 1
+                    raise subprocess.TimeoutExpired(["x"], timeout or 0)
+
+            proc = UnkillableProc()
+            started = time.monotonic()
+            with mock.patch.object(app_module, "_SUBPROCESS_DRAIN_TIMEOUT", 0.05), \
+                    mock.patch.object(app_module, "_SUBPROCESS_READER_JOIN_TIMEOUT", 0.05), \
+                    mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.05)
+            elapsed = time.monotonic() - started
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count), (None, 1, 1))
+            self.assertGreaterEqual(proc.wait_calls, 1)
+            self.assertLess(elapsed, 1.5)
+
+        with self.subTest("base_exception_during_streaming_and_post_eof_wait_kills_child"):
+            for phase in ("streaming", "post_eof"):
+                class FakeProc:
+                    def __init__(self):
+                        self.stdout = ScriptedStream(["line\n"] if phase == "streaming" else [])
+                        self.returncode = None
+                        self.terminate_count = 0
+                        self.kill_count = 0
+                        self.wait_calls = 0
+
+                    def poll(self):
+                        return self.returncode
+
+                    def terminate(self):
+                        self.terminate_count += 1
+
+                    def kill(self):
+                        self.kill_count += 1
+                        self.returncode = -9
+
+                    def wait(self, timeout=None):
+                        self.wait_calls += 1
+                        if phase == "post_eof" and self.wait_calls == 1:
+                            raise KeyboardInterrupt("interrupted during wait")
+                        if self.returncode is None:
+                            raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                        return self.returncode
+
+                proc = FakeProc()
+
+                def on_log(_line):
+                    if phase == "streaming":
+                        raise KeyboardInterrupt("interrupted during log")
+
+                with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                    with self.assertRaises(KeyboardInterrupt):
+                        app_module._stream_subprocess_to_logs(
+                            ["x"], paths.APP_DIR, on_log, lambda: False, kill_timeout=0.05)
+                self.assertEqual((proc.terminate_count, proc.kill_count, proc.stdout.closed), (1, 1, True))
+
+        with self.subTest("kill_timeout_nan_negative_and_inf"):
+            for bad_timeout, expected_wait in ((float("nan"), 0.0), (-1.0, 0.0), (float("inf"), 5.0)):
+                class FakeProc:
+                    def __init__(self):
+                        self.stdout = ScriptedStream()
+                        self.returncode = None
+                        self.terminate_count = 0
+                        self.kill_count = 0
+                        self.wait_timeouts = []
+
+                    def poll(self):
+                        return self.returncode
+
+                    def terminate(self):
+                        self.terminate_count += 1
+
+                    def kill(self):
+                        self.kill_count += 1
+                        self.returncode = -9
+
+                    def wait(self, timeout=None):
+                        self.wait_timeouts.append(timeout)
+                        if self.returncode is None:
+                            raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                        return self.returncode
+
+                proc = FakeProc()
+                with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                    rc = app_module._stream_subprocess_to_logs(
+                        ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=bad_timeout)
+                self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-9, 1, 1, True))
+                self.assertTrue(proc.wait_timeouts)
+                self.assertAlmostEqual(proc.wait_timeouts[0], expected_wait, places=2)
+
+            # Live loop escalation check for NaN (where >= nan would otherwise stay False forever).
+            done = threading.Event()
+            now = [100.0]
+
+            class WaitingStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    done.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class NanLoopProc:
+                def __init__(self):
+                    self.stdout = WaitingStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+                    done.set()
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc = NanLoopProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(app_module.time, "monotonic", side_effect=lambda: now[0]):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=float("nan"))
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-9, 1, 1, True))
+
+        with self.subTest("stdout_none_does_not_crash"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = None
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                    return self.returncode
+
+            proc, thread_errors = FakeProc(), []
+            prev_hook = threading.excepthook
+            threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+            try:
+                with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                    rc = app_module._stream_subprocess_to_logs(
+                        ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.05)
+            finally:
+                threading.excepthook = prev_hook
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, thread_errors), (-9, 1, 1, []))
 
 
 class JobTests(unittest.TestCase):
@@ -7235,6 +7452,15 @@ class JobTests(unittest.TestCase):
                 exit_code = jobs.wait_for_stage(root, cancel)
             self.assertIsNone(exit_code)
             mock_kill.assert_called_once_with(42424, signal.SIGTERM)
+
+        with self.subTest("overflow_pid_suppressed"):
+            utils.atomic_json_write({"kind": "script", "pid": 10 ** 20, "exit_code": None}, path)
+            cancel = threading.Event()
+            cancel.set()
+            with mock.patch.object(jobs, "running_stage", side_effect=["script", None]), \
+                    mock.patch.object(jobs.time, "sleep"):
+                exit_code = jobs.wait_for_stage(root, cancel)
+            self.assertIsNone(exit_code)
 
         with self.subTest("not_cancelled"):
             utils.atomic_json_write({"kind": "script", "pid": 42424, "exit_code": 0}, path)
