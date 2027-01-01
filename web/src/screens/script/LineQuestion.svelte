@@ -24,9 +24,11 @@
 
 <div class="question">
   <Icon name="warn" />
-  <div class="words">
-    <p>{asked.text}</p>
-    {#if asked.quote}<p class="book-type quote">{asked.quote}</p>{/if}
+  <div class="asked">
+    <div class="words">
+      <p>{asked.text}</p>
+      {#if asked.quote}<p class="book-type quote">{asked.quote}</p>{/if}
+    </div>
     <div class="answers">
       {#each answers as a (a.text)}
         <Button disabled={busy || (a.does === 'ask_again' && !!jobs.shown)} onclick={() => answer(a)}>{a.text}</Button>
@@ -38,15 +40,25 @@
 <style>
   .question {
     display: flex;
-    gap: 10px;
+    align-items: center;
+    gap: 12px;
     margin-top: 10px;
-    padding: 10px 12px;
+    padding: 8px 8px 8px 12px;
     border-radius: 8px;
     background: #fff1d6;
+    font-size: 14px;
     color: #6e3c00;
   }
-  .words {
+  .asked {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .words {
+    flex: 1 1 160px;
     min-width: 0;
   }
   p {
@@ -59,7 +71,6 @@
   .answers {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
+    gap: 8px 12px;
   }
 </style>

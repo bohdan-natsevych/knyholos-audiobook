@@ -70,7 +70,7 @@
         <h2>{book.name}</h2>
         <div class="sub">{num(book.characters)} characters</div>
       </div>
-      <span class="ok"><Icon name="check" />Loaded</span>
+      <span class="ok"><span class="disc"><Icon name="check" size={16} /></span>Loaded</span>
     </div>
   {/if}
   <label
@@ -112,19 +112,32 @@
   .ok {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 12px;
     color: var(--ok);
     font-size: 14px;
     font-weight: 500;
+  }
+  .disc {
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--ok-bg);
   }
   .drop {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 2px;
-    padding: 18px;
+    justify-content: center;
+    gap: 4px;
+    box-sizing: border-box;
+    min-height: 100px;
+    padding: 12px;
     border: 1.5px dashed #8794a5;
-    border-radius: 8px;
+    border-radius: 10px;
+    background: var(--bg);
     text-align: center;
     cursor: pointer;
   }

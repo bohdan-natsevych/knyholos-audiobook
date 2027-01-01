@@ -1,14 +1,13 @@
 <!-- All speakers with their number of lines; choosing one shows only its lines. -->
 <script lang="ts">
-  import { displayName, inkOf } from '../../lib/logic/names'
+  import { displayName } from '../../lib/logic/names'
   import { num } from '../../lib/logic/numbers'
   import { lines } from '../../lib/state/lines.svelte'
-  import Card from '../../lib/ui/Card.svelte'
 
   let { picked, onpick }: { picked: string | null; onpick: (label: string | null) => void } = $props()
 </script>
 
-<Card class="speakers" aria-label="Speakers">
+<section aria-label="Speakers">
   <h2>Speakers</h2>
   <ul>
     <li>
@@ -24,27 +23,24 @@
           aria-pressed={picked === speaker.label}
           onclick={() => onpick(speaker.label)}
         >
-          <span style:color={inkOf(speaker.label, lines.labels)}>{displayName(speaker.label)}</span>
+          <span>{displayName(speaker.label)}</span>
           <span class="count">{num(speaker.lines)}</span>
         </button>
       </li>
     {/each}
   </ul>
-</Card>
+</section>
 
 <style>
-  :global(.speakers) {
-    width: 240px;
+  section {
+    width: 264px;
     flex: none;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 12px 8px;
-    border-bottom: 0;
-    border-radius: 10px 10px 0 0;
   }
   h2 {
-    padding: 0 8px 8px;
+    padding: 4px 12px 8px;
   }
   ul {
     flex: 1;
@@ -60,13 +56,12 @@
     align-items: center;
     gap: 8px;
     min-height: 40px;
-    padding: 0 8px;
+    padding: 0 12px;
     border: 0;
     border-radius: 8px;
     background: transparent;
     color: var(--ink);
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 15px;
     text-align: left;
   }
   button span:first-child {
@@ -78,7 +73,8 @@
     background: var(--tint);
   }
   .count {
-    font-weight: 400;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
     color: var(--sub);
   }
 </style>
