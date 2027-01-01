@@ -291,6 +291,107 @@ def test_instance():
         raise TestFailure(f"Expected a test instance, got {data}")
 
 
+def _check_cors(url, origin, allowed):
+    r = requests.get(f"{url}/api/config", timeout=30, headers={"Origin": origin})
+    assert_status(r, 200, f"GET /api/config Origin={origin!r}")
+    pre = requests.options(
+        f"{url}/api/config",
+        timeout=30,
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, if-none-match",
+        },
+    )
+    if allowed:
+        assert_status(pre, 200, f"OPTIONS /api/config Origin={origin!r}")
+        for label, resp in (("GET", r), ("OPTIONS", pre)):
+            if resp.headers.get("access-control-allow-origin") != origin:
+                raise TestFailure(
+                    f"{label} {origin!r}: expected ACAO={origin!r}, "
+                    f"got {resp.headers.get('access-control-allow-origin')!r}"
+                )
+            if "access-control-allow-credentials" in resp.headers:
+                raise TestFailure(
+                    f"{label} {origin!r}: unexpected ACAC={resp.headers.get('access-control-allow-credentials')!r}"
+                )
+        if "origin" not in r.headers.get("vary", "").lower():
+            raise TestFailure(f"GET {origin!r}: expected Vary: Origin, got {r.headers.get('vary')!r}")
+    else:
+        assert_status(pre, 400, f"OPTIONS /api/config Origin={origin!r}")
+        for label, resp in (("GET", r), ("OPTIONS", pre)):
+            if "access-control-allow-origin" in resp.headers or "access-control-allow-credentials" in resp.headers:
+                raise TestFailure(
+                    f"{label} {origin!r}: disallowed origin got CORS headers "
+                    f"(ACAO={resp.headers.get('access-control-allow-origin')!r}, "
+                    f"ACAC={resp.headers.get('access-control-allow-credentials')!r})"
+                )
+
+
+def test_cors_restricts_external_origins():
+    """External origins must not receive CORS headers or credentials; local origins and same-origin calls work."""
+    r = get("/api/config")
+    assert_status(r, 200)
+    if "access-control-allow-origin" in r.headers or "access-control-allow-credentials" in r.headers:
+        raise TestFailure(f"Unexpected CORS headers without Origin: {dict(r.headers)}")
+
+    for origin in (
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "http://127.0.0.1.evil.example",
+        "http://127x0x0x1:4200",
+        "http://localhost:4200.evil.example",
+        "http://localhost:",
+        "http://localhost:abc",
+        "http://localhost:4200/path",
+        "http://:1",
+        "http://1",
+        "ftp://localhost:4200",
+        "null",
+        "",
+    ):
+        _check_cors(BASE_URL, origin, allowed=False)
+
+    # Same-origin POST from a non-local host (e.g. Colab, Kaggle, cloudflared, Docker, LAN) still succeeds
+    # without emitting cross-origin allow headers.
+    r = post("/api/config/impact", json={}, headers={"Origin": "https://demo.trycloudflare.com"})
+    assert_status(r, 200, "same-origin non-local POST must succeed")
+    if "access-control-allow-origin" in r.headers or "access-control-allow-credentials" in r.headers:
+        raise TestFailure(f"Non-local POST should not emit CORS headers: {dict(r.headers)}")
+
+    for origin in (
+        "http://localhost",
+        "https://localhost",
+        "http://localhost:4200",
+        "https://localhost:3000",
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+        "http://127.0.0.1:4200",
+        "https://127.0.0.1:8443",
+        "http://[::1]",
+        "https://[::1]",
+        "http://[::1]:4200",
+        "https://[::1]:8443",
+    ):
+        _check_cors(BASE_URL, origin, allowed=True)
+
+
+def test_cors_extra_origins_from_env():
+    """On a server of its own: KNYHOLOS_CORS_ORIGINS adds comma-separated origins without credentials."""
+    with mock.patch.dict(os.environ, {
+        "KNYHOLOS_CORS_ORIGINS": " https://frontend.example , , https://preview.example:8443/ ",
+    }):
+        process, url, root = start_test_server(None)
+    try:
+        for origin in ("https://frontend.example", "https://preview.example:8443", "http://127.0.0.1:4200"):
+            _check_cors(url, origin, allowed=True)
+        for origin in ("https://evil.example", ""):
+            _check_cors(url, origin, allowed=False)
+    finally:
+        stop_server(process)
+        remove_data_root(root)
+
+
 # ── Section 2: Config ───────────────────────────────────────
 
 def test_get_config():
@@ -3839,6 +3940,8 @@ def run_all_tests():
     section("Server")
     run_test("server_reachable", test_server_reachable)
     run_test("instance", test_instance)
+    run_test("cors_restricts_external_origins", test_cors_restricts_external_origins)
+    run_test("cors_extra_origins_from_env", test_cors_extra_origins_from_env)
 
     section("Config")
     run_test("get_config", test_get_config)
