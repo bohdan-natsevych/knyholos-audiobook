@@ -16173,6 +16173,13 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual({card["name"]: card["config"] for card in cards}, {"B": voices["B"], "Д": voices["A"]})
         self.assertEqual([c["status"] for c in self.request("GET", "/api/chunks").json()], ["done", "pending"])
 
+    def test_a_new_name_is_still_not_the_same_person_as_another(self):
+        voices, _ = self.voices_of_a_and_its_alias()
+        voices["B"]["not_same_as"] = ["X", "A"]
+        utils.atomic_json_write(voices, self.app.VOICE_CONFIG_PATH)
+        self.assertTrue(self.relabel("A", "Д", [uid_at(self.pm, 0)]).json()["voice_moved"])
+        self.assertEqual(utils.read_voices(self.app.VOICE_CONFIG_PATH)["B"]["not_same_as"], ["X", "Д"])
+
     def test_giving_lines_to_another_speaker_keeps_its_voice(self):
         voices, entry = self.voices_of_a_and_its_alias()
         reply = self.relabel("A", "B", [uid_at(self.pm, 0)]).json()

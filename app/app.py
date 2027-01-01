@@ -3142,6 +3142,8 @@ async def relabel_speaker(request: RelabelRequest):
             for voice in saved.values():
                 if (voice or {}).get("alias_of") == old:
                     voice["alias_of"] = new
+                if old in ((voice or {}).get("not_same_as") or []):
+                    voice["not_same_as"] = [new if name == old else name for name in voice["not_same_as"]]
         if described:
             with _changed_descriptions() as descriptions:
                 descriptions.pop(old, None)
