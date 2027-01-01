@@ -19,7 +19,7 @@ import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, chat_request, file_lock, get_speaker,
-                   multi_voice_or_exit, read_narration, read_or_exit, read_voices)
+                   multi_voice_or_exit, read_narration, read_or_exit, read_voices, without_thinking)
 from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from jobs import stage_run
@@ -40,41 +40,94 @@ def _chat(client, max_retries=2, **kwargs):
                 raise LLMUnavailableError(str(e)) from e
 
 
-def extract_json_object(text):
-    # Find first JSON object in text
-    start = text.find('{')
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    end = None
-    for i, ch in enumerate(text[start:], start):
-        if esc:
-            esc = False
-            continue
-        if ch == '\\':
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    if end is None:
-        return None
-    obj_text = text[start:end]
+def _response_text(response):
+    """The trimmed text of the first choice in a chat completion response, or '' when empty."""
+    choices = getattr(response, "choices", None) or ()
+    message = getattr(choices[0], "message", None) if choices else None
+    content = getattr(message, "content", None)
+    return content.strip() if isinstance(content, str) else ""
+
+
+_THINK_TAGS = ("think", "thinking", "reflection", "reasoning")
+_UNCLOSED_THINK_RE = re.compile(r"<think(?:ing)?>")
+_CANDIDATE_OBJECT_RE = re.compile(r'\{(?=\s*["}])')
+_TRAILING_COMMA_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|,(\s*[\]}])', re.DOTALL)
+
+
+def _strip_thinking(text):
+    """utils.without_thinking in linear time even on repeated unclosed <think> tags."""
+    last_close = max((text.rfind(f"</{tag}>") for tag in _THINK_TAGS if f"<{tag}>" in text), default=-1)
+    tail_start = text.find(">", last_close) + 1 if last_close != -1 else 0
+    unclosed = _UNCLOSED_THINK_RE.search(text, tail_start)
+    if unclosed:
+        text = text[:unclosed.start()]
+    return without_thinking(text)
+
+
+def _is_trailing_comma(text, pos):
+    """Whether `pos` points to a closing '}' or ']' preceded only by whitespace and a comma."""
+    if not 0 <= pos < len(text) or text[pos] not in "}]":
+        return False
+    i = pos - 1
+    while i >= 0 and text[i] in " \t\r\n":
+        i -= 1
+    return i >= 0 and text[i] == ","
+
+
+def _mask_trailing_commas(text):
+    """Replace trailing commas before '}' or ']' outside JSON strings with a space, preserving offsets."""
+    return _TRAILING_COMMA_RE.sub(lambda m: " " + m.group(1) if m.group(1) is not None else m.group(0), text)
+
+
+def _decode_object(decoder, text, pos, repaired):
+    """Try decoding a JSON object at `pos`, repairing trailing commas lazily on demand.
+    Returns (found, end, repaired, err_pos)."""
     try:
-        return json.loads(obj_text)
-    except Exception:
+        found, end = decoder.raw_decode(text, pos)
+        return found, end, repaired, -1
+    except (ValueError, RecursionError) as err:
+        err_pos = getattr(err, "pos", -1)
+        if not _is_trailing_comma(text, err_pos):
+            return None, pos, repaired, err_pos
+        if repaired is None:
+            repaired = text[:pos] + _mask_trailing_commas(text[pos:])
+        try:
+            found, end = decoder.raw_decode(repaired, pos)
+            return found, end, repaired, -1
+        except (ValueError, RecursionError) as err2:
+            return None, pos, repaired, getattr(err2, "pos", -1)
+
+
+def extract_json_object(text):
+    """Return the first JSON object in `text` (ignoring thinking tags and surrounding prose), or None."""
+    if not isinstance(text, str):
         return None
+    text = _strip_thinking(text)
+    last_close = text.rfind("}")
+    if last_close == -1:
+        return None
+    decoder = json.JSONDecoder(strict=False)
+    repaired = None
+    empty = None
+    failed_at = set()
+    skip_until = 0
+    for match in _CANDIDATE_OBJECT_RE.finditer(text, 0, last_close + 1):
+        pos = match.start()
+        if pos < skip_until:
+            continue
+        found, end, repaired, err_pos = _decode_object(decoder, text, pos, repaired)
+        if isinstance(found, dict):
+            if found:
+                return found
+            if empty is None:
+                empty = found
+            skip_until = max(skip_until, end)
+        elif err_pos >= 0:
+            if err_pos in failed_at:
+                skip_until = max(skip_until, err_pos)
+            else:
+                failed_at.add(err_pos)
+    return empty
 
 
 def _collect_narrator_context(script, speaker, window=4):
@@ -164,7 +217,7 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
             temperature=0.1,
             max_tokens=max(1500, len(speakers_info) * 80),
         ))
-        result = extract_json_object(response.choices[0].message.content.strip())
+        result = extract_json_object(_response_text(response))
         if isinstance(result, dict):
             # Normalize keys and values to match exact input names casing
             resolved = {}
@@ -511,6 +564,8 @@ def _fallback_batch_characters(batch_start, batch):
 
 # CLAUDE CODE: Longest evidence quote kept in a character reference file.
 EVIDENCE_QUOTE_MAX_CHARS = 240
+_ENTRY_INDEX_RE = re.compile(r"\s*(?:\[\s*([0-9]+)\s*\]|([0-9]+))\s*")
+_MALFORMED_INDEX_RE = re.compile(r"[\s\[\]+\-0-9.]+")
 
 
 def _copy_batch_entries(character, speaker, batch_start, batch, owners):
@@ -531,7 +586,13 @@ def _copy_batch_entries(character, speaker, batch_start, batch, owners):
             if isinstance(value, dict):
                 value = value.get("entry_index", value.get("quote"))
             if isinstance(value, str):
-                value = int(value) if value.strip().isdigit() else quoted_entry(value)
+                match = _ENTRY_INDEX_RE.fullmatch(value)
+                if match:
+                    value = int(match.group(1) or match.group(2))
+                elif _MALFORMED_INDEX_RE.fullmatch(value):
+                    value = None
+                else:
+                    value = quoted_entry(value)
             if (isinstance(value, int) and not isinstance(value, bool)
                     and batch_start <= value < batch_start + len(batch) and value not in found
                     and _entry_text(batch[value - batch_start])):
@@ -867,7 +928,7 @@ def discover_characters(script, samples, voice_config, client, model_name, root,
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
-            raw_content = response.choices[0].message.content.strip()
+            raw_content = _response_text(response)
             parsed = extract_json_object(raw_content)
             characters = []
             if isinstance(parsed, dict):
@@ -931,11 +992,12 @@ def _persona_from_reply(text, speaker, fallback):
     parsed = extract_json_object(text) or {}
     description, voice_traits, ref_text = (" ".join(str(parsed.get(key) or "").split())
                                            for key in ("description", "voice_traits", "ref_text"))
+    preview = str(text or "")[:300]
     if not ref_text:
-        raise ValueError(f"the LLM returned no ref_text. Response preview:\n{text[:300]}")
+        raise ValueError(f"the LLM returned no ref_text. Response preview:\n{preview}")
     persona = {"description": description, "voice_traits": voice_traits, "ref_text": ref_text}
     if not description:
-        print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{text[:300]}")
+        print(f"Warning: LLM did not return a description for {speaker}. Response preview:\n{preview}")
         persona.update(description=_fallback_description(fallback), fallback=True)
     return persona
 
@@ -971,7 +1033,7 @@ def compile_from_samples(speaker, lines, narrator_context, client, model_name, m
 def _reply(client, model_name, system_prompt, user_prompt, temperature, max_tokens):
     response = _chat(client, model=model_name, temperature=temperature, max_tokens=max_tokens, messages=[
         {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}])
-    return response.choices[0].message.content.strip()
+    return _response_text(response)
 
 
 def llm_aliases(speakers, samples, narrator_context, voice_config, client, model_name, guide=None):
