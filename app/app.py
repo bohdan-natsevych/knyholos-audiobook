@@ -11,6 +11,7 @@ import gc
 import json
 import shutil
 import logging
+import tempfile
 import uuid
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Request
 from fastapi.staticfiles import StaticFiles
@@ -32,7 +33,7 @@ import aiofiles
 import anyio
 from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
                    load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
-                   read_voices, save_narration, source_id, usable_lines)
+                   read_voices, remove_with_retries, replace_with_retries, save_narration, source_id, usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import config_store
@@ -1555,6 +1556,7 @@ async def upload_file(file: UploadFile = File(...)):
             _clear_voices()
             project_manager.forget_confirmed_hearings()
             project_manager.exports.forget()
+            remove_with_retries(os.path.join(DATA_DIR, "m4b_cover.jpg"))
         # The book becomes current only once its text is in place.
         state.update(input_file_path=file_path, uploaded_sha256=uploaded_sha256)
         atomic_json_write(state, os.path.join(DATA_DIR, "state.json"))
@@ -2268,23 +2270,144 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
 async def get_audiobook_m4b():
     return _send_final("m4b")
 
+MAX_M4B_COVER_BYTES = 25 * 1024 * 1024
+MAX_M4B_COVER_PIXELS = 64_000_000
+_M4B_COVER_READ_CHUNK = 64 * 1024
+_M4B_COVER_FFMPEG_TIMEOUT = 30
+
+
+def _m4b_cover_demuxer(header: bytes) -> str | None:
+    """FFmpeg input demuxer for a supported raster cover image, or None if unsupported."""
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpeg_pipe"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png_pipe"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp_pipe"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if header.startswith(b"BM"):
+        return "bmp_pipe"
+    return None
+
+
+def _transcode_m4b_cover(src_path: str, dst_path: str, demuxer: str) -> None:
+    """Validate and convert an uploaded cover image into an MP4-compatible baseline JPEG."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error", "-xerror",
+        "-err_detect", "explode",
+        "-protocol_whitelist", "file",
+        "-max_pixels", str(MAX_M4B_COVER_PIXELS),
+        "-f", demuxer, "-i", src_path,
+        "-map", "0:v:0", "-frames:v", "1",
+        "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "2",
+        "-f", "mjpeg", dst_path,
+    ]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        process = subprocess.Popen(cmd, **popen_kwargs)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=500, detail="ffmpeg was not found on PATH.") from e
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Could not start ffmpeg: {e}") from e
+    with process:
+        try:
+            _, stderr = process.communicate(timeout=_M4B_COVER_FFMPEG_TIMEOUT)
+        except subprocess.TimeoutExpired as e:
+            process.kill()
+            process.communicate()
+            raise HTTPException(status_code=400, detail="Cover image took too long to decode.") from e
+    if process.returncode != 0:
+        logger.warning(f"M4B cover conversion failed (exit {process.returncode}): {stderr.strip()[-300:]}")
+        raise HTTPException(status_code=400, detail="Cover image is invalid or corrupted.")
+    try:
+        size = os.path.getsize(dst_path)
+        with open(dst_path, "rb") as f:
+            magic = f.read(3)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Could not verify converted cover image: {e}") from e
+    if size == 0 or magic != b"\xff\xd8\xff":
+        raise HTTPException(status_code=400, detail="Cover image is invalid or corrupted.")
+    if size > MAX_M4B_COVER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Converted cover image exceeds {MAX_M4B_COVER_BYTES // (1024 * 1024)} MB.",
+        )
+
+
 @app.post("/api/m4b_cover")
 async def upload_m4b_cover(file: UploadFile = File(...)):
-    """Upload a cover image for M4B export."""
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
+    """Upload a cover image for M4B export (validated and normalized to JPEG)."""
+    _require_project_ready()
+    _require_project_idle()
     cover_path = os.path.join(DATA_DIR, "m4b_cover.jpg")
-    content = await file.read()
-    with open(cover_path, "wb") as f:
-        f.write(content)
+    tmp_in = tmp_out = None
+    try:
+        fd_in, tmp_in = tempfile.mkstemp(prefix=".tmp_", suffix=".in", dir=DATA_DIR)
+        os.close(fd_in)
+        fd_out, tmp_out = tempfile.mkstemp(prefix=".tmp_", suffix=".jpg", dir=DATA_DIR)
+        os.close(fd_out)
+
+        header = bytearray()
+        total = 0
+        async with aiofiles.open(tmp_in, "wb") as out_file:
+            while True:
+                chunk = await file.read(_M4B_COVER_READ_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_M4B_COVER_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Cover image is too large (maximum {MAX_M4B_COVER_BYTES // (1024 * 1024)} MB).",
+                    )
+                if len(header) < 12:
+                    header.extend(chunk[: 12 - len(header)])
+                await out_file.write(chunk)
+
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Cover image is empty.")
+        demuxer = _m4b_cover_demuxer(bytes(header))
+        if demuxer is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported cover image format. Use JPEG, PNG, WebP, GIF, or BMP.",
+            )
+
+        await run_in_threadpool(_transcode_m4b_cover, tmp_in, tmp_out, demuxer)
+
+        # CLAUDE CODE: Other requests were served while reading and converting the image.
+        _require_project_ready()
+        _require_project_idle()
+        replace_with_retries(tmp_out, cover_path, max_retries=5)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Could not save cover image: {e}") from e
+    finally:
+        for path in (tmp_in, tmp_out):
+            if path:
+                with contextlib.suppress(OSError):
+                    remove_with_retries(path)
     return {"status": "uploaded", "path": cover_path}
 
 @app.delete("/api/m4b_cover")
 async def delete_m4b_cover():
     """Remove the uploaded cover image."""
+    _require_project_ready()
+    _require_project_idle()
     cover_path = os.path.join(DATA_DIR, "m4b_cover.jpg")
-    if os.path.exists(cover_path):
-        os.remove(cover_path)
+    try:
+        remove_with_retries(cover_path)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Could not remove cover image: {e}") from e
     return {"status": "removed"}
 
 def _skipped_lines(fallback: List[str], empty: List[str]) -> Dict[str, str]:
