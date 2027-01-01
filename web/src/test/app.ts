@@ -2,12 +2,14 @@
 import { connection } from '../lib/state/connection.svelte'
 import { reset as checks } from '../lib/state/checks.svelte'
 import { reset as files } from '../lib/state/files.svelte'
+import { reset as heard } from '../lib/state/heard.svelte'
 import { reset as jobs } from '../lib/state/jobs.svelte'
 import { reset as lines } from '../lib/state/lines.svelte'
 import { reset as live } from '../lib/state/live.svelte'
 import { reset as log } from '../lib/state/log.svelte'
 import { reset as models } from '../lib/state/models.svelte'
 import { reset as notices } from '../lib/state/notices.svelte'
+import { reset as player } from '../lib/state/player.svelte'
 import { reset as project } from '../lib/state/project.svelte'
 import { reset as questions } from '../lib/state/questions.svelte'
 import { reset as reader } from '../lib/state/reader.svelte'
@@ -17,14 +19,17 @@ import { reset as scriptChecks } from '../lib/state/scriptChecks.svelte'
 import { reset as settings } from '../lib/state/settings.svelte'
 import { reset as voices } from '../lib/state/voices.svelte'
 import { Answer } from './fakeApi'
+import { media } from './setup'
 import { book, config, jobs as jobsReply, line, live as liveReply, models as modelsReply, status, voice } from './samples'
 
 export function resetAll(): void {
   location.hash = ''
   localStorage.clear()
   connection.lost = false
+  media.sound = null
   for (const reset of [
-    checks, files, jobs, lines, live, log, models, notices, project, questions, reader, revisions, route, scriptChecks, settings, voices,
+    checks, files, heard, jobs, lines, live, log, models, notices, player, project, questions, reader, revisions, route, scriptChecks,
+    settings, voices,
   ])
     reset()
 }
