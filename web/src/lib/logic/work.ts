@@ -1,0 +1,138 @@
+// The texts about work and models.
+import type { Job, Kind, ModelId, ModelRow, Plan, Screen } from '../api/types'
+import { count, gb, num } from './numbers'
+
+const SCREENS: Record<Kind, Screen> = {
+  script: 'script', review: 'script', persona: 'voices', voices: 'voices', render: 'recording', line: 'recording',
+  check_clips: 'recording', clip_check: 'recording', merge: 'audiobook', m4b_export: 'audiobook',
+  audacity_export: 'audiobook', lora_training: 'saved-voices',
+}
+export const screenOf = (kind: Kind): Screen => SCREENS[kind]
+
+const WORK: Partial<Record<Kind, string>> = {
+  script: 'Split the book into lines', review: 'Check the speakers', persona: 'Describe the voices',
+  voices: 'Create the voices', render: 'Record the lines', line: 'Record the line', check_clips: 'Check the recordings',
+  merge: 'Join the recorded lines', m4b_export: 'Join the recorded lines', audacity_export: 'Join the recorded lines',
+}
+
+export function progressNote(job: Job): string {
+  const p = job.progress
+  if (!p) return 'Working'
+  const of = `${num(p.done)} of ${num(p.total)}`
+  switch (p.step) {
+    case 'guide':
+      return 'Learning who is who'
+    case 'lines':
+      return `${p.total ? Math.floor((100 * p.done) / p.total) : 0}% of the book`
+    case 'review':
+      return `Batch ${Math.min(p.done + 1, p.total)} of ${p.total}`
+    case 'discovery':
+      return `Reading the lines, ${of}`
+    case 'descriptions':
+      return `Writing, ${of}`
+    case 'voices':
+    case 'record':
+      return of
+    default:
+      return 'Working'
+  }
+}
+
+const modelName = (id: ModelId, rows: ModelRow[]): string => {
+  const name = rows.find(row => row.id === id)?.name ?? `${id} model`
+  return name.charAt(0).toLowerCase() + name.slice(1)
+}
+const theModels = (ids: ModelId[], rows: ModelRow[]) => ids.map(id => `the ${modelName(id, rows)}`).join(' and ')
+
+// The GPU memory of the models together, null when that of one is not known.
+function size(ids: ModelId[], rows: ModelRow[]): number | null {
+  let sum = 0
+  for (const id of ids) {
+    const own = rows.find(row => row.id === id)?.gb
+    if (own === null || own === undefined) return null
+    sum += own
+  }
+  return sum
+}
+
+export interface CardStep {
+  label: string
+  note: string
+  state: 'done' | 'now' | 'waiting'
+}
+
+export function cardSteps(job: Job, rows: ModelRow[]): CardStep[] {
+  const closes = job.models?.closes ?? []
+  const opens = job.models?.opens ?? []
+  const phase = job.models?.state ?? 'ready'
+  const steps: CardStep[] = []
+  if (closes.length) {
+    const freed = size(closes, rows)
+    steps.push({
+      label: `Close ${theModels(closes, rows)}`,
+      note: phase === 'closing' ? 'Closing' : freed === null ? 'Closed' : `Closed, ${gb(freed)} GB free`,
+      state: phase === 'closing' ? 'now' : 'done',
+    })
+  }
+  if (opens.length) {
+    const needed = size(opens, rows)
+    const label = `Start ${theModels(opens, rows)}`
+    if (phase === 'closing') steps.push({ label, note: 'Waiting', state: 'waiting' })
+    else if (phase === 'opening')
+      steps.push({ label, note: needed === null ? 'Starting' : `Starting, needs ${gb(needed)} GB`, state: 'now' })
+    else steps.push({ label, note: needed === null ? 'Ready' : `Ready, uses ${gb(needed)} GB`, state: 'done' })
+  }
+  const working = phase === 'ready'
+  steps.push({
+    label: WORK[job.kind] ?? job.title,
+    note: !working ? 'Waiting' : job.state === 'queued' ? 'Waits for other work' : progressNote(job),
+    state: working ? 'now' : 'waiting',
+  })
+  return steps
+}
+
+export function planNote(plan: Plan | null, rows: ModelRow[]): string {
+  if (!plan) return ''
+  if (plan.problem) return plan.problem
+  if (!plan.needs.length) return 'Needs no model'
+  const parts = []
+  if (plan.closes.length) parts.push(`closes ${theModels(plan.closes, rows)}`)
+  if (plan.opens.length) parts.push(`starts ${theModels(plan.opens, rows)}`)
+  if (parts.length) return parts.join(', ').replace(/^./, c => c.toUpperCase())
+  const open = theModels(plan.needs, rows).replace(/^./, c => c.toUpperCase())
+  return `${open} ${plan.needs.length === 1 ? 'is' : 'are'} open already`
+}
+
+export function modelNote(row: ModelRow): string {
+  const holds = row.gb === null ? '' : `, ${gb(row.gb)} GB`
+  switch (row.state) {
+    case 'closed':
+      return 'Closed'
+    case 'opening':
+      return row.gb === null ? 'Starting' : `Starting, needs ${gb(row.gb)} GB`
+    case 'open':
+      return `${row.in_use ? 'Working' : 'Open'}${holds}`
+    case 'closing':
+      return 'Closing'
+    case 'online':
+      return 'Online'
+    case 'not_answering':
+      return 'Not answering'
+  }
+}
+
+export const waits = (job: Job): string => `Waits: ${job.title.replace(/^[A-Z](?=[a-z]+ )/, c => c.toLowerCase())} is running`
+
+export function endedText(job: Job, now: { lines: number; speakers: number; percent: number }): string {
+  if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
+  const done = job.state === 'succeeded'
+  if (job.kind === 'script') {
+    if (done) return `The script is ready: ${count(now.lines, 'line')}, ${count(now.speakers, 'speaker')}.`
+    return now.percent > 0
+      ? `Stopped. The lines of the first ${now.percent}% of the book are kept. The next start goes on from there.`
+      : 'Stopped. Nothing was made yet.'
+  }
+  if (job.kind === 'review')
+    return done ? 'The speakers are checked.' : 'Stopped. What was checked is kept. The next start goes on from there.'
+  return done ? `${job.title}: done.` : 'Stopped. What was finished is kept.'
+}

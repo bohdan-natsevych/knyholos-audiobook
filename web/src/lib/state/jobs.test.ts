@@ -1,0 +1,86 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import { fakeApi, Refused } from '../../test/fakeApi'
+import { job, jobs as reply } from '../../test/samples'
+import { jobs, reset } from './jobs.svelte'
+import { notices, reset as resetNotices } from './notices.svelte'
+
+beforeEach(() => {
+  localStorage.clear()
+  reset()
+  resetNotices()
+})
+
+describe('jobs', () => {
+  it('two presses start one job', async () => {
+    const api = fakeApi({ 'POST /api/generate_script': { status: 'started', job_id: 'j' }, 'GET /api/jobs': reply() })
+    const [a, b] = await Promise.all([jobs.start('/api/generate_script', {}), jobs.start('/api/generate_script', {})])
+    expect([a?.job_id, b]).toEqual(['j', null])
+    expect(api.calls.filter(c => c.method === 'POST')).toHaveLength(1)
+  })
+
+  it('shows the work that another window started', async () => {
+    const running = job({ id: 'other', kind: 'render', title: 'Recording the lines' })
+    const api = fakeApi({
+      'POST /api/generate_script': new Refused(409, { detail: 'audio rendering is running: wait until it has finished.', job: running }),
+      'GET /api/jobs': reply({ active: [running] }),
+    })
+    expect(await jobs.start('/api/generate_script', {})).toBeNull()
+    expect(api.calls.map(c => c.path)).toEqual(['/api/generate_script', '/api/jobs'])
+    expect(notices.list.map(n => [n.tone, n.text])).toEqual([['plain', 'audio rendering is running: wait until it has finished.']])
+    expect(jobs.shown?.id).toBe('other')
+  })
+
+  it('tells a refusal in red, with the way to the log', async () => {
+    fakeApi({ 'POST /api/generate_script': new Refused(400, { detail: 'No input file selected' }) })
+    expect(await jobs.start('/api/generate_script', {})).toBeNull()
+    expect(notices.list.map(n => [n.tone, n.text, n.buttons.map(b => b.text)])).toEqual([['bad', 'No input file selected', ['Show log']]])
+  })
+
+  it('shows the first job of the order, and neither checks of clips nor training', async () => {
+    fakeApi({ 'GET /api/jobs': reply({ active: [job({ id: '1', kind: 'clip_check' }), job({ id: '2', kind: 'line' }), job({ id: '3', kind: 'render' })] }) })
+    await jobs.refresh()
+    expect(jobs.shown?.id).toBe('3')
+  })
+
+  it('tells how the last work ended until it is closed', async () => {
+    const failed = job({ id: 'f', state: 'failed', error: 'x', finished_at: 20 })
+    const ended = {
+      script: failed,
+      line: job({ id: 'l', kind: 'line', state: 'succeeded', finished_at: 30 }),
+      clip_check: job({ id: 'c', kind: 'clip_check', state: 'succeeded', finished_at: 40 }),
+      merge: job({ id: 'm', kind: 'merge', state: 'succeeded', finished_at: 10 }),
+    }
+    fakeApi({ 'GET /api/jobs': reply({ ended }) })
+    await jobs.refresh()
+    expect(jobs.ended?.id).toBe('f')
+    jobs.dismiss()
+    expect(jobs.ended).toBeNull()
+    reset() // the page is opened again
+    await jobs.refresh()
+    expect(jobs.ended).toBeNull()
+  })
+
+  it('shows no ended work while work runs', async () => {
+    fakeApi({ 'GET /api/jobs': reply({ active: [job()], ended: { merge: job({ id: 'm', kind: 'merge', state: 'succeeded' }) } }) })
+    await jobs.refresh()
+    expect(jobs.ended).toBeNull()
+  })
+
+  it('calls who waits for the end of work, once', async () => {
+    const api = fakeApi({ 'GET /api/jobs': reply({ active: [job()], ended: { merge: job({ id: 'm', kind: 'merge', state: 'succeeded' }) } }) })
+    const told: string[] = []
+    jobs.whenEnded(ended => told.push(ended.id))
+    await jobs.refresh()
+    api.replies['GET /api/jobs'] = reply({ ended: { script: job({ state: 'succeeded' }) } })
+    await jobs.refresh()
+    await jobs.refresh()
+    expect(told).toEqual(['j1'])
+  })
+
+  it('asks a job to stop', async () => {
+    const api = fakeApi({ 'POST /api/jobs/j1/cancel': { status: 'cancelling' }, 'GET /api/jobs': reply({ active: [job()] }) })
+    await jobs.stop(job())
+    expect(jobs.stopping.has('j1')).toBe(true)
+    expect(api.calls.map(c => c.method)).toEqual(['POST', 'GET'])
+  })
+})
