@@ -19380,27 +19380,39 @@ class VoiceAssetTests(ProjectAppCase):
             self.assertEqual(project_files_of(self.root), before)
 
     def test_upload_filenames_strip_separators_and_refuse_missing_names(self):
+        import ntpath
         valid = [
             (r"dir\novel.txt", "novel.txt"),
             (r"sub\..\evil.txt", "evil.txt"),
             (r"C:\books\novel.txt", "novel.txt"),
             ("C:novel.txt", "novel.txt"),
             ("c:novel.txt", "novel.txt"),
+            ("C:D:novel.txt", "novel.txt"),
+            (r"dir\C:D:novel.txt", "novel.txt"),
             ("../../novel.txt", "novel.txt"),
             (r"\\server\share\novel.txt", "novel.txt"),
             (r"C:sub\novel.txt", "novel.txt"),
             ("Part 1: Intro.txt", "Part 1: Intro.txt"),
-            ("1:2.txt", "1:2.txt"),
-            ("Я:книга.txt", "Я:книга.txt"),
+            ("Part A: Intro.txt", "Part A: Intro.txt"),
+            ("book:1.txt", "book:1.txt"),
+            ("1:2.txt", "2.txt"),
+            ("Я:книга.txt", "книга.txt"),
+            ("С:роман.epub", "роман.epub"),
+            ("::novel.txt", "novel.txt"),
             (".epub", ".epub"),
+            ("..txt", "..txt"),
+            (r"папка\книга.txt", "книга.txt"),
+            (r"С:\книги\роман.epub", "роман.epub"),
             ("книга.txt", "книга.txt"),
         ]
         for raw, expected in valid:
             with self.subTest(valid=raw):
-                self.assertEqual(self.app._upload_basename(raw), expected)
+                out = self.app._upload_basename(raw)
+                self.assertEqual(out, expected)
+                self.assertEqual(ntpath.splitdrive(out), ("", out))
 
         no_name = (None, "", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:/",
-                   "C:.", "C:..", "sub/..", r"sub\..")
+                   "C:.", "C:..", "C:D:", "C:C:..", "C:D:..", "1:", "1:..", "::", "sub/..", r"sub\..")
         for raw in no_name:
             with self.subTest(no_name=raw):
                 self.assertEqual(self.refused(400, self.app._upload_basename, raw), "The uploaded file has no name.")
@@ -19410,7 +19422,8 @@ class VoiceAssetTests(ProjectAppCase):
             with self.subTest(control=raw):
                 self.assertIn("null or control character", self.refused(400, self.app._upload_basename, raw))
 
-        for raw in (None, "", ".", "..", ".. ", "   ", "dir/", "dir\\", "C:", "C:.", "C:.."):
+        before = project_files_of(self.root)
+        for raw in (None, "", ".", "..", ".. ", "   ", "dir/", "dir\\", "C:", "C:.", "C:..", "C:D:", "C:C:.."):
             with self.subTest(endpoint_no_name=raw):
                 self.assertEqual(self.refused(400, self.upload, b"Hello.", raw), "The uploaded file has no name.")
                 self.assertEqual(self.refused(400, self.upload_clip, _tone_bytes(), raw), "The uploaded file has no name.")
@@ -19418,6 +19431,7 @@ class VoiceAssetTests(ProjectAppCase):
             with self.subTest(endpoint_ctrl=raw):
                 self.assertIn("null or control character", self.refused(400, self.upload, b"Hello.", raw))
                 self.assertIn("null or control character", self.refused(400, self.upload_clip, _tone_bytes(), raw))
+        self.assertEqual(project_files_of(self.root), before)
 
         uploaded = self.upload(b"Book one.", r"C:\books\novel.txt")
         self.assertEqual(uploaded["filename"], "novel.txt")
@@ -19431,7 +19445,7 @@ class VoiceAssetTests(ProjectAppCase):
         self.assertEqual(manifest["source"]["path"], expected_rel)
         self.assertIn(expected_rel, manifest["files"])
 
-        for raw, expected in ((r"C:\voices\alice.wav", "alice"), ("../../dir/voice.wav", "voice")):
+        for raw, expected in ((r"C:\voices\alice.wav", "alice"), ("../../dir/voice.wav", "voice"), ("C:D:bob.wav", "bob")):
             entry = self.upload_clip(_tone_bytes(), raw)
             self.assertEqual(entry["name"], expected)
             self.assertTrue(entry["filename"].startswith(f"{expected}_"))

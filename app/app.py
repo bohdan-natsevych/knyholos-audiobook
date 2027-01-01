@@ -1501,13 +1501,16 @@ def _upload_basename(filename: str | None) -> str:
 
     On POSIX, os.path.basename keeps Windows separators and drive prefixes ("dir\\novel.txt",
     "C:novel.txt"), which later breaks project_store._project_rel (it normalizes "\\" to "/").
+    Stripping every leading "<char>:" prefix also keeps Windows os.path.join inside the target
+    folder (ntpath.splitdrive treats any second-character colon as a drive prefix).
     """
     if not filename:
         raise HTTPException(status_code=400, detail="The uploaded file has no name.")
     if any(unicodedata.category(ch) == "Cc" for ch in filename):
         raise HTTPException(status_code=400, detail="The uploaded file name contains a null or control character.")
     name = posixpath.basename(filename.replace("\\", "/"))
-    name = re.sub(r"^[A-Za-z]:", "", name)
+    while len(name) >= 2 and name[1] == ":":
+        name = name[2:]
     if not name.strip(" ."):
         raise HTTPException(status_code=400, detail="The uploaded file has no name.")
     return name

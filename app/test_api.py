@@ -1145,7 +1145,10 @@ def test_upload_strips_path_separators_and_saves_project():
         (r"sub\..\evil.txt", "evil.txt"),
         (r"C:\books\novel.txt", "novel.txt"),
         ("C:novel.txt", "novel.txt"),
+        ("C:D:novel.txt", "novel.txt"),
         ("../../novel.txt", "novel.txt"),
+        ("..txt", "..txt"),
+        (r"папка\книга.txt", "книга.txt"),
     ]
     saved_projects = []
     try:
@@ -1179,7 +1182,7 @@ def test_upload_strips_path_separators_and_saves_project():
 
 def test_upload_rejects_unusable_filenames():
     before, projects = current_source_id(), get("/api/projects").json()
-    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..")
+    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..", "C:D:", "C:C:..", "C:D:..")
     for raw_name in no_name:
         r = upload_text(raw_name, b"Unusable filename.")
         assert_status(r, 400, f"upload {raw_name!r}")
@@ -3688,6 +3691,7 @@ def test_clone_voices_upload_strips_path_separators():
         (r"C:\voices\alice.wav", "alice"),
         (r"voices\bob.wav", "bob"),
         ("C:carol.wav", "carol"),
+        ("C:D:dave.wav", "dave"),
     ]
     created = []
     try:
@@ -3714,7 +3718,7 @@ def test_clone_voices_upload_rejects_unusable_filenames():
             wav_bytes = f.read()
 
     before = get("/api/clone_voices/list").json()
-    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..")
+    no_name = ("", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:.", "C:..", "C:D:", "C:C:..", "C:D:..")
     for raw_name in no_name:
         r = post("/api/clone_voices/upload", files={"file": (raw_name, io.BytesIO(wav_bytes), "audio/wav")})
         assert_status(r, 400, f"clone upload {raw_name!r}")
