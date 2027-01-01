@@ -19379,6 +19379,63 @@ class VoiceAssetTests(ProjectAppCase):
                 asyncio.run(self.app.clone_voices_upload(upload))
             self.assertEqual(project_files_of(self.root), before)
 
+    def test_upload_filenames_strip_separators_and_refuse_missing_names(self):
+        valid = [
+            (r"dir\novel.txt", "novel.txt"),
+            (r"sub\..\evil.txt", "evil.txt"),
+            (r"C:\books\novel.txt", "novel.txt"),
+            ("C:novel.txt", "novel.txt"),
+            ("c:novel.txt", "novel.txt"),
+            ("../../novel.txt", "novel.txt"),
+            (r"\\server\share\novel.txt", "novel.txt"),
+            (r"C:sub\novel.txt", "novel.txt"),
+            ("Part 1: Intro.txt", "Part 1: Intro.txt"),
+            ("1:2.txt", "1:2.txt"),
+            ("Я:книга.txt", "Я:книга.txt"),
+            (".epub", ".epub"),
+            ("книга.txt", "книга.txt"),
+        ]
+        for raw, expected in valid:
+            with self.subTest(valid=raw):
+                self.assertEqual(self.app._upload_basename(raw), expected)
+
+        no_name = (None, "", ".", "..", "...", "   ", ".. ", "dir/", "dir\\", "C:", "C:\\", "C:/",
+                   "C:.", "C:..", "sub/..", r"sub\..")
+        for raw in no_name:
+            with self.subTest(no_name=raw):
+                self.assertEqual(self.refused(400, self.app._upload_basename, raw), "The uploaded file has no name.")
+
+        ctrl = ("bad\x00.txt", "bad\n.txt", "bad\r.txt", "bad\x1f.txt", "bad\x7f.txt", "bad\x85.txt", "dir\x00/novel.txt")
+        for raw in ctrl:
+            with self.subTest(control=raw):
+                self.assertIn("null or control character", self.refused(400, self.app._upload_basename, raw))
+
+        for raw in (None, "", ".", "..", ".. ", "   ", "dir/", "dir\\", "C:", "C:.", "C:.."):
+            with self.subTest(endpoint_no_name=raw):
+                self.assertEqual(self.refused(400, self.upload, b"Hello.", raw), "The uploaded file has no name.")
+                self.assertEqual(self.refused(400, self.upload_clip, _tone_bytes(), raw), "The uploaded file has no name.")
+        for raw in ("bad\x00.wav", "bad\n.wav"):
+            with self.subTest(endpoint_ctrl=raw):
+                self.assertIn("null or control character", self.refused(400, self.upload, b"Hello.", raw))
+                self.assertIn("null or control character", self.refused(400, self.upload_clip, _tone_bytes(), raw))
+
+        uploaded = self.upload(b"Book one.", r"C:\books\novel.txt")
+        self.assertEqual(uploaded["filename"], "novel.txt")
+        uploaded2 = self.upload(b"Book two.", r"dir\novel.txt")
+        self.assertEqual(uploaded2["filename"], "novel.txt")
+        self.save("bs_book")
+        with open(os.path.join(self.root, "projects", "bs_book", "manifest.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        expected_rel = f"uploads/{uploaded2['source_id']}/novel.txt"
+        self.assertEqual(manifest["source"]["name"], "novel.txt")
+        self.assertEqual(manifest["source"]["path"], expected_rel)
+        self.assertIn(expected_rel, manifest["files"])
+
+        for raw, expected in ((r"C:\voices\alice.wav", "alice"), ("../../dir/voice.wav", "voice")):
+            entry = self.upload_clip(_tone_bytes(), raw)
+            self.assertEqual(entry["name"], expected)
+            self.assertTrue(entry["filename"].startswith(f"{expected}_"))
+
     def test_a_design_is_saved_from_a_preview_only(self):
         preview = os.path.basename(self.take(1))
         self.clip("designed_voices/other.wav")
