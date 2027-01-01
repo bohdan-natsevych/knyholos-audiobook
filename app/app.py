@@ -67,8 +67,8 @@ from script_check import has_word
 from speaker_names import similar_speakers
 
 # Import ProjectManager
-from project import (AcceptRefused, HearingRefused, LineGone, ProjectManager, check_blocks, invalidated_texts,
-                     throughput_text)
+from project import (AcceptRefused, HearingRefused, LineGone, ProjectManager, check_blocks, editor_lines,
+                     invalidated_texts, throughput_text)
 import render_request
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
 
@@ -1920,19 +1920,21 @@ async def get_voices(response: Response):
     voice_config = read_voices(VOICE_CONFIG_PATH)
     response.headers["X-Voices-Revision"] = voice_assets.voices_revision(voice_config)
 
+    try:
+        settings = config_store.effective(CONFIG_PATH)
+    except ProjectFileError:
+        settings = None     # the page reports it; the voices can be read all the same
+
     # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
     # relabelled or added there gets a voice card.
-    counts = collections.Counter(line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"])
+    lines = editor_lines(DATA_DIR, settings) if settings else load_speaker_lines(DATA_DIR)
+    counts = collections.Counter(line["speaker"] for line in lines if line["speaker"])
     voices_list = sorted(counts)
 
     if not voices_list:
         return []
 
     similar = similar_speakers([name for name in voices_list if not (voice_config.get(name) or {}).get("alias_of")])
-    try:
-        settings = config_store.effective(CONFIG_PATH)
-    except ProjectFileError:
-        settings = None     # the page reports it; the voices can be read all the same
 
     missing_speakers = {voice_name for voice_name in voices_list if voice_name not in voice_config}
     different = {frozenset((name, other)) for name, voice in voice_config.items()

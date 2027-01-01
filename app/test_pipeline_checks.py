@@ -20268,6 +20268,17 @@ class VoiceMakerTests(ProjectAppCase):
                              {"description": description, "ref_text": self.REF_TEXT})
         self.assertEqual(reply.status_code, 200, reply.text)
 
+    def test_the_row_counts_the_lines_that_the_script_becomes(self):
+        """The page asks for the voices of a new script before anything made its lines."""
+        utils.atomic_json_write([{"speaker": "A", "text": " ".join(f"Sentence number {i} is here." for i in range(60)), "instruct": ""},
+                                 {"speaker": "B", "text": "Two.", "instruct": ""}],
+                                os.path.join(self.root, "annotated_script.json"))
+        os.remove(os.path.join(self.root, "chunks.json"))
+        before = {name: row["lines"] for name, row in self.rows().items()}
+        made = collections.Counter(line["speaker"] for line in self.pm.load_chunks())
+        self.assertGreater(made["A"], 1)
+        self.assertEqual(before, made)
+
     def test_the_row_of_a_voice(self):
         self.describe("A")
         self.no_voice("A")
