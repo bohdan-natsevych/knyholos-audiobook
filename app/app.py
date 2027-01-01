@@ -1335,6 +1335,8 @@ def _decode_document(data: bytes) -> str:
     named, encoding = None, "utf-8"
     if data.startswith(codecs.BOM_UTF8):
         data = data[len(codecs.BOM_UTF8):]
+    elif data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
     elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         encoding = "utf-16"
     else:
@@ -1357,6 +1359,31 @@ def _decode_document(data: bytes) -> str:
     raise EpubError(f"its text is not {encoding}")
 
 
+def _normalize_epub_path(path: str, base_dir: str = "") -> str | None:
+    """Archive-relative POSIX path for `path` (from `base_dir`, or archive root if leading '/'),
+    or None if it is empty or escapes the archive root."""
+    path = path.replace("\\", "/")
+    if not path:
+        return None
+    joined = path.lstrip("/") if path.startswith("/") else posixpath.join(base_dir, path)
+    normalized = posixpath.normpath(joined)
+    if normalized in (".", "..") or normalized.startswith("../"):
+        return None
+    return unicodedata.normalize("NFC", normalized)
+
+
+def _resolve_epub_path(path: str, files: dict[str, zipfile.ZipInfo], base_dir: str = "",
+                       prefer_raw: bool = False) -> str | None:
+    """Resolve an EPUB archive path (trying both percent-decoded and raw forms) against `files`,
+    or None if either form is empty or escapes the archive root."""
+    decoded = _normalize_epub_path(unquote(path), base_dir)
+    raw = _normalize_epub_path(path, base_dir)
+    if decoded is None or raw is None:
+        return None
+    candidates = (raw, decoded) if prefer_raw else (decoded, raw)
+    return next((name for name in candidates if name in files), candidates[0])
+
+
 def epub_chapters(path: str) -> list[tuple[str, str]]:
     """[(file in the EPUB, its text)] of the documents in the EPUB's reading order (the spine of its
     package), without those that have no text. EpubError when the package or one of them is missing, or
@@ -1374,15 +1401,19 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
                 raise EpubError(f"it has no {name}")
             if files[name].file_size > MAX_EPUB_PACKAGE_BYTES:
                 raise EpubError(f"{name} is too large ({files[name].file_size / 1e6:.0f} MB)")
+            raw = read(name)
             try:
-                return ET.fromstring(read(name))
-            except ET.ParseError as e:
+                return ET.fromstring(raw)
+            except (ET.ParseError, LookupError, ValueError) as e:
                 raise EpubError(f"{name} is no XML ({e})") from e
 
         rootfile = read_xml("META-INF/container.xml").find(".//{urn:oasis:names:tc:opendocument:xmlns:container}rootfile")
         if rootfile is None or not rootfile.get("full-path"):
             raise EpubError("META-INF/container.xml names no package")
-        opf_path = unicodedata.normalize("NFC", rootfile.get("full-path"))
+        raw_opf = rootfile.get("full-path")
+        opf_path = _resolve_epub_path(raw_opf, files, prefer_raw=True)
+        if opf_path is None:
+            raise EpubError(f"META-INF/container.xml names an invalid package path: {raw_opf}")
         package = read_xml(opf_path)
         ns = package.tag.split("}")[0] + "}" if "}" in package.tag else ""
         manifest = {item.get("id"): (item.get("href") or "", item.get("media-type") or "")
@@ -1392,26 +1423,29 @@ def epub_chapters(path: str) -> list[tuple[str, str]]:
         if "META-INF/encryption.xml" in files:
             encryption = read_xml("META-INF/encryption.xml")
             for reference in encryption.iter("{http://www.w3.org/2001/04/xmlenc#}CipherReference"):
-                name = posixpath.normpath(unquote(reference.get("URI") or "").lstrip("/"))
-                encrypted.add(unicodedata.normalize("NFC", name))
+                uri = (reference.get("URI") or "").split("#", 1)[0].split("?", 1)[0]
+                name = _resolve_epub_path(uri, files)
+                if name:
+                    encrypted.add(name)
 
         documents, missing = [], []
+        opf_dir = posixpath.dirname(opf_path)
         for itemref in package.iterfind(f".//{ns}itemref"):
             item_id = itemref.get("idref")
             href, media_type = manifest.get(item_id, ("", ""))
             if not href:
                 missing.append(f"{item_id} (no file in the manifest)")
                 continue
-            url_path = href.split("#")[0]
+            url_path = href.split("#", 1)[0].split("?", 1)[0]
             is_html = "html" in media_type.lower() or url_path.lower().endswith((".xhtml", ".html", ".htm"))
             if not is_html and media_type.lower().startswith("image/"):
                 logger.info(f"EPUB: skipped {href} ({media_type}): not a text")
                 continue
             # CLAUDE CODE: The href is a URL, but some zips have the file under the encoded name ("ch%201.xhtml").
-            names = [unicodedata.normalize("NFC", posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), path)))
-                     for path in (unquote(url_path), url_path)]
-            name = names[1] if names[0] not in files and names[1] in files else names[0]
-            if not is_html:
+            name = _resolve_epub_path(url_path, files, opf_dir)
+            if name is None:
+                missing.append(f"{href} (invalid path)")
+            elif not is_html:
                 missing.append(f"{name} ({media_type or 'no media type'}: the app reads only XHTML)")
             elif name not in files:
                 missing.append(name)
@@ -1459,7 +1493,8 @@ def _epub_file_name(info: zipfile.ZipInfo) -> str:
 
 def _convert_upload(upload_path: str) -> str:
     """The file to keep for an uploaded book: an EPUB's text in a new .txt file next
-    to it, else the upload itself, which must be UTF-8. A .txt has its markup stripped.
+    to it, else the upload itself, which must be UTF-8 (with any leading BOM removed).
+    A .txt also has its markup stripped.
 
     CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers, which TTS
     would read aloud, and EPUBs soft hyphens, which hide a heading (script_check.strip_markup)."""
@@ -1482,9 +1517,10 @@ def _convert_upload(upload_path: str) -> str:
     except UnicodeDecodeError as e:
         raise HTTPException(status_code=400, detail="The book is not a UTF-8 text: save it with the encoding UTF-8 and "
                                                     "upload it again.") from e
-    if ext.lower() == '.txt' and strip_markup(text) != text:
+    cleaned = strip_markup(text) if ext.lower() == '.txt' else text.lstrip('\ufeff')
+    if cleaned != text:
         with open(upload_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(strip_markup(text))
+            f.write(cleaned)
     return upload_path
 
 

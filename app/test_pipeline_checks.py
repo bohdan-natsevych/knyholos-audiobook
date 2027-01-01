@@ -8,6 +8,7 @@ import test_support  # noqa: F401  (first: points the data root at a temp folder
 
 import ast
 import asyncio
+import codecs
 import collections
 import contextlib
 import dataclasses
@@ -376,14 +377,14 @@ class DataRootTests(unittest.TestCase):
 XHTML = "application/xhtml+xml"
 
 
-def _epub(files, manifest, spine, opf="OEBPS/content.opf"):
+def _epub(files, manifest, spine, opf="OEBPS/content.opf", full_path=None):
     """An EPUB whose package is `opf`. files: {path in the zip: content}, manifest: [(id, href, media type)],
     spine: the ids in reading order, or [(id, more attributes)]."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("META-INF/container.xml",
                    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                   f'<rootfiles><rootfile full-path="{opf}"/></rootfiles></container>')
+                   f'<rootfiles><rootfile full-path="{opf if full_path is None else full_path}"/></rootfiles></container>')
         items = "".join(f'<item id="{i}" href="{href}" media-type="{kind}"/>' for i, href, kind in manifest)
         itemrefs = "".join('<itemref idref="{}" {}/>'.format(*((i, "") if isinstance(i, str) else i)) for i in spine)
         z.writestr(opf, f'<package xmlns="http://www.idpf.org/2007/opf"><manifest>{items}</manifest>'
@@ -480,6 +481,33 @@ class UploadTests(unittest.TestCase):
             with self.subTest(blank_line):
                 self.assertRegex(text(f"Ветер.</p><p>Город спал.{blank_line}Наступило утро."),
                                  r"спал\.\n\n+Наступило")
+
+    def test_markdown_upload_strips_utf8_bom_and_keeps_markdown(self):
+        import app as app_module
+
+        plain = self.upload("book.md", b"\xef\xbb\xbfChapter 1\n\nHello world.")
+        self.assertEqual(self.stored_text(plain), "Chapter 1\n\nHello world.")
+        self.assertEqual(book_structure.split_book(utils.read_book(plain["path"]), "English"),
+                         [(HEADING, "Chapter 1"), ("text", "Hello world.")])
+
+        # Markdown syntax and entities stay intact; only the leading BOM is removed.
+        markdown_body = "# Chapter 1\n\nHello *world* &amp; friends."
+        with_bom = self.upload("book.md", codecs.BOM_UTF8 + markdown_body.encode("utf-8"))
+        without_bom = self.upload("book.md", markdown_body.encode("utf-8"))
+        self.assertEqual(self.stored_text(with_bom), markdown_body)
+        self.assertEqual(with_bom["source_id"], without_bom["source_id"])
+        self.assertEqual(book_structure.split_book(utils.read_book(with_bom["path"]), "English"),
+                         [(HEADING, "Chapter 1"), ("text", "Hello *world* &amp; friends.")])
+
+        only_ext = self.upload(".md", b"\xef\xbb\xbfChapter 1\n\nHello.")
+        self.assertEqual(self.stored_text(only_ext), "Chapter 1\n\nHello.")
+
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding=encoding):
+                with self.assertRaises(app_module.HTTPException) as caught:
+                    self.upload("book.md", "Chapter 1\n\nHello.".encode(encoding))
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assertIn("UTF-8", caught.exception.detail)
 
 
 def _read_as_cp1252(text):
@@ -6737,6 +6765,124 @@ class EpubImportTests(unittest.TestCase):
         with self.assertRaisesRegex(zipfile.BadZipFile, "CRC"):
             self.chapters(epub)
         self.assertLess(tracemalloc.get_traced_memory()[1], 5_000_000)
+
+    def test_container_full_path_normalization_and_traversal_refusal(self):
+        for name, opf, full_path, chapter in (
+                ("leading slash", "OEBPS/content.opf", "/OEBPS/content.opf", "OEBPS/ch1.xhtml"),
+                ("percent-encoded", "OEBPS/my book.opf", "OEBPS/my%20book.opf", "OEBPS/ch1.xhtml"),
+                ("percent-encoded folder", "my book/content.opf", "my%20book/content.opf", "my book/ch1.xhtml"),
+                ("literal percent in zip", "OEBPS/my%20book.opf", "OEBPS/my%20book.opf", "OEBPS/ch1.xhtml"),
+                ("backslash", "OEBPS/content.opf", "OEBPS\\content.opf", "OEBPS/ch1.xhtml"),
+                ("leading backslash", "OEBPS/content.opf", "\\OEBPS\\content.opf", "OEBPS/ch1.xhtml"),
+                ("dot segments", "OEBPS/content.opf", "./OEBPS/sub/../content.opf", "OEBPS/ch1.xhtml")):
+            epub = _epub({chapter: _page("Start.")}, [("a", "ch1.xhtml", XHTML)], ["a"],
+                         opf=opf, full_path=full_path)
+            with self.subTest(name):
+                self.assertEqual(self.chapters(epub), ([(chapter, "Start.")], []))
+
+        # When both a literal "%20" OPF and a space OPF exist, the raw match wins.
+        decoded_opf = ('<package xmlns="http://www.idpf.org/2007/opf">'
+                       '<manifest><item id="a" href="decoded.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                       '<spine><itemref idref="a"/></spine></package>')
+        both = _epub({"OEBPS/literal.xhtml": _page("Literal."), "OEBPS/decoded.xhtml": _page("Decoded."),
+                      "OEBPS/my book.opf": decoded_opf},
+                     [("a", "literal.xhtml", XHTML)], ["a"],
+                     opf="OEBPS/my%20book.opf", full_path="OEBPS/my%20book.opf")
+        self.assertEqual(self.chapters(both), ([("OEBPS/literal.xhtml", "Literal.")], []))
+
+        for name, opf, full_path in (
+                ("parent escape", "../outside.opf", "../outside.opf"),
+                ("nested escape", "../outside.opf", "OEBPS/../../outside.opf"),
+                ("leading slash escape", "outside.opf", "/../outside.opf"),
+                ("leading slash nested escape", "outside.opf", "/OEBPS/../../outside.opf"),
+                ("backslash escape", "../outside.opf", "OEBPS\\..\\..\\outside.opf"),
+                ("percent-encoded escape", "%2e%2e/outside.opf", "%2e%2e/outside.opf"),
+                ("root slash only", "OEBPS/content.opf", "/"),
+                ("dot only", "OEBPS/content.opf", "."),
+                ("bare parent", "..", "..")):
+            epub = _epub({"ch1.xhtml": _page("Escaped."), "../ch1.xhtml": _page("Escaped.")},
+                         [("a", "ch1.xhtml", XHTML)], ["a"], opf=opf, full_path=full_path)
+            with self.subTest(traversal=name):
+                self.assertIn("invalid package path", self.refused(epub))
+
+    def test_manifest_href_normalization_queries_and_traversal_refusal(self):
+        for name, href, member, media_type in (
+                ("leading slash in opf folder", "/OEBPS/ch1.xhtml", "OEBPS/ch1.xhtml", XHTML),
+                ("leading slash at archive root", "/Text/ch1.xhtml", "Text/ch1.xhtml", XHTML),
+                ("query string", "ch1.xhtml?v=1", "OEBPS/ch1.xhtml", XHTML),
+                ("query without media type", "ch1.xhtml?v=1", "OEBPS/ch1.xhtml", ""),
+                ("query and fragment", "ch1.xhtml?v=1#top", "OEBPS/ch1.xhtml", XHTML),
+                ("fragment before query", "ch1.xhtml#top?v=1", "OEBPS/ch1.xhtml", XHTML),
+                ("encoded question mark with query", "ch%3F2.xhtml?v=1", "OEBPS/ch?2.xhtml", XHTML),
+                ("windows backslash", "Text\\ch1.xhtml", "OEBPS/Text/ch1.xhtml", XHTML),
+                ("leading backslash", "\\OEBPS\\Text\\ch1.xhtml", "OEBPS/Text/ch1.xhtml", XHTML),
+                ("leading slash percent-encoded decoded", "/OEBPS/ch%201.xhtml?v=1", "OEBPS/ch 1.xhtml", XHTML),
+                ("leading slash percent-encoded literal", "/OEBPS/ch%201.xhtml?v=1", "OEBPS/ch%201.xhtml", XHTML)):
+            epub = _epub({member: _page("Start.")}, [("a", href, media_type)], ["a"])
+            with self.subTest(name):
+                self.assertEqual(self.chapters(epub), ([(member, "Start.")], []))
+
+        for name, href, extra_member in (
+                ("parent escape", "../../outside.xhtml", "../outside.xhtml"),
+                ("backslash escape", "..\\..\\outside.xhtml", "../outside.xhtml"),
+                ("leading slash escape", "/../outside.xhtml", "outside.xhtml"),
+                ("leading slash nested escape", "/OEBPS/../../outside.xhtml", "outside.xhtml"),
+                ("percent-encoded escape", "%2e%2e/%2e%2e/outside.xhtml", "OEBPS/%2e%2e/%2e%2e/outside.xhtml"),
+                ("percent-encoded backslash escape", "%2e%2e%5c%2e%2e%5coutside.xhtml", "../outside.xhtml"),
+                ("bare parent", "../..", ".."),
+                ("query only", "?v=1", "OEBPS/ch1.xhtml"),
+                ("fragment only", "#top", "OEBPS/ch1.xhtml")):
+            epub = _epub({extra_member: _page("Escaped."), "../outside.xhtml": _page("Escaped.")},
+                         [("a", href, XHTML)], ["a"])
+            with self.subTest(traversal=name):
+                self.assertIn("invalid path", self.refused(epub))
+
+        # Backslashes and literal "%20" chapter names are also recognized in encryption.xml.
+        encrypted = ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+                     'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData><enc:CipherData>'
+                     '<enc:CipherReference URI="{uri}"/></enc:CipherData></enc:EncryptedData></encryption>')
+        for uri, member, href in (
+                ("OEBPS\\ch1.xhtml", "OEBPS/ch1.xhtml", "ch1.xhtml"),
+                ("OEBPS/ch%201.xhtml", "OEBPS/ch%201.xhtml", "ch%201.xhtml")):
+            epub = _epub({member: b"\x00\xff", "META-INF/encryption.xml": encrypted.format(uri=uri)},
+                         [("a", href, XHTML)], ["a"])
+            with self.subTest(encrypted_uri=uri):
+                self.assertEqual(self.refused(epub), "the book is copy-protected: its text is encrypted")
+
+    def test_utf32_bom_documents(self):
+        text = "“Пора”, – сказал Кел."
+        xml = '<?xml version="1.0" encoding="windows-1251"?>\n'
+        for name, raw in (
+                ("UTF-32-LE BOM", codecs.BOM_UTF32_LE + _page(text).encode("utf-32-le")),
+                ("UTF-32-BE BOM", codecs.BOM_UTF32_BE + _page(text).encode("utf-32-be")),
+                ("UTF-32-LE BOM overrides xml declaration",
+                 codecs.BOM_UTF32_LE + (xml + _page(text)).encode("utf-32-le")),
+                ("UTF-16-LE BOM still works", codecs.BOM_UTF16_LE + _page(text).encode("utf-16-le"))):
+            epub = _epub({"OEBPS/ch1.xhtml": raw}, [("a", "ch1.xhtml", XHTML)], ["a"])
+            with self.subTest(name):
+                self.assertEqual(self.chapters(epub), ([("OEBPS/ch1.xhtml", text)], []))
+
+        broken = _epub({"OEBPS/ch1.xhtml": codecs.BOM_UTF32_LE + b"!"}, [("a", "ch1.xhtml", XHTML)], ["a"])
+        self.assertIn("OEBPS/ch1.xhtml (its text is not utf-32)", self.refused(broken))
+
+    def test_unsupported_xml_encoding_raises_epub_error(self):
+        def replace(name, content):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(_epub_bytes("Text."))) as old, zipfile.ZipFile(buffer, "w") as new:
+                for entry in old.namelist():
+                    new.writestr(entry, content if entry == name else old.read(entry))
+                if name not in old.namelist():
+                    new.writestr(name, content)
+            return buffer.getvalue()
+
+        for name, encoding in (
+                ("c.opf", "shift_jis"),
+                ("c.opf", "x-unknown"),
+                ("META-INF/container.xml", "shift_jis"),
+                ("META-INF/encryption.xml", "shift_jis")):
+            raw = f'<?xml version="1.0" encoding="{encoding}"?><root/>'.encode("ascii")
+            with self.subTest(name=name, encoding=encoding):
+                self.assertIn(f"{name} is no XML", self.refused(replace(name, raw)))
 
 
 class _FakeDrama3Server:
