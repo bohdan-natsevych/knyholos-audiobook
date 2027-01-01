@@ -19810,9 +19810,10 @@ class VoiceMakerTests(ProjectAppCase):
         utils.atomic_json_write({"language": "English", "tts": {"mode": "local", "check_clips": False},
                                  "generation": {"persona_voice_takes": 1}}, self.config)
         self.heard, self.broken, self.after_design = [], set(), lambda: None
+        self.misheard = None    # what speech recognition hears in every take instead of its text
         self.pm.engine = self.engine = _Engine()
         self.engine.generate_voice_design = self.design
-        patcher = mock.patch.object(ref_check, "transcribe", lambda *args, **kwargs: self.heard[-1])
+        patcher = mock.patch.object(ref_check, "transcribe", lambda *args, **kwargs: self.misheard or self.heard[-1])
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -19874,6 +19875,112 @@ class VoiceMakerTests(ProjectAppCase):
 
     def drop(self, speaker, version_id):
         return self.request("DELETE", f"/api/voices/{speaker}/version?id={version_id}")
+
+    def rows(self):
+        """{speaker: its row of GET /api/voices}."""
+        reply = self.request("GET", "/api/voices")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return {row["name"]: row for row in reply.json()}
+
+    def write_text(self, speaker, description):
+        reply = self.request("PUT", f"/api/voices/{speaker}/description",
+                             {"description": description, "ref_text": self.REF_TEXT})
+        self.assertEqual(reply.status_code, 200, reply.text)
+
+    def test_the_row_of_a_voice(self):
+        self.describe("A")
+        self.no_voice("A")
+        self.create(None)
+        row = self.rows()["A"]
+        self.assertEqual((row["lines"], row["seconds"], row["text_changed"], row["version"], row["sample_check"]),
+                         (1, 12.0, False, None, None))
+        self.assertEqual(row["description"],
+                         voice_descriptions.text_of("A", voice_descriptions.read(self.root), self.voices()))
+        self.assertIsNone(self.rows()["B"]["seconds"])      # a preset voice
+        self.write_text("A", "Another voice.")
+        self.assertTrue(self.rows()["A"]["text_changed"])
+        self.create(["A"])
+        row, version = self.rows()["A"], self.version_of("A")
+        self.assertEqual(row["version"], {**{key: version[key] for key in
+                                             ("id", "ref_audio", "ref_text", "description", "made_at")}, "seconds": 12.0})
+        self.assertNotIn("version", row["config"])
+        self.assertTrue(row["text_changed"])
+        self.use("A", version["id"])
+        self.assertFalse(self.rows()["A"]["text_changed"])
+        os.remove(os.path.join(self.root, self.voices()["A"]["ref_audio"]))
+        self.assertIsNone(self.rows()["A"]["seconds"])
+        with open(os.path.join(self.root, "voice_descriptions.json"), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        row = self.rows()["A"]
+        self.assertEqual((row["description"], row["text_changed"]), (None, False))
+
+    def test_only_a_voice_that_was_made_from_a_text_can_be_behind_it(self):
+        self.describe("A")
+        _write_tone(os.path.join(self.root, "designed_voices", "old.wav"))
+        _write_tone(os.path.join(self.root, "clone_voices", "mine.wav"), 1)
+        # Of an earlier version: no text_digest, and a sample text that was shortened.
+        self.set_voices({"A": {"type": "clone", "ref_audio": "designed_voices/old.wav", "ref_text": "Good evening.",
+                               "description": "The voice of A.", "ref_designer": {"provider": "audiocpp"}}})
+        self.assertFalse(self.rows()["A"]["text_changed"])
+        self.write_text("A", "Another voice.")
+        self.assertTrue(self.rows()["A"]["text_changed"])
+        self.create(["A"])
+        self.use("A", self.version_of("A")["id"])
+        reply = self.request("POST", "/api/save_voice_config", {"revision": self.revision(), "voices": {
+            "A": {"ref_audio": "clone_voices/mine.wav", "ref_text": "Mine."}}})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.write_text("A", "A third voice.")
+        self.assertNotIn("text_digest", self.voices()["A"])
+        self.assertFalse(self.rows()["A"]["text_changed"])
+
+    def test_the_words_that_were_heard_differently(self):
+        self.describe("A")
+        self.no_voice("A")
+        self.misheard = "Good evening, penguins."
+        self.create(None)
+        [take] = self.rows()["A"]["sample_check"]["takes"]
+        self.assertEqual((take["seconds"], take["text"], take["heard_text"]), (12.0, self.REF_TEXT, self.misheard))
+        self.assertTrue(self.exists(take["audio"]))
+        self.assertLess(take["match"], 0.8)
+        self.assertEqual([word for word, state in take["said"] if state != "same"], ["everyone."])
+        self.assertEqual([word for word, state in take["heard"] if state != "same"], ["penguins."])
+
+    def test_who_is_not_the_same_person(self):
+        for uid, speaker in zip(uids_at(self.pm, [0, 1]), ("БЕРГ", "СТАРЫЙ БЕРГ")):
+            self.pm.update_chunk(uid, {"speaker": speaker})
+        def similar():
+            rows = self.rows()
+            return rows["БЕРГ"]["similar"], rows["СТАРЫЙ БЕРГ"]["similar"]
+
+        def mark(speaker, others):
+            reply = self.request("POST", "/api/save_voice_config",
+                                 {"revision": self.revision(), "voices": {speaker: {"not_same_as": others}}})
+            self.assertEqual(reply.status_code, 200, reply.text)
+        hint = (["СТАРЫЙ БЕРГ"], [])       # the longer name may be the shorter one's person, not the other way
+        self.assertEqual(similar(), hint)
+        for speaker, other in (("БЕРГ", "СТАРЫЙ БЕРГ"), ("СТАРЫЙ БЕРГ", "БЕРГ")):
+            mark(speaker, [other])
+            self.assertEqual(similar(), ([], []))
+            mark(speaker, None)
+            self.assertEqual(similar(), hint)
+
+    def test_the_rows_of_many_speakers_come_fast(self):
+        clip = "designed_voices/many.wav"
+        _write_tone(os.path.join(self.root, clip), 0, 12)
+        take = {"audio": clip, "match": 0.5, "heard": "Other words here.", "text": self.REF_TEXT}
+        voice = {"type": "clone", "ref_audio": clip, "ref_text": self.REF_TEXT,
+                 "ref_check": {"ref_audio": clip, "takes": [take] * 3},
+                 "version": {"id": "x", "ref_audio": clip, "ref_text": self.REF_TEXT, "description": "Calm.",
+                             "made_at": "2026-01-01T00:00:00"}}
+        speakers = [f"S{n}" for n in range(30)]
+        os.remove(self.app.CHUNKS_PATH)
+        utils.atomic_json_write([{"speaker": s, "text": "One.", "instruct": ""} for s in speakers], self.app.SCRIPT_PATH)
+        self.set_voices({s: voice for s in speakers})
+        self.rows()
+        start = time.perf_counter()
+        rows = self.rows()
+        self.assertLess(time.perf_counter() - start, 0.1)
+        self.assertEqual(len(rows), 30)
 
     def test_the_first_voice_and_then_a_version(self):
         self.describe("A", "B")

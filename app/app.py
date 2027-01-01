@@ -31,12 +31,14 @@ import zipfile
 import subprocess
 import aiofiles
 import anyio
-from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, file_lock, file_sha256, get_speaker,
-                   load_speaker_lines, project_book, read_json, read_json_list, read_json_object, read_narration,
-                   read_progress_line, read_voices, remove_with_retries, save_narration, source_id, usable_lines)
+from utils import (ONE_NARRATOR, ProjectFileError, atomic_json_write, audio_duration_seconds, file_lock, file_sha256,
+                   get_speaker, load_speaker_lines, project_book, read_json, read_json_list, read_json_object,
+                   read_narration, read_progress_line, read_voices, remove_with_retries, save_narration, source_id,
+                   usable_lines)
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 import activity
+import clip_check
 import config_store
 import devices
 import failed_parts
@@ -488,6 +490,7 @@ class VoiceConfigItem(BaseModel):
     description: Optional[str] = ""  # what the clip was designed from
     alias_of: Optional[str] = None  # speaker whose voice this speaker reuses
     persona_ref: Optional[str] = None  # per-character reference file from advanced persona generation
+    not_same_as: Optional[List[str]] = None  # speakers that the user said are other people
 
 class ChunkUpdate(BaseModel):
     text: Optional[str] = None
@@ -1847,7 +1850,8 @@ async def get_voices(response: Response):
 
     # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
     # relabelled or added there gets a voice card.
-    voices_list = sorted({line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"]})
+    counts = collections.Counter(line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"])
+    voices_list = sorted(counts)
 
     if not voices_list:
         return []
@@ -1859,6 +1863,12 @@ async def get_voices(response: Response):
         settings = None     # the page reports it; the voices can be read all the same
 
     missing_speakers = {voice_name for voice_name in voices_list if voice_name not in voice_config}
+    different = {frozenset((name, other)) for name, voice in voice_config.items()
+                 for other in (voice or {}).get("not_same_as") or []}
+    try:
+        descriptions = voice_descriptions.read(DATA_DIR)
+    except (ProjectFileError, OSError):
+        descriptions = None     # the project status reports it
 
     result = []
     for voice_name in voices_list:
@@ -1869,8 +1879,11 @@ async def get_voices(response: Response):
         own_voice = has_voice and not type_refused and not config.get("alias_of")
         result.append({
             "name": voice_name,
-            "config": config,
-            "similar": similar.get(voice_name, []),     # speakers without an alias that may be the same person
+            "config": {key: value for key, value in config.items() if key != "version"},
+            # speakers without an alias that may be the same person
+            "similar": [other for other in similar.get(voice_name, []) if frozenset((voice_name, other)) not in different],
+            "lines": counts[voice_name],
+            **_voice_details(voice_name, voice_config, descriptions, settings),
             "has_voice": has_voice,
             "type_refused": type_refused,
             "problems": voice_assets.voice_problems(voice_name, voice_config, settings) if own_voice and settings else [],
@@ -1878,6 +1891,55 @@ async def get_voices(response: Response):
             "route": _route_of(voice_name, voice_config, settings) if settings else None
         })
     return result
+
+def _clip_seconds(path) -> Optional[float]:
+    """The length of the clip at `path` (of the data root), None when there is none that can be read."""
+    if not path or not isinstance(path, str):
+        return None
+    try:
+        return round(audio_duration_seconds(os.path.join(DATA_DIR, path)), 2)
+    except (OSError, RuntimeError):     # soundfile's errors are RuntimeErrors
+        return None
+
+
+def _voice_details(speaker: str, voice_config: dict, descriptions: Optional[dict], settings: Optional[dict]) -> dict:
+    """What a voice row of GET /api/voices shows of the voice: its texts and whether the voice is behind them, its clip,
+    the version beside it and the takes of an open text check."""
+    voice = voice_config.get(speaker) or {}
+    own_clip = voice.get("type") == "clone" and not voice.get("alias_of") and voice.get("ref_audio")
+    description = None if descriptions is None else voice_descriptions.text_of(speaker, descriptions, voice_config)
+
+    # Only against a text of the file, and only for a voice that was made from a text: else the texts of the voice itself
+    # are the description, and a sample text that the design shortened would look like a change.
+    text_changed = False
+    if own_clip and (descriptions or {}).get(speaker) and (voice.get("text_digest") or voice.get("ref_designer")):
+        from generate_personas import text_digest
+        if voice.get("text_digest"):
+            text_changed = text_digest(description["description"], description["ref_text"]) != voice["text_digest"]
+        else:
+            text_changed = description["description"] != voice.get("description")
+
+    version = voice.get("version")
+    if isinstance(version, dict) and version.get("id"):
+        version = {**{key: version.get(key) for key in ("id", "ref_audio", "ref_text", "description", "made_at")},
+                   "seconds": _clip_seconds(version.get("ref_audio"))}
+    else:
+        version = None
+
+    check, sample_check = voice.get("ref_check"), None
+    if own_clip and isinstance(check, dict) and (voice_assets.clip_key(DATA_DIR, check.get("ref_audio") or "")
+                                                 == voice_assets.clip_key(DATA_DIR, own_clip)):
+        language = voice.get("ref_language") or (settings or {}).get("language")
+        takes = []
+        for take in check.get("takes") or []:
+            said, heard = clip_check.compared_words(take.get("text") or "", take.get("heard") or "", language)
+            takes.append({"audio": take.get("audio"), "match": take.get("match"),
+                          "seconds": _clip_seconds(take.get("audio")), "text": take.get("text"),
+                          "heard_text": take.get("heard"), "said": said, "heard": heard})
+        sample_check = {"takes": takes}
+    return {"description": description, "text_changed": text_changed,
+            "seconds": _clip_seconds(own_clip), "version": version, "sample_check": sample_check}
+
 
 def _route_of(speaker: str, voice_config: dict, settings: dict) -> Optional[dict]:
     try:
@@ -3065,7 +3127,6 @@ def _make_preview(engine, request: VoiceDesignPreviewRequest, language: str) -> 
     # Return relative URL for the static mount
     filename = os.path.basename(wav_path)
     result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
-    from utils import audio_duration_seconds
     result["duration"] = round(audio_duration_seconds(wav_path), 2)
     # CLAUDE CODE: A saved preview becomes the reference of a clone voice, so the page warns before that
     # is refused.

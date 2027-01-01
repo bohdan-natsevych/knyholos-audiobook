@@ -1272,6 +1272,12 @@ def compare_words(expected, heard, language=None, whole=True, confirmed=None, al
 
 
 
+@functools.lru_cache(maxsize=256)
+def compared_words(text, heard, language):
+    """compare_words of a whole clip, kept: the page asks for the same takes again and again."""
+    return compare_words(text, heard, language)
+
+
 def hears_again(result):
     """Whether a second hearing could change `result` (a CheckResult), what the first one of a take found: every failed
     or uncertain one whose kind comes from the words heard."""

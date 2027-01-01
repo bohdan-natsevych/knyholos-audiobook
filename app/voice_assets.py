@@ -151,7 +151,7 @@ def voice_problems(speaker: str, voice_config: dict, config: dict) -> list[str]:
 
 def forget_design(voice: dict) -> None:
     """Call it when the user gives a voice another clip: persona generation makes only its own clips again."""
-    for key in ("ref_designer", "ref_design"):
+    for key in ("ref_designer", "ref_design", "text_digest"):
         voice.pop(key, None)
 
 
