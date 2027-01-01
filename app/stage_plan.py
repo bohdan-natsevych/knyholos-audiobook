@@ -307,7 +307,7 @@ def one_stage(choice: dict, state: dict, name: str) -> dict:
     return stages[name]
 
 
-def _least_free_gpu_gb(part, layers) -> float:
+def least_free_gpu_gb(part, layers) -> float:
     """How much of the card must be free before `part` of a stage goes there. `layers`: how many of its layers have their
     experts in RAM, None: as many as in the measurement. Fewer count as these: what they take was not measured."""
     peak = PROFILE["per_stage"][part]["vram_gb"]
@@ -337,7 +337,7 @@ def preflight(stage: dict, available: dict) -> list[dict]:
         findings.append({"stops": stops, "waits": waits, "text": text})
     parts = [part for part in stage["gpu"] if part not in available.get("loaded", ()) and part not in unknown]
     free, total = available["gpu_free_gb"], available["gpu_total_gb"]
-    needed = {part: _least_free_gpu_gb(part, available.get("layers", {}).get(part)) for part in parts}
+    needed = {part: least_free_gpu_gb(part, available.get("layers", {}).get(part)) for part in parts}
     if parts and total is not None and PROFILE["gpu_name_pattern"] not in available["gpu_name"]:
         found(f"the memory that a stage needs was measured on an {PROFILE['gpu_name_pattern']}, and this GPU is "
               f"{available['gpu_name']}", stops=False)

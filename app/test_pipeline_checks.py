@@ -67,6 +67,7 @@ import generate_personas
 import generate_script
 import jobs
 import local_models
+import model_manager
 import paths
 import persona_prompts
 import persona_stages
@@ -23163,6 +23164,38 @@ class ReadinessTests(ProjectAppCase):
                     "script": ["llm"], "review": ["llm"], "compile": ["llm"], "design": ["qwen_design", "tinyasr"],
                     "render": ["drama3", "tinyasr"], "checks": ["tinyasr"], "export": ["export"]})
         self.assertEqual(seen, set(readiness.FEATURES))
+
+
+class ModelPlanTests(unittest.TestCase):
+    """model_manager: what has to close for the models that work needs, and why."""
+    GB = {"text": 10.4, "voice": 5.6, "speech": 11.8, "inside": None}
+
+    def test_only_what_does_not_fit_is_closed(self):
+        for needs, open_, total, closes in (
+                (["voice"], ["text"], 12, ["text"]), (["voice"], ["text"], 24, []), (["speech"], ["text"], 24, []),
+                (["speech"], ["voice", "text"], 24, ["text"]), (["speech"], ["voice", "text"], 12, ["text", "voice"]),
+                (["inside"], ["speech"], 24, ["speech"]), (["voice"], ["inside"], 24, ["inside"]),
+                (["voice"], ["text"], None, ["text"]), (["speech"], ["speech", "text"], 12, []),
+                (["text"], [], 12, [])):
+            with self.subTest(needs=needs, open=open_, total=total):
+                self.assertEqual(model_manager.to_close(needs, open_, self.GB, total), closes)
+
+    def test_the_reason_has_the_numbers(self):
+        reason = lambda opens, closes, stays, total: model_manager.reason(opens, closes, stays, self.GB, total)
+        self.assertEqual(reason(["voice"], ["text"], [], 11.99), "The text model (10.4 GB) and the voice model (5.6 GB) do not "
+                         "fit together in the 12 GB of your graphics card.")
+        self.assertEqual(reason(["speech"], ["text", "voice"], [], 12), "The text model (10.4 GB) and the voice model (5.6 GB) "
+                         "do not fit beside the speech model (11.8 GB) in the 12 GB of your graphics card.")
+        self.assertEqual(reason(["voice"], [], ["text"], 24), "Both models fit on your graphics card, so nothing is closed.")
+        self.assertEqual(reason(["voice"], [], ["text", "speech"], 48),
+                         "All models fit on your graphics card, so nothing is closed.")
+        self.assertEqual(reason(["text"], [], [], 12), "This work needs the text model, and no other model is open.")
+        self.assertEqual(reason(["inside"], ["speech"], [], 12), "The models inside Knyholos need the whole graphics card.")
+        self.assertEqual(reason(["voice"], ["text"], [], None), "The memory of your graphics card is not known, so only one "
+                         "model is open at a time.")
+        self.assertEqual(reason([], [], [], 12), "")
+        self.assertEqual(model_manager.reason(["voice"], ["text"], [], {**self.GB, "text": None}, 24),
+                         "How much memory the text model needs is not known, so only one model is open at a time.")
 
 
 class LocalModelsTests(unittest.TestCase):
