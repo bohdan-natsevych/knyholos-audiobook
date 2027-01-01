@@ -66,6 +66,13 @@ it('marks words that were heard differently, also in the phrase that is read', a
   expect(container.textContent).toContain(TEXT)
 })
 
+it('marks the same words after a time and a closing quote', () => {
+  const text = 'Он вернулся домой ровно в 10:30 утра. «Вы всё ещё ждете меня здесь?» — спросил он.'
+  const words = text.split(' ').map((word): [string, string] => [word, ['утра.', 'спросил'].includes(word) ? 'missing' : 'same'])
+  const { container } = render(Sample, { text, trackKey: 'voice:A', length: 10, words })
+  expect([...container.querySelectorAll('.differs')].map(e => e.textContent)).toEqual(['утра.', 'спросил'])
+})
+
 it('lists words with those that differ marked', () => {
   const { container } = render(Words, {
     words: [['Он', 'same'], ['пошёл', 'missing'], ['—', ''], ['домой', 'before']],

@@ -11,8 +11,8 @@ const SHORT = 22 // a shorter phrase gets the next piece too
 
 export function phrases(text: string): Phrase[] {
   const list: Phrase[] = []
-  // Cut behind runs of punctuation, with the blanks after them.
-  for (const piece of text.match(/[^,.!?;:]*[,.!?;:]+\s*|[^,.!?;:]+$/g) ?? []) {
+  // Cut behind punctuation at the end of a word, with the blanks after it: never in "10:30" or before a closing quote.
+  for (const piece of text.match(/[^]*?[,.!?;:]+[»"”“’')\]]*(?:\s+|$)|[^]+$/g) ?? []) {
     const last = list.at(-1)
     if (last && last.text.length < SHORT) {
       last.text += piece

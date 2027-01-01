@@ -15,6 +15,13 @@ it('keeps every character of the text at its place', () => {
   expect(list.map(p => text.slice(p.from, p.to))).toEqual(list.map(p => p.text))
 })
 
+it('cuts only between words', () => {
+  const text = 'Он вернулся домой ровно в 10:30 утра, заплатив 1,5 рубля. «Вы всё ещё ждете меня здесь?» — спросил он. Да.'
+  expect(phrases(text).map(p => p.text)).toEqual([
+    'Он вернулся домой ровно в 10:30 утра, ', 'заплатив 1,5 рубля. «Вы всё ещё ждете меня здесь?» ', '— спросил он. Да.',
+  ])
+})
+
 it('has no phrase for an empty text, and takes the first one while the length is not known', () => {
   expect(phrases('')).toEqual([])
   expect(phraseAt(phrases('Один.'), 3, 0)).toBe(0)
