@@ -13,7 +13,9 @@
   import { route } from './lib/state/route.svelte'
   import { schedule } from './lib/state/schedule'
   import Question from './lib/ui/Question.svelte'
+  import Book from './screens/book/Book.svelte'
   import OldPage from './screens/OldPage.svelte'
+  import Script from './screens/script/Script.svelte'
 
   const f = $derived(facts())
   const loaded = $derived(!!project.status)
@@ -31,7 +33,11 @@
     <EndedCard />
     <Messages />
     <div class="screen" {@attach el => void el.toggleAttribute('inert', connection.lost)}>
-      {#if route.screen === 'voices' || route.screen === 'recording'}
+      {#if route.screen === 'book'}
+        <Book />
+      {:else if route.screen === 'script'}
+        <Script />
+      {:else if route.screen === 'voices' || route.screen === 'recording'}
         <!-- Nothing until the project is known: else one screen would flash before the other. -->
         {#if !loaded}<span></span>
         {:else if !f.scripted}
@@ -49,7 +55,7 @@
             button="Go to Voices"
           />
         {:else}<OldPage />{/if}
-      {:else if route.screen !== 'book' && route.screen !== 'script'}
+      {:else}
         <OldPage />
       {/if}
     </div>

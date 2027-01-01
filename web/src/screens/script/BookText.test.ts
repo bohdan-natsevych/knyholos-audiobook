@@ -1,0 +1,41 @@
+import { fireEvent, render, screen } from '@testing-library/svelte'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { live } from '../../lib/state/live.svelte'
+import { project } from '../../lib/state/project.svelte'
+import { resetAll } from '../../test/app'
+import { book, live as liveReply } from '../../test/samples'
+import BookText from './BookText.svelte'
+
+beforeEach(resetAll)
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 100))
+
+it('stays where the reader scrolled', async () => {
+  const scroll = vi.fn()
+  HTMLElement.prototype.scrollTo = scroll
+  project.book = book()
+  live.reply = liveReply({ stage: 'lines', book: [0, 6], parts: { done: 1, total: 4 } })
+  render(BookText)
+  await settle()
+  expect(scroll).toHaveBeenCalled()
+  expect(screen.getByText('25% done')).toBeDefined()
+  expect(screen.queryByRole('button', { name: 'Back to the current place' })).toBeNull()
+
+  await fireEvent.wheel(screen.getByRole('region', { name: 'The text of the book' }))
+  scroll.mockClear()
+  live.reply = liveReply({ stage: 'lines', book: [14, 24], parts: { done: 2, total: 4 } })
+  await settle()
+  expect(scroll).not.toHaveBeenCalled()
+  expect(screen.getByText('Три  четыре.', { normalizer: s => s }).closest('p')!.dataset.now).toBe('yes')
+  await fireEvent.click(screen.getByRole('button', { name: 'Back to the current place' }))
+  await settle()
+  expect(scroll).toHaveBeenCalled()
+  delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
+})
+
+it('says that the whole book is read first', () => {
+  project.book = book()
+  live.reply = liveReply({ stage: 'guide' })
+  render(BookText)
+  expect(screen.getByText('Reading the whole book')).toBeDefined()
+})

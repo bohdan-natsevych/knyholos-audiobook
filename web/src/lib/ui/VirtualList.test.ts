@@ -1,0 +1,28 @@
+import { fireEvent, render, screen } from '@testing-library/svelte'
+import { createRawSnippet } from 'svelte'
+import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import VirtualList from './VirtualList.svelte'
+
+beforeAll(() => Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 }))
+afterAll(() => delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight)
+
+const row = createRawSnippet((item: () => string) => ({ render: () => `<span>${item()}</span>` }))
+const items = Array.from({ length: 5000 }, (_, i) => `row ${i}`)
+
+it('draws only what is in view', async () => {
+  const user = vi.fn()
+  render(VirtualList<string>, { items, key: (item: string) => item, estimate: 60, label: 'Rows', row, onuserscroll: user })
+  const drawn = () => screen.getAllByRole('listitem')
+  expect(drawn().length).toBeLessThan(60)
+  expect([drawn()[0]!.textContent, drawn()[0]!.getAttribute('aria-setsize'), drawn()[0]!.getAttribute('aria-posinset')]).toEqual(['row 0', '5000', '1'])
+  const box = screen.getByRole('region', { name: 'Rows' })
+  box.scrollTop = 60000
+  await fireEvent.scroll(box)
+  expect(drawn()[0]!.textContent).toBe('row 990')
+  expect(drawn().length).toBeLessThan(60)
+  expect(user).not.toHaveBeenCalled() // its own scrolling
+  await fireEvent.wheel(box)
+  await fireEvent.keyDown(box, { key: 'PageDown' })
+  await fireEvent.keyDown(box, { key: 'a' })
+  expect(user).toHaveBeenCalledTimes(2)
+})

@@ -31,12 +31,14 @@
   .stages {
     flex: 1;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 14px;
     min-width: 0;
   }
   ol {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 14px;
     margin: 0;
@@ -84,6 +86,7 @@
   .text {
     display: flex;
     flex-direction: column;
+    white-space: nowrap;
   }
   .title {
     font-size: 14px;

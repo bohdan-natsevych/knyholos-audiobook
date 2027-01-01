@@ -50,6 +50,7 @@ input,
 textarea,
 select {
   font-family: inherit;
+  box-sizing: border-box;
 }
 
 button:not(:disabled) {
@@ -70,4 +71,28 @@ h1 {
   font-size: 26px;
   line-height: 1.25;
   font-weight: 700;
+}
+
+h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+.lead {
+  margin: 0;
+  color: var(--sub);
+}
+
+.sub {
+  font-size: 14px;
+  color: var(--sub);
+}
+
+/* The text of the book and of its lines. */
+.book-type {
+  font-family: 'Literata Variable', Georgia, serif;
+  font-size: 16px;
+  line-height: 1.55;
 }

@@ -10,6 +10,8 @@ import { reset as models } from '../lib/state/models.svelte'
 import { reset as notices } from '../lib/state/notices.svelte'
 import { reset as project } from '../lib/state/project.svelte'
 import { reset as questions } from '../lib/state/questions.svelte'
+import { reset as reader } from '../lib/state/reader.svelte'
+import { reset as revisions } from '../lib/state/revisions.svelte'
 import { reset as route } from '../lib/state/route.svelte'
 import { reset as settings } from '../lib/state/settings.svelte'
 import { reset as voices } from '../lib/state/voices.svelte'
@@ -20,7 +22,9 @@ export function resetAll(): void {
   location.hash = ''
   localStorage.clear()
   connection.lost = false
-  for (const reset of [checks, files, jobs, lines, live, log, models, notices, project, questions, route, settings, voices])
+  for (const reset of [
+    checks, files, jobs, lines, live, log, models, notices, project, questions, reader, revisions, route, settings, voices,
+  ])
     reset()
 }
 
@@ -37,5 +41,6 @@ export const everything = (change: Record<string, unknown> = {}): Record<string,
   'GET /api/voices': new Answer([voice(), voice({ name: 'КЕННЕТ' })], { 'X-Voices-Revision': 'r1' }),
   'GET /api/exports': { final: {}, preview: {}, folder: null, can_open_folder: false },
   'GET /api/script/live': liveReply(),
+  'GET /api/projects': [],
   ...change,
 })
