@@ -26,3 +26,18 @@ it('draws only what is in view', async () => {
   await fireEvent.keyDown(box, { key: 'a' })
   expect(user).toHaveBeenCalledTimes(2)
 })
+
+it('does not glide to a row when the person wants less motion', async () => {
+  const scroll = vi.fn()
+  HTMLElement.prototype.scrollTo = scroll
+  const { component } = render(VirtualList<string>, { items, key: (item: string) => item, estimate: 60, label: 'Rows', row })
+  const how = async (reduce: boolean) => {
+    vi.stubGlobal('matchMedia', () => ({ matches: reduce }))
+    scroll.mockClear()
+    await component.show('row 8', 'start', true)
+    return scroll.mock.calls[0]![0].behavior
+  }
+  expect([await how(false), await how(true)]).toEqual(['smooth', 'auto'])
+  delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
+  vi.unstubAllGlobals()
+})

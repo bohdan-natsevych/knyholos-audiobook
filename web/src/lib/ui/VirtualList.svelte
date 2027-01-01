@@ -104,7 +104,8 @@
       const size = heights.offset(index + 1) - heights.offset(index)
       const margin = where === 'start' ? startAt : Math.max(0, (box.clientHeight - size) / 2)
       const to = Math.max(0, heights.offset(index) - margin)
-      const gentle = smooth && Math.abs(to - box.scrollTop) < box.clientHeight
+      const near = Math.abs(to - box.scrollTop) < box.clientHeight
+      const gentle = smooth && near && !matchMedia('(prefers-reduced-motion: reduce)').matches
       if (box.scrollTo) box.scrollTo({ top: to, behavior: gentle ? 'smooth' : 'auto' })
       else box.scrollTop = to
       if (gentle) return
