@@ -1118,6 +1118,59 @@ def test_upload_of_another_book_clears_the_voices():
         raise TestFailure("The backup lacks the voices")
 
 
+def _make_cover_image(ext, color="red", size="32x32", extra_args=()):
+    """Create a real raster image of format `ext` using ffmpeg and return its bytes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, f"cover.{ext}")
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+               "-i", f"color=c={color}:s={size}:d=0.1", *extra_args, "-frames:v", "1", out]
+        run = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            raise TestFailure(f"ffmpeg could not create sample .{ext}: {run.stderr.strip()}")
+        return read(out)
+
+
+def test_upload_of_another_book_clears_m4b_cover():
+    require_local()
+    cover_path = os.path.join(shared["data_dir"], "m4b_cover.jpg")
+    cover_bytes = _make_cover_image("jpg", color="blue")
+
+    def upload(content):
+        return upload_text(f"{TEST_PREFIX}cover_book.txt", content)
+
+    try:
+        assert_status(upload(b"Book A with a cover."), 200)
+        r = post("/api/m4b_cover", files={"file": ("cover.jpg", io.BytesIO(cover_bytes), "image/jpeg")})
+        assert_status(r, 200, "upload cover for Book A")
+        if not os.path.isfile(cover_path):
+            raise TestFailure("Cover file was not written")
+        saved_cover = read(cover_path)
+
+        # Re-uploading the same book keeps its cover.
+        assert_status(upload(b"Book A with a cover."), 200)
+        if not os.path.isfile(cover_path) or read(cover_path) != saved_cover:
+            raise TestFailure("Re-uploading the same book changed or removed m4b_cover.jpg")
+
+        # Uploading a different book backs up Book A's cover and clears m4b_cover.jpg.
+        other = upload(b"Book B without a cover.")
+        assert_status(other, 200)
+        if os.path.exists(cover_path):
+            raise TestFailure("Uploading another book left stale m4b_cover.jpg behind")
+        backup_cover = os.path.join(shared["data_dir"], "projects", other.json()["backup"], "files", "m4b_cover.jpg")
+        if not os.path.isfile(backup_cover) or read(backup_cover) != saved_cover:
+            raise TestFailure("The pre-upload backup does not contain Book A's cover")
+
+        # Saving Book B must not record a stale cover in its manifest.
+        save_name = f"{TEST_PREFIX}book_b_no_cover"
+        assert_status(save_project(save_name, overwrite=True), 200)
+        manifest = json.loads(read(os.path.join(shared["data_dir"], "projects", save_name, "manifest.json")))
+        if "m4b_cover.jpg" in manifest.get("files", {}):
+            raise TestFailure(f"Book B manifest leaked stale m4b_cover.jpg: {manifest['files']}")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(cover_path)
+
+
 def test_upload_cyrillic_name():
     r = upload_text(f"{TEST_PREFIX}книга.txt", "Глава первая.".encode("utf-8"))
     assert_status(r, 200)
@@ -3049,6 +3102,8 @@ def test_interrupted_open_blocks_work():
             ("/api/generate_batch_fast", {"json": with_lines([])}),
             ("/api/merge", {}),
             ("/api/merge_m4b", {"json": {}}),
+            ("/api/m4b_cover", {"files": {"file": ("empty.jpg", io.BytesIO(b""), "image/jpeg")}}),
+            ("/api/m4b_cover", {"files": {"file": ("cover.jpg", io.BytesIO(_make_cover_image("jpg")), "image/jpeg")}}),
             ("/api/export_audacity", {}),
             ("/api/check_clips", {"json": {"uids": []}}),
             ("/api/project/narration", {"json": {"mode": "multi"}}),
@@ -3072,8 +3127,8 @@ def test_interrupted_open_blocks_work():
             assert_status(delete(f"/api/projects/{name}"), 409, "a project the open needs")
         assert_status(delete(line_url(0)), 409, "deleting a line")
         for r in (put("/api/voice_design/x", json={"name": "x", "description": "x", "text": "x"}),
-                  delete("/api/voice_design/x"), delete("/api/clone_voices/x")):
-            assert_status(r, 409, "a change of a library voice")
+                  delete("/api/voice_design/x"), delete("/api/clone_voices/x"), delete("/api/m4b_cover")):
+            assert_status(r, 409, "a change of a library voice or cover")
             if r.json()["detail"] != expected:
                 raise TestFailure(f"{r.request.method} {r.url}: {r.json()['detail']!r}")
         if get("/api/chunks").json() != chunks:
@@ -3102,6 +3157,8 @@ def test_interrupted_upload_blocks_work():
             raise TestFailure(f"The status does not show the interrupted upload: {r.json()}")
         for r in (post("/api/upload", files={"file": (f"{TEST_PREFIX}new.txt", io.BytesIO(b"New."), "text/plain")}),
                   post("/api/generate_batch", json=with_lines([])), post("/api/merge"),
+                  post("/api/m4b_cover", files={"file": ("cover.jpg", io.BytesIO(_make_cover_image("jpg")), "image/jpeg")}),
+                  delete("/api/m4b_cover"),
                   post(line_url(0), json={"text": f"{TEST_PREFIX}edited"}), save_project(f"{TEST_PREFIX}mixed")):
             assert_status(r, 409)
             if r.json()["detail"] != interrupted:
@@ -3725,6 +3782,171 @@ def test_get_audacity_export():
     assert_status(r, 200)
 
 
+def test_m4b_cover_normalizes_supported_formats():
+    require_local()
+    cover_path = os.path.join(shared["data_dir"], "m4b_cover.jpg")
+    samples = [
+        ("cover.jpg", "image/jpeg", _make_cover_image("jpg", color="red")),
+        ("cover.png", "image/png", _make_cover_image("png", color="blue")),
+        ("rgba.png", "image/png", _make_cover_image("png", color="green@0.5", extra_args=("-vf", "format=rgba"))),
+        ("cover.webp", "image/webp", _make_cover_image("webp", color="yellow")),
+        ("cover_octet.webp", "application/octet-stream", _make_cover_image("webp", color="cyan")),
+        ("cover.bmp", "image/bmp", _make_cover_image("bmp", color="purple")),
+        ("cover.gif", "image/gif", _make_cover_image("gif", color="orange")),
+    ]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = os.path.join(tmp, "book.flac")
+            gen_audio = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", audio],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+            )
+            if gen_audio.returncode != 0:
+                raise TestFailure(f"ffmpeg could not create sample audio: {gen_audio.stderr.strip()}")
+            for filename, mime, payload in samples:
+                r = post("/api/m4b_cover", files={"file": (filename, io.BytesIO(payload), mime)})
+                assert_status(r, 200, f"upload {filename}")
+                if not os.path.isfile(cover_path):
+                    raise TestFailure(f"{filename}: m4b_cover.jpg not written")
+                stored = read(cover_path)
+                if not stored.startswith(b"\xff\xd8\xff"):
+                    raise TestFailure(f"{filename}: stored cover is not JPEG (starts with {stored[:8]!r})")
+                leftovers = [n for n in os.listdir(shared["data_dir"]) if n.startswith(".tmp_")]
+                if leftovers:
+                    raise TestFailure(f"{filename}: temp files left behind: {leftovers}")
+                # Confirm Knyholos's exact merge_m4b mux command accepts the normalized cover.
+                m4b_out = os.path.join(tmp, f"{filename}.m4b")
+                mux = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", audio, "-i", cover_path,
+                     "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v:0", "attached_pic",
+                     "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", m4b_out],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                )
+                if mux.returncode != 0:
+                    raise TestFailure(f"{filename}: merge_m4b mux failed (exit {mux.returncode}): {mux.stderr.strip()}")
+    finally:
+        delete("/api/m4b_cover")
+
+
+def test_m4b_cover_rejects_invalid_and_preserves_existing():
+    require_local()
+    cover_path = os.path.join(shared["data_dir"], "m4b_cover.jpg")
+    valid_jpg = _make_cover_image("jpg", color="teal")
+    valid_png = _make_cover_image("png", color="navy")
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="red"/></svg>'
+    bad_cases = [
+        ("empty.jpg", "image/jpeg", b"", 400, "empty"),
+        ("vector.svg", "image/svg+xml", svg, 400, "Unsupported"),
+        ("spoofed_svg.jpg", "image/jpeg", svg, 400, "Unsupported"),
+        ("page.html", "text/html", b"<html><body>cover</body></html>", 400, "Unsupported"),
+        ("note.txt", "text/plain", b"not an image", 400, "Unsupported"),
+        ("playlist.jpg", "image/jpeg", b"#EXTM3U\n#EXT-X-VERSION:3\nhttp://127.0.0.1/x\n", 400, "Unsupported"),
+        ("wav_not_webp.webp", "image/webp", b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16, 400, "Unsupported"),
+        ("trunc.jpg", "image/jpeg", valid_jpg[:20], 400, "invalid or corrupted"),
+        ("trunc90.jpg", "image/jpeg", valid_jpg[:max(20, int(len(valid_jpg) * 0.9))], 400, "invalid or corrupted"),
+        ("corrupt.jpg", "image/jpeg", b"\xff\xd8\xff\xe0" + b"\x00" * 32, 400, "invalid or corrupted"),
+        ("trunc.png", "image/png", valid_png[:24], 400, "invalid or corrupted"),
+        ("corrupt.webp", "image/webp", b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 16, 400, "invalid or corrupted"),
+        ("huge.jpg", "image/jpeg", b"\xff\xd8\xff\xe0" + b"\x00" * (25 * 1024 * 1024), 413, "too large"),
+    ]
+    try:
+        assert_status(post("/api/m4b_cover", files={"file": ("good.jpg", io.BytesIO(valid_jpg), "image/jpeg")}), 200)
+        original = read(cover_path)
+        for filename, mime, payload, expected, detail_part in bad_cases:
+            r = post("/api/m4b_cover", files={"file": (filename, io.BytesIO(payload), mime)})
+            assert_status(r, expected, f"invalid cover {filename}")
+            detail = r.json().get("detail", "")
+            if detail_part.lower() not in detail.lower():
+                raise TestFailure(f"{filename}: expected {detail_part!r} in detail, got {detail!r}")
+            if not os.path.isfile(cover_path) or read(cover_path) != original:
+                raise TestFailure(f"{filename}: failed upload modified or deleted existing m4b_cover.jpg")
+            leftovers = [n for n in os.listdir(shared["data_dir"]) if n.startswith(".tmp_")]
+            if leftovers:
+                raise TestFailure(f"{filename}: temp files left behind: {leftovers}")
+    finally:
+        delete("/api/m4b_cover")
+
+
+def test_m4b_cover_delete():
+    require_local()
+    cover_path = os.path.join(shared["data_dir"], "m4b_cover.jpg")
+    valid_jpg = _make_cover_image("jpg", color="maroon")
+    assert_status(post("/api/m4b_cover", files={"file": ("good.jpg", io.BytesIO(valid_jpg), "image/jpeg")}), 200)
+    if not os.path.isfile(cover_path):
+        raise TestFailure("Cover file was not created before delete")
+    assert_status(delete("/api/m4b_cover"), 200)
+    if os.path.exists(cover_path):
+        raise TestFailure("DELETE /api/m4b_cover did not remove m4b_cover.jpg")
+    # Deleting again when already absent must succeed cleanly.
+    assert_status(delete("/api/m4b_cover"), 200)
+
+
+def test_m4b_cover_refused_while_busy():
+    """Cover upload and delete return 409 while a background job is active, leaving any cover intact."""
+    global BASE_URL
+    shared_url, spoken, go = BASE_URL, [], threading.Event()
+    valid_jpg = _make_cover_image("jpg", color="olive")
+    other_jpg = _make_cover_image("jpg", color="silver")
+
+    def ok(r):
+        assert_status(r, 200, r.request.url)
+        return r.json()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = os.path.join(tmp, "voice.wav")
+        write_wav(wav)
+
+        def speak(request):
+            if "Chapter" in json.loads(request)["input"]:
+                spoken.append(request)
+                go.wait(60)
+            return read(wav)
+
+        with mock.patch.dict(os.environ, {"HF_HOME": tmp, "HF_HUB_OFFLINE": "1"}):
+            process, BASE_URL, root = start_test_server(None)
+        try:
+            cover_path = os.path.join(root, "m4b_cover.jpg")
+            with answering_server(200, "audio/wav", speak) as (drama3_url, _):
+                ok(post("/api/config", json={"language": "English", "tts": {
+                    "clone_engine": "drama3", "drama3_url": drama3_url, "check_clips": False}}))
+                ok(upload_text(f"{TEST_PREFIX}busy_cover.txt", b"Chapter 1.\n\nChapter 2."))
+                generate_with_one_narrator("Olga")
+                with open(wav, "rb") as f:
+                    reference = ok(post("/api/clone_voices/upload", files={"file": ("voice.wav", f, "audio/wav")}))
+                ok(post_voices({"Olga": {
+                    "type": "clone", "ref_audio": f"clone_voices/{reference['filename']}", "ref_text": "Lorem."}}))
+                ok(post("/api/m4b_cover", files={"file": ("cover.jpg", io.BytesIO(valid_jpg), "image/jpeg")}))
+                original = read(cover_path)
+                line = ok(get("/api/chunks"))[0]
+                job_id = ok(post(f"/api/chunks/{line['uid']}/generate", json=with_voices()))["job_id"]
+                deadline = time.time() + 30
+                while not spoken and time.time() < deadline:
+                    time.sleep(0.05)
+                if not spoken:
+                    raise TestFailure("Render job did not reach Drama 3 server")
+                r_post = post("/api/m4b_cover", files={"file": ("other.jpg", io.BytesIO(other_jpg), "image/jpeg")})
+                assert_status(r_post, 409, "POST /api/m4b_cover while busy")
+                assert_key(r_post.json(), "job")
+                r_empty = post("/api/m4b_cover", files={"file": ("empty.jpg", io.BytesIO(b""), "image/jpeg")})
+                assert_status(r_empty, 409, "POST empty /api/m4b_cover while busy")
+                assert_key(r_empty.json(), "job")
+                r_del = delete("/api/m4b_cover")
+                assert_status(r_del, 409, "DELETE /api/m4b_cover while busy")
+                assert_key(r_del.json(), "job")
+                if not os.path.isfile(cover_path) or read(cover_path) != original:
+                    raise TestFailure("Refused busy-project cover requests modified m4b_cover.jpg")
+                go.set()
+                wait_for_job(job_id, 60)
+                ok(delete("/api/m4b_cover"))
+                if os.path.exists(cover_path):
+                    raise TestFailure("DELETE /api/m4b_cover did not remove cover after job ended")
+        finally:
+            go.set()
+            BASE_URL = shared_url
+            stop_server(process)
+            remove_data_root(root)
+
+
 # ── Section 14: Full Tests — Generation ─────────────────────
 
 def test_generate_script():
@@ -3884,6 +4106,7 @@ def run_all_tests():
     run_test("upload_same_name_new_text_gets_new_source", test_upload_same_name_new_text_gets_new_source)
     run_test("upload_backs_up_only_for_another_book", test_upload_backs_up_only_for_another_book)
     run_test("upload_of_another_book_clears_the_voices", test_upload_of_another_book_clears_the_voices)
+    run_test("upload_of_another_book_clears_m4b_cover", test_upload_of_another_book_clears_m4b_cover)
     run_test("upload_cyrillic_name", test_upload_cyrillic_name)
     run_test("failed_upload_keeps_current_source", test_failed_upload_keeps_current_source)
     run_test("refused_uploads_keep_the_book", test_refused_uploads_keep_the_book)
@@ -4022,6 +4245,10 @@ def run_all_tests():
     run_test("get_audiobook_m4b", test_get_audiobook_m4b)
     run_test("get_audacity_export", test_get_audacity_export)
     run_test("listen_to_an_export_that_is_not_there", test_listen_to_an_export_that_is_not_there)
+    run_test("m4b_cover_normalizes_supported_formats", test_m4b_cover_normalizes_supported_formats)
+    run_test("m4b_cover_rejects_invalid_and_preserves_existing", test_m4b_cover_rejects_invalid_and_preserves_existing)
+    run_test("m4b_cover_delete", test_m4b_cover_delete)
+    run_test("m4b_cover_refused_while_busy", test_m4b_cover_refused_while_busy)
 
     section("Generation (TTS/LLM)")
     run_test("generate_script", test_generate_script, requires_full=True)
