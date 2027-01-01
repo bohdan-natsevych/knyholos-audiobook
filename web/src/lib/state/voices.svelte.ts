@@ -2,7 +2,7 @@
 import { ApiError, getWithHeaders, send } from '../api/client'
 import type { StartReply, VoiceDescription, VoiceRow } from '../api/types'
 import { clipUrl } from '../logic/clips'
-import { clipOfKey, rowsOf, type Row } from '../logic/voiceRows'
+import { clipOfKey, rowsOf, samePerson, type Row } from '../logic/voiceRows'
 import { heard } from './heard.svelte'
 import { jobs } from './jobs.svelte'
 import { lines } from './lines.svelte'
@@ -34,6 +34,8 @@ class Voices {
   rows: VoiceRow[] = $derived(project.status?.stages?.other_book ? [] : this.listed)
   // What the screens show of them.
   list: Row[] = $derived(rowsOf(this.rows, lines.all, clip => heard.has(clip)))
+  // Who may be the same person as another speaker, by the speaker that is asked.
+  pairs = $derived(new Map(samePerson(this.list).map(pair => [pair.label, pair.other])))
 
   async refresh(): Promise<void> {
     const number = ++this.asked

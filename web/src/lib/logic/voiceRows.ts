@@ -171,3 +171,21 @@ export function clipOfKey(rows: Row[], key: string): string | null | undefined {
   if (kind === 'version') return row.voice.version?.ref_audio ?? null
   return row.voice.sample_check?.takes[take]?.audio ?? null
 }
+
+// --- A narrator without a description -------------------------------------------------------------------------------
+
+const SHORTEST = 200 // of a first sample
+const LONGEST = 300
+
+// The first lines of the script, up to the end of the first sentence past 200 characters, 300 at most.
+export function openingSample(lines: Line[]): string {
+  const text = lines.map(line => line.text.trim()).filter(Boolean).join(' ')
+  if (text.length <= SHORTEST) return text
+  const end = /[.!?…]+["'»”)]*(?=\s|$)/g
+  end.lastIndex = SHORTEST
+  const found = end.exec(text)
+  if (found && end.lastIndex <= LONGEST) return text.slice(0, end.lastIndex)
+  if (text.length <= LONGEST) return text
+  const cut = text.lastIndexOf(' ', LONGEST)
+  return text.slice(0, cut > SHORTEST ? cut : LONGEST)
+}

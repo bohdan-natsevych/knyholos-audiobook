@@ -16,6 +16,7 @@
   import Book from './screens/book/Book.svelte'
   import OldPage from './screens/OldPage.svelte'
   import Script from './screens/script/Script.svelte'
+  import Voices from './screens/voices/Voices.svelte'
 
   const f = $derived(facts())
   const loaded = $derived(!!project.status)
@@ -54,6 +55,7 @@
             screen="voices"
             button="Go to Voices"
           />
+        {:else if route.screen === 'voices'}<Voices />
         {:else}<OldPage />{/if}
       {:else}
         <OldPage />

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { line, voice } from '../../test/samples'
 import type { VoiceRow } from '../api/types'
-import { clipOfKey, creatable, phaseOf, presetName, rowsOf, samePerson, trackOf, type Row, type VoiceState } from './voiceRows'
+import { clipOfKey, creatable, openingSample, phaseOf, presetName, rowsOf, samePerson, trackOf, type Row, type VoiceState } from './voiceRows'
 
 const clip = 'designed_voices/k.wav'
 const described = { description: 'Low.', ref_text: 'Said to be read.' }
@@ -163,5 +163,25 @@ describe('who may be the same person', () => {
   it('does not ask about an alias', () => {
     const rows = rowsOf([bare({ name: 'A', similar: ['B'] }), bare({ name: 'B', config: { alias_of: 'A' }, similar: ['A'] })], [], never)
     expect(samePerson(rows)).toEqual([])
+  })
+})
+
+describe('the first sample of a narrator', () => {
+  const lines = (...texts: string[]) => texts.map((text, i) => line({ uid: `${i}`, text }))
+
+  it('is the start of the script up to the end of a sentence after 200 characters', () => {
+    const first = 'Один. '.repeat(30).trim() // 179 characters
+    const second = 'А это предложение уже заканчивается за двухсотым знаком.'
+    const sample = openingSample(lines(first, second, 'Дальше.'))
+    expect(sample).toBe(`${first} ${second}`)
+    expect(sample.length).toBeGreaterThan(200)
+  })
+
+  it('is the whole of a short script, and is cut at 300 characters without a sentence end', () => {
+    expect(openingSample(lines('Раз.', '', 'Два.'))).toBe('Раз. Два.')
+    const words = 'слово '.repeat(80)
+    const cut = openingSample(lines(words))
+    expect(cut.length).toBeLessThanOrEqual(300)
+    expect(cut.endsWith('слово')).toBe(true)
   })
 })
