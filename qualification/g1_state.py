@@ -672,7 +672,7 @@ def failed_upload(check, fakes, work):
     good, before, page = project(app), app.digests(), app.lists()
     epub = EN_BOOK.read_bytes()
     for what, name, data in (("half an EPUB", "half.epub", epub[:len(epub) // 2]), ("an EPUB that is a text", "text.epub", b"No zip."),
-                             ("an empty EPUB", "empty.epub", b""), ("a name that is too long", "x" * 250 + ".txt", b"One day."),
+                             ("an empty EPUB", "empty.epub", b""), ("a name that is too long", "x" * 252 + ".txt", b"One day."),
                              ("a file that is no text", "image.txt", bytes(range(256)) * 20)):
         reply = app.send("POST", "/api/upload", files={"file": (name, data)})
         check(f"{what}: refused with a reason, and no file changes",
