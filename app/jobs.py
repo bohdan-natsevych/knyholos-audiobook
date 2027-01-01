@@ -33,6 +33,7 @@ KINDS = {
     "script": Kind("script", "script generation is running", "Making the script"),
     "review": Kind("review", "script review is running", "Checking the speakers"),
     "persona": Kind("persona", "persona generation is running", "Describing the voices"),
+    "voices": Kind("voices", "voices are being created", "Creating the voices"),
     "render": Kind("audio", "audio rendering is running", "Recording the lines"),
     "check_clips": Kind("audio", "a check of the rendered clips is running", "Checking the recordings"),
     "merge": Kind("audio", "merging is running", "Making the MP3"),
@@ -44,9 +45,11 @@ KINDS = {
 }
 TASKS = {kind.task for kind in KINDS.values()}
 STAGES = ("script", "review", "persona")
+# Kinds that no other job works beside: STAGES, and "voices", which writes the voices and their clips.
+_EXCLUSIVE = (*STAGES, "voices")
 
-# Pairs of kinds that must not run at the same time, apart from STAGES, which exclude every kind: a script or review
-# run replaces the lines, a persona run the voices and their clips. A merge or export reads the clips that a render
+# Pairs of kinds that must not run at the same time, apart from _EXCLUSIVE, which exclude every kind: a script or review
+# run replaces the lines, a persona or voices run the voices and their clips. A merge or export reads the clips that a render
 # replaces. The jobs of the task "audio" share one status. Lines may render beside a batch and beside each other.
 _CONFLICTS = {frozenset(pair) for pair in [
     *itertools.combinations_with_replacement(("render", "check_clips", "merge"), 2),
@@ -59,7 +62,7 @@ FINISHED_KEPT = 100
 
 def conflicts(a: str, b: str) -> bool:
     """Whether jobs of the kinds `a` and `b` must not run at the same time."""
-    return a in STAGES or b in STAGES or frozenset((a, b)) in _CONFLICTS
+    return a in _EXCLUSIVE or b in _EXCLUSIVE or frozenset((a, b)) in _CONFLICTS
 
 
 class JobCancelled(Exception):

@@ -273,7 +273,7 @@ class Runner:
                 self._ended(job["stage"], ended)
             else:
                 self._write_record(job=None)
-        for task in ("script", "review", "persona", "audio", "line", "clip_check"):
+        for task in ("script", "review", "persona", "voices", "audio", "line", "clip_check"):
             if job_id := self._running(task):
                 print(f"Waiting for what runs in Knyholos already ({task}).")
                 self.follow(job_id)

@@ -1,5 +1,6 @@
 import os
 import sys
+import hashlib
 import json
 import time
 import re
@@ -23,7 +24,7 @@ from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, ch
                    multi_voice_or_exit, read_narration, read_or_exit, read_voices, report_progress)
 from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
-from jobs import stage_run
+from jobs import JobCancelled, stage_run
 from paths import config_path, data_dir
 
 class LLMUnavailableError(Exception):
@@ -620,6 +621,11 @@ REF_TARGET_SECONDS = 30.0
 REF_TAKES_DIR = "takes"
 
 
+def text_digest(description: str, ref_text: str) -> str:
+    """What a voice was made from, as the user or the model wrote it; a voice keeps it as `text_digest`."""
+    return hashlib.sha256(json.dumps([description, ref_text], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
 def _remove_files(paths):
     for path in paths:
         try:
@@ -628,7 +634,7 @@ def _remove_files(paths):
             pass
 
 
-def _design_reference(engine, description, ref_text, route, takes=1):
+def _design_reference(engine, description, ref_text, route, takes=1, log=print):
     """Design up to `takes` reference clips and return (wav_path, ref_text, check) of the best.
 
     `route` is that of clone voices (routing.clone_route). The text, in its language, is cut to
@@ -650,27 +656,31 @@ def _design_reference(engine, description, ref_text, route, takes=1):
     ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
     candidates, rejected, too_long = [], [], 0
     for take in range(1, max(1, int(takes)) + 1):
-        wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
+        try:
+            wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
+        except Exception:
+            _remove_files(rejected + [c["path"] for c in candidates])
+            raise
         trim_silent_edges(wav_path)
         seconds = audio_duration_seconds(wav_path)
         if max_seconds is not None and seconds > max_seconds:
-            print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
+            log(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
             rejected.append(wav_path)
             too_long += 1
             ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
             continue
         problems = reference_problems(wav_path, ref_text, route)
         if problems:
-            print(f"Take {take}: {'; '.join(problems)}.")
+            log(f"Take {take}: {'; '.join(problems)}.")
             rejected.append(wav_path)
             continue
         heard = " ".join(str(transcribe(wav_path, config_store.LANGUAGE_CODES[language]) or "").split())
         if not heard:
-            print(f"Take {take}: {seconds:.1f}s, no speech heard.")
+            log(f"Take {take}: {seconds:.1f}s, no speech heard.")
             rejected.append(wav_path)
             continue
         score = text_match(ref_text, heard, language)
-        print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
+        log(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
         candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
         if score >= REF_MATCH_GOOD:
             break
@@ -686,10 +696,55 @@ def _design_reference(engine, description, ref_text, route, takes=1):
         rejected += [c["path"] for c in candidates[1:]]
     else:
         check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
-        print(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
+        log(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
               "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
     _remove_files(rejected)
     return best["path"], best["text"], check
+
+
+def _reference_clip(root, engine, speaker, description, ref_text, route, takes=1, log=print):
+    """(the settings of a clone voice with a new, checked reference clip among the designed voices, the files made for
+    it, the take that the clip is a copy of). Raises what the design raises; no file is left then."""
+    digest = text_digest(description, ref_text)
+    made, previews = [], []
+    try:
+        wav_path, ref_text, check = _design_reference(engine, description, ref_text, route, takes, log)
+        previews = [wav_path, *(take["path"] for take in (check["takes"] if check else ()))]
+        clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), wav_path)
+        made.append(clip)
+        saved = []
+        for take in check["takes"] if check else ():
+            audio = voice_assets.add_clip(root, f"{voice_assets.DESIGNED}/{REF_TAKES_DIR}", sanitize_filename(speaker),
+                                          take["path"])
+            made.append(audio)
+            saved.append({"audio": audio, "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
+    except Exception:
+        for path in made:
+            voice_assets.delete_if_unused(root, path)
+        _remove_files(previews)
+        raise
+    _remove_files(take["path"] for take in (check["takes"] if check else ()))
+    fields = {"ref_audio": clip, "ref_text": ref_text, "ref_language": route.language, "text_digest": digest}
+    if saved:
+        fields["ref_check"] = {"ref_audio": clip, "takes": saved}
+    return fields, made, wav_path
+
+
+def design_clip(root, engine, speaker, persona, config, log=print) -> dict:
+    """A checked reference clip of `persona` ({"description", "voice_traits", "ref_text"}) among the designed voices,
+    and the fields of a clone voice with it; "ref_check" only while its text check is open. Raises RuntimeError with the
+    reason; no file is left then."""
+    try:
+        fields, _, take = _reference_clip(root, engine, speaker, persona["description"], persona["ref_text"],
+                                          routing.clone_route(config), config["generation"]["persona_voice_takes"], log)
+    except JobCancelled:
+        raise
+    except Exception as e:
+        raise RuntimeError(str(e)) from e
+    _remove_files([take])
+    return {"type": "clone", **fields, "description": persona["description"],
+            "character_style": persona["voice_traits"], "seed": -1, "ref_designer": persona_stages.designer(config),
+            "ref_design": persona_stages.design_fingerprint(persona, config)}
 
 
 def _put_in_library(root, speaker, clip, **fields):
@@ -779,24 +834,13 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     Qwen clones add to every line's instruct, gets only the stable voice_traits,
     so a mood in the description does not compete with each line's own emotion.
     """
-    language = design_opts["route"].language
     voice_entry = dict(voice_config.get(speaker) or {})
-    made, takes = [], []
     try:
-        wav_path, ref_text, check = _design_reference(engine, description, ref_text, **design_opts)
-        clip = voice_assets.add_clip(root, voice_assets.DESIGNED, sanitize_filename(speaker), wav_path)
-        made.append(clip)
-        for take in check["takes"] if check else ():
-            audio = voice_assets.add_clip(root, f"{voice_assets.DESIGNED}/{REF_TAKES_DIR}", sanitize_filename(speaker),
-                                          take["path"])
-            made.append(audio)
-            takes.append({"audio": audio, "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
-        _remove_files(take["path"] for take in (check["takes"] if check else ()))
+        fields, made, _ = _reference_clip(root, engine, speaker, description, ref_text, **design_opts)
     except Exception as e:
         print(f"Error generating voice preview for {speaker}: {e}")
-        for path in made:
-            voice_assets.delete_if_unused(root, path)
         return False
+    clip, ref_text, language = fields["ref_audio"], fields["ref_text"], fields["ref_language"]
 
     # CLAUDE CODE: Never a clip in clone_voices/: that is the user's own recording, also when it was put there by
     # hand and no library entry names it.
@@ -805,16 +849,12 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     voice_entry.pop("ref_check", None)
     voice_entry.update({
         "type": "clone",
-        "ref_audio": clip,
-        "ref_text": ref_text,
-        "ref_language": language,
+        **fields,
         "description": description,
         "character_style": voice_traits,
         "seed": -1,
         **(made_from or {})
     })
-    if takes:
-        voice_entry["ref_check"] = {"ref_audio": clip, "takes": takes}
     old_type = (voice_config.get(speaker) or {}).get("type")
     voice_config[speaker] = voice_entry
     save()

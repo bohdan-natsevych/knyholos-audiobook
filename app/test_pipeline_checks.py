@@ -6509,6 +6509,7 @@ class JobTests(unittest.TestCase):
                 registry.reserve(a)
         self.assertFalse(jobs.conflicts("line", "render"))
         self.assertTrue(all(jobs.conflicts("script", kind) for kind in jobs.KINDS))
+        self.assertTrue(all(jobs.conflicts("voices", kind) for kind in jobs.KINDS))
 
     def test_late_finish_cannot_reset_the_successor(self):
         first = self.jobs.reserve("render")
@@ -19165,6 +19166,19 @@ class VoiceAssetTests(ProjectAppCase):
             outside: ["voice:Y"]}
         self.assertEqual(users, {voice_assets.clip_key(self.root, path): names for path, names in expected.items()})
 
+    def test_the_files_of_a_version_are_used(self):
+        """The version that waits beside a voice: a backup has its files, and nothing deletes them."""
+        files = [self.clip("designed_voices/v.wav"), self.clip("designed_voices/takes/v1.wav")]
+        voice = {**self.clone(self.clip("designed_voices/a.wav")), "version": {
+            "id": "x", "ref_audio": files[0], "ref_check": {"ref_audio": files[0], "takes": [{"audio": files[1]}]}}}
+        self.set_voices({"A": voice, "B": {"version": "x"}})
+        self.set_library()
+        self.assertEqual(set(voice_assets.voice_files(voice)), {voice["ref_audio"], *files})
+        users = voice_assets.references(self.root)
+        for rel in files:
+            self.assertEqual(set(users[voice_assets.clip_key(self.root, rel)]), {"version:A"})
+            self.assertFalse(voice_assets.delete_if_unused(self.root, rel))
+
     def test_only_unused_files_of_the_voices_are_deleted(self):
         used = self.clip("designed_voices/Used.wav")
         self.set_voices({"A": self.clone(used.replace("/", "\\"))})
@@ -19785,6 +19799,245 @@ class VoiceDescriptionTests(ProjectAppCase):
                     voice_descriptions.read(self.root)
                 self.save("a", overwrite=True)
                 self.assertIn("voice_descriptions.json", self.request("GET", "/api/project/status").json()["error"])
+
+
+class VoiceMakerTests(ProjectAppCase):
+    """The voices that the app makes from the descriptions: a first voice, then versions beside it."""
+    REF_TEXT = "Good evening, everyone."
+
+    def setUp(self):
+        super().setUp()
+        utils.atomic_json_write({"language": "English", "tts": {"mode": "local", "check_clips": False},
+                                 "generation": {"persona_voice_takes": 1}}, self.config)
+        self.heard, self.broken, self.after_design = [], set(), lambda: None
+        self.pm.engine = self.engine = _Engine()
+        self.engine.generate_voice_design = self.design
+        patcher = mock.patch.object(ref_check, "transcribe", lambda *args, **kwargs: self.heard[-1])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def design(self, description, sample_text, language=None):
+        """A 12 s tone as a take of voice design; raises for a description in `broken`."""
+        if description in self.broken:
+            raise RuntimeError("the design server is down")
+        self.heard.append(sample_text)
+        path = _write_tone(os.path.join(self.root, "designed_voices", "previews", f"{len(self.heard)}.wav"),
+                           len(self.heard), 12)
+        self.after_design()
+        return path, 24000
+
+    def describe(self, *speakers):
+        with voice_descriptions.changed(self.root) as entries:
+            for speaker in speakers:
+                entries[speaker] = voice_descriptions.by_model(
+                    {"description": f"The voice of {speaker}.", "voice_traits": "Calm.", "ref_text": self.REF_TEXT})
+
+    def voices(self):
+        return utils.read_json_object(os.path.join(self.root, "voice_config.json"))
+
+    def set_voices(self, voices):
+        utils.atomic_json_write(voices, os.path.join(self.root, "voice_config.json"))
+
+    def no_voice(self, *speakers):
+        self.set_voices({s: v for s, v in self.voices().items() if s not in speakers})
+
+    def post_create(self, speakers):
+        return self.request("POST", "/api/voices/create", {"speakers": speakers})
+
+    def create(self, speakers):
+        """The job that made the voices of these speakers (None: of all without one)."""
+        reply = self.post_create(speakers)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return self.pm.jobs.get(reply.json()["job_id"])
+
+    def library(self):
+        return voice_assets.read_library(self.root, "designed_voices")
+
+    def exists(self, rel):
+        return os.path.isfile(os.path.join(self.root, rel))
+
+    def orphans(self):
+        """The files among the designed voices that nothing names."""
+        used, found = voice_assets.references(self.root), []
+        for folder, _, names in os.walk(os.path.join(self.root, "designed_voices")):
+            for name in names:
+                rel = os.path.relpath(os.path.join(folder, name), self.root)
+                if name != "manifest.json" and voice_assets.clip_key(self.root, rel) not in used:
+                    found.append(rel)
+        return found
+
+    def version_of(self, speaker):
+        return self.voices()[speaker]["version"]
+
+    def use(self, speaker, version_id):
+        return self.request("POST", f"/api/voices/{speaker}/version", {"id": version_id})
+
+    def drop(self, speaker, version_id):
+        return self.request("DELETE", f"/api/voices/{speaker}/version?id={version_id}")
+
+    def test_the_first_voice_and_then_a_version(self):
+        self.describe("A", "B")
+        self.no_voice("A")
+        job = self.create(None)
+        self.assertEqual((job.kind, job.state, job.outputs), ("voices", "succeeded",
+                                                              {"made": ["A"], "versions": [], "failed": {}}))
+        self.assertEqual(job.progress, {"step": "voices", "done": 1, "total": 1})
+        self.assertEqual(self.models.asked[-1], ("voice",))
+        first = self.voices()["A"]
+        self.assertEqual({k: first[k] for k in ("type", "description", "character_style", "ref_text", "ref_language",
+                                                "seed")},
+                         {"type": "clone", "description": "The voice of A.", "character_style": "Calm.",
+                          "ref_text": self.REF_TEXT, "ref_language": "English", "seed": -1})
+        self.assertEqual(first["text_digest"], generate_personas.text_digest("The voice of A.", self.REF_TEXT))
+        self.assertIn("ref_design", first)
+        self.assertEqual([entry.get("persona") for entry in self.library()], ["A"])
+        self.assertEqual(self.orphans(), [])
+
+        job = self.create(["A"])
+        self.assertEqual(job.outputs["versions"], ["A"])
+        voice = self.voices()["A"]
+        self.assertEqual({k: v for k, v in voice.items() if k != "version"}, first)
+        version = voice["version"]
+        self.assertEqual(set(version), set(first) - {"type", "seed"} | {"id", "made_at"})
+        self.assertNotEqual(version["ref_audio"], first["ref_audio"])
+        reply = self.use("A", version["id"])
+        self.assertEqual(reply.status_code, 200, reply.text)
+        used = self.voices()["A"]
+        self.assertEqual((used["ref_audio"], used["type"]), (version["ref_audio"], "clone"))
+        self.assertNotIn("version", used)
+        self.assertEqual(reply.json(), {"backup": reply.json()["backup"], "voice_revision": self.revision()})
+        self.assertIn(reply.json()["backup"], self.revisions())
+        self.assertFalse(self.exists(first["ref_audio"]))
+        self.assertEqual([entry["filename"] for entry in self.library()], [os.path.basename(version["ref_audio"])])
+        self.assertEqual(self.orphans(), [])
+
+    def test_a_version_leaves_the_recordings_alone(self):
+        reply = self.request("POST", "/api/generate_batch", {
+            "uids": uids_at(self.pm, [0, 1]), "voice_revision": self.revision(), "chunks_version": self.lines_version()})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.describe("A")
+        self.create(["A"])
+        self.assertIn("version", self.voices()["A"])
+        self.assertEqual([c["status"] for c in self.request("GET", "/api/chunks").json()], ["done", "done"])
+
+    def test_a_stop_keeps_what_is_made(self):
+        self.describe("A", "B")
+        self.no_voice("A", "B")
+        self.after_design = lambda: self.pm.jobs.active("voices").cancel.set()
+        job = self.create(None)
+        self.assertEqual((job.state, job.outputs["made"]), ("cancelled", ["A"]))
+        self.assertEqual(self.orphans(), [])
+        self.after_design = lambda: None
+        self.assertEqual(self.create(None).outputs["made"], ["B"])
+
+    def test_a_voice_the_user_chose_meanwhile_stays(self):
+        self.describe("A")
+        self.no_voice("A")
+        chosen = {"type": "custom", "voice": "Serena"}
+        self.after_design = lambda: self.set_voices({**self.voices(), "A": chosen})
+        job = self.create(None)
+        self.assertEqual(job.outputs, {"made": [], "versions": ["A"], "failed": {}})
+        voice = self.voices()["A"]
+        self.assertEqual({k: v for k, v in voice.items() if k != "version"}, chosen)
+        self.assertTrue(self.exists(voice["version"]["ref_audio"]))
+
+    def test_one_failure_names_its_reason(self):
+        self.describe("A", "B")
+        self.no_voice("A", "B")
+        self.broken.add("The voice of A.")
+        job = self.create(None)
+        self.assertEqual((job.state, job.outputs["made"], job.outputs["failed"]),
+                         ("failed", ["B"], {"A": "the design server is down"}))
+        self.assertEqual(job.error, "1 of 2 voices could not be made: A: the design server is down")
+        self.assertNotIn("A", self.voices())
+        self.assertEqual(self.orphans(), [])
+
+    def test_create_needs_descriptions(self):
+        def refused(speakers):
+            reply = self.post_create(speakers)
+            return reply.status_code, reply.json()["detail"]
+        self.assertEqual(refused(None), (409, "Every speaker has a voice."))
+        self.no_voice("A", "B")
+        self.assertEqual(refused(None), (409, "2 speakers have no description yet: describe them first."))
+        self.describe("A")
+        self.assertEqual(refused(None), (409, "1 speaker has no description yet: describe it first."))
+        self.assertEqual(refused(["NOBODY"])[0], 400)
+        self.assertEqual(self.pm.jobs.latest("voices"), None)
+
+    def test_a_speaker_with_an_alias(self):
+        self.describe("A", "B")
+        self.set_voices({"A": {"alias_of": "B"}})
+        reply = self.post_create(["A"])
+        self.assertEqual((reply.status_code, reply.json()["detail"]),
+                         (409, "A uses the voice of B: choose another source first."))
+        self.assertEqual(self.post_create(None).json()["speakers"], ["B"])
+
+    def test_a_new_version_replaces_the_unused_one(self):
+        self.describe("A")
+        self.create(["A"])
+        first = self.version_of("A")
+        self.create(["A"])
+        self.assertNotEqual(self.version_of("A")["ref_audio"], first["ref_audio"])
+        self.assertFalse(self.exists(first["ref_audio"]))
+        self.assertEqual(self.orphans(), [])
+
+    def test_a_version_that_is_not_there_is_not_used(self):
+        self.describe("A")
+        self.create(["A"])
+        voices = self.voices()
+        reply = self.use("A", "another")
+        self.assertEqual((reply.status_code, reply.json()["voices_changed"]), (409, True))
+        self.assertEqual((self.voices(), self.revisions()), (voices, []))
+
+    def test_a_backup_has_the_version(self):
+        self.describe("A")
+        self.create(["A"])
+        version = self.version_of("A")
+        self.save("v")
+        self.assertEqual(self.drop("A", version["id"]).status_code, 200)
+        self.assertFalse(self.exists(version["ref_audio"]))
+        self.open("v")
+        self.assertEqual(self.version_of("A"), version)
+        self.assertTrue(self.exists(version["ref_audio"]))
+
+    def test_dropping_a_version(self):
+        self.describe("A")
+        before = self.voices()["A"]
+        self.create(["A"])
+        version = self.version_of("A")
+        self.assertEqual(self.drop("A", "another").status_code, 409)
+        with self.running("voices"):
+            self.assertEqual(self.drop("A", version["id"]).status_code, 409)
+        reply = self.drop("A", version["id"])
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"voice_revision": self.revision()})
+        self.assertEqual(self.voices()["A"], before)
+        self.assertFalse(self.exists(version["ref_audio"]))
+
+    def test_keep_a_voice(self):
+        self.describe("A")
+        self.no_voice("A")
+        self.create(None)
+        voice = self.voices()["A"]
+        reply = self.request("POST", "/api/voices/A/keep", {"name": "Aunt May"})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        entry = next(e for e in self.library() if e["id"] == reply.json()["voice_id"])
+        self.assertEqual((entry["name"], entry["description"], entry["sample_text"], entry["language"],
+                          entry.get("persona")),
+                         ("Aunt May", "The voice of A.", self.REF_TEXT, "English", None))
+        self.assertNotEqual(entry["filename"], os.path.basename(voice["ref_audio"]))
+        self.assertEqual(self.voices()["A"], voice)
+        reply = self.request("POST", "/api/voices/B/keep", {"name": "B"})
+        self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "B has no voice of its own."))
+
+    def test_a_sample_is_a_job(self):
+        reply = self.request("POST", "/api/voice_design/sample", {"description": "Calm.", "sample_text": "Hello."})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        job = self.pm.jobs.get(reply.json()["job_id"])
+        self.assertEqual((job.kind, job.state), ("voices", "succeeded"))
+        self.assertEqual((job.outputs["language"], job.outputs["duration"]), ("English", 12.0))
+        self.assertTrue(job.outputs["audio_url"].startswith("/designed_voices/previews/"))
+        self.assertEqual(self.models.asked[-1], ("voice",))
 
 
 class ReferenceCheckTests(ProjectAppCase):
@@ -23460,7 +23713,7 @@ class ReadinessTests(ProjectAppCase):
 
     def test_a_render_is_not_disturbed(self):
         self.configure()
-        for kind in ("render", "line", "persona"):
+        for kind in ("render", "line", "persona", "voices"):
             with self.subTest(kind), self.running(kind):
                 ready, _, passed = self.ready("drama3", "qwen_design")
                 self.assertTrue(ready)
@@ -24887,6 +25140,12 @@ class StageRunnerTests(unittest.TestCase):
         done, output = self.run_choice(self.MULTI, resume=False)
         self.assertTrue(done, output)
         self.assertEqual(self.requests().count("generate_script"), 1)
+
+    def test_it_waits_for_the_voices_that_the_page_creates(self):
+        self.app.begin("voices", "voices")
+        done, output = self.run_choice(self.ONE, resume=False)
+        self.assertIn("Waiting for what runs in Knyholos already (voices).", output)
+        self.assertTrue(done, output)
 
     def test_a_designed_voice_that_no_line_can_be_rendered_with_is_not_saved(self):
         real = self.app.post

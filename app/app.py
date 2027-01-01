@@ -53,6 +53,7 @@ import tinyasr
 import tts
 import voice_assets
 import voice_descriptions
+import voice_maker
 from character_guide import load_for
 from ref_check import reference_problems
 from runtime_stages import persona_stage, runtime_stage, server_stages
@@ -623,6 +624,15 @@ class DescribeVoicesRequest(BaseModel):
 class VoiceTextRequest(BaseModel):
     description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     ref_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+class CreateVoicesRequest(BaseModel):
+    speakers: Optional[List[str]] = None    # None = every speaker of the lines without a voice that can be used
+
+class VersionRequest(BaseModel):
+    id: str                                 # of the version beside the voice (voice_maker)
+
+class KeepVoiceRequest(BaseModel):
+    name: str
 
 class PreparerConfig(BaseModel):
     audio_filename: str
@@ -2025,6 +2035,114 @@ async def save_description(speaker: str, request: VoiceTextRequest):
     return {"description": entry}
 
 
+@contextlib.contextmanager
+def _changed_voices():
+    """The saved voices, to change in place; saved at the end, unless that raises. 409 while another process saves them."""
+    # CLAUDE CODE: The persona process and a run that creates voices write them too.
+    try:
+        with file_lock(VOICE_CONFIG_PATH, timeout=2):     # a short wait: no other request is served meanwhile
+            voices = read_voices(VOICE_CONFIG_PATH)
+            yield voices
+            atomic_json_write(voices, VOICE_CONFIG_PATH)
+    except TimeoutError as e:
+        raise HTTPException(status_code=409, detail="Another process is saving the voices, so nothing was saved: "
+                                                    "try again.") from e
+
+
+@app.post("/api/voices/create")
+async def create_voices(background_tasks: BackgroundTasks, request: CreateVoicesRequest = CreateVoicesRequest()):
+    """Make voices from the descriptions (voice_maker.make): a first voice for a speaker without one that can be used,
+    else a version beside the voice. Without `speakers`: for all that have none (persona_stages.speakers_to_voice)."""
+    _require_project_ready()
+    _require_project_idle()
+    _require_settings()
+    voice_assets.read_library(DATA_DIR, voice_assets.DESIGNED)      # 409 before a voice is made that it cannot list
+    voices = read_voices(VOICE_CONFIG_PATH)
+    config = config_store.effective(CONFIG_PATH)
+
+    def alias_of(speaker):
+        return (voices.get(speaker) or {}).get("alias_of")
+
+    if request.speakers is None:
+        lines = sorted({line["speaker"] for line in load_speaker_lines(DATA_DIR) if line["speaker"]})
+        speakers = persona_stages.speakers_to_voice([s for s in lines if not alias_of(s)], voices, config,
+                                                    new_only=True)[0]
+        if not speakers:
+            raise HTTPException(status_code=409, detail="Every speaker has a voice.")
+    else:
+        _require_speakers(request.speakers)
+        speakers = list(dict.fromkeys(request.speakers))
+        for speaker in speakers:
+            if alias_of(speaker):
+                raise HTTPException(status_code=409, detail=f"{speaker} uses the voice of {alias_of(speaker)}: "
+                                                            "choose another source first.")
+    descriptions = voice_descriptions.read(DATA_DIR)
+    without = sum(not voice_descriptions.text_of(s, descriptions, voices) for s in speakers)
+    if without:
+        raise HTTPException(status_code=409, detail=(
+            "1 speaker has no description yet: describe it first." if without == 1 else
+            f"{without} speakers have no description yet: describe them first."))
+    needs = _design_needs()
+    models.plan(needs)
+    engine = project_manager.get_engine()
+    if not engine:
+        raise HTTPException(status_code=500, detail="Failed to initialize TTS engine")
+    job = _start_job(background_tasks, "voices", functools.partial(voice_maker.make, DATA_DIR, config, engine, speakers),
+                     needs=needs)
+    return {"status": "started", "job_id": job.id, "speakers": speakers}
+
+
+@app.post("/api/voices/{speaker}/version")
+async def use_voice_version(speaker: str, request: VersionRequest):
+    """The version beside the voice of `speaker` becomes its voice, after a backup."""
+    _require_project_ready()
+    _require_project_idle()
+    try:
+        voice_maker.use_version(DATA_DIR, read_voices(VOICE_CONFIG_PATH), speaker, request.id)    # before the backup
+        backup = _backup_before("before a voice was changed")
+        with _changed_voices() as voices:
+            released = voice_maker.use_version(DATA_DIR, voices, speaker, request.id)
+    except ValueError as e:
+        raise VoicesChanged(f"{e}, so nothing was changed.") from e
+    released += voice_maker.library_entry(DATA_DIR, speaker, voices[speaker], logger.warning)
+    for path in released:
+        voice_assets.delete_if_unused(DATA_DIR, path)
+    return {"backup": backup, "voice_revision": voice_assets.voices_revision(voices)}
+
+
+@app.delete("/api/voices/{speaker}/version")
+async def drop_voice_version(speaker: str, id: str):
+    """Drop the version beside the voice of `speaker`; the voice stays."""
+    _require_project_ready()
+    if job := project_manager.jobs.active("persona", "voices"):
+        raise jobs.JobConflict(job)
+    try:
+        with _changed_voices() as voices:
+            released = voice_maker.drop_version(voices, speaker, id)
+    except ValueError as e:
+        raise VoicesChanged(f"{e}, so nothing was changed.") from e
+    for path in released:
+        voice_assets.delete_if_unused(DATA_DIR, path)
+    return {"voice_revision": voice_assets.voices_revision(voices)}
+
+
+@app.post("/api/voices/{speaker}/keep")
+async def keep_voice(speaker: str, request: KeepVoiceRequest):
+    """Save the voice of `speaker` in the library of designed voices as the user's own, which nothing replaces."""
+    _require_project_ready()
+    _require_design_library_free()
+    clip_name = _voice_clip_name(request.name)
+    voice = read_voices(VOICE_CONFIG_PATH).get(speaker) or {}
+    clip = voice.get("ref_audio") if voice.get("type") == "clone" and not voice.get("alias_of") else None
+    if not clip or not os.path.isfile(os.path.join(DATA_DIR, clip)):
+        raise HTTPException(status_code=409, detail=f"{speaker} has no voice of its own.")
+    entry = voice_assets.add_voice(
+        DATA_DIR, voice_assets.DESIGNED, clip_name, os.path.join(DATA_DIR, clip), name=request.name,
+        description=voice.get("description") or "", sample_text=voice.get("ref_text") or "",
+        language=voice.get("ref_language"))
+    return {"status": "saved", "voice_id": entry["id"]}
+
+
 @app.get("/api/personas/status")
 async def get_personas_status(new_only: bool = False):
     """How far the last persona run got and whether its results are those of the current lines and settings, for a run
@@ -2066,18 +2184,12 @@ def _require_alias_voice(speaker: str, voices: dict) -> None:
 async def save_voice_config(request: SaveVoicesRequest):
     """Change the settings of the named voices. The reply has the new revision and these voices as they are saved."""
     _require_project_ready()
-    # CLAUDE CODE: The persona process writes the voices too: one that it finishes between the comparison and the
-    # write here would be lost, and its old clip is deleted.
-    try:
-        with file_lock(VOICE_CONFIG_PATH, timeout=2):
-            voices = read_voices(VOICE_CONFIG_PATH)
-            if request.revision != voice_assets.voices_revision(voices):
-                raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
-            saved = _change_voices(voices, request.voices)
-            atomic_json_write(voices, VOICE_CONFIG_PATH)
-    except TimeoutError as e:   # a short wait: no other request is served meanwhile
-        raise HTTPException(status_code=409, detail="Another process is saving the voices, so nothing was saved: "
-                                                    "try again.") from e
+    # CLAUDE CODE: One that is saved between the comparison and the write here would be lost, and its old clip is
+    # deleted.
+    with _changed_voices() as voices:
+        if request.revision != voice_assets.voices_revision(voices):
+            raise VoicesChanged("The voices changed since they were read, so nothing was saved: read them again.")
+        saved = _change_voices(voices, request.voices)
     return {"status": "saved", "revision": voice_assets.voices_revision(voices),
             "voices": {name: voices[name] for name in saved}}
 
@@ -2946,6 +3058,37 @@ def _delete_library_voice(folder: str, voice_id: str):
         library.remove(entry)
     voice_assets.delete_if_unused(DATA_DIR, voice_assets.library_clip(folder, entry))
 
+def _make_preview(engine, request: VoiceDesignPreviewRequest, language: str) -> dict:
+    """Design a preview voice from the description of `request`, as the reply of the preview gives it."""
+    wav_path, sr = engine.generate_voice_design(
+        description=request.description, sample_text=request.sample_text, language=language)
+    # Return relative URL for the static mount
+    filename = os.path.basename(wav_path)
+    result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
+    from utils import audio_duration_seconds
+    result["duration"] = round(audio_duration_seconds(wav_path), 2)
+    # CLAUDE CODE: A saved preview becomes the reference of a clone voice, so the page warns before that
+    # is refused.
+    problems = reference_problems(wav_path, request.sample_text, _clone_route())
+    if problems:
+        result["warning"] = (f"This preview cannot be saved as a voice: {'; '.join(problems)}. "
+                             "Change the sample text or the description and generate another one.")
+    return result
+
+
+@app.post("/api/voice_design/sample")
+async def voice_design_sample(request: VoiceDesignPreviewRequest, background_tasks: BackgroundTasks):
+    """The preview of /api/voice_design/preview as a job, whose outputs are the reply of the preview."""
+    engine = project_manager.get_engine()
+    if not engine:
+        raise HTTPException(status_code=500, detail="Failed to initialize TTS engine")
+    language = request.language or config_store.load(CONFIG_PATH).language
+    needs = _design_needs()
+    models.plan(needs)
+    job = _start_job(background_tasks, "voices", lambda job: _make_preview(engine, request, language), needs=needs)
+    return {"status": "started", "job_id": job.id}
+
+
 @app.post("/api/voice_design/preview")
 async def voice_design_preview(request: VoiceDesignPreviewRequest):
     """Generate a preview voice from a text description."""
@@ -2960,25 +3103,12 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
     def design():
         release = models.acquire(needs)
         try:
-            return engine.generate_voice_design(
-                description=request.description, sample_text=request.sample_text, language=language)
+            return _make_preview(engine, request, language)
         finally:
             release()
     try:
         # CLAUDE CODE: In a thread: the model in this process waits for the calls of a render.
-        wav_path, sr = await run_in_threadpool(design)
-        # Return relative URL for the static mount
-        filename = os.path.basename(wav_path)
-        result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}", "language": language}
-        from utils import audio_duration_seconds
-        result["duration"] = round(audio_duration_seconds(wav_path), 2)
-        # CLAUDE CODE: A saved preview becomes the reference of a clone voice, so the page warns before that
-        # is refused.
-        problems = reference_problems(wav_path, request.sample_text, _clone_route())
-        if problems:
-            result["warning"] = (f"This preview cannot be saved as a voice: {'; '.join(problems)}. "
-                                 "Change the sample text or the description and generate another one.")
-        return result
+        return await run_in_threadpool(design)
     except (devices.DeviceError, model_manager.ModelError):
         raise
     except Exception as e:

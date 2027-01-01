@@ -77,7 +77,7 @@ def _check_engine(check, project_manager, config, engine, installed_only):
     if not local and not _check_server(check, engine, route.provider.partition(":")[2], route.model_id):
         return
     # CLAUDE CODE: The clip would wait for the engine, or keep a render waiting for it.
-    if busy := project_manager.jobs.active("render", "line", "persona"):
+    if busy := project_manager.jobs.active("render", "line", "persona", "voices"):
         check(f"{engine}: test clip", None, f"Not tried, since {busy.running_text}.")
         return
     problem, seconds = _test_clip(project_manager, engine, CLIP_SECONDS["local" if local else "server"])

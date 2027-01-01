@@ -156,22 +156,26 @@ def forget_design(voice: dict) -> None:
 
 
 def voice_files(voice: dict | None) -> list[str]:
-    """The reference clip of a voice and the files of its open text check, as its settings name them. A backup
-    copies these files, and delete_if_unused keeps them. Settings of the wrong kind name no file."""
+    """The reference clip of a voice and the files of its open text check, and those of the version that waits beside
+    it, as its settings name them. A backup copies these files, and delete_if_unused keeps them. Settings of the wrong
+    kind name no file."""
     def of_kind(kind, value):
         return value if isinstance(value, kind) else kind()
 
     voice = of_kind(dict, voice)
-    check = of_kind(dict, voice.get("ref_check"))
-    takes = [of_kind(dict, take).get("audio") for take in of_kind(list, check.get("takes"))]
-    return [path for path in (voice.get("ref_audio"), check.get("ref_audio"), *takes) if path and isinstance(path, str)]
+    files = []
+    for clip in (voice, of_kind(dict, voice.get("version"))):
+        check = of_kind(dict, clip.get("ref_check"))
+        takes = [of_kind(dict, take).get("audio") for take in of_kind(list, check.get("takes"))]
+        files += [clip.get("ref_audio"), check.get("ref_audio"), *takes]
+    return [path for path in files if path and isinstance(path, str)]
 
 
 def references(data_dir: str) -> dict[str, list[str]]:
     """{clip_key of a file: its users} for every file that the voices and the libraries of the working
     project name: "voice:<speaker>" (reference clip, persona file), "ref_check:<speaker>" (open text check),
-    "alias:<speaker>" (beside the clip of the voice it leads to), "designer:<id>" and "clone:<id>" (library
-    entries). Saved projects have copies and are no users. Raises ProjectFileError or OSError when one of the
+    "version:<speaker>" (the version beside the voice), "alias:<speaker>" (beside the clip of the voice it leads to),
+    "designer:<id>" and "clone:<id>" (library entries). Saved projects have copies and are no users. Raises ProjectFileError or OSError when one of the
     lists cannot be used: the users are unknown then."""
     voices_path = os.path.join(data_dir, "voice_config.json")
     voices = read_voices(voices_path)
@@ -188,6 +192,8 @@ def references(data_dir: str) -> dict[str, list[str]]:
             use(voice.get("persona_ref"), f"voice:{speaker}")
             for path in voice_files({"ref_check": voice.get("ref_check")}):
                 use(path, f"ref_check:{speaker}")
+            for path in voice_files(voice.get("version")):
+                use(path, f"version:{speaker}")
             try:
                 owner = routing.canonical_speaker(speaker, voices)
             except routing.RouteError:
