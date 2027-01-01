@@ -1418,6 +1418,16 @@ class ProjectManager:
         atomic_json_write(check, self.text_check_path)
         return self._text_check_result(lines, check)
 
+    def save_details(self, changes):
+        """Put `changes` into "details" of state.json; returns the saved state."""
+        path = os.path.join(self.root_dir, "state.json")
+        with self._chunks_lock:     # the script and review processes write state.json under it
+            state = read_json_object(path)
+            saved = state.get("details") if isinstance(state.get("details"), dict) else {}
+            state["details"] = {**saved, **changes}
+            atomic_json_write(state, path)
+        return state
+
     def put_back(self, discrepancy_id):
         """Correct the lines by the book where they differ from it in `discrepancy_id` (text_integrity.corrected_rows);
         returns the uids of the corrected lines. Raises KeyError for an id that the check does not have (any more) and

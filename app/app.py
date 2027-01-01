@@ -49,6 +49,7 @@ import paths
 import persona_stages
 import project_store
 import readiness
+import audiobook_folder
 import routing
 import script_live
 import text_integrity
@@ -1221,6 +1222,40 @@ def _current_source() -> tuple[str, str] | None:
     return project_book(DATA_DIR)
 
 
+def _details(state: dict | None = None) -> dict:
+    """The details of the audiobook: those saved in state.json, else the defaults; the title's default is the book's
+    file name without its ending."""
+    state = _read_state() if state is None else state
+    saved = state.get("details") if isinstance(state.get("details"), dict) else {}
+    book = str(state.get("input_file_path") or "")
+    defaults = {"title": os.path.splitext(os.path.basename(book))[0], "author": "", "narrator": "", "year": "",
+                "description": "", "chapter_per_line": False}
+    return {name: saved[name] if isinstance(saved.get(name), type(default)) else default
+            for name, default in defaults.items()}
+
+
+class DetailsRequest(BaseModel):
+    """What is left out keeps its value."""
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = None
+    author: Optional[str] = None
+    narrator: Optional[str] = None
+    year: Optional[str] = None
+    description: Optional[str] = None
+    chapter_per_line: Optional[bool] = None
+
+
+@app.get("/api/project/details")
+async def get_project_details():
+    return _details()
+
+
+@app.put("/api/project/details")
+async def save_project_details(request: DetailsRequest):
+    _require_project_ready()
+    return _details(project_manager.save_details(request.model_dump(exclude_none=True)))
+
+
 def _with_prompt_texts(config: dict) -> dict:
     """`config` with the prompts it leaves empty as they are shipped for its language."""
     prompts = config["prompts"]
@@ -1630,6 +1665,7 @@ async def upload_file(file: UploadFile = File(...)):
         if another_book:
             journalled = backup is not None and project_store.begin_upload(DATA_DIR, backup, name)
             state.pop("narration", None)
+            state.pop("details", None)
             _clear_voices()
             project_manager.forget_confirmed_hearings()
             project_manager.exports.forget()
@@ -2374,21 +2410,62 @@ def _current_timelines() -> dict:
         _exports_now = (depends, {"final": final, "preview": preview})
     return _exports_now[1]
 
+def _with_copy(kind: str, role: str, entry: dict, title: str) -> dict:
+    """An entry of the list of exports as the page gets it: "saved_as", the copy in the audiobook folder while it is
+    there; "folder_problem", why there is none; and "file_name", that of the copy or the one that it would get."""
+    saved = entry.get("saved_as")
+    saved = saved if saved and os.path.isfile(saved) else None
+    return {**entry, "saved_as": saved, "folder_problem": entry.get("folder_problem"),
+            "file_name": os.path.basename(saved) if saved else audiobook_folder.file_name(title, kind, role)}
+
+
 @app.get("/api/exports")
-async def get_exports():
+async def get_exports(request: Request):
     """The finals and previews (exports.Exports.read) whose files are still there. Each has `current`: whether it is of
-    the book as it is now, and for a final whether its download is allowed (_send_final); and `outdated`, the reason why
-    not."""
+    the book as it is now, and for a final whether its download is allowed (_send_final); `outdated`, the reason why
+    not; and what _with_copy gives. `folder` is the audiobook folder, null while the settings cannot be used."""
     listed = {role: {kind: entry for kind, entry in entries.items() if project_manager.exports.is_there(entry)}
               for role, entries in project_manager.exports.read().items()}
+    folder = None
+    with contextlib.suppress(ProjectFileError, OSError):
+        folder = audiobook_folder.folder(config_store.effective(CONFIG_PATH), DATA_DIR)
+    place = {"folder": folder,
+             "can_open_folder": audiobook_folder.can_open(request.client.host if request.client else None)}
     if not any(listed.values()):
-        return listed
+        return {**listed, **place}
     try:
         now = _current_timelines()
     except (ProjectFileError, OSError) as e:
         now = dict.fromkeys(listed, (None, str(e)))
-    return {role: {kind: {**entry, "current": (why := _outdated(entry, now[role])) is None, "outdated": why}
-                   for kind, entry in entries.items()} for role, entries in listed.items()}
+    title = _details()["title"]
+    return {**{role: {kind: {**_with_copy(kind, role, entry, title),
+                             "current": (why := _outdated(entry, now[role])) is None, "outdated": why}
+                      for kind, entry in entries.items()} for role, entries in listed.items()}, **place}
+
+
+@app.get("/api/exports/{role}/{kind}/download")
+async def download_export(role: str, kind: str):
+    """Any export that is listed, also an outdated one, under the name of its copy."""
+    _require_project_ready()
+    entry = project_manager.exports.read().get(role, {}).get(kind)
+    if entry is None or not project_manager.exports.is_there(entry):
+        raise HTTPException(status_code=404, detail="There is no such file any more: make it again.")
+    return FileResponse(project_manager.exports.path(entry), media_type=_EXPORTS[kind][2],
+                        filename=_with_copy(kind, role, entry, _details()["title"])["file_name"])
+
+
+@app.post("/api/files/open_folder")
+async def open_audiobook_folder(request: Request):
+    if not audiobook_folder.can_open(request.client.host if request.client else None):
+        raise HTTPException(status_code=403, detail="The folder can only be opened on the PC that Knyholos runs on.")
+    folder = audiobook_folder.folder(config_store.effective(CONFIG_PATH), DATA_DIR)
+    try:
+        if not os.path.isdir(folder):
+            os.mkdir(folder)
+        audiobook_folder.open_folder(folder)
+    except OSError as e:
+        raise HTTPException(status_code=409, detail=f"The folder {folder} could not be opened: {e}") from e
+    return {"status": "ok", "folder": folder}
 
 def _outdated(entry: dict, now: tuple) -> Optional[str]:
     """Why an export is not of the book as it is now; None when it is. `now`: of its role in _current_timelines."""
@@ -2583,12 +2660,44 @@ class ExportRequest(BaseModel):
     # Export even if some lines have no up-to-date audio (a partial preview).
     allow_partial: bool = False
 
-def _export(job: jobs.Job, name: str, export):
-    """The work of a merge or export job. export(cancel_check) returns (success, message)."""
+def _listed_export(role: str, kind: str) -> dict | None:
+    """The entry of the list of exports, None without one and while the list cannot be used (the export says that)."""
+    with contextlib.suppress(ProjectFileError, OSError):
+        return project_manager.exports.read()[role].get(kind)
+    return None
+
+
+def _copy_to_folder(job: jobs.Job, role: str, kind: str, old: dict | None):
+    """Copy the export that took the place of `old` into the audiobook folder and note in the list where the copy is,
+    or why there is none. Nothing here changes how the job ends."""
+    entry = _listed_export(role, kind)
+    if not entry or (old and entry["path"] == old["path"]) or not project_manager.exports.is_there(entry):
+        return      # no new export
+    folder, saved, size, problem = None, None, None, None
+    try:
+        folder = audiobook_folder.folder(config_store.effective(CONFIG_PATH), DATA_DIR)
+        saved = audiobook_folder.put(project_manager.exports.path(entry), folder,
+                                     audiobook_folder.file_name(_details()["title"], kind, role), old)
+        size = os.path.getsize(saved)
+        job.log(f"Saved as {saved}")
+    except (ProjectFileError, OSError) as e:
+        saved, problem = None, str(e)
+        job.log(f"The file could not be copied to {folder}: {problem}")
+    try:
+        project_manager.exports.note_copy(role, kind, entry["path"], saved, size, problem)
+    except (ProjectFileError, OSError) as e:
+        job.log(f"Warning: the list of exports does not say where the copy is: {e}")
+
+
+def _export(job: jobs.Job, name: str, kind: str, allow_partial: bool, export):
+    """The work of a merge or export job of a kind (exports.KINDS). export(cancel_check) returns (success, message)."""
+    role = "preview" if allow_partial else "final"
+    old = _listed_export(role, kind)
     job.log(f"Starting {name}...")
     success, message = export(job.cancel.is_set)
     what = "Merge" if job.kind == "merge" else "Export"
     job.log(f"{what} {'complete' if success else 'failed'}: {message}")
+    _copy_to_folder(job, role, kind, old)       # also one that a failed export listed: the book changed meanwhile
     if not success:
         raise jobs.JobFailed(message)
 
@@ -2598,7 +2707,7 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: Expor
 
     def work(job):
         try:
-            _export(job, "merge", lambda cancel_check: project_manager.merge_audio(
+            _export(job, "merge", "mp3", request.allow_partial, lambda cancel_check: project_manager.merge_audio(
                 lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
         finally:
             # Full conversion is done — free TTS models from VRAM
@@ -2625,8 +2734,9 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: E
     lines_digest = _require_export("audacity_export", request.allow_partial)
 
     def work(job):
-        _export(job, "Audacity export", lambda cancel_check: project_manager.export_audacity(
-            lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
+        _export(job, "Audacity export", "audacity", request.allow_partial,
+                lambda cancel_check: project_manager.export_audacity(
+                    lines_digest, allow_partial=request.allow_partial, cancel_check=cancel_check))
 
     job = _start_job(background_tasks, "audacity_export", work)
     return {"status": "started", "job_id": job.id}
@@ -2658,7 +2768,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
             "description": request.description,
             "cover_path": cover if os.path.exists(cover) else "",
         }
-        _export(job, "M4B export", lambda cancel_check: project_manager.merge_m4b(
+        _export(job, "M4B export", "m4b", request.allow_partial, lambda cancel_check: project_manager.merge_m4b(
             lines_digest, per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
             allow_partial=request.allow_partial, cancel_check=cancel_check))
 

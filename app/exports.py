@@ -28,6 +28,8 @@ _FILES = {kind: re.compile(rf"{EXPORTS_DIR}/{kind}/[0-9a-f]{{32}}-[0-9a-f]{{8}}\
           for kind, ext in KINDS.items()}
 _ENTRY_FIELDS = {"path": str, "timeline": str, "complete": bool, "created_at": str, "duration_s": (int, float),
                  "format": str, "size": int}
+# Where the copy of an export in the audiobook folder is and how large it is, or why there is none (note_copy).
+_COPY_FIELDS = {"saved_as": str, "copy_size": int, "folder_problem": str}
 
 
 def made_as(rel: str) -> str | None:
@@ -54,7 +56,7 @@ def timeline_digest(chunks: list[dict], pauses: list[int]) -> str:
     return hashlib.sha256(json.dumps([rows, list(pauses)]).encode("ascii")).hexdigest()[:32]
 
 
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in "123456789¹²³")}
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in "123456789¹²³")}
 
 
 def track_names(speakers) -> dict[str, str]:
@@ -66,7 +68,7 @@ def track_names(speakers) -> dict[str, str]:
     for speaker in speakers:
         # CLAUDE CODE: 60 characters: at most 240 bytes in UTF-8 (Linux keeps 255), with room for the folder (Windows).
         name = re.sub(r"[^\w-]+", "_", unicodedata.normalize("NFC", speaker)).strip("_")[:60].strip("_") or "speaker"
-        name = f"_{name}" if name.upper() in _RESERVED_NAMES else name
+        name = f"_{name}" if name.upper() in RESERVED_NAMES else name
         base = first.setdefault(key(name), name)
         taken, n = {key(other) for other in names.values()}, 2
         while key(name) in taken:
@@ -85,6 +87,7 @@ def usable(listed) -> bool:
     def is_entry(kind, entry):
         return (kind in KINDS and isinstance(entry, dict)
                 and all(isinstance(entry.get(key), what) for key, what in _ENTRY_FIELDS.items())
+                and all(isinstance(entry[key], what) for key, what in _COPY_FIELDS.items() if key in entry)
                 and made_as(entry["path"]) == kind)
     return set(listed) <= set(ROLES) and all(
         isinstance(entries, dict) and all(is_entry(*item) for item in entries.items()) for entries in listed.values())
@@ -160,6 +163,19 @@ class Exports:
                 raise
             self._remove_unlisted(listed)
             return entry, now
+
+    def note_copy(self, role: str, kind: str, path: str, saved_as: str | None, size: int | None, problem: str | None):
+        """Write into the entry of `role` and `kind`, while it is still the export at `path`, where its copy in the
+        audiobook folder is and how large it is ("saved_as", "copy_size"), or why there is none ("folder_problem")."""
+        with self.lock:
+            listed = self.read()
+            entry = listed[role].get(kind)
+            if not entry or entry["path"] != path:
+                return
+            entry = {key: value for key, value in entry.items() if key not in _COPY_FIELDS}
+            entry.update({"saved_as": saved_as, "copy_size": size} if saved_as else {"folder_problem": problem})
+            listed[role] = {**listed[role], kind: entry}
+            utils.atomic_json_write(listed, self.list_path)
 
     def _remove_unlisted(self, listed):
         """Delete the exports that the list does not name; one that is in use stays for the next time."""

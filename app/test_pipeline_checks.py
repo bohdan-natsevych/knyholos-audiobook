@@ -62,6 +62,7 @@ import audiocpp_design
 import default_prompts
 import devices
 import drama3_tts
+import audiobook_folder
 import exports
 import failed_parts
 import generate_personas
@@ -13066,10 +13067,10 @@ class ProjectAppCase(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
         return caught.exception.detail
 
-    def request(self, method, url, body=None, files=None, headers=None):
-        """The reply to an HTTP request, after the work that it started has ended."""
+    def request(self, method, url, body=None, files=None, headers=None, host="127.0.0.1"):
+        """The reply to an HTTP request from `host`, after the work that it started has ended."""
         async def send():
-            transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False)
+            transport = httpx.ASGITransport(app=self.app.app, raise_app_exceptions=False, client=(host, 123))
             async with httpx.AsyncClient(transport=transport, base_url="http://app") as client:
                 return await client.request(method, url, json=body, files=files, headers=headers)
         return asyncio.run(send())
@@ -16683,18 +16684,20 @@ class ExportTests(ProjectAppCase):
         """{role: {kind: why the export is outdated, None while it is current}} of GET /api/exports."""
         reply = self.request("GET", "/api/exports")
         self.assertEqual(reply.status_code, 200, reply.text)
-        for entries in reply.json().values():
+        listed = {role: reply.json()[role] for role in exports.ROLES}
+        for entries in listed.values():
             for entry in entries.values():
                 self.assertEqual(entry["current"], entry["outdated"] is None)
-        return {role: {kind: entry["outdated"] for kind, entry in entries.items()} for role, entries in reply.json().items()}
+        return {role: {kind: entry["outdated"] for kind, entry in entries.items()} for role, entries in listed.items()}
 
     def test_the_results_say_what_is_current(self):
         self.assertEqual(self.results(), {"final": {}, "preview": {}})
         self.exported()
         self.exported("m4b", "preview")
         listed = self.request("GET", "/api/exports").json()
-        self.assertEqual({role: {kind: {k: v for k, v in entry.items() if k not in ("current", "outdated")}
-                                 for kind, entry in entries.items()} for role, entries in listed.items()}, self.listed())
+        added = ("current", "outdated", "file_name", "folder_problem")
+        self.assertEqual({role: {kind: {k: v for k, v in listed[role][kind].items() if k not in added}
+                                 for kind in listed[role]} for role in exports.ROLES}, self.listed())
         current = {"final": {"mp3": None}, "preview": {"m4b": None}}
         self.assertEqual(self.results(), current)
         uid = uid_at(self.pm, 1)
@@ -16975,6 +16978,144 @@ class ExportTests(ProjectAppCase):
         with open(self.pm.exports.list_path, "w") as f:
             f.write("{broken")
         self.assertEqual(save("broken"), ["exports/exports.json"])
+
+
+    def in_folder(self):
+        """The names of the files in the audiobook folder."""
+        folder = os.path.join(self.root, "audiobooks")
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def bytes_of(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def copied(self, kind="mp3", role="final"):
+        """The entry of GET /api/exports of a new export."""
+        self.exported(kind, role)
+        return self.request("GET", "/api/exports").json()[role][kind]
+
+    def test_names_of_files(self):
+        for title, kind, role, name in (
+                ("Каждый: получит?", "m4b", "final", "Каждый получит.m4b"),
+                ("", "mp3", "preview", "Audiobook (preview).mp3"),
+                ("CON", "audacity", "final", "_CON (Audacity).zip"),
+                ("com1.notes", "mp3", "final", "_com1.notes.mp3"),
+                ('  A <"b">/c\\d|e*\tf . ', "mp3", "final", "A b c d e f.mp3"),
+                ("Book", "audacity", "preview", "Book (Audacity) (preview).zip"),
+                ("я" * 300, "mp3", "final", "я" * 120 + ".mp3")):
+            with self.subTest(title=title[:20], kind=kind):
+                self.assertEqual(audiobook_folder.file_name(title, kind, role), name)
+
+    def test_a_copy_goes_to_the_folder(self):
+        self.assertFalse(os.path.exists(os.path.join(self.root, "audiobooks")))
+        job = self.export("mp3", allow_partial=True)
+        self.assertEqual(job.state, "succeeded", job.logs)
+        entry = self.listed()["preview"]["mp3"]
+        saved = os.path.join(self.root, "audiobooks", "book (preview).mp3")
+        self.assertIn(f"Saved as {saved}", job.logs)
+        self.assertEqual(self.bytes_of(saved), self.bytes_of(self.pm.exports.path(entry)))
+        self.assertEqual(os.stat(saved).st_nlink, 1)
+        self.assertEqual((entry["saved_as"], entry["copy_size"]), (saved, entry["size"]))
+        reply = self.request("GET", "/api/exports").json()
+        self.assertEqual({k: reply["preview"]["mp3"][k] for k in ("file_name", "saved_as", "folder_problem")},
+                         {"file_name": "book (preview).mp3", "saved_as": saved, "folder_problem": None})
+        self.assertEqual((reply["folder"], reply["can_open_folder"]), (os.path.dirname(saved), True))
+
+        first = self.bytes_of(saved)
+        self.render(0)      # another take, so another sound
+        second = self.copied("mp3", "preview")
+        self.assertEqual(self.in_folder(), ["book (preview).mp3"])
+        self.assertEqual(second["saved_as"], saved)
+        self.assertNotEqual(self.bytes_of(saved), first)
+
+    def test_a_file_of_the_user_stays(self):
+        self.put("audiobooks/book.mp3")
+        second = os.path.join(self.root, "audiobooks", "book (2).mp3")
+        entry = self.copied()
+        self.assertEqual((entry["saved_as"], entry["file_name"]), (second, "book (2).mp3"))
+        self.assertEqual(self.copied()["saved_as"], second)     # its own copy is replaced
+        self.assertEqual(self.in_folder(), ["book (2).mp3", "book.mp3"])
+        with open(second, "ab") as f:
+            f.write(b"my tags")
+        changed = self.bytes_of(second)
+        self.assertEqual(self.copied()["file_name"], "book (3).mp3")
+        self.assertEqual((self.bytes_of(second), self.bytes_of(os.path.join(self.root, "audiobooks", "book.mp3"))),
+                         (changed, b"mine"))
+
+    def test_a_copy_that_is_gone(self):
+        os.remove(self.copied()["saved_as"])
+        entry = self.request("GET", "/api/exports").json()["final"]["mp3"]
+        self.assertEqual((entry["saved_as"], entry["file_name"], entry["folder_problem"]), (None, "book.mp3", None))
+
+    def test_a_folder_that_cannot_be_used(self):
+        taken = os.path.join(self.root, "a file")
+        with open(taken, "w") as f:
+            f.write("mine")
+        for folder in (taken, os.path.join(self.root, "no", "such")):
+            with self.subTest(folder):
+                utils.atomic_json_write({"tts": {"mode": "local", "check_clips": False, "pause_between_speakers_ms": 500},
+                                         "files": {"audiobook_folder": folder}}, self.config)
+                job = self.export()
+                self.assertEqual(job.state, "succeeded", job.logs)
+                self.assertTrue([line for line in job.logs
+                                 if line.startswith(f"The file could not be copied to {folder}: ")], job.logs)
+                reply = self.request("GET", "/api/exports").json()
+                entry = reply["final"]["mp3"]
+                self.assertTrue(entry["folder_problem"])
+                self.assertEqual((entry["saved_as"], entry["file_name"], reply["folder"]), (None, "book.mp3", folder))
+                self.assertEqual(self.request("GET", "/api/exports/final/mp3/download").status_code, 200)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "no")))
+
+    def test_downloads_have_their_names(self):
+        self.request("PUT", "/api/project/details", {"title": "Каждый: получит?"})
+        for kind, name in (("mp3", "Каждый получит.mp3"), ("m4b", "Каждый получит.m4b"),
+                           ("audacity", "Каждый получит (Audacity).zip")):
+            with self.subTest(kind):
+                entry = self.copied(kind)
+                self.assertEqual(entry["file_name"], name)
+                reply = self.request("GET", f"/api/exports/final/{kind}/download")
+                self.assertEqual(reply.status_code, 200)
+                self.assertTrue(reply.headers["content-disposition"].startswith("attachment;"))
+                self.assertIn(name, urllib.parse.unquote(reply.headers["content-disposition"]))
+                self.assertEqual(reply.content, self.bytes_of(self.pm.exports.path(entry)))
+        self.pm.update_chunk(uid_at(self.pm, 0), {"pause_after": 900})      # all of them are outdated now
+        self.assertEqual(self.download()[0], 409)
+        self.assertEqual(self.request("GET", "/api/exports/final/mp3/download").status_code, 200)
+        for url in ("/api/exports/preview/mp3/download", "/api/exports/final/wav/download",
+                    "/api/exports/other/mp3/download"):
+            with self.subTest(url):
+                reply = self.request("GET", url)
+                self.assertEqual((reply.status_code, reply.json()["detail"]),
+                                 (404, "There is no such file any more: make it again."))
+
+    def test_who_may_open_the_folder(self):
+        folder = os.path.join(self.root, "audiobooks")
+        with mock.patch.object(audiobook_folder, "open_folder") as opened,                 mock.patch.object(audiobook_folder.shutil, "which", return_value="/usr/bin/xdg-open"):
+            reply = self.request("POST", "/api/files/open_folder", host="192.168.1.5")
+            self.assertEqual((reply.status_code, reply.json()["detail"]),
+                             (403, "The folder can only be opened on the PC that Knyholos runs on."))
+            self.assertFalse(opened.called)
+            self.assertFalse(os.path.exists(folder))
+            self.assertFalse(self.request("GET", "/api/exports", host="192.168.1.5").json()["can_open_folder"])
+            for host in ("127.0.0.1", "::1"):
+                with self.subTest(host):
+                    self.assertEqual(self.request("POST", "/api/files/open_folder", host=host).status_code, 200)
+                    self.assertTrue(os.path.isdir(folder))
+                    self.assertEqual(opened.call_args.args, (folder,))
+
+    def test_details(self):
+        empty = {"title": "book", "author": "", "narrator": "", "year": "", "description": "", "chapter_per_line": False}
+        self.assertEqual(self.request("GET", "/api/project/details").json(), empty)
+        self.assertEqual(self.request("PUT", "/api/project/details", {"author": "Anna"}).json(),
+                         {**empty, "author": "Anna"})
+        self.request("PUT", "/api/project/details", {"title": "Mine", "chapter_per_line": True})
+        self.assertEqual(self.request("GET", "/api/project/details").json(),
+                         {**empty, "author": "Anna", "title": "Mine", "chapter_per_line": True})
+        self.assertEqual(self.request("PUT", "/api/project/details", {"publisher": "x"}).status_code, 422)
+        self.assertEqual(self.request("PUT", "/api/project/details", {"chapter_per_line": "maybe"}).status_code, 422)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.upload()       # another book
+        self.assertEqual(self.request("GET", "/api/project/details").json(), {**empty, "title": "new"})
 
 
 class HeadingNumeralEditorTests(ProjectAppCase):
