@@ -19,7 +19,7 @@ import routing
 import voice_assets
 from tts import TTSEngine, sanitize_filename
 from utils import (ProjectFileError, atomic_json_write as _atomic_json_write, chat_request, file_lock, get_speaker,
-                   multi_voice_or_exit, read_narration, read_or_exit, read_voices, without_thinking)
+                   multi_voice_or_exit, read_narration, read_or_exit, read_voices)
 from script_check import has_word, words as _text_words
 from speaker_names import NARRATOR_LABELS, name_matches, same_spelling, spelling_key
 from jobs import stage_run
@@ -42,91 +42,165 @@ def _chat(client, max_retries=2, **kwargs):
 
 def _response_text(response):
     """The trimmed text of the first choice in a chat completion response, or '' when empty."""
-    choices = getattr(response, "choices", None) or ()
-    message = getattr(choices[0], "message", None) if choices else None
+    choices = getattr(response, "choices", None)
+    if not choices or isinstance(choices, (str, bytes)):
+        return ""
+    try:
+        choice = choices[0]
+    except (IndexError, KeyError, TypeError):
+        return ""
+    message = getattr(choice, "message", None)
     content = getattr(message, "content", None)
     return content.strip() if isinstance(content, str) else ""
 
 
 _THINK_TAGS = ("think", "thinking", "reflection", "reasoning")
-_UNCLOSED_THINK_RE = re.compile(r"<think(?:ing)?>")
-_CANDIDATE_OBJECT_RE = re.compile(r'\{(?=\s*["}])')
-_TRAILING_COMMA_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|,(\s*[\]}])', re.DOTALL)
-
-
-def _strip_thinking(text):
-    """utils.without_thinking in linear time even on repeated unclosed <think> tags."""
-    last_close = max((text.rfind(f"</{tag}>") for tag in _THINK_TAGS if f"<{tag}>" in text), default=-1)
-    tail_start = text.find(">", last_close) + 1 if last_close != -1 else 0
-    unclosed = _UNCLOSED_THINK_RE.search(text, tail_start)
-    if unclosed:
-        text = text[:unclosed.start()]
-    return without_thinking(text)
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_SCAN_TOKEN_RE = re.compile(r'<(think|thinking|reflection|reasoning)>|\{(?=\s*["}])', re.IGNORECASE)
+_JSON_TOKEN_RE = re.compile(
+    r'\s*(?:'
+    r'(?P<str>"[^"\\]*(?:\\.[^"\\]*)*")'
+    r'|(?P<punct>[{}\[\]:,])'
+    r'|(?P<atom>true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+    r')',
+    re.DOTALL,
+)
 
 
 def _is_trailing_comma(text, pos):
-    """Whether `pos` points to a closing '}' or ']' preceded only by whitespace and a comma."""
+    """Whether `pos` points to a closing '}' or ']' preceded only by whitespace and a trailing comma."""
     if not 0 <= pos < len(text) or text[pos] not in "}]":
         return False
     i = pos - 1
     while i >= 0 and text[i] in " \t\r\n":
         i -= 1
-    return i >= 0 and text[i] == ","
+    if i < 0 or text[i] != ",":
+        return False
+    j = i - 1
+    while j >= 0 and text[j] in " \t\r\n":
+        j -= 1
+    return j >= 0 and text[j] not in "{[:,"
 
 
-def _mask_trailing_commas(text):
-    """Replace trailing commas before '}' or ']' outside JSON strings with a space, preserving offsets."""
-    return _TRAILING_COMMA_RE.sub(lambda m: " " + m.group(1) if m.group(1) is not None else m.group(0), text)
+def _strip_object_trailing_commas(text, pos):
+    """Extract the candidate JSON object starting at `pos` with trailing commas outside strings
+    replaced by spaces, stopping at the closing '}' or first invalid token.
+    Returns (repaired_slice, err_pos)."""
+    i = pos
+    depth = 0
+    prev = ""
+    prev_comma = -1
+    comma_positions = []
+    while i < len(text):
+        match = _JSON_TOKEN_RE.match(text, i)
+        if match is None:
+            return None, i
+        i = match.end()
+        punct = match.group("punct")
+        if punct == "{":
+            depth += 1
+            prev = "{"
+            prev_comma = -1
+        elif punct == "}":
+            if prev == "," and prev_comma >= 0:
+                comma_positions.append(prev_comma)
+            depth -= 1
+            if depth == 0:
+                chars = list(text[pos:i])
+                for idx in comma_positions:
+                    chars[idx - pos] = " "
+                return "".join(chars), -1
+            prev = "}"
+            prev_comma = -1
+        elif punct == "]":
+            if prev == "," and prev_comma >= 0:
+                comma_positions.append(prev_comma)
+            prev = "]"
+            prev_comma = -1
+        elif punct == ",":
+            prev_comma = match.end() - 1 if prev not in ("", "{", "[", ":", ",") else -1
+            prev = ","
+        elif punct:
+            prev = punct
+            prev_comma = -1
+        else:
+            prev = "val"
+            prev_comma = -1
+    return None, len(text)
 
 
-def _decode_object(decoder, text, pos, repaired):
-    """Try decoding a JSON object at `pos`, repairing trailing commas lazily on demand.
-    Returns (found, end, repaired, err_pos)."""
+def _decode_object(decoder, text, pos):
+    """Try decoding a JSON object at `pos`, repairing trailing commas on demand.
+    Returns (found, end, err_pos, is_recursion)."""
     try:
         found, end = decoder.raw_decode(text, pos)
-        return found, end, repaired, -1
-    except (ValueError, RecursionError) as err:
+        return found, end, -1, False
+    except RecursionError:
+        return None, pos, -1, True
+    except ValueError as err:
         err_pos = getattr(err, "pos", -1)
         if not _is_trailing_comma(text, err_pos):
-            return None, pos, repaired, err_pos
+            return None, pos, err_pos, False
+        repaired, scan_err = _strip_object_trailing_commas(text, pos)
         if repaired is None:
-            repaired = text[:pos] + _mask_trailing_commas(text[pos:])
+            return None, pos, scan_err, False
         try:
-            found, end = decoder.raw_decode(repaired, pos)
-            return found, end, repaired, -1
-        except (ValueError, RecursionError) as err2:
-            return None, pos, repaired, getattr(err2, "pos", -1)
+            found, rel_end = decoder.raw_decode(repaired, 0)
+            return found, pos + rel_end, -1, False
+        except RecursionError:
+            return None, pos, -1, True
+        except ValueError as err2:
+            rel_err = getattr(err2, "pos", -1)
+            return None, pos, (pos + rel_err if rel_err >= 0 else -1), False
 
 
 def extract_json_object(text):
     """Return the first JSON object in `text` (ignoring thinking tags and surrounding prose), or None."""
     if not isinstance(text, str):
         return None
-    text = _strip_thinking(text)
     last_close = text.rfind("}")
     if last_close == -1:
         return None
+    # ASCII-only lowercasing preserves 1-to-1 string offsets even with characters like 'İ'.
+    lower = text.translate(_ASCII_LOWER) if "<" in text else ""
+    last_close_tag = {tag: lower.rfind(f"</{tag}>") for tag in _THINK_TAGS} if lower else None
     decoder = json.JSONDecoder(strict=False)
-    repaired = None
     empty = None
-    failed_at = set()
+    failed_at = {}
     skip_until = 0
-    for match in _CANDIDATE_OBJECT_RE.finditer(text, 0, last_close + 1):
+    for match in _SCAN_TOKEN_RE.finditer(text, 0, last_close + 1):
         pos = match.start()
         if pos < skip_until:
             continue
-        found, end, repaired, err_pos = _decode_object(decoder, text, pos, repaired)
+        tag = match.group(1)
+        if tag is not None:
+            tag_lower = tag.translate(_ASCII_LOWER)
+            if last_close_tag[tag_lower] < match.end():
+                break
+            close_pos = lower.find(f"</{tag_lower}>", match.end())
+            skip_until = close_pos + len(tag_lower) + 3
+            continue
+        found, end, err_pos, is_recursion = _decode_object(decoder, text, pos)
         if isinstance(found, dict):
             if found:
                 return found
             if empty is None:
                 empty = found
             skip_until = max(skip_until, end)
+        elif is_recursion:
+            next_close = text.find("}", pos)
+            last_open = text.rfind("{", pos + 1, next_close)
+            skip_until = max(skip_until, last_open if last_open != -1 else next_close)
         elif err_pos >= 0:
-            if err_pos in failed_at:
-                skip_until = max(skip_until, err_pos)
-            else:
-                failed_at.add(err_pos)
+            hits = failed_at.get(err_pos, 0) + 1
+            failed_at[err_pos] = hits
+            next_close = text.find("}", pos, err_pos)
+            if next_close == -1 and hits >= 2:
+                last_open = text.rfind("{", pos + 1, err_pos)
+                skip_until = max(skip_until, last_open if last_open != -1 else err_pos)
+            elif next_close != -1 and hits >= 4:
+                last_open = text.rfind("{", pos + 1, next_close)
+                skip_until = max(skip_until, last_open if last_open != -1 else next_close)
     return empty
 
 
@@ -565,7 +639,8 @@ def _fallback_batch_characters(batch_start, batch):
 # CLAUDE CODE: Longest evidence quote kept in a character reference file.
 EVIDENCE_QUOTE_MAX_CHARS = 240
 _ENTRY_INDEX_RE = re.compile(r"\s*(?:\[\s*([0-9]+)\s*\]|([0-9]+))\s*")
-_MALFORMED_INDEX_RE = re.compile(r"[\s\[\]+\-0-9.]+")
+_SIGNED_INDEX_RE = re.compile(r"\s*[+\-]\s*[0-9]+\s*")
+_INDEX_CHARS_RE = re.compile(r"[\s\[\]+\-0-9.]+")
 
 
 def _copy_batch_entries(character, speaker, batch_start, batch, owners):
@@ -589,7 +664,8 @@ def _copy_batch_entries(character, speaker, batch_start, batch, owners):
                 match = _ENTRY_INDEX_RE.fullmatch(value)
                 if match:
                     value = int(match.group(1) or match.group(2))
-                elif _MALFORMED_INDEX_RE.fullmatch(value):
+                elif (_SIGNED_INDEX_RE.fullmatch(value)
+                      or (("[" in value or "]" in value) and _INDEX_CHARS_RE.fullmatch(value))):
                     value = None
                 else:
                     value = quoted_entry(value)

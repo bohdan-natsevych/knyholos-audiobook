@@ -6263,9 +6263,16 @@ class PersonaTests(unittest.TestCase):
         replies = [
             '<think>The prompt asks for {description, voice_traits, ref_text}.</think>\n' + json.dumps(expected),
             '<think>Draft: {"description": "WRONG DRAFT", "ref_text": "bad"}</think>\n' + json.dumps(expected),
+            '<THINK>Draft: {"description": "WRONG"}</THINK>\n' + json.dumps(expected),
+            '<Think>Draft: {"description": "WRONG"}</Think>\n' + json.dumps(expected),
             '<reasoning>Draft: {"description": "WRONG"}</reasoning>\n' + json.dumps(expected),
+            '<REASONING>Draft: {"description": "WRONG"}</REASONING>\n' + json.dumps(expected),
+            '<think>{"a": 1}</think> prose <think>{"b": 2}</think>\n' + json.dumps(expected),
             '<reflection><think></reflection>\n' + json.dumps(expected),
+            'İstanbul <THINK>{"a": 0}</THINK>\n' + json.dumps(expected),
             'Note: {"draft": "unclosed\n' + json.dumps(expected),
+            '{"draft1": {"draft2": ' + json.dumps(expected),
+            'Note: {"outer": {"inner": "unclosed\n' + json.dumps(expected),
             'Using {description, voice_traits, ref_text} (or {} if empty):\n```json\n' + json.dumps(expected) + '\n```',
             json.dumps(expected) + '\nNote: an empty object is {}.',
         ]
@@ -6274,9 +6281,18 @@ class PersonaTests(unittest.TestCase):
                 self.assertEqual(generate_personas.extract_json_object(reply), expected)
                 persona = generate_personas._persona_from_reply(reply, "OWEN", {"name": "OWEN"})
                 self.assertEqual(persona["ref_text"], "Hello there, friend.")
-        # Negative controls: unclosed thinking blocks, non-object JSON, truncated objects and None.
+        # Literal thinking tag text inside a JSON string field must stay intact.
+        for literal_reply, expected_ref in (
+            ('{"ref_text": "He thought <think> what if?"}', "He thought <think> what if?"),
+            ('{"ref_text": "He thought <think>hmm</think> ok"}', "He thought <think>hmm</think> ok"),
+            ('<think>plan</think>\n{"ref_text": "He thought <think> what if?"}', "He thought <think> what if?"),
+        ):
+            with self.subTest(literal_reply=literal_reply):
+                self.assertEqual(generate_personas.extract_json_object(literal_reply), {"ref_text": expected_ref})
+        # Negative controls: unclosed thinking blocks, non-object JSON, truncated objects and non-strings.
         for bad in (
             None,
+            123,
             "",
             "plain prose without json",
             "[1, 2, 3]",
@@ -6284,7 +6300,10 @@ class PersonaTests(unittest.TestCase):
             "123",
             '{"description": "truncated"',
             '<think>Draft: {"description": "WRONG", "ref_text": "bad"}',
+            '<THINK>Draft: {"description": "WRONG", "ref_text": "bad"}',
             '<thinking>Draft: {"description": "WRONG", "ref_text": "bad"}',
+            '<reasoning>Draft: {"description": "WRONG", "ref_text": "bad"}',
+            '<reflection>Draft: {"description": "WRONG", "ref_text": "bad"}',
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(generate_personas.extract_json_object(bad))
@@ -6299,6 +6318,8 @@ class PersonaTests(unittest.TestCase):
 
         trailing = '{"description": "Male, 40.", "voice_traits": "Low.", "ref_text": "Hello.",}'
         self.assertEqual(generate_personas.extract_json_object(trailing)["ref_text"], "Hello.")
+        spaced_trailing = '{"description": "Male, 40.", "ref_text": "Hello." ,  \n}'
+        self.assertEqual(generate_personas.extract_json_object(spaced_trailing)["ref_text"], "Hello.")
 
         nested_trailing = (
             '{\n'
@@ -6312,29 +6333,39 @@ class PersonaTests(unittest.TestCase):
              "BORIS": {"features": ["calm"], "sample_lines": [13]}},
         )
 
-        # Commas before } or ] inside string literals must survive trailing-comma repair untouched.
-        quoted_commas = '{"description": "Male.", "ref_text": "Wait, } \\"quiet\\", ] now. Backslash \\\\",}'
+        # Commas before } or ] inside string literals (including after \" and \\\") stay untouched.
+        quoted_commas = '{"description": "Male.", "ref_text": "Wait \\",} and \\\\\\", ] now. Backslash \\\\",}'
         self.assertEqual(
             generate_personas.extract_json_object(quoted_commas),
-            {"description": "Male.", "ref_text": 'Wait, } "quiet", ] now. Backslash \\'},
+            {"description": "Male.", "ref_text": 'Wait ",} and \\", ] now. Backslash \\'},
         )
 
-        # An unmatched quote in leading prose must not invert string parsing inside the JSON object.
+        # An unmatched quote in leading prose or an earlier broken object must not corrupt later JSON strings.
         unmatched_prose = 'He said "oops\n{"description": "Male.", "ref_text": "Hello.",}'
         self.assertEqual(
             generate_personas.extract_json_object(unmatched_prose),
             {"description": "Male.", "ref_text": "Hello."},
         )
+        earlier_unclosed_quote = '{"a": [1,], "b": "oops\n{"ref_text": "Wait, ] \\"quiet\\" now",}'
+        self.assertEqual(
+            generate_personas.extract_json_object(earlier_unclosed_quote),
+            {"ref_text": 'Wait, ] "quiet" now'},
+        )
+        earlier_unclosed_quote_2 = '{"a": [1,], "b": "oops\n{"description": "Male.", "ref_text": "Hello, ] world",}'
+        self.assertEqual(
+            generate_personas.extract_json_object(earlier_unclosed_quote_2),
+            {"description": "Male.", "ref_text": "Hello, ] world"},
+        )
 
-        # Offsets stay aligned when a broken earlier object triggers trailing-comma repair before the real one.
+        # Earlier broken object with trailing comma does not break a later valid object.
         earlier_broken = '{"broken": [1,], bad}\n{"description": "Male.", "ref_text": "Hello.",}'
         self.assertEqual(
             generate_personas.extract_json_object(earlier_broken),
             {"description": "Male.", "ref_text": "Hello."},
         )
 
-        # Negative controls: leading or double commas are still rejected.
-        for bad in ("{,}", '{"a": 1,,}', '{"a": [,]}'):
+        # Negative controls: leading, empty, or double commas are still rejected even beside a trailing comma.
+        for bad in ("{,}", '{"a": 1,,}', '{"a": [,]}', '{"a": [1,], "b": [,]}', '{"a": [1,], "b": {,}}'):
             with self.subTest(bad=bad):
                 self.assertIsNone(generate_personas.extract_json_object(bad))
 
@@ -6342,18 +6373,24 @@ class PersonaTests(unittest.TestCase):
         adversarial = [
             ("{" * 50000, None),
             ("{" * 49999 + "}", {}),
+            ("{ " * 25000, None),
             ('{"a":' * 10000, None),
             ('{"a":' * 9999 + "}", None),
+            ('{"' + "x" * 100 + '": ' * 1500 + "}", None),
             ('{"x": [1,], "y": ' + '{"a":' * 1500 + "}", None),
             ('{"a":' * 900 + "[" + "1," * 22000 + "1]!}", None),
-            ("<think>" * 7142, None),
-            ("<think>" * 7142 + "</reflection>", None),
+            ('{"a": [1,], "b": ' * 1000 + "!}", None),
+            ("<think>" * 10000 + "{}", None),
+            ("<think>" * 10000 + "<reflection></reflection>{}", None),
+            ("<reasoning>" * 10000 + "{}", None),
+            ("<reflection>" * 5000 + "{}", None),
             ('"' + '\\"' * 25000 + "}", None),
+            (",}" * 20000, None),
         ]
         started = time.monotonic()
         for payload, expected in adversarial:
             self.assertEqual(generate_personas.extract_json_object(payload), expected)
-        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_llm_replies_with_none_content_or_empty_choices_do_not_crash(self):
         def make_client(response):
@@ -6365,8 +6402,15 @@ class PersonaTests(unittest.TestCase):
         responses = {
             "none_content": types.SimpleNamespace(choices=[types.SimpleNamespace(
                 message=types.SimpleNamespace(content=None))]),
+            "int_content": types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content=123))]),
+            "whitespace_content": types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content="   \n\t  "))]),
             "empty_choices": types.SimpleNamespace(choices=[]),
+            "none_choices": types.SimpleNamespace(choices=None),
+            "non_sequence_choices": types.SimpleNamespace(choices=123),
             "none_message": types.SimpleNamespace(choices=[types.SimpleNamespace(message=None)]),
+            "none_response": None,
         }
         for name, resp in responses.items():
             client = make_client(resp)
@@ -6409,29 +6453,44 @@ class PersonaTests(unittest.TestCase):
             {"speaker": "A", "text": "Hello there."},
             {"speaker": "NARRATOR", "text": "He said quietly."},
             {"speaker": "A", "text": "Come in."},
+            {"speaker": "A", "text": "1984."},
+            {"speaker": "A", "text": "10-4."},
         ]
         owners = {"NARRATOR": "NARRATOR", "A": "A"}
         character = {
-            "evidence": ["[41]", " [ 42 ] ", "41", 43, {"entry_index": "[43]"}],
-            "sample_lines": ["[41]", " [43] ", "[42]", "Come in"],
+            "evidence": ["[41]", " [ 42 ] ", "41", 43, {"entry_index": "[43]"}, "1984.", "10-4."],
+            "sample_lines": ["[41]", " [43] ", "[42]", "Come in", "1984.", "10-4."],
         }
         generate_personas._copy_batch_entries(character, "A", 40, batch, owners)
         self.assertEqual(character["evidence"], [
             {"entry_index": 41, "quote": "Hello there."},
             {"entry_index": 42, "quote": "He said quietly."},
             {"entry_index": 43, "quote": "Come in."},
+            {"entry_index": 44, "quote": "1984."},
+            {"entry_index": 45, "quote": "10-4."},
         ])
-        self.assertEqual(character["sample_lines"], ["Hello there.", "Come in."])
+        self.assertEqual(character["sample_lines"], ["Hello there.", "Come in.", "1984.", "10-4."])
 
         invalid = [
             "[-41]", "-41", "[-1]", "-1", "[+41]", "[[41]]", "[41", "41]",
-            "[41.5]", "[999]", "[0]", "[39]", "[44]", "[]", "[ ]", "[abc]",
-            "²", True, False, None, {"entry_index": "[-41]"},
+            "[41.5]", "[999]", "[0]", "[39]", "[46]", "[]", "[ ]", "[abc]",
+            "[41] extra", "²", "\u0664\u0661", True, False, None,
+            {"entry_index": "[-41]"}, {"entry_index": True},
         ]
         bad_character = {"evidence": list(invalid), "sample_lines": list(invalid)}
         generate_personas._copy_batch_entries(bad_character, "A", 40, batch, owners)
         self.assertEqual(bad_character["evidence"], [])
         self.assertEqual(bad_character["sample_lines"], [])
+
+        # Batch starting at 0 ensures booleans (0/1) and non-ASCII digits ("\u0661") are never parsed as indices.
+        zero_batch = [{"speaker": "A", "text": "Zero."}, {"speaker": "A", "text": "One."}]
+        zero_char = {
+            "evidence": [True, False, {"entry_index": True}, {"entry_index": False}, "\u0661"],
+            "sample_lines": [True, False, {"entry_index": True}, "\u0661"],
+        }
+        generate_personas._copy_batch_entries(zero_char, "A", 0, zero_batch, owners)
+        self.assertEqual(zero_char["evidence"], [])
+        self.assertEqual(zero_char["sample_lines"], [])
 
 
 class TaskLogTests(unittest.TestCase):
