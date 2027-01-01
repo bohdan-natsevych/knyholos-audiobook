@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import re
+import sys
 from typing import Annotated, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo
@@ -71,6 +72,21 @@ def _known_device(value: str) -> str:
     if not is_device(value):
         raise _refusal(value)
     return value
+
+
+def can_open_models() -> bool:
+    """Whether Knyholos can open model servers itself: the programs that it opens are Windows programs."""
+    return sys.platform == "win32"
+
+
+def _default_place() -> str:
+    return "knyholos" if can_open_models() else "self"
+
+
+def _openable(place: str) -> str:
+    if place == "knyholos" and not can_open_models():
+        raise _refusal(place, "Knyholos opens models itself only on Windows: choose another place")
+    return place
 
 
 class _Settings(BaseModel):
@@ -175,6 +191,14 @@ class PromptConfig(_Settings):
     persona_advanced_prompt: Optional[str] = None
 
 
+class ModelsConfig(_Settings):
+    """Where each model runs. "knyholos": Knyholos opens and closes its server on this PC; "self": the user opens it
+    and Knyholos uses it; "online": a text model that does not run on this PC."""
+    text: Annotated[Literal["knyholos", "self", "online"], AfterValidator(_openable)] = Field(default_factory=_default_place)
+    voice: Annotated[Literal["knyholos", "self"], AfterValidator(_openable)] = Field(default_factory=_default_place)
+    speech: Annotated[Literal["knyholos", "self"], AfterValidator(_openable)] = Field(default_factory=_default_place)
+
+
 class AppConfig(_Settings):
     # The book's language: for the prompts, the comparison with the book, the speaker checks, speech,
     # speech recognition and the reference clips
@@ -184,6 +208,7 @@ class AppConfig(_Settings):
     tts: TTSConfig = Field(default_factory=dict)
     generation: GenerationConfig = Field(default_factory=dict)
     prompts: PromptConfig = Field(default_factory=dict)
+    models: ModelsConfig = Field(default_factory=dict)
 
 
 class ConfigError(ProjectFileError):

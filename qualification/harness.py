@@ -194,7 +194,9 @@ class App:
                 "language": language, "llm": {"base_url": f"{fakes.url}/llm/v1"},
                 "tts": {"drama3_url": f"{fakes.url}/drama3", "voice_design_url": f"{fakes.url}/design",
                         "check_clips": False, **tts},
-                "generation": {"character_guide_section_chars": 0, "chunk_size": 1500}}).encode())
+                "generation": {"character_guide_section_chars": 0, "chunk_size": 1500},
+                # CLAUDE CODE: The app opens and closes none: the model servers of a check are the fakes.
+                "models": {"text": "self", "voice": "self", "speech": "self"}}).encode())
         self.start()
 
     def start(self):

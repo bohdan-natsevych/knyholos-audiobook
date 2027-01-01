@@ -158,30 +158,36 @@ def ended_job(r, state="succeeded", timeout=120):
 
 # ── Test server ─────────────────────────────────────────────
 
-def start_test_server(config_src):
+def start_test_server(config_src, real_models=False):
     """Start app.py on a new temporary data root and a free port.
 
-    config_src, if given, is copied to the root's config.json.
+    config_src, if given, is copied to the root's config.json. real_models: see launch_server.
     Returns (process, base URL, data root)."""
     data_dir = tempfile.mkdtemp(prefix="knyholos-api-test-")
     try:
         open(os.path.join(data_dir, paths.TEST_MARKER), "w").close()
         if config_src:
             shutil.copyfile(config_src, os.path.join(data_dir, "config.json"))
-        return (*launch_server(data_dir), data_dir)
+        return (*launch_server(data_dir, real_models), data_dir)
     except BaseException:
         remove_data_root(data_dir)
         raise
 
 
-def launch_server(data_dir):
-    """Start app.py on the data root `data_dir` and a free port. Returns (process, base URL)."""
+def launch_server(data_dir, real_models: bool = False):
+    """Start app.py on the data root `data_dir` and a free port. Returns (process, base URL).
+
+    Without real_models the server sees no models and no model servers of this PC, so it cannot open, use as its own
+    or close any."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     env = {**paths.child_env(), paths.DATA_DIR_ENV: data_dir,
            paths.CONFIG_PATH_ENV: os.path.join(data_dir, "config.json"),
            "KNYHOLOS_HOST": "127.0.0.1", "KNYHOLOS_PORT": str(port), "PYTHONUTF8": "1"}
+    if not real_models:
+        env[paths.MODELS_DIR_ENV] = os.path.join(data_dir, "no-models")
+        env[paths.RUN_DIR_ENV] = os.path.join(data_dir, "run")
     log_path = os.path.join(data_dir, "server.log")
     with open(log_path, "wb") as log:
         process = subprocess.Popen([sys.executable, "-u", "app.py"], cwd=paths.APP_DIR, env=env,
@@ -664,7 +670,7 @@ def test_config_impact_counts_without_saving():
             return f.read()
 
     before, original = saved_bytes(), get("/api/config").json()
-    body = {key: original.get(key) for key in ("language", "llm", "tts", "prompts", "generation")}
+    body = {key: original.get(key) for key in ("language", "llm", "tts", "prompts", "generation", "models")}
     language = "English" if original["language"] == "Russian" else "Russian"
     r = post("/api/config/impact", json={"language": language})
     assert_status(r, 200)
@@ -1674,7 +1680,7 @@ def test_damaged_settings_keep_rendered_lines():
     require_local()
     chunks_path = os.path.join(shared["data_dir"], "chunks.json")
     original, config = read(chunks_path), get("/api/config").json()
-    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation", "models")}
     voice = {f"{TEST_PREFIX}voice": {"type": "custom"}}
     save_voices(RYAN)
     try:
@@ -2854,7 +2860,7 @@ def listed_project(name):
 
 def set_pause_setting(ms):
     config = get("/api/config").json()
-    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation", "models")}
     assert_status(post("/api/config", json={**body, "tts": {**config["tts"], "pause_between_speakers_ms": ms}}), 200)
 
 
@@ -3000,7 +3006,7 @@ def test_generate_personas_saves_a_backup():
     require_chunks()
     assert_status(post("/api/project/narration", json={"mode": "multi"}), 200)
     config = get("/api/config").json()
-    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation")}
+    body = {key: config.get(key) for key in ("llm", "tts", "prompts", "generation", "models")}
     # CLAUDE CODE: Without a voice design server the run ends before any LLM request.
     offline = {**config["tts"], "voice_design_engine": "audiocpp", "voice_design_url": "http://127.0.0.1:9"}
     assert_status(post("/api/config", json={**body, "tts": offline}), 200)
@@ -3211,7 +3217,7 @@ def test_project_survives_another_project_and_a_restart():
             raise TestFailure(f"The script of {name} was not generated")
         config = ok(get("/api/config"))
         config["tts"]["pause_between_speakers_ms"] = pause_ms
-        ok(post("/api/config", json={key: config[key] for key in ("llm", "tts", "prompts", "generation")}))
+        ok(post("/api/config", json={key: config[key] for key in ("llm", "tts", "prompts", "generation", "models")}))
 
     def answers():
         return {path: ok(get(path)) for path in ("/api/chunks", "/api/voices", "/api/config", "/api/project/status")}
@@ -4087,7 +4093,7 @@ def main():
     if args.url:
         BASE_URL = args.url.rstrip("/")
     else:
-        process, BASE_URL, data_dir = start_test_server(args.config)
+        process, BASE_URL, data_dir = start_test_server(args.config, real_models=args.full)
     try:
         instance = require_test_instance(BASE_URL)
         shared["own_server"] = process is not None

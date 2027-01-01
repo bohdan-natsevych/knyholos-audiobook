@@ -12,6 +12,8 @@ DATA_DIR_ENV = "KNYHOLOS_DATA_DIR"
 CONFIG_PATH_ENV = "KNYHOLOS_CONFIG_PATH"
 # CLAUDE CODE: A data root with this file is a test root: test_api.py runs only against a server on one.
 TEST_MARKER = ".knyholos-test-data"
+MODELS_DIR_ENV = "KNYHOLOS_MODELS_DIR"
+RUN_DIR_ENV = "KNYHOLOS_RUN_DIR"
 
 
 def data_dir() -> str:
@@ -23,6 +25,18 @@ def data_dir() -> str:
     if not os.path.isdir(path):
         raise RuntimeError(f"{DATA_DIR_ENV} is not a folder: {path}")
     return path
+
+
+def models_dir() -> str:
+    """Where the programs and model files of the model servers are: $KNYHOLOS_MODELS_DIR, else
+    knyholos_local_models next to the repository. It need not exist."""
+    return os.path.abspath(os.environ.get(MODELS_DIR_ENV) or os.path.join(os.path.dirname(REPO_DIR), "knyholos_local_models"))
+
+
+def run_dir() -> str:
+    """Where the model servers that this PC runs have their records and logs: $KNYHOLOS_RUN_DIR, else .local_run of
+    the repository."""
+    return os.path.abspath(os.environ.get(RUN_DIR_ENV) or os.path.join(REPO_DIR, ".local_run"))
 
 
 def data_path(*parts: str) -> str:

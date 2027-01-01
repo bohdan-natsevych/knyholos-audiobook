@@ -12,4 +12,7 @@ import paths
 DATA_DIR = tempfile.mkdtemp(prefix="knyholos-unit-")
 os.environ[paths.DATA_DIR_ENV] = DATA_DIR
 os.environ[paths.CONFIG_PATH_ENV] = os.path.join(DATA_DIR, "config.json")
+# CLAUDE CODE: No test may see the models of this PC or the records of its model servers.
+os.environ[paths.MODELS_DIR_ENV] = os.path.join(DATA_DIR, "no-models")
+os.environ[paths.RUN_DIR_ENV] = os.path.join(DATA_DIR, "run")
 atexit.register(shutil.rmtree, DATA_DIR, ignore_errors=True)

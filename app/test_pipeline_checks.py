@@ -5456,6 +5456,30 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual((self._bytes(), os.listdir(self.dir)), (before, ["config.json"]))
         return caught.exception
 
+    def test_where_the_models_run(self):
+        places = lambda: config_store.AppConfig().models.model_dump()
+        with mock.patch.object(config_store, "can_open_models", lambda: True):
+            self.assertEqual(places(), {"text": "knyholos", "voice": "knyholos", "speech": "knyholos"})
+        with mock.patch.object(config_store, "can_open_models", lambda: False):
+            self.assertEqual(places(), {"text": "self", "voice": "self", "speech": "self"})
+            path = os.path.join(tempfile.mkdtemp(), "config.json")
+            self.addCleanup(shutil.rmtree, os.path.dirname(path))
+            with self.assertRaises(config_store.InvalidSettings) as caught:
+                config_store.save(path, {"models": {"speech": "knyholos"}})
+            self.assertEqual(caught.exception.problems,
+                             ["models.speech: Knyholos opens models itself only on Windows: choose another place"])
+        for model in ("voice", "speech"):
+            with self.subTest(model), self.assertRaises(ValueError):
+                config_store.AppConfig(models={model: "online"})
+
+    def test_the_folders_of_the_models_can_be_replaced(self):
+        with mock.patch.dict(os.environ, {"KNYHOLOS_MODELS_DIR": "m", "KNYHOLOS_RUN_DIR": "r"}):
+            self.assertEqual((paths.models_dir(), paths.run_dir()), (os.path.abspath("m"), os.path.abspath("r")))
+        with mock.patch.dict(os.environ):
+            del os.environ["KNYHOLOS_MODELS_DIR"], os.environ["KNYHOLOS_RUN_DIR"]
+            self.assertEqual(paths.models_dir(), os.path.join(os.path.dirname(paths.REPO_DIR), "knyholos_local_models"))
+            self.assertEqual(paths.run_dir(), os.path.join(paths.REPO_DIR, ".local_run"))
+
     def test_fresh_defaults_match_the_ui_and_dispatch(self):
         import app
         defaults = config_store.AppConfig()
@@ -5471,8 +5495,8 @@ class ConfigStoreTests(unittest.TestCase):
                 self.assertEqual((engine._language, routing.clone_route(engine.config).engine), ("Russian", "drama3"))
                 with mock.patch.object(app, "CONFIG_PATH", self.path):
                     shown = asyncio.run(app.get_config())
-                self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation")},
-                                 {key: config[key] for key in ("language", "llm", "tts", "generation")})
+                self.assertEqual({key: shown[key] for key in ("language", "llm", "tts", "generation", "models")},
+                                 {key: config[key] for key in ("language", "llm", "tts", "generation", "models")})
 
     def test_capabilities_are_exactly_the_core_set(self):
         self.assertEqual(config_store.CAPABILITIES, {
@@ -5682,7 +5706,7 @@ class SettingsFileTests(unittest.TestCase):
         self.assertIn("fix or delete the file", str(utils.ProjectFileError("chunks.json", "x")))
 
     def test_config_section_that_is_not_an_object_is_damage(self):
-        for section in ("llm", "tts", "generation", "prompts"):
+        for section in ("llm", "tts", "generation", "prompts", "models"):
             for value in (b"[]", b"5", b'"x"') + ((b"null",) if section in ("llm", "tts") else ()):
                 with self.subTest(section=section, value=value):
                     self._write(b'{"%s": %s}' % (section.encode(), value))

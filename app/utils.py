@@ -245,10 +245,10 @@ def read_config(path):
     object, or the file is damaged; the optional ones that were saved without a value (null)
     are left out."""
     config = read_json_object(path)
-    for section in ("generation", "prompts"):
+    for section in ("generation", "prompts", "models"):
         if section in config and config[section] is None:
             del config[section]
-    for section in ("llm", "tts", "generation", "prompts"):
+    for section in ("llm", "tts", "generation", "prompts", "models"):
         if not isinstance(config.get(section, {}), dict):
             raise ProjectFileError(path, f'"{section}" is not an object', can_delete=False)
     return config
