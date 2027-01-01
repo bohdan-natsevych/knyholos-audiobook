@@ -20,8 +20,8 @@ from script_stages import SCRIPT_SOURCES
 from speaker_checks import undecided_note
 from speaker_names import label_text
 from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, chat_request, clear_lines_or_exit,
-                   fix_mixed_script_speakers, get_speaker, lines_lock, read_book, read_json_object, read_or_exit, save_narration,
-                   source_id, without_thinking)
+                   fix_mixed_script_speakers, get_speaker, lines_lock, read_book, read_json_object, read_or_exit,
+                   safe_http_url, save_narration, source_id, without_thinking)
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -1009,7 +1009,7 @@ def main():
     chunk_size = generation_config["chunk_size"]
     sampling = _sampling(config)
 
-    print(f"Connecting to: {base_url}")
+    print(f"Connecting to: {safe_http_url(base_url)}")
     print(f"Using model: {model_name}")
     print(f"Chunk size: {chunk_size} chars, Max tokens: {sampling['max_tokens']}")
     if sampling["banned_tokens"]:

@@ -7,9 +7,10 @@ this client sends the description, the text, the language and the seed.
 
 import threading
 import urllib.error
-import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 import audiocpp_http
+from utils import http_opener, safe_http_url, validate_http_url
 
 REQUEST_TIMEOUT_SECONDS = 1800
 
@@ -32,15 +33,22 @@ class DesignClient:
     def check(self):
         """Raise DesignError unless the server answers /health."""
         try:
-            with urllib.request.urlopen(f"{self.url}/health", timeout=10) as response:
+            clean_url = validate_http_url(self.url)
+        except ValueError as e:
+            raise DesignError(f"Voice design server address is invalid: {e}") from None
+        safe_url = safe_http_url(clean_url).rstrip("/")
+        safe_parts = urlsplit(safe_url)
+        health_url = urlunsplit((safe_parts.scheme, safe_parts.netloc, f"{safe_parts.path}/health", "", ""))
+        try:
+            with http_opener().open(health_url, timeout=10) as response:
                 if response.status == 200:
                     return
         except urllib.error.HTTPError as e:
-            raise DesignError(f"Voice design server at {self.url} is not ready (HTTP {e.code})") from e
+            raise DesignError(f"Voice design server at {safe_url} is not ready (HTTP {e.code})") from e
         except OSError as e:
             raise DesignError(
-                f"Voice design server is not reachable at {self.url}: start it (notebook Step 7)") from e
-        raise DesignError(f"Voice design server at {self.url} is not ready")
+                f"Voice design server is not reachable at {safe_url}: start it (notebook Step 7)") from e
+        raise DesignError(f"Voice design server at {safe_url} is not ready")
 
     def design(self, description, text, language, seed, output_path):
         """Speak text in a voice designed from description and write the WAV to output_path.

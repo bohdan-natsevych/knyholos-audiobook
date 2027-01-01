@@ -11,10 +11,12 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 import devices
 import ref_check
 import routing
+from utils import http_opener, safe_http_url, safe_url_error, validate_http_url
 
 # The engines of routing.Route, the LLM, the clip checks and the encoders of the finished files. stage_plan names those of
 # each stage of the local notebook.
@@ -108,40 +110,57 @@ def _check_device(check, feature, setting):
     return check(f"{feature}: device", None, f"{device.torch_name} ({device.name})")
 
 
+def _safe_url(url: str) -> str:
+    """`url` without userinfo, query or fragment, preserving scheme, host (with IPv6 brackets), port and path."""
+    return safe_http_url(url)
+
+
 def _check_server(check, feature, url, model, api_key=None):
     """The server at `url`, whose list of models must name `model`. The address of an LLM, the only one with a key, ends
     with the /v1 of its API."""
-    url = url.rstrip("/")
-    root = url.removesuffix("/v1") if feature == "llm" else url
-    models = f"{url}/models" if feature == "llm" else f"{url}/v1/models"
+    try:
+        clean_url = validate_http_url(url)
+    except ValueError as e:
+        return check(f"{feature}: server", f"The server address is invalid: {e}.", None)
+    raw_parts = urlsplit(clean_url)
+    safe_url = _safe_url(clean_url).rstrip("/")
+    safe_parts = urlsplit(safe_url)
+    root_path = safe_parts.path.removesuffix("/v1") if feature == "llm" else safe_parts.path
+    health_url = urlunsplit((safe_parts.scheme, safe_parts.netloc, f"{root_path}/health", "", ""))
+    models_path = f"{safe_parts.path}/models" if feature == "llm" else f"{safe_parts.path}/v1/models"
+    models_url = urlunsplit((safe_parts.scheme, safe_parts.netloc, models_path, raw_parts.query, ""))
+    safe_models = _safe_url(models_url)
+    opener = http_opener()
 
-    def ask(address):
-        request = urllib.request.Request(address, headers={
-            "User-Agent": "Knyholos", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
-        with urllib.request.urlopen(request, timeout=REPLY_SECONDS) as response:
+    def ask(address, *, send_auth=False):
+        headers = {"User-Agent": "Knyholos"}
+        if send_auth and api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(address, headers=headers)
+        with opener.open(request, timeout=REPLY_SECONDS) as response:
             return response.read()
 
     problem = None
     try:
         try:
-            ask(f"{root}/health")
+            ask(health_url, send_auth=False)
         except urllib.error.HTTPError as e:
             # CLAUDE CODE: Only llama-server and audio.cpp have /health, with 503 while they load their model.
             if feature != "llm" or e.code == 503:
                 raise
         # Gemini writes "models/" before each name.
-        offered = [str(entry["id"]).removeprefix("models/") for entry in json.loads(ask(models))["data"]]
+        offered = [str(entry["id"]).removeprefix("models/") for entry in json.loads(ask(models_url, send_auth=True))["data"]]
         if model.removeprefix("models/") not in offered:
-            problem = f"The server at {url} offers {', '.join(offered[:10]) or 'no model'}, and the settings name {model}."
+            problem = f"The server at {safe_url} offers {', '.join(offered[:10]) or 'no model'}, and the settings name {model}."
     except urllib.error.HTTPError as e:
-        problem = f"The server at {url} is not ready (HTTP {e.code} for {e.url})."
+        problem = f"The server at {safe_url} is not ready (HTTP {e.code} for {_safe_url(e.url)})."
     except OSError as e:
-        problem = f"No server answers at {url} ({getattr(e, 'reason', e)}): start it."
+        problem = f"No server answers at {safe_url} ({safe_url_error(e, clean_url)}): start it."
     except http.client.HTTPException:
-        problem = f"What answers at {url} speaks no HTTP: another program has that port."
+        problem = f"What answers at {safe_url} speaks no HTTP: another program has that port."
     except (ValueError, KeyError, TypeError):
-        problem = f"What answers at {models} is no server of models."
-    return check(f"{feature}: server", problem, f"{model} at {url}")
+        problem = f"What answers at {safe_models} is no server of models."
+    return check(f"{feature}: server", problem, f"{model} at {safe_url}")
 
 
 def _ffmpeg_problem():

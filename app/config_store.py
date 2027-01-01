@@ -16,7 +16,7 @@ from pydantic_core import PydanticCustomError
 import default_prompts
 import persona_prompts
 import review_prompts
-from utils import ProjectFileError, atomic_json_write, read_config
+from utils import ProjectFileError, atomic_json_write, read_config, validate_http_url
 
 # CLAUDE CODE: The only list of what this release offers. The settings, the voices and the routes are checked
 # against it, and the page builds its choices from it (GET /api/capabilities).
@@ -73,6 +73,13 @@ def _known_device(value: str) -> str:
     return value
 
 
+def _http_url(value: str) -> str:
+    try:
+        return validate_http_url(value)
+    except ValueError as e:
+        raise PydanticCustomError("invalid_url", "{problem}", {"problem": str(e)}) from None
+
+
 class _Settings(BaseModel):
     # CLAUDE CODE: JSON replies cannot hold NaN or infinity, which Python reads from a file. The input
     # of a ValidationError can hold an API key (see _problems). A default is checked too, since
@@ -81,7 +88,7 @@ class _Settings(BaseModel):
 
 
 class LLMConfig(_Settings):
-    base_url: str = "http://127.0.0.1:8080/v1"
+    base_url: Annotated[str, AfterValidator(_http_url)] = "http://127.0.0.1:8080/v1"
     api_key: str = "local"
     model_name: str = "qwen4-35b-a3b"
 
@@ -91,7 +98,7 @@ AUTO_BATCH_LINES = 16       # the most lines of a call with tts.sub_batch_max_it
 
 class TTSConfig(_Settings):
     mode: Annotated[str, offered("tts_modes")] = "local"
-    url: str = "http://127.0.0.1:7860"  # "external" mode only
+    url: Annotated[str, AfterValidator(_http_url)] = "http://127.0.0.1:7860"  # "external" mode only
     # CLAUDE CODE: What Qwen models in Knyholos run on: "cuda:<index>", or "auto" for the first usable GPU (devices.py).
     device: Annotated[str, AfterValidator(_known_device)] = "auto"
     # CLAUDE CODE: Engine for clone voices, in every language. "drama3": Fish Audio Drama 3
@@ -99,12 +106,12 @@ class TTSConfig(_Settings):
     # line's instruct as a "[direction]"; the server renders one line at a time. "qwen": Qwen3-TTS
     # Base, which follows each line's instruct.
     clone_engine: Annotated[str, offered("clone_engines")] = "drama3"
-    drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
+    drama3_url: Annotated[str, AfterValidator(_http_url)] = "http://127.0.0.1:8035"
     drama3_model: str = Field(default="drama-3", min_length=1)
     # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer previews):
     # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
     voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
-    voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
+    voice_design_url: Annotated[str, AfterValidator(_http_url)] = "http://127.0.0.1:8036"
     voice_design_model: str = Field(default="qwen3-tts-voicedesign", min_length=1)
     # Requests of /api/generate_batch at the same time. Drama 3 and the models in this process still render one by one.
     parallel_workers: int = Field(default=16, ge=1)
@@ -290,7 +297,8 @@ def _problems(error: ValidationError) -> list[str]:
         name, value = ".".join(map(str, e["loc"])), e["input"]
         if e["type"] == "extra_forbidden":
             problems.append(f"{name}: unknown setting")
-        elif e["type"] == "not_available" or e["loc"][0] == "llm" or e["type"] == "model_type" or isinstance(value, (dict, list)):
+        elif (e["type"] in ("not_available", "invalid_url") or e["loc"][0] == "llm"
+              or e["type"] == "model_type" or isinstance(value, (dict, list))):
             problems.append(f"{name}: {e['msg']}")
         else:
             text = json.dumps(value, ensure_ascii=False, default=str)

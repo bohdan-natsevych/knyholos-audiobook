@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import http.client
 import os
 import json
 import re
@@ -8,9 +9,146 @@ import sys
 import time
 import tempfile
 import unicodedata
-from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import paths
+
+
+_URL_IN_TEXT_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>()]+")
+
+
+def validate_http_url(value: str) -> str:
+    """Return `value` stripped of outer spaces if it is an http/https URL with a host, else raise ValueError."""
+    if not isinstance(value, str):
+        raise ValueError("must be an http:// or https:// URL with a host")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("URL must not contain control characters")
+    url = value.strip(" ")
+    if not url or any(ch.isspace() for ch in url):
+        raise ValueError("must be an http:// or https:// URL with a host")
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError as e:
+        raise ValueError("must be a valid http:// or https:// URL") from e
+    if parts.scheme not in ("http", "https") or not host or port == 0 or "\\" in parts.netloc:
+        raise ValueError("must be an http:// or https:// URL with a host")
+    return url
+
+
+def safe_http_url(url: str) -> str:
+    """`url` without userinfo, query or fragment, preserving scheme, host (with IPv6 brackets), port and path."""
+    try:
+        parts = urlsplit(str(url).strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "<invalid URL>"
+    if parts.scheme not in ("http", "https") or not host or port == 0 or "\\" in parts.netloc:
+        return "<invalid URL>"
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return urlunsplit((parts.scheme, authority, parts.path, "", ""))
+
+
+def safe_url_error(error, raw_url: str = "") -> str:
+    """Exception reason/text with any embedded URL credentials, query or fragment stripped."""
+    text = str(getattr(error, "reason", error))
+    if raw_url:
+        try:
+            parts = urlsplit(raw_url)
+        except ValueError:
+            parts = None
+        if parts is not None:
+            if "@" in parts.netloc:
+                userinfo = parts.netloc.rpartition("@")[0]
+                for token in sorted({userinfo, unquote(userinfo)}, key=len, reverse=True):
+                    if token:
+                        text = text.replace(f"{token}@", "")
+            for prefix, segment in (("?", parts.query), ("#", parts.fragment)):
+                if segment:
+                    for token in sorted({segment, unquote(segment)}, key=len, reverse=True):
+                        if token:
+                            text = text.replace(f"{prefix}{token}", "")
+    return _URL_IN_TEXT_RE.sub(lambda match: safe_http_url(match.group(0)), text)
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host or port == 0 or "\\" in parts.netloc or "@" in parts.netloc:
+        return None
+    return parts.scheme, host, port if port is not None else (443 if parts.scheme == "https" else 80)
+
+
+class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow only valid http/https redirects and strip Authorization on cross-origin redirects."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if "location" in headers:
+            target = headers["location"]
+        elif "uri" in headers:
+            target = headers["uri"]
+        else:
+            target = None
+        if target is not None:
+            try:
+                urlsplit(target)
+            except ValueError:
+                raise urllib.error.HTTPError(
+                    target, code, f"{msg} - Redirection to invalid URL is not allowed", headers, fp
+                ) from None
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_302
+    if hasattr(urllib.request.HTTPRedirectHandler, "http_error_308"):
+        http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        normalized = newurl.replace(" ", "%20")
+        try:
+            validate_http_url(normalized)
+        except ValueError:
+            raise urllib.error.HTTPError(
+                newurl, code, f"{msg} - Redirection to invalid or non-HTTP URL is not allowed", headers, fp
+            ) from None
+        new_req = super().redirect_request(req, fp, code, msg, headers, normalized)
+        if new_req is not None:
+            origin, target = _url_origin(req.full_url), _url_origin(new_req.full_url)
+            if origin is None or target is None or origin != target:
+                for header_map in (new_req.headers, new_req.unredirected_hdrs):
+                    for key in list(header_map):
+                        if key.lower() == "authorization":
+                            del header_map[key]
+        return new_req
+
+
+def http_opener() -> urllib.request.OpenerDirector:
+    """Opener supporting only http/https (no file://, ftp://, data: handlers) with safe redirects."""
+    opener = urllib.request.OpenerDirector()
+    proxies = {
+        scheme.lower(): target
+        for scheme, target in urllib.request.getproxies().items()
+        if scheme.lower() in ("http", "https")
+    }
+    handlers = [
+        urllib.request.ProxyHandler(proxies),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeHttpRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ]
+    if hasattr(http.client, "HTTPSConnection"):
+        handlers.append(urllib.request.HTTPSHandler())
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
 
 
 def is_gemini_model(model_name):

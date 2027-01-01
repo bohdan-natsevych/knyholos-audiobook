@@ -18,7 +18,7 @@ from script_check import (CHECK_VERSION, MAX_FEEDBACK_PROBLEMS, BookPassage, att
                           matched_words, quoted_differences, restore_missing_text, strip_markup, text_problems,
                           word_differences, word_spans, words, words_beyond)
 from utils import (atomic_json_write, chat_request, clear_lines_or_exit, fix_mixed_script_speakers, get_speaker,
-                   lines_lock, multi_voice_or_exit, read_or_exit, read_voices, save_narration)
+                   lines_lock, multi_voice_or_exit, read_or_exit, read_voices, safe_http_url, save_narration)
 from character_guide import guide_label_fixes, guide_role_candidates
 from jobs import stage_run
 from script_stages import REVIEW_RESULT, SCRIPT_SOURCES, digest, script_digest
@@ -556,7 +556,7 @@ def main():
     # Not part of the fingerprint: the batches and their prompts are the same either way.
     parallel = generation_config["review_parallel"]
 
-    print(f"Connecting to: {base_url}")
+    print(f"Connecting to: {safe_http_url(base_url)}")
     print(f"Using model: {model_name}")
     print(f"Batch size: {batch_size} entries, Max tokens: {sampling['max_tokens']}")
     if sampling["banned_tokens"]:
