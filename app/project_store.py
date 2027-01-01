@@ -10,6 +10,7 @@ EXPORTS_DIR must write a new file.
 """
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import re
@@ -64,12 +65,29 @@ _NEW_PREFIX, _OLD_PREFIX, _DELETED_PREFIX = ".tmp-", ".old-", ".deleted-"
 # CLAUDE CODE: A replaced revision's folder has the name it had in its own: the name in its
 # manifest is another one when the user renamed the folder.
 _REPLACED = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}-([^.].*)")
+# Bounded backup folder name used when adding `_OLD_PREFIX + <8hex>-` would exceed _NAME_MAX_BYTES.
+_REPLACED_SHORT = re.compile(re.escape(_OLD_PREFIX) + r"[0-9a-f]{8}\.([0-9a-f]{8})")
 _LINK_TEMP = re.compile(r"(.+)\.tmp-[0-9a-f]{32}")
 _ROOT_JSON = re.compile(r"\w+\.json")
 # CLAUDE CODE: Tries of a rename while a player or a virus scanner holds a file (about 6 s).
 _RETRIES = 8
-# CLAUDE CODE: The longest name of a file on Windows, in UTF-16 code units.
+# Longest single path component on Linux/macOS (UTF-8 bytes) and Windows (UTF-16 code units).
+_NAME_MAX_BYTES = 255
 _WINDOWS_NAME_MAX = 255
+
+
+def _utf16_len(name: str) -> int:
+    return len(name.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _fits_name_limit(name: str) -> bool:
+    return len(name.encode("utf-8", "surrogatepass")) <= _NAME_MAX_BYTES and _utf16_len(name) <= _WINDOWS_NAME_MAX
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    return text.encode("utf-8", "ignore")[:max_bytes].decode("utf-8", "ignore")
 
 
 class RevisionError(Exception):
@@ -381,6 +399,42 @@ def save_revision(data_dir: str, config_file: str, name: str, kind: str = "manua
     return _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_damaged)
 
 
+def _staging_folder_name(safe_name: str) -> str:
+    """Staging folder name in projects/ padded up to `safe_name`'s UTF-16 length within _NAME_MAX_BYTES."""
+    pad_len = min(_utf16_len(safe_name), _NAME_MAX_BYTES)
+    return f"{_NEW_PREFIX}{uuid.uuid4().hex}".ljust(pad_len, "_")
+
+
+def _old_revision_name(target_name: str, *, short: bool = False) -> str:
+    """Backup folder name in projects/ while overwriting `target_name`, bounded to _NAME_MAX_BYTES."""
+    tag = uuid.uuid4().hex[:8]
+    if not short:
+        candidate = f"{_OLD_PREFIX}{tag}-{target_name}"
+        if _fits_name_limit(candidate):
+            return candidate
+    digest = hashlib.sha256(target_name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"{_OLD_PREFIX}{tag}.{digest}"
+
+
+def _recorded_replaced_name(entry: str, folder: str) -> str:
+    """Original folder name of a `.old-...` backup in projects/, or "" when it cannot be verified."""
+    if recorded := _REPLACED.fullmatch(entry):
+        return recorded[1]
+    if short := _REPLACED_SHORT.fullmatch(entry):
+        try:
+            candidate = _read_manifest(folder)["name"]
+        except RevisionError:
+            return ""
+        if (candidate and not candidate.startswith(".")
+                and "/" not in candidate and "\\" not in candidate
+                and candidate.strip(" .") and candidate.rstrip(" .") == candidate
+                and candidate.upper() not in exports._RESERVED_NAMES
+                and _fits_name_limit(candidate)
+                and hashlib.sha256(candidate.encode("utf-8", "surrogatepass")).hexdigest()[:8] == short[1]):
+            return candidate
+    return ""
+
+
 def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_damaged, opening=None):
     """save_revision; `opening` is the revision that is opened next (see _save_files)."""
     safe_name = sanitize_name(name)
@@ -388,6 +442,10 @@ def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_d
         raise RevisionError("Give the project a name with letters or digits.")
     if kind == "manual" and safe_name.startswith(AUTO_PREFIX):
         raise RevisionError(f'Names starting with "{AUTO_PREFIX}" are used for automatic backups.')
+    if safe_name.upper() in exports._RESERVED_NAMES:
+        raise RevisionError(f'The project name "{safe_name}" is reserved on Windows.')
+    if not _fits_name_limit(safe_name):
+        raise RevisionError("The project name is too long.")
     if not has_work(data_dir):
         raise RevisionError("There is no project to save yet: no book, script, voices or audio.")
     revisions = os.path.join(data_dir, REVISIONS_DIR)
@@ -398,7 +456,7 @@ def _save_revision(data_dir, config_file, name, kind, reason, overwrite, allow_d
     os.makedirs(revisions, exist_ok=True)
     # CLAUDE CODE: At least as long as the final name: a path too long for Windows then
     # fails here, not in the finished revision.
-    folder = os.path.join(revisions, f"{_NEW_PREFIX}{uuid.uuid4().hex}".ljust(len(safe_name), "_"))
+    folder = os.path.join(revisions, _staging_folder_name(safe_name))
     try:
         os.makedirs(folder)
         manifest = {"format": FORMAT, "name": safe_name, "kind": kind, "reason": reason,
@@ -415,8 +473,18 @@ def _put_in_place(folder, target, overwrite):
     """Rename the finished `folder` to `target`, replacing the revision there if `overwrite`."""
     old = None
     if overwrite and os.path.lexists(target):
-        old = os.path.join(os.path.dirname(target), f"{_OLD_PREFIX}{uuid.uuid4().hex[:8]}-{os.path.basename(target)}")
-        utils.replace_with_retries(target, old, _RETRIES)
+        parent, target_name = os.path.dirname(target), os.path.basename(target)
+        old_name = _old_revision_name(target_name)
+        old = os.path.join(parent, old_name)
+        try:
+            utils.replace_with_retries(target, old, _RETRIES)
+        except OSError as e:
+            too_long = e.errno == errno.ENAMETOOLONG or (
+                os.name == "nt" and e.errno in (errno.ENOENT, errno.EINVAL) and os.path.lexists(target))
+            if not too_long or _REPLACED_SHORT.fullmatch(old_name):
+                raise
+            old = os.path.join(parent, _old_revision_name(target_name, short=True))
+            utils.replace_with_retries(target, old, _RETRIES)
     try:
         utils.replace_with_retries(folder, target, _RETRIES)
     except BaseException:
@@ -454,8 +522,7 @@ def recover_interrupted_saves(data_dir: str) -> list[str]:
     restored = []
     for saved_at, entry in replaced:
         folder = os.path.join(revisions, entry)
-        recorded = _REPLACED.fullmatch(entry)
-        name = recorded[1] if recorded else ""
+        name = _recorded_replaced_name(entry, folder)
         with contextlib.suppress(OSError):
             if not name or os.path.lexists(os.path.join(revisions, name)):
                 if name and saved_at and saved_at <= _saved_at(os.path.join(revisions, name)):
@@ -790,10 +857,34 @@ def _lines_with(data_dir, clips, chunks_path):
                for chunk in chunks if isinstance(chunk, dict) and chunk.get("audio_path"))
 
 
+def _link_temp_path(dest: str, *, short: bool = False) -> str:
+    """Temporary sibling path for replacing `dest` by hard link, bounded to _NAME_MAX_BYTES."""
+    suffix = f".tmp-{uuid.uuid4().hex}"
+    parent, name = os.path.dirname(dest), os.path.basename(dest)
+    if short:
+        return os.path.join(parent, f"link{suffix}")
+    candidate = f"{name}{suffix}"
+    if _fits_name_limit(candidate):
+        return os.path.join(parent, candidate)
+    budget = _NAME_MAX_BYTES - len(suffix)
+    prefix = _truncate_utf8(name, budget).rstrip(" .") or "link"
+    if prefix.split(".", 1)[0].upper() in exports._RESERVED_NAMES:
+        prefix = f"_{_truncate_utf8(prefix, budget - 1)}"
+    return os.path.join(parent, f"{prefix}{suffix}")
+
+
 def _link_into_place(src: str, dest: str) -> None:
     """Make `dest` a hard link to `src`, replacing the file there in one step."""
-    temp = f"{dest}.tmp-{uuid.uuid4().hex}"
-    os.link(src, temp)
+    temp = _link_temp_path(dest)
+    try:
+        os.link(src, temp)
+    except OSError as e:
+        too_long = e.errno == errno.ENAMETOOLONG or (
+            os.name == "nt" and e.errno in (errno.ENOENT, errno.EINVAL) and os.path.exists(src))
+        if not too_long:
+            raise
+        temp = _link_temp_path(dest, short=True)
+        os.link(src, temp)
     try:
         utils.replace_with_retries(temp, dest, _RETRIES)
     finally:

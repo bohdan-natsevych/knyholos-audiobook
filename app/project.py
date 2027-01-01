@@ -539,6 +539,74 @@ CHECK_RESULT_SAVE_SECONDS = 60
 # (one per Editor tab is enough; a tab further behind gets the whole list).
 CHUNK_LISTS_KEPT = 8
 _CLIP_NAME = re.compile(r"voiceline_([^_]+)_.*\.wav")
+# Keep clip filenames within 255 bytes on Linux/macOS and 255 UTF-16 code units
+# (with headroom for projects/<revision>/files/voicelines/ backups) on Windows.
+_CLIP_SPEAKER_MAX_BYTES = 80
+_CLIP_NAME_MAX_BYTES = 180
+_CLIP_HASH_LEN = 8
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Longest prefix of `text` whose UTF-8 encoding fits in `max_bytes` bytes."""
+    if max_bytes <= 0:
+        return ""
+    return text.encode("utf-8", "ignore")[:max_bytes].decode("utf-8", "ignore")
+
+
+def _clip_speaker_slug(canonical, max_bytes: int = _CLIP_SPEAKER_MAX_BYTES) -> str:
+    """Filesystem-safe, UTF-8 byte-bounded speaker slug for a voiceline clip filename.
+
+    Ordinary short speaker names return sanitize_filename(canonical) unchanged. Long,
+    empty/punctuation-only, or Windows-reserved names get a deterministic SHA-256 suffix
+    so distinct speakers sharing a long prefix do not collide.
+    """
+    raw = "" if canonical is None else str(canonical)
+    slug = sanitize_filename(raw).rstrip(" .")
+    raw_bytes = raw.encode("utf-8", "surrogatepass")
+    slug_bytes = slug.encode("utf-8", "ignore")
+    reserved = bool(slug) and slug.split(".", 1)[0].upper() in exports._RESERVED_NAMES
+    if (slug and slug.strip("_-") and not reserved
+            and len(slug_bytes) <= max_bytes and len(raw_bytes) <= max_bytes):
+        return slug
+
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:_CLIP_HASH_LEN]
+    if max_bytes <= _CLIP_HASH_LEN:
+        return digest[:max(1, max_bytes)]
+
+    prefix_budget = max_bytes - (_CLIP_HASH_LEN + 1)
+    if reserved:
+        prefix = f"_{_truncate_utf8(slug, max(0, prefix_budget - 1))}".rstrip(" ._")
+    elif not slug.strip("_-"):
+        prefix = ""
+    else:
+        prefix = _truncate_utf8(slug, prefix_budget).rstrip(" ._")
+
+    if not prefix:
+        fallback = f"speaker_{digest}"
+        return fallback if len(fallback) <= max_bytes else digest
+    return f"{prefix}_{digest}"
+
+
+def _clip_filename(uid, canonical, take: str | None = None) -> str:
+    """Build a cross-platform, UTF-8 byte-bounded clip filename under voicelines/."""
+    take = take or uuid.uuid4().hex[:12]
+    uid_str = "" if uid is None else str(uid)
+    prefix = f"voiceline_{uid_str}_"
+    suffix = f"_{take}.wav"
+    fixed_bytes = len(prefix.encode("utf-8", "ignore")) + len(suffix.encode("utf-8", "ignore"))
+    if fixed_bytes + _CLIP_HASH_LEN > _CLIP_NAME_MAX_BYTES:
+        uid_digest = hashlib.sha256(uid_str.encode("utf-8", "surrogatepass")).hexdigest()[:_CLIP_HASH_LEN]
+        uid_budget = max(
+            _CLIP_HASH_LEN,
+            _CLIP_NAME_MAX_BYTES - len("voiceline__") - len(suffix.encode("utf-8", "ignore")) - _CLIP_SPEAKER_MAX_BYTES,
+        )
+        uid_prefix = _truncate_utf8(uid_str, max(0, uid_budget - _CLIP_HASH_LEN - 1)).rstrip(" ._")
+        uid_part = f"{uid_prefix}-{uid_digest}" if uid_prefix else uid_digest
+        prefix = f"voiceline_{uid_part}_"
+        fixed_bytes = len(prefix.encode("utf-8", "ignore")) + len(suffix.encode("utf-8", "ignore"))
+    speaker_budget = min(_CLIP_SPEAKER_MAX_BYTES, _CLIP_NAME_MAX_BYTES - fixed_bytes)
+    speaker = _clip_speaker_slug(canonical, max_bytes=speaker_budget)
+    return f"{prefix}{speaker}{suffix}"
 
 
 class _LinesLock:
@@ -2261,7 +2329,7 @@ class ProjectManager:
         returns its relative path. Clips stay WAV (lossless) and are encoded once, when the book is merged.
         CLAUDE CODE: No clip is ever written to or replaced: saved projects hard-link it (project_store.py), and
         its row names it with its render_sig until the new one is recorded (_apply_end)."""
-        filename = f"voiceline_{row.uid}_{sanitize_filename(row.canonical)}_{uuid.uuid4().hex[:12]}.wav"
+        filename = _clip_filename(row.uid, row.canonical)
         replace_with_retries(temp_path, os.path.join(self.voicelines_dir, filename), max_retries=5)
         return f"voicelines/{filename}"
 
