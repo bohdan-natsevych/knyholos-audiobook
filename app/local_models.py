@@ -323,12 +323,16 @@ class LocalServers:
             return False
 
     def start(self, name, cmd, config, port, cancelled=lambda: False) -> bool:
-        """Start the server with what command() gave and wait until it has loaded its model. False, and it is stopped,
-        when `cancelled()` becomes true meanwhile. Raises ServerError when it does not get there."""
+        """Start the server with what command() gave and wait_until_loaded."""
         if config is not None:
             self.config_path(name).write_text(config, encoding="utf-8")
+        self.start_process(name, cmd, Path(cmd[0]).parent, os.environ.copy(), self.log_path(name), port)
+        return self.wait_until_loaded(name, port, cancelled)
+
+    def wait_until_loaded(self, name, port, cancelled=lambda: False) -> bool:
+        """Wait until the server that start_process started has loaded its model. False, and it is stopped, when
+        `cancelled()` becomes true meanwhile. Raises ServerError when it does not get there."""
         log_path = self.log_path(name)
-        self.start_process(name, cmd, Path(cmd[0]).parent, os.environ.copy(), log_path, port)
         deadline = time.monotonic() + LOAD_SECONDS
         while True:
             if cancelled():

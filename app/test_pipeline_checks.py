@@ -23320,11 +23320,15 @@ class ModelPlanTests(unittest.TestCase):
 
 class _Servers:
     """local_models.LocalServers without processes. `events`: what happened, in order. `on_start`: called while a
-    server loads."""
+    server loads. `loading`: those of `open` that have not loaded their model yet."""
     drama3_cpu_expert_layers, n_cpu_moe = 32, 30
 
     def __init__(self, open_=(), missing=()):
         self.open, self.gone, self.events, self.commands, self.on_start = set(open_), set(missing), [], {}, None
+        self.loading = set()
+
+    def answering(self):
+        return {local_models.PORTS[name] for name in self.open - self.loading}
 
     def running(self, name):
         return 7 if name in self.open else None
@@ -23348,12 +23352,21 @@ class _Servers:
 
     def start(self, name, cmd, config, port, cancelled=lambda: False):
         self.events.append(("start", name))
-        if self.on_start:
-            self.on_start()
-        if cancelled():
-            return False
         self.open.add(name)
         self.commands[name] = cmd
+        return self._load(name, cancelled)
+
+    def wait_until_loaded(self, name, port, cancelled=lambda: False):
+        self.events.append(("wait", name))
+        return self._load(name, cancelled)
+
+    def _load(self, name, cancelled):
+        if self.on_start:
+            self.on_start()
+        self.loading.discard(name)
+        if cancelled():
+            self.open.discard(name)
+            return False
         return True
 
 
@@ -23379,7 +23392,8 @@ class ModelManagerTests(unittest.TestCase):
         card = None if total is None else ("NVIDIA GeForce RTX 3060", total - free, total)
         for target, name, value in (
                 (config_store, "can_open_models", lambda: True), (local_models, "gpu_memory", lambda: card),
-                (local_models, "gpu_programs", lambda: ["game.exe"]), (local_models, "healthy", lambda port: port in self.answers),
+                (local_models, "gpu_programs", lambda: ["game.exe"]),
+                (local_models, "healthy", lambda port: port in self.answers | servers.answering()),
                 (local_models, "port_open", lambda port: port in self.answers | self.taken),
                 (model_manager, "_connects", lambda host, port, timeout: port in self.answers | self.taken),
                 (model_manager, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: self.now))):
@@ -23470,6 +23484,25 @@ class ModelManagerTests(unittest.TestCase):
         m.servers.on_start = None
         m.acquire(["speech"])()
         self.assertIn("tts", m.servers.open)
+
+    def test_a_model_that_still_loads_is_waited_for(self):
+        """The notebook has just started it, or the app was started again meanwhile."""
+        m, job, states = self.manager(open_=["tts"]), jobs.Job("x"), []
+        m.servers.loading = {"tts"}
+        m.servers.on_start = lambda: states.append((job.models["state"], self.rows_by_id(m)["speech"]["state"]))
+        release = m.acquire(["speech"], job)
+        self.assertEqual((m.servers.events, states), ([("wait", "tts")], [("opening", "opening")]))
+        self.assertEqual(job.logs, ["The speech model is still loading: waiting for it.", "Speech model is ready."])
+        self.assertEqual(job.models["state"], "ready")
+        m.servers.loading = {"tts"}     # one in use was ready, and it may not answer while it works
+        m.acquire(["speech"])()
+        self.assertEqual(len(m.servers.events), 1)
+        release()
+        m.servers.on_start = job.cancel.set
+        with self.assertRaises(jobs.JobCancelled):
+            m.acquire(["speech"], job)
+        self.assertEqual(m.servers.open, set())
+        self.assertFalse(self.rows_by_id(m)["speech"]["in_use"])
 
     def test_a_job_that_waits_for_its_turn_can_be_stopped(self):
         m, job, loading, release = self.manager(), jobs.Job("x"), threading.Event(), threading.Event()
@@ -23920,6 +23953,15 @@ class LocalModelsTests(unittest.TestCase):
         with self.replaced(healthy=lambda port: False) as started, \
                 mock.patch.object(self.servers, "stop", return_value=True) as stop:
             self.assertFalse(self.servers.start("tts", ["x"], "{}", 8035, cancelled=lambda: bool(started)))
+        stop.assert_called_once_with("tts")
+
+    def test_the_load_of_a_server_that_runs_already_is_waited_for(self):
+        health = iter([False, True])
+        with self.replaced(healthy=lambda port: next(health)) as started, \
+                mock.patch.object(self.servers, "stop", return_value=True) as stop:
+            self.assertTrue(self.servers.wait_until_loaded("tts", 8035))
+            self.assertFalse(self.servers.wait_until_loaded("tts", 8035, cancelled=lambda: True))
+        self.assertEqual(started, [])
         stop.assert_called_once_with("tts")
 
     def test_a_server_that_ends_while_it_loads_is_named_with_its_last_words(self):

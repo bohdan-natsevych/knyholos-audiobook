@@ -330,6 +330,19 @@ class ModelManager:
             self._say(job, f"{NAMES[model]} closed.")
         for model in restarts:
             self._close(model)
+        for model in plan.needs:
+            server = facts.get(model)
+            # Ours can still load: the notebook has just started it, or the app was started again meanwhile.
+            if (server and server.here and model not in plan.opens and not self._in_use(model)
+                    and not local_models.healthy(server.port)):
+                state("opening")
+                with self._state:
+                    self._phases[model] = "opening"
+                self._changed()
+                self._say(job, f"The {LOW[model]} is still loading: waiting for it.")
+                self._until_loaded(self.servers.wait_until_loaded, SERVERS[model], server.port, cancelled=cancel.is_set)
+                self._say(job, f"{NAMES[model]} is ready.")
+                self._done(model)
         if plan.opens:
             state("opening")
             if not self._in_use("inside"):      # PyTorch keeps the memory of an engine that a save of the settings dropped
@@ -341,7 +354,11 @@ class ModelManager:
                 size = f", needs {gb[model]:.1f} GB" if gb[model] is not None else ""
                 self._say(job, f"Starting the {LOW[model]}{size}.{why}".rstrip())
                 why = ""
-                self._start(model, facts[model], cancel)
+                if cancel.is_set():
+                    raise jobs.JobCancelled()
+                server = facts[model]
+                self._until_loaded(self.servers.start, SERVERS[model], server.cmd, server.config, server.port,
+                                   cancelled=cancel.is_set)
                 self._say(job, f"{NAMES[model]} is ready.")
             self._done(model)
         state("ready")
@@ -366,14 +383,14 @@ class ModelManager:
         except PermissionError as e:
             raise ModelError(str(e)) from e
 
-    def _start(self, model, server, cancel):
-        if cancel.is_set():
-            raise jobs.JobCancelled()
+    @staticmethod
+    def _until_loaded(work, *args, cancelled):
+        """Call `work`, which starts a server or waits for one."""
         try:
-            started = self.servers.start(SERVERS[model], server.cmd, server.config, server.port, cancelled=cancel.is_set)
+            loaded = work(*args, cancelled=cancelled)
         except (local_models.ServerError, PermissionError) as e:
             raise ModelError(str(e)) from e
-        if not started:
+        if not loaded:
             raise jobs.JobCancelled()
 
     def _wait_for_room(self, opens, gb, cancel):
