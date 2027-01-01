@@ -23676,6 +23676,19 @@ class ModelManagerTests(unittest.TestCase):
         m.close("speech")       # a change by the manager shows at once
         self.assertEqual(self.rows_by_id(m)["speech"]["state"], "closed")
 
+    def test_a_page_that_polls_asks_for_the_card_once(self):
+        m, asked, card = self.manager(open_=["llm"]), [], local_models.gpu_memory()
+        needs = {"script": ("text",), "create": ("voice",), "record": ("speech",), "line": ("speech",)}
+        with mock.patch.object(local_models, "gpu_memory", lambda: asked.append(True) or card):
+            self.assertEqual(m.plans(needs)["record"].closes, ("text",))
+            m.plans(needs)
+            self.assertEqual((m.card()["total_gb"], len(asked)), (12.0, 1))
+            m.plan(["speech"])      # a request is checked with the card as it is now
+            self.assertEqual(len(asked), 2)
+            self.now += 3
+            m.plans(needs)
+        self.assertEqual(len(asked), 3)
+
     def test_a_plan_changes_nothing(self):
         m = self.manager(open_=["llm"])
         plan = m.plan(["voice"])

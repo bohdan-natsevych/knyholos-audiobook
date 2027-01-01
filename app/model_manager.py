@@ -211,8 +211,8 @@ class ModelManager:
 
     def _work(self, needs, cfg, seen=None) -> tuple[Plan, dict, list, dict]:
         """(the plan for `needs`, {model: _Server}, the models that are stopped to be started again, _gb). `seen`: the
-        _Server of every server, when they were looked at already. Raises ModelError for what cannot be done; changes
-        nothing."""
+        _Server of every server, when they were looked at already; the card is then the one that _gpu keeps. Raises
+        ModelError for what cannot be done; changes nothing."""
         served = [model for model in needs if model in SERVERS and cfg["models"][model] == "knyholos"]
         managed = [model for model in needs if model == "inside" or model in served]
         # In use counts as loaded: the engine loads its model only when the work needs it, a persona process loads its own.
@@ -245,7 +245,7 @@ class ModelManager:
         open_ = [model for model in SERVERS
                  if cfg["models"][model] != "self" and (facts[model].ours or facts[model].foreign) and model not in restarts]
         open_ += ["inside"] if loaded else []
-        gb, card = _gb(cfg), local_models.gpu_memory()
+        gb, card = _gb(cfg), local_models.gpu_memory() if seen is None else self._gpu()
         total = card[2] if card else None
         closes = to_close(managed, open_, gb, total)
         if len(managed) > 1 and total is not None and (None in [gb[m] for m in managed] or sum(gb[m] for m in managed) > total):
@@ -488,12 +488,14 @@ class ModelManager:
             return cfg, self._looks(list(SERVERS), cfg)
         return self._cached("facts", build)
 
+    def _gpu(self):
+        """local_models.gpu_memory(), kept as _cached keeps it."""
+        return self._cached("gpu", local_models.gpu_memory)
+
     def card(self) -> dict | None:
         """{"name", "used_gb", "total_gb"} of the graphics card, None when nothing says."""
-        def build():
-            card = local_models.gpu_memory()
-            return card and {"name": card[0], "used_gb": round(card[1], 1), "total_gb": round(card[2], 1)}
-        return self._cached("card", build)
+        card = self._gpu()
+        return card and {"name": card[0], "used_gb": round(card[1], 1), "total_gb": round(card[2], 1)}
 
     def rows(self) -> list[dict]:
         """One row for each model that the settings use or that is open; does not wait for a running acquire."""
