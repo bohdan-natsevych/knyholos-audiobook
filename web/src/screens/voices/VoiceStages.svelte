@@ -2,7 +2,7 @@
 <script lang="ts">
   import { createSeconds, describeSeconds } from '../../lib/logic/estimates'
   import { count, num, roughly } from '../../lib/logic/numbers'
-  import { creatable, needsVoice, own, phaseOf, undescribed } from '../../lib/logic/voiceRows'
+  import { creatable, needsVoice, own, phaseOf, trackOf, undescribed } from '../../lib/logic/voiceRows'
   import { planNote, waits } from '../../lib/logic/work'
   import { facts } from '../../lib/state/facts.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
@@ -62,7 +62,7 @@
 
 <Card class="voice-stages" aria-label="Making the voices">
   <Stages {stages}>
-    {#if phase === 'listen' && owners.some(row => row.clip)}
+    {#if phase === 'listen' && owners.some(row => trackOf(row))}
       <Button onclick={onlisten}>Listen one by one</Button>
     {:else if !working && phase === 'describe' && writeIt}
       <Button kind="primary" onclick={onwrite}>Write it</Button>

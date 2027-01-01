@@ -1,5 +1,6 @@
 // What the sidebar and the footer stand on, from the stores.
 import type { Facts } from '../logic/steps'
+import { trackOf } from '../logic/voiceRows'
 import { checks } from './checks.svelte'
 import { files } from './files.svelte'
 import { heard } from './heard.svelte'
@@ -36,6 +37,6 @@ export function facts(): Facts {
     preview: Object.keys(files.reply?.preview ?? {}).length > 0,
     final: Object.keys(files.reply?.final ?? {}).length > 0,
     toCheck: scriptChecks.text && !jobs.active.some(job => job.kind === 'review') ? checks.items.length : null,
-    unheard: owners.filter(row => row.clip && !heard.has(row.clip)).length,
+    unheard: owners.filter(row => trackOf(row) && !heard.has(row.clip!)).length,
   }
 }

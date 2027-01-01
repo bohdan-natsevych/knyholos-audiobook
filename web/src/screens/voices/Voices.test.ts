@@ -78,6 +78,16 @@ describe('the voices of the book', () => {
     expect(button('Listen one by one')).not.toBeNull()
   })
 
+  it('does not wait for a recording that the page cannot play', async () => {
+    const own = { type: 'clone', ref_audio: 'D:\\me.wav', ref_text: TEXT }
+    await show([made('АНГАВ', 3, { config: own })])
+    expect(article('Ангав').textContent).toContain('Your recording')
+    expect((button('Play Ангав') as HTMLButtonElement).disabled).toBe(true)
+    expect(stages().textContent).toContain('All heard')
+    expect(document.querySelector('footer')!.textContent).not.toContain('not heard yet')
+    expect(screen.queryByRole('button', { name: 'Listen one by one' })).toBeNull()
+  })
+
   it('marks the phrase that is read, only in the row that plays', async () => {
     await show([made('АНГАВ', 3), made('БЕРГ', 2)])
     await fireEvent.click(button('Play Берг'))

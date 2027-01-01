@@ -70,6 +70,7 @@ function stateOf(voice: VoiceRow, heard: (clip: string) => boolean): { state: Vo
   if (voice.sample_check) return at('check', 'Sample to check')
   if (voice.text_changed) return at('changed', 'Text changed, voice not yet')
   const clip = clipOf(voice)
+  if (clip && !clipUrl(clip)) return at('other', 'Your recording') // a file elsewhere on this PC, which the page cannot play
   if (clip) return heard(clip) ? at('heard', 'Heard') : at('unheard', 'Not heard yet')
   const preset = presetOf(voice)
   if (preset) return at('other', `Ready-made voice, ${presetName(preset)}`)

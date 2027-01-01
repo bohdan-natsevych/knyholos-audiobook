@@ -28,6 +28,7 @@ describe('what a row shows', () => {
     ['version', 'New version to compare', clone({ sample_check: check, version }), never],
     ['broken', 'No voice works: the clip is missing; too long', clone({ version, problems: ['the clip is missing', 'too long'] }), never],
     ['broken', 'No voice works: choose another voice', bare({ has_voice: true, type_refused: 'choose another voice' }), never],
+    ['other', 'Your recording', clone({}, { ref_designer: undefined, ref_audio: 'D:\\me.wav' }), never],
     ['other', 'Ready-made voice, Uncle Fu', bare({ has_voice: true, config: { type: 'custom', voice: 'Uncle_fu' } }), never],
   ])('%s: %s', (state, note, v, heard) => {
     const row = only(v, heard)
