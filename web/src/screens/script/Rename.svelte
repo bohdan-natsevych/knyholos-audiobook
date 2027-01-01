@@ -1,5 +1,6 @@
 <!-- A new name for a speaker; the name of another speaker gives that one the lines. -->
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { ApiError, send } from '../../lib/api/client'
   import { displayName, labelFor } from '../../lib/logic/names'
   import { count } from '../../lib/logic/numbers'
@@ -10,8 +11,10 @@
 
   let { label, onrenamed, oncancel }: { label: string; onrenamed: (label: string) => void; oncancel: () => void } = $props()
 
-  let typed = $state('')
+  let typed = $state(untrack(() => displayName(label)))
   let busy = $state(false)
+
+  const select = (field: HTMLInputElement) => field.select()
 
   const target = $derived(typed.trim() ? labelFor(typed, lines.labels) : '')
   const other = $derived(target !== label && lines.labels.includes(target))
@@ -55,7 +58,7 @@
   <label for="new-name">New name</label>
   <div class="row">
     <!-- svelte-ignore a11y_autofocus -->
-    <input id="new-name" type="text" list="speaker-names" autofocus bind:value={typed} />
+    <input id="new-name" type="text" list="speaker-names" autofocus bind:value={typed} {@attach select} />
     <datalist id="speaker-names">
       {#each lines.labels as name (name)}<option value={displayName(name)}></option>{/each}
     </datalist>

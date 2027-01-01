@@ -117,6 +117,14 @@ describe('the finished script', () => {
     expect(screen.queryByText(ELSEWHERE)).toBeNull()
   })
 
+  it('starts a new name with the old one, ready to be typed over', async () => {
+    await show({}, cast)
+    await fireEvent.click(screen.getByRole('button', { name: /^Кеннет/ }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const field = screen.getByRole('combobox', { name: 'New name' }) as HTMLInputElement
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(['Кеннет', 0, 6])
+  })
+
   it('keeps an unchanged or empty name from being sent', async () => {
     await show({}, cast)
     await rename('кеннет')
