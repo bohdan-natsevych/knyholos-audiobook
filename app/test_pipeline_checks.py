@@ -14551,6 +14551,7 @@ class ProjectApiTests(ProjectAppCase):
         reply, arguments, logs = self.generate_voices(True, failing=["Two"])
         self.assertEqual((reply["retry_lines"], arguments, logs[-1]),
                          (1, ["--only-failed"], "Task script failed with return code 1."))
+        self.assertEqual(self.pm.jobs.get(reply["job_id"]).scope, "lost_speakers")
         self.assertEqual(self.pm.load_chunks(), rows)
         reply, arguments, logs = self.generate_voices(True)
         self.assertEqual((reply["retry_lines"], arguments), (1, ["--only-failed"]))

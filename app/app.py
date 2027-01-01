@@ -713,10 +713,10 @@ def _start_job(background_tasks: BackgroundTasks, kind: str, work, scope: str = 
 
 
 def _start_stage(background_tasks: BackgroundTasks, kind: str, command: List[str], after=None,
-                 check=None, before=None, needs=()) -> jobs.Job:
+                 check=None, before=None, scope: str = "project", needs=()) -> jobs.Job:
     """_start_job for a script, review or persona process (run_process)."""
     return _start_job(background_tasks, kind,
-                      functools.partial(run_process, command, after=after, check=check, before=before), needs=needs)
+                      functools.partial(run_process, command, after=after, check=check, before=before), scope, needs=needs)
 
 
 def _script_written():
@@ -1748,7 +1748,8 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
                             else "before the script was made again")
     if not request.only_failed:
         _note_review(None)
-    job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written(), needs=needs)
+    job = _start_stage(background_tasks, "script", cmd, _finish_script_run, _script_written(),
+                       scope="lost_speakers" if request.only_failed else "project", needs=needs)
     return {"status": "started", "job_id": job.id, "backup": backup, "retry_lines": retry_lines}
 
 @app.post("/api/review_script")

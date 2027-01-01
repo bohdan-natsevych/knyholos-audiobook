@@ -24,7 +24,6 @@ class ScriptChecks {
   text = $state.raw<TextCheck | null>(null)
   loaded = $state(false)
   changed = $state.raw<Record<string, string>>({}) // uid: the speaker before the last check of the speakers
-  retry = $state<string | null>(null) // the job that asks again for lost speakers: the lines stay meanwhile
   private flags = $state.raw<SpeakerFlag[]>([])
   private seen: string | null = null // the version of the lines that was checked
   private asking = false
@@ -68,8 +67,7 @@ class ScriptChecks {
   }
 
   async askAgain(): Promise<void> {
-    const reply = await jobs.start('/api/generate_script', { source_id: settings.config?.source_id, only_failed: true })
-    if (reply) this.retry = reply.job_id
+    await jobs.start('/api/generate_script', { source_id: settings.config?.source_id, only_failed: true })
   }
 
   async answer(check: Check, answer: Answer): Promise<void> {

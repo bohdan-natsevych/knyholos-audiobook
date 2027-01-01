@@ -5,7 +5,7 @@ import type { Line } from '../../lib/api/types'
 import { route } from '../../lib/state/route.svelte'
 import { everything, resetAll } from '../../test/app'
 import { Answer, fakeApi } from '../../test/fakeApi'
-import { line, status, stages } from '../../test/samples'
+import { job, jobs, line, status, stages } from '../../test/samples'
 import { difference, textCheck } from '../../lib/logic/scriptChecks.test'
 
 beforeEach(resetAll)
@@ -152,6 +152,24 @@ describe('the finished script', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Make the script again?' })
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Make it again' }))
     await expect.poll(() => posts(api)[0]?.[1]).toMatchObject({ only_failed: false, source_id: 'abc' })
+  })
+
+  it('keeps the lines where they are while lost speakers are asked for again', async () => {
+    const retry = job({ id: 'r', scope: 'lost_speakers' })
+    const api = await show(
+      {
+        'GET /api/project/status': status({ lines: 2, retry_lines: 1 }),
+        'POST /api/generate_script': () => {
+          api.replies['GET /api/jobs'] = jobs({ active: [retry] })
+          return { status: 'started', job_id: 'r' }
+        },
+      },
+      [few[0]!, { ...few[1]!, fallback: true }],
+    )
+    const box = screen.getByRole('region', { name: 'The lines' })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Ask it again' }))
+    await screen.findByRole('button', { name: 'Stop' })
+    expect(box.isConnected).toBe(true)
   })
 
   it('says when the script is in another language than the book', async () => {

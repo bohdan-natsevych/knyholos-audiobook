@@ -60,6 +60,12 @@ describe('the facts', () => {
     expect([facts().scripted, facts().job?.kind]).toEqual([false, 'script'])
   })
 
+  it('keeps the script while only its lost speakers are asked for', async () => {
+    fakeApi({ ...replies, 'GET /api/jobs': jobsReply({ active: [job({ scope: 'lost_speakers' })] }) })
+    await load()
+    expect(facts().scripted).toBe(true)
+  })
+
   it('another book hides the lines of the old one', async () => {
     fakeApi({
       ...replies,

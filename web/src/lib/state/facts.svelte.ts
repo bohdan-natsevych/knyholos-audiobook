@@ -6,14 +6,13 @@ import { jobs } from './jobs.svelte'
 import { lines } from './lines.svelte'
 import { live } from './live.svelte'
 import { project } from './project.svelte'
-import { scriptChecks } from './scriptChecks.svelte'
 import { voices } from './voices.svelte'
 
 export function facts(): Facts {
   const status = project.status
   const otherBook = !!status?.stages?.other_book
-  const scripted =
-    !!status?.lines && !otherBook && !jobs.active.some(job => job.kind === 'script' && job.id !== scriptChecks.retry)
+  // A job with another scope asks only for lost speakers: the lines stay meanwhile.
+  const scripted = !!status?.lines && !otherBook && !jobs.active.some(job => job.kind === 'script' && job.scope === 'project')
   const parts = live.reply?.parts
   const spoken = lines.all.filter(line => line.has_word)
   const recorded = spoken.filter(line => line.status === 'done').length
