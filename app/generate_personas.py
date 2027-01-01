@@ -150,7 +150,8 @@ def _scan_json_region(text, pos):
                 comma_positions.append(prev_comma)
             _, _, _, child_depth, children = stack.pop()
             stack[-1][3] = max(stack[-1][3], child_depth + 1)
-            stack[-1][4].extend(children)
+            if children:
+                stack[-1][4].append((None, None, 0, children))
             prev_comma = -1
             last_str = None
         elif punct == ":":
@@ -166,7 +167,6 @@ def _scan_json_region(text, pos):
             i = match.end()
             frame[2] = "K" if frame[0] == "{" else "A"
             prev_comma = i - 1
-            last_str = None
         elif match.group("str") is not None:
             if state in ("K0", "K"):
                 frame[2] = ":"
@@ -181,7 +181,7 @@ def _scan_json_region(text, pos):
             if state not in ("V", "A0", "A"):
                 break
             atom_start, atom_end = match.span("atom")
-            if int_limit and atom_end - atom_start > int_limit:
+            if int_limit and atom_end - atom_start - (text[atom_start] == "-") > int_limit:
                 atom = text[atom_start:atom_end]
                 if "." not in atom and "e" not in atom and "E" not in atom:
                     break
@@ -202,7 +202,7 @@ def _decode_candidates(decoder, text, nodes, comma_positions):
     pending = list(reversed(nodes))
     while pending:
         start, end, depth, children = pending.pop()
-        if depth > max_depth:
+        if start is None or depth > max_depth:
             pending.extend(reversed(children))
             continue
         lo = bisect_left(comma_positions, start)

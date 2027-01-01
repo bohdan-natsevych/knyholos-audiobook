@@ -6275,6 +6275,7 @@ class PersonaTests(unittest.TestCase):
             'Note: {"outer": {"inner": "unclosed\n' + json.dumps(expected),
             '{"a": "oops\n<think>{"description": "WRONG"}</think>\n' + json.dumps(expected),
             '{"a": "oops\n<THINK>{"description": "WRONG"}</THINK>\n' + json.dumps(expected),
+            '{"a": "oops\n<think>First ", second {"description": "WRONG"}</think>\n' + json.dumps(expected),
             '{"a": "oops\n{  \n  ' + json.dumps(expected)[1:],
             'Using {description, voice_traits, ref_text} (or {} if empty):\n```json\n' + json.dumps(expected) + '\n```',
             json.dumps(expected) + '\nNote: an empty object is {}.',
@@ -6320,6 +6321,7 @@ class PersonaTests(unittest.TestCase):
             ('{"a": 1 [2], "b": {"c": 3}}', {"c": 3}),
             ('{"a": 1] {"b": 2}', {"b": 2}),
             ('{"a": [1, 2} {"b": 2}', {"b": 2}),
+            ('{"a": [{"b": 1}, 2}', {"b": 1}),
             ('{"a": {"b": 2}, "c": }', {"b": 2}),
             ('{"a": {"b": 2}, "c": 1 : 2}', {"b": 2}),
             ('{"a": {"b": 2}, "c": "x" "y"}', {"b": 2}),
@@ -6363,6 +6365,7 @@ class PersonaTests(unittest.TestCase):
             '<reasoning>Draft: {"description": "WRONG", "ref_text": "bad"}',
             '<reflection>Draft: {"description": "WRONG", "ref_text": "bad"}',
             '{"a": "oops\n<think>{"description": "WRONG", "ref_text": "bad"}',
+            '{"a": "oops\n<think>First ", second {"description": "WRONG"}',
             '{1: 2}',
             '{"a" 1}',
             '{"a": 1 : 2}',
@@ -6375,6 +6378,15 @@ class PersonaTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(generate_personas.extract_json_object(bad))
         self.assertEqual(generate_personas.extract_json_object("{}"), {})
+        int_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+        if int_limit:
+            exact_neg = "-" + "9" * int_limit
+            self.assertEqual(generate_personas.extract_json_object('{"a": ' + exact_neg + "}"), {"a": int(exact_neg)})
+            self.assertIsNone(generate_personas.extract_json_object('{"a": -' + "9" * (int_limit + 1) + "}"))
+            self.assertEqual(
+                generate_personas.extract_json_object('{"a": 0.' + "0" * (int_limit + 200) + "1}"),
+                {"a": 0.0},
+            )
 
     def test_extract_json_object_handles_literal_newlines_and_trailing_commas(self):
         multiline = '{"description": "Male, 40.", "voice_traits": "Male, 40.", "ref_text": "Line one.\nLine two.\tEnd."}'
@@ -6460,6 +6472,8 @@ class PersonaTests(unittest.TestCase):
             ('{"a":x}' * 10000, None),
             ('{"a":[,],"b":' * 4000 + '{"x":1}' + "}" * 4000, {"x": 1}),
             ('{"a":' * 800 + '{"x":[' + "1," * 20000 + '1],"big":' + "9" * 5000 + "}" + "}" * 800, None),
+            ('{"a":' + '[' * 20000 + '{"":1},' * 20000 + '1' + ']' * 20000 + '}', {"": 1}),
+            ('{"a":' + '[{"":1},' * 20000 + '1' + ']' * 20000 + '}', {"": 1}),
             ("<think>" * 10000 + "{}", None),
             ("<think>" * 10000 + "<reflection></reflection>{}", None),
             ("<reasoning>" * 10000 + "{}", None),
