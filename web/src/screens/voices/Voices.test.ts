@@ -1,6 +1,7 @@
 import { fireEvent, screen, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { beforeEach, describe, expect, it } from 'vitest'
+import { voices } from '../../lib/state/voices.svelte'
 import { resetAll } from '../../test/app'
 import { Answer } from '../../test/fakeApi'
 import { config, job, jobs, status, voice } from '../../test/samples'
@@ -158,6 +159,18 @@ describe('the voices of the book', () => {
     await fireEvent.click(within(andan).getByRole('button', { name: 'Same person' }))
     await expect.poll(() => posts(api).length).toBe(2)
     expect(posts(api)[1]).toEqual(['POST /api/save_voice_config', { revision: 'r2', voices: { АНДАН: { alias_of: 'АНГАВ' } } }])
+  })
+
+  it('asks who is the same person once there is a voice to share', async () => {
+    const api = await show([noVoice('АНГАВ', 3, { similar: ['АНДАН'] }), noVoice('АНДАН', 2, { similar: ['АНГАВ'] })])
+    expect(screen.queryByText(/May be the same person as/)).toBeNull()
+    expect(document.querySelector('footer')!.textContent).not.toContain('To check')
+    api.replies['GET /api/voices'] = new Answer(
+      [made('АНГАВ', 3, { similar: ['АНДАН'] }), noVoice('АНДАН', 2, { similar: ['АНГАВ'] })], { 'X-Voices-Revision': 'r2' })
+    await voices.refresh()
+    await tick()
+    expect(article('Андан').textContent).toContain('May be the same person as Ангав.')
+    expect(document.querySelector('footer')!.textContent).toContain('To check: 1')
   })
 
   it('asks before recorded lines take another voice', async () => {

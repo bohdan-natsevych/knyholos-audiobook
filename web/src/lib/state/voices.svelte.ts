@@ -34,8 +34,15 @@ class Voices {
   rows: VoiceRow[] = $derived(project.status?.stages?.other_book ? [] : this.listed)
   // What the screens show of them.
   list: Row[] = $derived(rowsOf(this.rows, lines.all, clip => heard.has(clip)))
-  // Who may be the same person as another speaker, by the speaker that is asked.
-  pairs = $derived(new Map(samePerson(this.list).map(pair => [pair.label, pair.other])))
+  // Who may be the same person as another speaker, by the speaker that is asked. Only once the other one has a voice:
+  // the app takes no alias of a speaker without one.
+  pairs = $derived(
+    new Map(
+      samePerson(this.list)
+        .filter(pair => this.rows.find(voice => voice.name === pair.other)?.has_voice)
+        .map(pair => [pair.label, pair.other]),
+    ),
+  )
 
   async refresh(): Promise<void> {
     const number = ++this.asked
