@@ -2014,15 +2014,25 @@
                 `<option value="${escapeHtml(v.name)}"${v.name === current ? ' selected' : ''}${v.has_voice ? '' : ' disabled'}>${escapeHtml(v.name)}${v.has_voice ? '' : ' (no voice yet)'}</option>`).join('');
         }
 
+        function normalizeClipPath(path) {
+            return String(path || '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^(?:\.\/)+/, '');
+        }
+
+        function isLibraryClip(refAudio, folder, clip) {
+            return !!refAudio && !!clip?.filename && normalizeClipPath(refAudio) === `${folder}/${clip.filename}`;
+        }
+
         // The options of a card's list of clips, for the clip that the card has.
         function clipOptions(refAudio) {
             const uploaded = window._cloneVoicesCache || [], designed = window._designedVoicesCache || [];
-            const isClip = v => !!refAudio && refAudio.includes(v.filename);
-            const group = (label, kind, clips) => clips.length ? `<optgroup label="${label}">${clips.map(v =>
-                `<option value="${kind}:${escapeHtml(v.id)}" ${isClip(v) ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}</optgroup>` : '';
+            const isUploaded = v => isLibraryClip(refAudio, 'clone_voices', v);
+            const isDesigned = v => isLibraryClip(refAudio, 'designed_voices', v);
+            const group = (label, kind, folder, clips) => clips.length ? `<optgroup label="${label}">${clips.map(v =>
+                `<option value="${kind}:${escapeHtml(v.id)}" ${isLibraryClip(refAudio, folder, v) ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}</optgroup>` : '';
             return '<option value="">-- Select voice or enter path manually --</option>'
-                + group('Uploaded Voices', 'clone', uploaded) + group('Designed Voices', 'design', designed)
-                + `<option value="__manual__" ${refAudio && ![...uploaded, ...designed].some(isClip) ? 'selected' : ''}>Custom path...</option>`;
+                + group('Uploaded Voices', 'clone', 'clone_voices', uploaded)
+                + group('Designed Voices', 'design', 'designed_voices', designed)
+                + `<option value="__manual__" ${refAudio && !uploaded.some(isUploaded) && !designed.some(isDesigned) ? 'selected' : ''}>Custom path...</option>`;
         }
 
         // What is wrong with the saved reference clip of a voice: its lines cannot be rendered.
@@ -2035,6 +2045,8 @@
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
             const offered = type => capabilities.voice_types.includes(type);
+            const isUploadedClip = (window._cloneVoicesCache || []).some(v => isLibraryClip(config.ref_audio, 'clone_voices', v));
+            const isLibraryAudio = isUploadedClip || (window._designedVoicesCache || []).some(v => isLibraryClip(config.ref_audio, 'designed_voices', v));
 
             return `
                 <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
@@ -2122,9 +2134,9 @@
                                     </div>
                                     <input type="text" class="form-control ref-text mb-2" placeholder="Reference Text" value="${escapeHtml(config.ref_text || '')}">
                                     <div class="input-group">
-                                        <input type="text" class="form-control ref-audio" placeholder="Path to audio file" value="${escapeHtml(config.ref_audio || '')}" ${config.ref_audio && ((window._cloneVoicesCache || []).some(v => config.ref_audio.includes(v.filename)) || (window._designedVoicesCache || []).some(v => config.ref_audio.includes(v.filename))) ? 'readonly' : ''}>
+                                        <input type="text" class="form-control ref-audio" placeholder="Path to audio file" value="${escapeHtml(config.ref_audio || '')}" ${isLibraryAudio ? 'readonly' : ''}>
                                         <button class="btn btn-sm btn-outline-secondary clone-play-btn" onclick="playCloneVoice(this)" title="Play reference audio" style="display:${config.ref_audio ? 'inline-block' : 'none'}"><i class="fas fa-play"></i></button>
-                                        <button class="btn btn-sm btn-outline-danger clone-delete-btn" onclick="deleteCloneVoice(this)" title="Delete uploaded voice" style="display:${config.ref_audio && (window._cloneVoicesCache || []).some(v => config.ref_audio.includes(v.filename)) ? 'inline-block' : 'none'}"><i class="fas fa-trash"></i></button>
+                                        <button class="btn btn-sm btn-outline-danger clone-delete-btn" onclick="deleteCloneVoice(this)" title="Delete uploaded voice" style="display:${isUploadedClip ? 'inline-block' : 'none'}"><i class="fas fa-trash"></i></button>
                                     </div>
                                 </div>
 
@@ -2884,7 +2896,7 @@
                 showLineError('Review failed', e);
                 return;
             }
-            document.getElementById('clipReviewTitle').textContent = `Review clip: line #${review.id} (${review.speaker || ''})`;
+            document.getElementById('clipReviewTitle').textContent = `Review clip: line #${Number(review.id) + 1} (${review.speaker || ''})`;
             document.getElementById('clipReviewPlayer').innerHTML = review.audio_path ?
                 chunkAudioHtml(review).replace('chunk-audio', 'review-audio').replace('width: 200px', 'width: 100%') : '';
             document.getElementById('clipReviewLine').innerHTML = reviewWordsHtml(review.line);
@@ -3009,7 +3021,7 @@
         // serves an unchanged clip.
         function chunkAudioHtml(chunk) {
             const src = `/${chunk.audio_path}?v=${encodeURIComponent(chunk.clip_version || '')}`;
-            return `<audio class="chunk-audio" controls preload="none" src="${src}" style="width: 200px; height: 30px;" onplay="stopOthers(this)"></audio>`;
+            return `<audio class="chunk-audio" controls preload="none" src="${escapeHtml(src)}" style="width: 200px; height: 30px;" onplay="stopOthers(this)"></audio>`;
         }
 
         // Update only changed rows instead of full redraw; prev is the row's last known chunk
@@ -4483,9 +4495,9 @@
                                     <td><strong>${escapeHtml(v.name)}</strong></td>
                                     <td class="text-muted" style="max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(v.description)}</td>
                                     <td>
-                                        <button class="btn btn-sm btn-outline-primary me-1" onclick='playDesignedVoice(${JSON.stringify(v.filename)})' title="Play"><i class="fas fa-play"></i></button>
-                                        <button class="btn btn-sm btn-outline-secondary me-1" onclick='openDesignedVoiceForEdit(${JSON.stringify(v.id)})' title="Edit"><i class="fas fa-edit"></i></button>
-                                        <button class="btn btn-sm btn-outline-danger" onclick='deleteDesignedVoice(${JSON.stringify(v.id)})' title="Delete"><i class="fas fa-trash"></i></button>
+                                        <button class="btn btn-sm btn-outline-primary me-1" data-filename="${escapeHtml(v.filename)}" onclick="playDesignedVoice(this.dataset.filename)" title="Play"><i class="fas fa-play"></i></button>
+                                        <button class="btn btn-sm btn-outline-secondary me-1" data-id="${escapeHtml(v.id)}" onclick="openDesignedVoiceForEdit(this.dataset.id)" title="Edit"><i class="fas fa-edit"></i></button>
+                                        <button class="btn btn-sm btn-outline-danger" data-id="${escapeHtml(v.id)}" onclick="deleteDesignedVoice(this.dataset.id)" title="Delete"><i class="fas fa-trash"></i></button>
                                     </td>
                                 </tr>
                             `).join('')}
