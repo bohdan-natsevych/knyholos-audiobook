@@ -192,13 +192,46 @@ def salvage_json_entries(json_text):
     return entries if entries else None
 
 
-_BLANK_LINES = re.compile(r'\n\s*\n')     # between two blocks of the book
+_BLANK_LINES = re.compile(r'\r?\n(?:[^\S\r\n]*\r?\n)+')     # between two blocks of the book
+_LINE_BREAK = re.compile(r'\r?\n')
+_SENTENCE_CLOSERS = r'''["'”’“‘»›」』)\]}]'''
+_SENTENCE_END_NL = re.compile(rf'[.!?…]{_SENTENCE_CLOSERS}*([^\S\r\n]*\r?\n\s*)')
+_SENTENCE_END_WS = re.compile(rf'[.!?…]{_SENTENCE_CLOSERS}*(\s+)')
+
+
+def _split_lines(text):
+    """Yield (separator, line) pairs for single line breaks, keeping exact surrounding whitespace."""
+    pos, sep = 0, ""
+    for m in itertools.chain(_LINE_BREAK.finditer(text), (None,)):
+        raw = text[pos:m.start()] if m else text[pos:]
+        piece = raw.strip()
+        if piece:
+            lead = len(raw) - len(raw.lstrip())
+            yield sep + raw[:lead], piece
+            sep = raw[lead + len(piece):] + (m.group() if m else "")
+        elif m:
+            sep += raw + m.group()
+        if m:
+            pos = m.end()
+
+
+def _block_units(para, max_size):
+    """Split a long block at line breaks first; split a line into sentences only if it still exceeds max_size."""
+    for sep, line in _split_lines(para):
+        if len(line) <= max_size:
+            yield sep, line
+            continue
+        pos = 0
+        for m in _SENTENCE_END_WS.finditer(line):
+            yield sep, line[pos:m.start(1)]
+            sep, pos = m.group(1), m.end(1)
+        yield sep, line[pos:]
 
 
 def split_into_chunks(text, max_size):
-    """Split text into chunks of at most max_size characters at paragraph/sentence boundaries. A block without
-    blank lines that is longer is split between sentences and keeps its own whitespace: single line breaks can be
-    the book's paragraphs. Only a sentence longer than max_size makes a longer chunk."""
+    """Split text into chunks of at most max_size characters at paragraph/line/sentence boundaries. A block without
+    blank lines that is longer is split between lines first, and only a line longer than max_size is split between
+    sentences, keeping its own whitespace. Only a sentence longer than max_size makes a longer chunk."""
     paragraphs = _BLANK_LINES.split(text)
 
     chunks = []
@@ -215,15 +248,12 @@ def split_into_chunks(text, max_size):
                 current_chunk = ""
 
             if len(para) > max_size:
-                # The sentences, and at the odd places the whitespace between them.
-                parts = re.split(r'((?<=[.!?])\s+)', para)
-                for space, sentence in zip(["", *parts[1::2]], parts[::2]):
-                    if len(current_chunk) + len(space) + len(sentence) > max_size:
-                        if current_chunk:
-                            chunks.append(current_chunk.strip())
-                        current_chunk = sentence
+                for space, unit in _block_units(para, max_size):
+                    if current_chunk and len(current_chunk) + len(space) + len(unit) > max_size:
+                        chunks.append(current_chunk.strip())
+                        current_chunk = unit
                     else:
-                        current_chunk += space + sentence if current_chunk else sentence
+                        current_chunk += space + unit if current_chunk else unit
             else:
                 current_chunk = para
         else:
@@ -474,13 +504,14 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
 
 
 def split_in_half(text):
-    """Two parts of `text` of about equal size, split between blank-line paragraphs or else
-    between sentences; None if it is a single sentence."""
+    """Two parts of `text` of about equal size, split at blank lines, sentence-ending line breaks,
+    any line break, or sentence boundaries; None if it is a single sentence with no line breaks."""
     text = text.strip()
-    for separator in (r'\n\s*\n', r'(?<=[.!?…])\s+'):
-        cut = min(re.finditer(separator, text), key=lambda m: abs(m.start() - (len(text) - m.end())), default=None)
+    for pattern, group in ((_BLANK_LINES, 0), (_SENTENCE_END_NL, 1), (_LINE_BREAK, 0), (_SENTENCE_END_WS, 1)):
+        cut = min(pattern.finditer(text),
+                  key=lambda m: abs(m.start(group) - (len(text) - m.end(group))), default=None)
         if cut:
-            return text[:cut.start()], text[cut.end():].strip()
+            return text[:cut.start(group)].rstrip(), text[cut.end(group):].lstrip()
     return None
 
 
