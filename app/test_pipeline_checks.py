@@ -20055,7 +20055,8 @@ class VoiceDescriptionTests(ProjectAppCase):
         self.assertEqual(command, ["--describe", "--advanced", "--batch-size", "40"])
         self.assertEqual((reply["status"], reply["backup"], self.models.planned[-1]), ("started", None, ("text",)))
         command, reply = self.describe(again=True, speakers=["A"])
-        self.assertEqual(command, ["--describe", "--anew", "--advanced", "--batch-size", "40", "--speakers", "A"])
+        self.assertEqual(command, ["--describe", "--anew", "--backup", reply["backup"], "--advanced", "--batch-size", "40",
+                                   "--speakers", "A"])
         self.assertEqual({r["name"]: r["reason"] for r in project_store.list_revisions(self.root)},
                          {reply["backup"]: "before the voices were described again"})
         config_store.save(self.config, {"generation": {"persona_from_all_lines": False}})
@@ -20958,6 +20959,23 @@ class PersonaStageTests(ProjectAppCase):
                 self.assertEqual((self.entries()["BORIS"]["description"], self.entries()["ANNA"]["description"]),
                                  (mine, "The voice of ANNA."))
                 self.assertIn("The text of BORIS was edited during this run and stays.", run.output)
+
+    def test_an_edit_before_the_process_starts_stays(self):
+        """The text model opens for minutes before the process of Describe again reads the texts."""
+        self.describe()
+        self.save("asked")
+        self.user_writes("BORIS")
+        self.descriptions = {"ANNA": "Another.", "BORIS": "New."}
+        run = self.describe("--anew", "--backup", "asked")
+        self.assertEqual(run.code, 0, run.output)
+        self.assertEqual((self.entries()["BORIS"]["description"], self.entries()["ANNA"]["description"]), ("Mine.", "Another."))
+        self.assertIn("The text of BORIS was edited during this run and stays.", run.output)
+        run = self.describe("--anew", "--backup", "gone")
+        self.assertEqual((run.code, run.llm, self.entries()["BORIS"]["description"]), (1, [], "Mine."), run.output)
+        with open(self.path(voice_descriptions.FILE), "w") as f:
+            f.write("{")        # no backup has a damaged file
+        run = self.describe("--anew", "--backup", "asked")
+        self.assertEqual((run.code, run.llm), (1, []), run.output)
 
     def test_the_narrator_has_the_text_of_the_settings(self):
         self.settings(narrator_voice_description="Warm and slow.")

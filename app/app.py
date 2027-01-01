@@ -2126,6 +2126,8 @@ async def describe_voices(background_tasks: BackgroundTasks, request: DescribeVo
     command = [sys.executable, "-u", "generate_personas.py", "--describe"]
     if request.again:
         command.append("--anew")
+        if backup:
+            command.extend(["--backup", backup])
     if generation.persona_from_all_lines:
         command.extend(["--advanced", "--batch-size", str(generation.persona_batch_size)])
     if request.speakers:

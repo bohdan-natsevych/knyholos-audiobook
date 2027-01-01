@@ -16,6 +16,7 @@ import soundfile as sf
 import config_store
 import persona_prompts
 import persona_stages
+import project_store
 import routing
 import voice_assets
 import voice_descriptions
@@ -941,8 +942,11 @@ def describe_speakers(root, config, args, lines, lines_current, samples, narrato
 
     named = {s.strip() for s in args.speakers.split(",") if s.strip()}
     speakers = [s for s in samples if (not named or s in named) and not aliased(s)]
-    # What the user writes during the run differs from this.
+    # CLAUDE CODE: What the user writes during the run differs from this. The text model opens for minutes between the
+    # request and this process, so a run that replaces texts compares with the backup that the request made.
     before = read_or_exit(voice_descriptions.read, root)
+    if args.backup:
+        before = read_or_exit(voice_descriptions.read, read_or_exit(project_store.saved_files, root, args.backup))
     if narration["mode"] == "single":
         speakers = [s for s in speakers if persona_stages.given_description(s, config, narration)]
     else:
@@ -1222,6 +1226,9 @@ def main():
                              "with the LLM; no voice is made")
     parser.add_argument("--anew", action="store_true",
                         help="With --describe: describe also the speakers that have a description")
+    parser.add_argument("--backup", default="",
+                        help="With --anew: the saved project that was made when the run was asked for; a description "
+                             "that is another one than there was edited since and stays")
     args = parser.parse_args()
     voice_flags = [name for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only"),
                                            (args.design_only, "--design-only"), (args.new_only, "--new-only"),
@@ -1231,6 +1238,9 @@ def main():
         sys.exit(1)
     if args.anew and not args.describe:
         print("Error: --anew needs --describe.")
+        sys.exit(1)
+    if args.backup and not args.anew:
+        print("Error: --backup needs --anew.")
         sys.exit(1)
     partial = [name for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only"),
                                        (args.design_only, "--design-only")) if flag]

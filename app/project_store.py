@@ -164,6 +164,11 @@ def _revision_folder(data_dir, name):
     return os.path.join(data_dir, REVISIONS_DIR, name)
 
 
+def saved_files(data_dir: str, name: str) -> str:
+    """The folder with the files of the revision, each at its path in the data root. FileNotFoundError without it."""
+    return os.path.join(_revision_folder(data_dir, name), "files")
+
+
 def _working_clips(data_dir):
     """Every WAV in voicelines/: Open deletes those the revision lacks, so a backup must
     hold them all."""
