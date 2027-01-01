@@ -1047,7 +1047,19 @@ def run_process(command: List[str], job: jobs.Job, after=None, check=None, befor
     return outputs
 
 
-def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log_prefix: str = "") -> int:
+_SUBPROCESS_KILL_TIMEOUT = 5.0
+_SUBPROCESS_DRAIN_TIMEOUT = 0.5
+_SUBPROCESS_READER_JOIN_TIMEOUT = 1.0
+
+
+def _stream_subprocess_to_logs(
+    command: List[str],
+    cwd: str,
+    log,
+    cancelled,
+    log_prefix: str = "",
+    kill_timeout: float = _SUBPROCESS_KILL_TIMEOUT,
+) -> int:
     """Run a subprocess and call log(line) for each line of its merged stdout/stderr. It is stopped when
     cancelled() is true, and when log raises, which this raises too.
 
@@ -1078,16 +1090,59 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log
         try:
             for line in stream:
                 q.put(line)
+        except (OSError, ValueError):
+            pass
         finally:
             q.put(None)
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
 
     reader = threading.Thread(target=_reader, args=(process.stdout, log_queue), daemon=True)
     reader.start()
 
+    terminated_at = None
+    killed = False
+    exited_at = None
+
+    def _terminate_once():
+        nonlocal terminated_at
+        if terminated_at is None:
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.terminate()
+            terminated_at = time.monotonic()
+
+    def _kill_once():
+        nonlocal killed
+        if not killed:
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+            killed = True
+
+    def _wait_stopped():
+        if process.poll() is None and not killed:
+            remaining = max(0.0, kill_timeout - (time.monotonic() - terminated_at))
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                _kill_once()
+        if process.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=max(_SUBPROCESS_KILL_TIMEOUT, kill_timeout))
+
     try:
         while True:
             if cancelled():
-                process.terminate()
+                if terminated_at is None:
+                    _terminate_once()
+                elif not killed and time.monotonic() - terminated_at >= kill_timeout:
+                    _kill_once()
+            if process.poll() is not None and reader.is_alive():
+                if exited_at is None:
+                    exited_at = time.monotonic()
+                elif time.monotonic() - exited_at >= _SUBPROCESS_DRAIN_TIMEOUT:
+                    break
             try:
                 line = log_queue.get(timeout=0.05)
             except queue.Empty:
@@ -1097,15 +1152,28 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, log, cancelled, log
             log_line = line.strip()
             if log_line:
                 log(f"{log_prefix}{log_line}")
-    except Exception:
+    except BaseException:
         # CLAUDE CODE: The task ends here (its log cannot be written), so its process must
         # not go on changing the project's files.
-        process.terminate()
+        _terminate_once()
         raise
     finally:
-        reader.join()
-        process.stdout.close()
-        process.wait()
+        if terminated_at is not None:
+            _wait_stopped()
+        else:
+            while process.poll() is None:
+                if cancelled():
+                    _terminate_once()
+                    _wait_stopped()
+                    break
+                try:
+                    process.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
+        reader.join(timeout=_SUBPROCESS_READER_JOIN_TIMEOUT)
+        if not reader.is_alive():
+            with contextlib.suppress(OSError, ValueError):
+                process.stdout.close()
     return process.returncode
 
 

@@ -6350,6 +6350,717 @@ class TaskLogTests(unittest.TestCase):
                     self.assertEqual((job.state, job.error), (state, error) if step == "done" else (
                         "failed", error if name == "raised" else "the step failed"))
 
+    def test_stream_subprocess_kill_timeout_default(self):
+        import app as app_module
+        sig = inspect.signature(app_module._stream_subprocess_to_logs)
+        self.assertIn("kill_timeout", sig.parameters)
+        self.assertEqual(sig.parameters["kill_timeout"].default, 5.0)
+
+    def test_cancelled_subprocess_graceful_sigterm_calls_terminate_once_without_kill(self):
+        import gc
+        import app as app_module
+        cancel, logs = threading.Event(), []
+        terminate_calls, kill_calls = [], []
+        real_terminate, real_kill = subprocess.Popen.terminate, subprocess.Popen.kill
+
+        def spy_terminate(proc):
+            terminate_calls.append(time.monotonic())
+            return real_terminate(proc)
+
+        def spy_kill(proc):
+            kill_calls.append(time.monotonic())
+            return real_kill(proc)
+
+        def on_log(line):
+            logs.append(line)
+            if line == "ready":
+                cancel.set()
+
+        child = [sys.executable, "-u", "-c", "import time; print('ready', flush=True); time.sleep(5)"]
+        started = time.monotonic()
+        with mock.patch.object(subprocess.Popen, "terminate", spy_terminate), \
+                mock.patch.object(subprocess.Popen, "kill", spy_kill):
+            rc = app_module._stream_subprocess_to_logs(
+                child, paths.APP_DIR, on_log, cancel.is_set, kill_timeout=2.0)
+        elapsed = time.monotonic() - started
+        gc.collect()
+        self.assertEqual(logs, ["ready"])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(terminate_calls), 1)
+        self.assertEqual(len(kill_calls), 0)
+        self.assertLess(elapsed, 2.5)
+
+    def test_cancelled_subprocess_escalates_to_kill_when_sigterm_ignored(self):
+        import gc
+        import app as app_module
+
+        if os.name != "nt" and hasattr(signal, "SIGKILL"):
+            cases = (
+                ("silent", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                           "print('ready', flush=True); time.sleep(5)"),
+                ("noisy", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                          "print('ready', flush=True); end = time.monotonic() + 5\n"
+                          "while time.monotonic() < end:\n print('tick', flush=True); time.sleep(0.02)"),
+            )
+            for name, code in cases:
+                with self.subTest(name):
+                    cancel, logs = threading.Event(), []
+                    terminate_calls, kill_calls = [], []
+                    real_terminate, real_kill = subprocess.Popen.terminate, subprocess.Popen.kill
+
+                    def spy_terminate(proc):
+                        terminate_calls.append(time.monotonic())
+                        return real_terminate(proc)
+
+                    def spy_kill(proc):
+                        kill_calls.append(time.monotonic())
+                        return real_kill(proc)
+
+                    def on_log(line):
+                        logs.append(line)
+                        if line == "ready":
+                            cancel.set()
+
+                    started = time.monotonic()
+                    with mock.patch.object(subprocess.Popen, "terminate", spy_terminate), \
+                            mock.patch.object(subprocess.Popen, "kill", spy_kill):
+                        rc = app_module._stream_subprocess_to_logs(
+                            [sys.executable, "-u", "-c", code],
+                            paths.APP_DIR, on_log, cancel.is_set, kill_timeout=0.15)
+                    elapsed = time.monotonic() - started
+                    gc.collect()
+                    self.assertEqual(rc, -signal.SIGKILL)
+                    self.assertEqual(len(terminate_calls), 1)
+                    self.assertEqual(len(kill_calls), 1)
+                    self.assertGreaterEqual(kill_calls[0] - terminate_calls[0], 0.12)
+                    self.assertLess(elapsed, 2.5)
+                    self.assertEqual(logs[0], "ready")
+
+        with self.subTest("mock_escalation"):
+            now = [100.0]
+            stopped = threading.Event()
+
+            class FakeStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    stopped.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = FakeStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+                    stopped.set()
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                    return self.returncode
+
+            proc = FakeProc()
+            cancel_checks = [0]
+
+            def cancelled():
+                cancel_checks[0] += 1
+                if cancel_checks[0] >= 3:
+                    now[0] = 105.0
+                return True
+
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(app_module.time, "monotonic", side_effect=lambda: now[0]):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, cancelled, kill_timeout=2.0)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-9, 1, 1, True))
+
+    def test_log_error_escalates_to_kill_when_sigterm_ignored(self):
+        import gc
+        import app as app_module
+
+        if os.name != "nt" and hasattr(signal, "SIGKILL"):
+            terminate_calls, kill_calls = [], []
+            real_terminate, real_kill = subprocess.Popen.terminate, subprocess.Popen.kill
+
+            def spy_terminate(proc):
+                terminate_calls.append(time.monotonic())
+                return real_terminate(proc)
+
+            def spy_kill(proc):
+                kill_calls.append(time.monotonic())
+                return real_kill(proc)
+
+            def failing_log(line):
+                if line == "first":
+                    raise OSError(28, "No space left on device")
+
+            child = [sys.executable, "-u", "-c",
+                     "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                     "print('first', flush=True); time.sleep(5)"]
+            started = time.monotonic()
+            with mock.patch.object(subprocess.Popen, "terminate", spy_terminate), \
+                    mock.patch.object(subprocess.Popen, "kill", spy_kill):
+                with self.assertRaises(OSError) as caught:
+                    app_module._stream_subprocess_to_logs(
+                        child, paths.APP_DIR, failing_log, lambda: False, kill_timeout=0.15)
+            elapsed = time.monotonic() - started
+            gc.collect()
+            self.assertIn("No space left", str(caught.exception))
+            self.assertEqual(len(terminate_calls), 1)
+            self.assertEqual(len(kill_calls), 1)
+            self.assertLess(elapsed, 2.5)
+
+        with self.subTest("mock_log_error_after_cancel_keeps_single_terminate"):
+            stopped = threading.Event()
+
+            class FakeStream:
+                def __init__(self):
+                    self.closed = False
+                    self._emitted = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    if not self._emitted:
+                        self._emitted = True
+                        return "boom\n"
+                    stopped.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = FakeStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.wait_timeouts = []
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+                    stopped.set()
+
+                def wait(self, timeout=None):
+                    self.wait_timeouts.append(timeout)
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                    return self.returncode
+
+            proc = FakeProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                with self.assertRaises(RuntimeError):
+                    app_module._stream_subprocess_to_logs(
+                        ["x"], paths.APP_DIR, lambda _line: (_ for _ in ()).throw(RuntimeError("log failed")),
+                        lambda: True, kill_timeout=0.1)
+            self.assertEqual((proc.terminate_count, proc.kill_count, proc.stdout.closed), (1, 1, True))
+            self.assertTrue(proc.wait_timeouts and proc.wait_timeouts[0] <= 0.1)
+
+    def test_subprocess_returns_when_grandchild_holds_stdout_open(self):
+        import gc
+        import app as app_module
+
+        def kill_pid(pid):
+            if pid is None:
+                return
+            sig = signal.SIGKILL if hasattr(signal, "SIGKILL") else signal.SIGTERM
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+
+        def run_grandchild_case(child_code, cancel_on_gc, expected_rc):
+            cancel, logs = threading.Event(), []
+            grandchild_pid = [None]
+
+            def on_log(line):
+                logs.append(line)
+                if line.startswith("GC="):
+                    grandchild_pid[0] = int(line.split("=", 1)[1])
+                    self.addCleanup(kill_pid, grandchild_pid[0])
+                    if cancel_on_gc:
+                        cancel.set()
+
+            started = time.monotonic()
+            rc = app_module._stream_subprocess_to_logs(
+                [sys.executable, "-u", "-c", child_code],
+                paths.APP_DIR, on_log, cancel.is_set, kill_timeout=0.15)
+            elapsed = time.monotonic() - started
+            gc.collect()
+            self.assertIsNotNone(grandchild_pid[0], logs)
+            if callable(expected_rc):
+                self.assertTrue(expected_rc(rc), (rc, logs))
+            else:
+                self.assertEqual(rc, expected_rc, logs)
+            self.assertLess(elapsed, 3.5, f"hung waiting on grandchild stdout ({elapsed:.2f}s)")
+
+        with self.subTest("normal_exit_silent_grandchild"):
+            code = (
+                "import subprocess, sys; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)']); "
+                "print(f'GC={gc.pid}', flush=True)"
+            )
+            run_grandchild_case(code, False, 0)
+
+        if os.name != "nt" and hasattr(signal, "SIGKILL"):
+            with self.subTest("cancelled_sigterm_ignored_silent_grandchild"):
+                code = (
+                    "import signal, subprocess, sys, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)']); "
+                    "print(f'GC={gc.pid}', flush=True); time.sleep(6)"
+                )
+                run_grandchild_case(code, True, -signal.SIGKILL)
+
+            with self.subTest("cancelled_noisy_grandchild"):
+                code = (
+                    "import subprocess, sys, time; "
+                    "gc_code = 'import time; end = time.monotonic() + 6\\n"
+                    "while time.monotonic() < end:\\n print(\"noise\", flush=True); time.sleep(0.02)'; "
+                    "gc = subprocess.Popen([sys.executable, '-u', '-c', gc_code]); "
+                    "print(f'GC={gc.pid}', flush=True); time.sleep(6)"
+                )
+                run_grandchild_case(code, True, lambda rc: rc != 0)
+
+    def test_subprocess_cancel_race_oserror_and_closed_stdout_cleanup(self):
+        import app as app_module
+
+        class ScriptedStream:
+            def __init__(self, items=(), error=None):
+                self._items = list(items)
+                self._error = error
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._items:
+                    return self._items.pop(0)
+                if self._error is not None:
+                    err, self._error = self._error, None
+                    raise err
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+
+        with self.subTest("terminate_raises_process_lookup"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+                    self.returncode = 0
+                    raise ProcessLookupError("already exited")
+
+                def kill(self):
+                    self.kill_count += 1
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc = FakeProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.1)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (0, 1, 0, True))
+
+        with self.subTest("kill_raises_oserror_and_post_kill_wait_timeout"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.wait_calls = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    raise PermissionError("access denied")
+
+                def wait(self, timeout=None):
+                    self.wait_calls += 1
+                    raise subprocess.TimeoutExpired(["x"], timeout or 0)
+
+            proc = FakeProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.05)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (None, 1, 1, True))
+            self.assertGreaterEqual(proc.wait_calls, 2)
+
+        with self.subTest("already_exited_when_cancelled"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream(["done\n"])
+                    self.returncode = 0
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc, logs = FakeProc(), []
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, logs.append, lambda: True, kill_timeout=0.05)
+            self.assertEqual((rc, logs, proc.terminate_count, proc.kill_count, proc.stdout.closed),
+                             (0, ["done"], 0, 0, True))
+
+        with self.subTest("closed_stdout_then_cancelled_in_finally"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                    return self.returncode
+
+            proc = FakeProc()
+            checks = [0]
+
+            def late_cancel():
+                checks[0] += 1
+                return checks[0] >= 3
+
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, late_cancel, kill_timeout=0.05)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-9, 1, 1, True))
+
+        with self.subTest("closed_stdout_normal_delayed_exit"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.wait_calls = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+
+                def wait(self, timeout=None):
+                    self.wait_calls += 1
+                    if self.wait_calls == 1:
+                        raise subprocess.TimeoutExpired(["x"], timeout or 0)
+                    self.returncode = 0
+                    return 0
+
+            proc = FakeProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: False, kill_timeout=0.05)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (0, 0, 0, True))
+            self.assertEqual(proc.wait_calls, 2)
+
+        with self.subTest("reader_stream_value_error_suppressed"):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = ScriptedStream(["ok\n"], error=ValueError("I/O operation on closed file"))
+                    self.returncode = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc, logs, thread_errors = FakeProc(), [], []
+            prev_hook = threading.excepthook
+            threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+            try:
+                with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                    rc = app_module._stream_subprocess_to_logs(
+                        ["x"], paths.APP_DIR, logs.append, lambda: False, kill_timeout=0.05)
+            finally:
+                threading.excepthook = prev_hook
+            self.assertEqual((rc, logs, thread_errors, proc.stdout.closed), (0, ["ok"], [], True))
+
+        with self.subTest("reader_closes_stream_after_late_grandchild_eof"):
+            release_gc = threading.Event()
+            stream_closed = threading.Event()
+
+            class LateEofStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    release_gc.wait(timeout=5.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+                    stream_closed.set()
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = LateEofStream()
+                    self.returncode = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc = FakeProc()
+            self.addCleanup(release_gc.set)
+            with mock.patch.object(app_module, "_SUBPROCESS_DRAIN_TIMEOUT", 0.05), \
+                    mock.patch.object(app_module, "_SUBPROCESS_READER_JOIN_TIMEOUT", 0.05), \
+                    mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: False, kill_timeout=0.05)
+            self.assertEqual(rc, 0)
+            self.assertFalse(proc.stdout.closed)
+            release_gc.set()
+            self.assertTrue(stream_closed.wait(timeout=2.0))
+            self.assertTrue(proc.stdout.closed)
+
+        with self.subTest("kill_called_once_even_while_process_exiting_slowly"):
+            done = threading.Event()
+            now = [100.0]
+
+            class SlowExitStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    done.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = SlowExitStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.cancel_ticks = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+
+                def wait(self, timeout=None):
+                    self.returncode = -9
+                    return self.returncode
+
+            proc = FakeProc()
+
+            def cancelled():
+                proc.cancel_ticks += 1
+                if proc.cancel_ticks == 2:
+                    now[0] = 105.0
+                elif proc.cancel_ticks >= 5:
+                    proc.returncode = -9
+                    done.set()
+                return True
+
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(app_module.time, "monotonic", side_effect=lambda: now[0]):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, cancelled, kill_timeout=1.0)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-9, 1, 1, True))
+
+        with self.subTest("kill_skipped_when_child_exits_before_grace_expires"):
+            release = threading.Event()
+            now = [100.0]
+
+            class HeldStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    release.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = HeldStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+                    self.ticks = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+
+                def kill(self):
+                    self.kill_count += 1
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            proc = FakeProc()
+
+            def cancelled():
+                proc.ticks += 1
+                if proc.ticks == 2:
+                    now[0] = 105.0
+                    proc.returncode = -15
+                elif proc.ticks >= 3:
+                    release.set()
+                return True
+
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(app_module.time, "monotonic", side_effect=lambda: now[0]):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, cancelled, kill_timeout=1.0)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-15, 1, 0, True))
+
+        with self.subTest("kill_timeout_zero_still_gives_terminate_one_chance"):
+            exited = threading.Event()
+
+            class AsyncTerminateStream:
+                def __init__(self):
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    exited.wait(timeout=2.0)
+                    raise StopIteration
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = AsyncTerminateStream()
+                    self.returncode = None
+                    self.terminate_count = 0
+                    self.kill_count = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminate_count += 1
+                    def _finish():
+                        time.sleep(0.01)
+                        self.returncode = -15
+                        exited.set()
+                    threading.Thread(target=_finish, daemon=True).start()
+
+                def kill(self):
+                    self.kill_count += 1
+                    self.returncode = -9
+                    exited.set()
+
+                def wait(self, timeout=None):
+                    exited.wait(timeout=timeout)
+                    return self.returncode
+
+            proc = FakeProc()
+            with mock.patch.object(app_module.subprocess, "Popen", return_value=proc):
+                rc = app_module._stream_subprocess_to_logs(
+                    ["x"], paths.APP_DIR, lambda _line: None, lambda: True, kill_timeout=0.0)
+            self.assertEqual((rc, proc.terminate_count, proc.kill_count, proc.stdout.closed), (-15, 1, 0, True))
+
 
 class JobTests(unittest.TestCase):
     def setUp(self):
@@ -6459,6 +7170,95 @@ class JobTests(unittest.TestCase):
             last = self.jobs.reserve("line", "last")
         self.assertEqual([self.jobs.get(job.id) for job in (merge, running, *lines, last)],
                          [merge, running, None, None, lines[2], last])
+
+    def test_wait_for_stage_ignores_invalid_pids(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        path = os.path.join(root, jobs.STAGE_RUN_FILE)
+        for bad_pid in (0, -1, -42, True, False, "123", 1.5, None, "__missing__"):
+            with self.subTest(pid=bad_pid):
+                payload = {"kind": "script", "exit_code": None}
+                if bad_pid != "__missing__":
+                    payload["pid"] = bad_pid
+                utils.atomic_json_write(payload, path)
+                cancel = threading.Event()
+                cancel.set()
+                with mock.patch.object(jobs, "running_stage", side_effect=["script", "script", None]), \
+                        mock.patch.object(jobs.time, "sleep"), \
+                        mock.patch.object(jobs.os, "kill") as mock_kill:
+                    exit_code = jobs.wait_for_stage(root, cancel)
+                self.assertIsNone(exit_code)
+                mock_kill.assert_not_called()
+
+    def test_wait_for_stage_signals_valid_positive_pid_once_and_handles_oserror(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        path = os.path.join(root, jobs.STAGE_RUN_FILE)
+
+        with self.subTest("valid_pid_called_once"):
+            utils.atomic_json_write({"kind": "script", "pid": 42424, "exit_code": 0}, path)
+            cancel = threading.Event()
+            cancel.set()
+            with mock.patch.object(jobs, "running_stage", side_effect=["script", "script", "script", None]), \
+                    mock.patch.object(jobs.time, "sleep"), \
+                    mock.patch.object(jobs.os, "kill") as mock_kill:
+                exit_code = jobs.wait_for_stage(root, cancel)
+            self.assertEqual(exit_code, 0)
+            mock_kill.assert_called_once_with(42424, signal.SIGTERM)
+
+        with self.subTest("delayed_valid_pid"):
+            utils.atomic_json_write({"kind": "script", "pid": None, "exit_code": None}, path)
+            cancel = threading.Event()
+            cancel.set()
+            ticks = [0]
+
+            def stage_state(_data_dir):
+                ticks[0] += 1
+                if ticks[0] == 2:
+                    utils.atomic_json_write({"kind": "script", "pid": 54321, "exit_code": None}, path)
+                return "script" if ticks[0] <= 3 else None
+
+            with mock.patch.object(jobs, "running_stage", side_effect=stage_state), \
+                    mock.patch.object(jobs.time, "sleep"), \
+                    mock.patch.object(jobs.os, "kill") as mock_kill:
+                exit_code = jobs.wait_for_stage(root, cancel)
+            self.assertIsNone(exit_code)
+            mock_kill.assert_called_once_with(54321, signal.SIGTERM)
+
+        with self.subTest("oserror_suppressed"):
+            utils.atomic_json_write({"kind": "script", "pid": 42424, "exit_code": None}, path)
+            cancel = threading.Event()
+            cancel.set()
+            with mock.patch.object(jobs, "running_stage", side_effect=["script", None]), \
+                    mock.patch.object(jobs.time, "sleep"), \
+                    mock.patch.object(jobs.os, "kill", side_effect=ProcessLookupError) as mock_kill:
+                exit_code = jobs.wait_for_stage(root, cancel)
+            self.assertIsNone(exit_code)
+            mock_kill.assert_called_once_with(42424, signal.SIGTERM)
+
+        with self.subTest("not_cancelled"):
+            utils.atomic_json_write({"kind": "script", "pid": 42424, "exit_code": 0}, path)
+            cancel = threading.Event()
+            with mock.patch.object(jobs, "running_stage", side_effect=["script", None]), \
+                    mock.patch.object(jobs.time, "sleep"), \
+                    mock.patch.object(jobs.os, "kill") as mock_kill:
+                exit_code = jobs.wait_for_stage(root, cancel)
+            self.assertEqual(exit_code, 0)
+            mock_kill.assert_not_called()
+
+    def test_stage_pid_rejects_invalid_pids(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        path = os.path.join(root, jobs.STAGE_RUN_FILE)
+        with mock.patch.object(jobs, "running_stage", return_value="persona"):
+            for bad_pid in (0, -1, -42, True, False, "123", 1.5, None):
+                with self.subTest(pid=bad_pid):
+                    utils.atomic_json_write({"kind": "persona", "pid": bad_pid, "exit_code": None}, path)
+                    self.assertIsNone(jobs.stage_pid(root, "persona"))
+            utils.atomic_json_write({"kind": "persona", "pid": 42424, "exit_code": None}, path)
+            self.assertEqual(jobs.stage_pid(root, "persona"), 42424)
+            utils.atomic_json_write({"kind": "persona", "pid": 42424, "exit_code": 0}, path)
+            self.assertIsNone(jobs.stage_pid(root, "persona"))
 
 
 class EpubTextTests(unittest.TestCase):
