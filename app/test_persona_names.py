@@ -10,7 +10,7 @@ from unittest import mock
 
 import speaker_names
 from persona_stages import same_spelling_aliases
-from speaker_names import name_matches, normalize_speaker_name, same_spelling, similar_speakers
+from speaker_names import NARRATOR_LABELS, label_text, name_matches, normalize_speaker_name, same_spelling, similar_speakers
 
 
 class PersonaNameTests(unittest.TestCase):
@@ -88,3 +88,24 @@ class PersonaNameTests(unittest.TestCase):
         names = ["ОРЛОВ", "Я", "ЁЖ", "I", "KRRJ-1211", "???", "!!!"]
         self.assertEqual(len({normalize_speaker_name(name) for name in names} - {""}), len(names))
         self.assertEqual(name_matches("???", names[-2:]), ["???"])
+
+    def test_label_text_strips_invisible_characters(self):
+        for ch in ("\u00ad", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"):
+            with self.subTest(char=f"U+{ord(ch):04X}"):
+                self.assertEqual(label_text(f"ЕКАТЕ{ch}РИНА"), "ЕКАТЕРИНА")
+                self.assertEqual(label_text(f"{ch}ЕКАТЕРИНА{ch}"), "ЕКАТЕРИНА")
+                self.assertEqual(label_text(f"NARRATOR{ch}"), "NARRATOR")
+                self.assertIn(label_text(f"NARRATOR{ch}"), NARRATOR_LABELS)
+                self.assertEqual(label_text(ch), "")
+        self.assertEqual(label_text("  **ЕКАТЕ\u00adРИ\u200bНА**\ufeff  "), "ЕКАТЕРИНА")
+        self.assertEqual(label_text("OLD\u2060_\u200bMAN"), "OLD MAN")
+        self.assertEqual(label_text("\u00ad\u200b\u200c\u200d\u2060\ufeff"), "")
+        self.assertEqual(label_text("***\u200b\ufeff***"), "")
+        self.assertEqual(label_text(None), "")
+
+    def test_invisible_characters_do_not_hide_narrator_or_punctuation_labels(self):
+        names = ["NARRATOR\ufeff", "NARR\u00adATOR", "NARRATION\u200b", "NARRATIVE\u2060", "NARRATOR (OLD)"]
+        self.assertEqual(similar_speakers(names), {})
+        self.assertEqual(normalize_speaker_name("???\ufeff"), "???")
+        self.assertEqual(same_spelling("???", ["???\ufeff"]), ["???\ufeff"])
+        self.assertEqual(normalize_speaker_name("\u200b\ufeff"), "")

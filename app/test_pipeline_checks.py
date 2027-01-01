@@ -79,6 +79,7 @@ import routing
 import speaker_checks
 import spoken_forms
 import server_process
+import speaker_names
 import stage_plan
 import stage_runner
 import text_integrity
@@ -2402,6 +2403,82 @@ class ScriptGenerationTests(unittest.TestCase):
                                                "replaces": ["`Старуха`"]}])
         self.assertEqual((entry["label"], entry["also_called"], entry["replaces"]),
                          ("ГРАФИНЯ", ["графиня ***"], ["СТАРУХА"]))
+
+    def test_labels_are_written_without_invisible_characters(self):
+        book = "Alpha one goes here. Beta two. Gamma three. Delta four. Epsilon five."
+
+        def reply(messages):
+            return json.dumps([{"speaker": label, "text": text, "instruct": ""} for label, text in (
+                ("ЕКАТЕ\u00adРИНА", "Alpha one goes here."),
+                ("ЕКАТЕ\u200bРИ\u200cНА\u200d\u2060", "Beta two."),
+                ("NARRATOR\ufeff", "Gamma three."),
+                ("**NARR\u00adATOR**", "Delta four."),
+                ("N\u0430rr\u00adator\ufeff", "Epsilon five."),
+            )]), "stop"
+        code, _, script = self.main_run(reply, book)
+        self.assertEqual(code, 0)
+        self.assertEqual([e["speaker"] for e in script],
+                         ["ЕКАТЕРИНА", "ЕКАТЕРИНА", "NARRATOR", "NARRATOR", "NARRATOR"])
+        self.assertTrue(all(e["speaker"] in speaker_names.NARRATOR_LABELS for e in script[2:]))
+
+        # A speaker label of invisible characters alone is empty and rejected by entry_problems.
+        empty = generate_script.parse_script_reply(
+            json.dumps([{"speaker": "\u00ad\u200b\u200c\u200d\u2060\ufeff", "text": "Hello.", "instruct": ""}]))
+        self.assertEqual(empty[0]["speaker"], "")
+        self.assertEqual(entry_problems(empty), ['entry 0 has no "speaker"'])
+
+        # Character guide normalization also uses label_text.
+        [entry] = character_guide._normalize([{"label": "Екате\u00adрина\ufeff", "also_called": ["Екатерина"],
+                                               "replaces": ["Де\u200bвушка\u2060"]}])
+        self.assertEqual((entry["label"], entry["replaces"]), ("ЕКАТЕРИНА", ["ДЕВУШКА"]))
+        told_by, _ = character_guide._parse_reply(
+            json.dumps({"told_by": "NARRATOR\ufeff", "characters": [{"label": "Екате\u00adрина"}]}))
+        self.assertEqual(told_by, "NARRATOR")
+
+    def test_mixed_case_narrator_is_normalized_in_script_generation(self):
+        # Direct parse_script_reply coverage for mixed-case NARRATOR, invisibles, and non-NARRATOR labels.
+        raw = [
+            {"speaker": "Narrator", "text": "One.", "instruct": ""},
+            {"speaker": "narrator", "text": "Two.", "instruct": ""},
+            {"speaker": "Narrator\ufeff", "text": "Three.", "instruct": ""},
+            {"speaker": " **nArr\u00adAtOr\u200b** ", "text": "Four.", "instruct": ""},
+            {"speaker": "РАССКАЗЧИК", "text": "Five.", "instruct": ""},
+            {"speaker": "РАС\u00adСКАЗЧИК", "text": "Six.", "instruct": ""},
+            {"speaker": "NARRATION\ufeff", "text": "Seven.", "instruct": ""},
+            {"speaker": "NARRATIVE\u200b", "text": "Eight.", "instruct": ""},
+            {"speaker": "NARRATOR (OLD)", "text": "Nine.", "instruct": ""},
+        ]
+        parsed = generate_script.parse_script_reply(json.dumps(raw, ensure_ascii=False))
+        self.assertEqual([e["speaker"] for e in parsed], [
+            "NARRATOR", "NARRATOR", "NARRATOR", "NARRATOR",
+            "РАССКАЗЧИК", "РАССКАЗЧИК", "NARRATION", "NARRATIVE", "NARRATOR (OLD)"])
+
+        # Multi-chunk generation: mixed-case Narrator never leaks into "Characters in this book",
+        # never splits narration voices, and produces no narration_as_character or unknown_label flags.
+        chunk1 = "Дождь шёл тихо.\n\n– Пора идти, – сказала Екатерина."
+        chunk2 = "Ветер утих к утру."
+        book = chunk1 + "\n\n" + chunk2
+        prompts = []
+
+        def reply(messages):
+            prompts.append(messages[-1]["content"])
+            source = _source(messages)
+            if "Дождь" in source:
+                return json.dumps([
+                    {"speaker": "Narrator\ufeff", "text": "Дождь шёл тихо.", "instruct": "Calm."},
+                    {"speaker": "ЕКАТЕ\u00adРИНА", "text": "– Пора идти,", "instruct": "Soft."},
+                    {"speaker": "Narrator", "text": "– сказала Екатерина.", "instruct": "Calm."},
+                ], ensure_ascii=False), "stop"
+            return json.dumps([
+                {"speaker": "narrator", "text": "Ветер утих к утру.", "instruct": "Calm."},
+            ], ensure_ascii=False), "stop"
+
+        entries, _ = self.script_run(FakeClient(reply), [("text", chunk1), ("text", chunk2)])
+        self.assertEqual([e["speaker"] for e in entries], ["NARRATOR", "ЕКАТЕРИНА", "NARRATOR", "NARRATOR"])
+        self.assertIn("Characters in this book: ЕКАТЕРИНА\n", prompts[1])
+        self.assertNotIn("Narrator", prompts[1].split("SOURCE TEXT:")[0])
+        flags = speaker_checks.check_lines(entries, book, language="Russian")
+        self.assertEqual([f["kind"] for f in flags if f["kind"] in ("narration_as_character", "unknown_label")], [])
 
 
 class ScriptRetryTests(unittest.TestCase):
@@ -5114,6 +5191,28 @@ class ReviewRunTests(unittest.TestCase):
                       "Text check: 5 line(s) lost their speakers in a failed script chunk.\n", output)
         self.assertEqual([(e["speaker"], e.get("fallback")) for e in self.script()],
                          [("NARRATOR", True)] * 5 + [("РАССКАЗЧИК", None)])
+
+    def test_review_strips_invisible_characters_and_normalizes_narrator_case(self):
+        prompts = []
+        replies = {
+            1: [{"speaker": "Narrator\ufeff", "text": self.LINES[0], "instruct": "n"},
+                {"speaker": "ЕКАТЕ\u00adРИНА", "text": self.LINES[1], "instruct": "n"}],
+            2: [{"speaker": "narr\u200bator", "text": self.LINES[2], "instruct": "n"},
+                {"speaker": "ЕКАТЕРИНА", "text": self.LINES[3], "instruct": "n"}],
+            3: [{"speaker": "NARRATOR", "text": self.LINES[4], "instruct": "n"},
+                {"speaker": "РАССКАЗЧИК", "text": self.LINES[5], "instruct": "n"}],
+        }
+        code, output = self.review(replies.get, window=0, prompts=prompts)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([e["speaker"] for e in self.script()],
+                         ["NARRATOR", "ЕКАТЕРИНА", "NARRATOR", "ЕКАТЕРИНА", "NARRATOR", "РАССКАЗЧИК"])
+        self.assertIn("  Batch 1: 0 word(s), 1 speaker(s) and 0 instruct(s) changed, 0 line(s) split, 0 merged",
+                      output.splitlines())
+        self.assertIn('"speaker": "NARRATOR"', prompts[1])
+        self.assertIn('"speaker": "ЕКАТЕРИНА"', prompts[1])
+        self.assertNotIn("Narrator", prompts[1])
+        self.assertNotIn("\u00ad", prompts[1])
+        self.assertNotIn("\ufeff", prompts[1])
 
     def test_the_llm_is_shown_the_passage_its_reply_is_checked_against(self):
         book = ["Он встал и вышел.", "Он закрыл дверь.", "Капитан долго смотрел на волны.", "Матросы курили.",
