@@ -91,6 +91,32 @@ describe('the finished script', () => {
     await screen.findByText('Кеннет is called Анна now.')
   })
 
+  it('says nothing of another window when it changed an open line itself', async () => {
+    const text = 'Вторая строка.'
+    const api = await show({
+      'GET /api/text_check': textCheck([difference({ uids: ['b'], rows: [1] })]),
+      'POST /api/text_check/put_back': () => {
+        api.replies['GET /api/chunks'] = new Answer([few[0], { ...few[1], text }], { 'X-Chunks-Version': 'v2' })
+        return { uids: ['b'], text_check: textCheck([]) }
+      },
+      'POST /api/speakers/relabel': () => {
+        api.replies['GET /api/chunks'] = new Answer([few[0], { ...few[1], text, speaker: 'АННА' }], { 'X-Chunks-Version': 'v3' })
+        return { status: 'ok', changed: 1, voice_moved: false, voice_revision: 'r' }
+      },
+    })
+    const ELSEWHERE = /changed in another window/
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit line 2' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Put it back' }))
+    await screen.findAllByText(text)
+    expect(screen.queryByText(ELSEWHERE)).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: /^Кеннет/ }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    await fireEvent.input(screen.getByRole('combobox', { name: 'New name' }), { target: { value: 'Анна' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    await screen.findByText('Кеннет is called Анна now.')
+    expect(screen.queryByText(ELSEWHERE)).toBeNull()
+  })
+
   it('keeps an unchanged or empty name from being sent', async () => {
     await show({}, cast)
     await rename('кеннет')

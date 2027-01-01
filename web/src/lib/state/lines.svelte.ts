@@ -44,6 +44,7 @@ class Lines {
   private shown = $state.raw<Line[]>([])
   private listed: Line[] = [] // the list that `version` names, without the edits made since
   private etag: string | null = null
+  private changes = 0 // requests of this page that change lines and have not ended
   private saves = 0 // edits of this page: a list that was asked for before one is old
   private queue: Promise<unknown> = Promise.resolve()
 
@@ -110,10 +111,11 @@ class Lines {
       const was = before.get(line.uid)
       return was && same(was, line) ? was : line
     })
-    this.checkDrafts()
+    this.checkDrafts(before.size > 0 && !this.listed.some(line => before.has(line.uid)))
   }
 
-  private checkDrafts(): void {
+  // `replaced`: a new script, with no line of the one before.
+  private checkDrafts(replaced: boolean): void {
     if (!this.drafts.size) return
     const now = new Map(this.shown.map(line => [line.uid, line]))
     let told = false
@@ -125,7 +127,7 @@ class Lines {
       else continue
       told = true
     }
-    if (told) this.tellChanged()
+    if (told && !this.changes && !replaced) this.tellChanged()
   }
 
   private tellChanged(): void {
@@ -137,6 +139,19 @@ class Lines {
     if (uid) this.drafts.delete(uid)
     this.tellChanged()
     await this.refresh().catch(() => {}) // the poll asks again
+  }
+
+  // A request that changes lines, with the new list: open editors take it over without a notice.
+  async changing<T>(request: () => Promise<T>): Promise<T> {
+    this.changes++
+    try {
+      const reply = await request()
+      this.saves++
+      await this.refresh().catch(() => {}) // the poll asks again
+      return reply
+    } finally {
+      this.changes--
+    }
   }
 
   // After an edit: the new list, and what else it changes.

@@ -31,7 +31,8 @@
     const [from, to, given, moved] = [label, target, other, mine.length]
     busy = true
     try {
-      await send('POST', '/api/speakers/relabel', { old: from, new: to, uids: mine.map(line => line.uid) })
+      const uids = mine.map(line => line.uid)
+      await lines.changing(() => send('POST', '/api/speakers/relabel', { old: from, new: to, uids }))
     } catch (error) {
       notices.failed(error)
       if (error instanceof ApiError && error.body.line_gone) await lines.refresh().catch(() => {})
@@ -39,7 +40,6 @@
     } finally {
       busy = false
     }
-    await lines.refresh().catch(() => {}) // the poll asks again
     changed()
     const text = given
       ? `${count(moved, 'line')} of ${displayName(from)} ${moved === 1 ? 'is' : 'are'} given to ${displayName(to)}.`

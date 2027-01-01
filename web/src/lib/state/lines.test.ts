@@ -88,6 +88,32 @@ describe('the lines', () => {
     expect(lines.drafts.get('a')).toMatchObject({ text: 'Elsewhere', instruct: 'Typed.' })
   })
 
+  it('says nothing of another window when this page changed the line', async () => {
+    const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
+    await lines.refresh()
+    lines.open('b')
+    lines.drafts.set('b', { ...lines.drafts.get('b')!, instruct: 'Typed.' })
+    const changedHere = lines.changing(async () => {
+      api.replies['GET /api/chunks'] = list([a, { ...b, speaker: 'БЕРГ' }], 'v2')
+      await lines.refresh() // the poll, before the reply to the change
+    })
+    await changedHere
+    expect(lines.drafts.get('b')).toMatchObject({ instruct: 'Typed.', base: { speaker: 'БЕРГ' } })
+    expect(told()).toEqual([])
+    api.replies['GET /api/chunks'] = list([a, { ...b, text: 'Other' }], 'v3')
+    await lines.refresh()
+    expect(told()).toEqual([GONE])
+  })
+
+  it('drops the drafts of a script that was made again without a word', async () => {
+    const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
+    await lines.refresh()
+    lines.open('b')
+    api.replies['GET /api/chunks'] = list([line({ uid: 'x' }), line({ uid: 'y' })], 'v2')
+    await lines.refresh()
+    expect([lines.drafts.size, told()]).toEqual([0, []])
+  })
+
   it('drops the draft of a line that is gone', async () => {
     const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
     await lines.refresh()

@@ -83,7 +83,8 @@ class ScriptChecks {
           note: 'Checked on the page',
         })
       else {
-        const reply = await send<{ text_check: TextCheck }>('POST', '/api/text_check/put_back', { id: check.difference.id })
+        const body = { id: check.difference.id }
+        const reply = await lines.changing(() => send<{ text_check: TextCheck }>('POST', '/api/text_check/put_back', body))
         this.text = reply.text_check
       }
     } catch (error) {
