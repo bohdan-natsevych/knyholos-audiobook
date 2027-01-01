@@ -3769,6 +3769,91 @@ class CharacterGuideTests(unittest.TestCase):
         self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
         self.assertEqual(saved["guide"], built)
 
+    def test_string_also_called_and_replaces_are_not_split_into_letters(self):
+        changes = character_guide._normalize([
+            {"label": "JOANNA", "also_called": "the girl", "replaces": "GIRL", "gender": "female", "about": "Young."},
+            {"label": "ROBERT", "also_called": "Bob", "replaces": "Bob", "gender": "male", "about": "Brother."},
+            {"label": "SELF", "also_called": "self", "replaces": "SELF"},
+            {"label": "BLANK", "also_called": "   ", "replaces": "***"},
+            {"label": "TUPLE", "also_called": ("Alias One", "Alias Two"), "replaces": ("OLD ONE", "OLD TWO")},
+        ])
+        self.assertEqual(changes, [
+            {"label": "JOANNA", "also_called": ["the girl"], "gender": "female", "about": "Young.", "replaces": ["GIRL"]},
+            {"label": "ROBERT", "also_called": ["Bob"], "gender": "male", "about": "Brother.", "replaces": ["BOB"]},
+            {"label": "SELF", "also_called": [], "gender": "unknown", "about": "", "replaces": []},
+            {"label": "BLANK", "also_called": [], "gender": "unknown", "about": "", "replaces": []},
+            {"label": "TUPLE", "also_called": ["Alias One", "Alias Two"], "gender": "unknown", "about": "",
+             "replaces": ["OLD ONE", "OLD TWO"]},
+        ])
+        # String "GIRL" / "МАРИЯ" must merge that entry, not split into letters and absorb the teller "I" / "Я".
+        for teller, old, new, alias in (("I", "GIRL", "JOANNA", "the girl"), ("Я", "МАРИЯ", "МАША", "девочка")):
+            with self.subTest(teller=teller):
+                guide = [{"label": teller, "also_called": [], "gender": "unknown", "about": "Tells the story."},
+                         {"label": old, "also_called": [], "gender": "female", "about": ""}]
+                merged, counts = character_guide._merge_changes(
+                    guide, character_guide._normalize([{"label": new, "also_called": alias, "replaces": old}]))
+                self.assertEqual(counts, {"new": 0, "updated": 0, "merged": 1})
+                self.assertEqual([(e["label"], e["also_called"]) for e in merged],
+                                 [(teller, []), (new, [old.lower(), alias])])
+
+    def test_malformed_field_types_in_guide_replies_are_ignored(self):
+        for bad in (123, 3.14, True, False, None, {"alias": "Bob"}, {}):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    character_guide._normalize([{"label": "OWEN", "also_called": bad, "replaces": bad,
+                                                 "gender": bad, "about": bad}]),
+                    [{"label": "OWEN", "also_called": [], "gender": "unknown", "about": "", "replaces": []}])
+        mixed = character_guide._normalize([
+            {"label": "OWEN",
+             "also_called": [None, 123, 3.14, True, False, ["nested"], {"k": "v"}, " Bob ", "  ", "Bob", "OWEN"],
+             "replaces": [None, 123, 3.14, True, False, ["OLD"], {"k": "v"}, "**old**", "OLD", "OWEN"],
+             "gender": ["male"],
+             "about": ["long", "invalid", "list", "description"]},
+            {"label": "Owen", "also_called": ["Robert"], "replaces": ["OTHER"],
+             "gender": " Male ", "about": "Young."},
+            {"label": "OWEN", "gender": 999, "about": ["another", "very", "long", "invalid", "list"]},
+        ])
+        self.assertEqual(mixed, [
+            {"label": "OWEN", "also_called": ["Bob", "Robert"], "gender": "male", "about": "Young.",
+             "replaces": ["OLD", "OTHER"]},
+        ])
+        for bad_label in (123, 3.14, True, False, None, ["ANNA"], {"name": "ANNA"}, "", "   ", "***"):
+            with self.subTest(bad_label=bad_label):
+                self.assertIsNone(character_guide._normalize([{"label": bad_label, "also_called": ["Anna"]}]))
+                self.assertIsNone(character_guide._parse_reply(
+                    json.dumps({"told_by": None, "characters": [{"label": bad_label}]})))
+        for bad_raw in (None, "ANNA", {"label": "ANNA"}, 123, True, [None, "ANNA", 123, True, ["x"]]):
+            with self.subTest(bad_raw=bad_raw):
+                self.assertIsNone(character_guide._normalize(bad_raw))
+        self.assertEqual(character_guide._normalize([None, "junk", 123, {"label": "ANNA"}]),
+                         [{"label": "ANNA", "also_called": [], "gender": "unknown", "about": "", "replaces": []}])
+        # Direct _add_aliases callers get the same protection.
+        entry = {"label": "OWEN", "also_called": []}
+        for bad in (123, True, None, {"key": "val"}, [None, 42, True, ["x"], {"a": "b"}]):
+            character_guide._add_aliases(entry, bad)
+        character_guide._add_aliases(entry, "Bob")
+        self.assertEqual(entry["also_called"], ["Bob"])
+        # End-to-end build_character_guide -> save -> load_for with quirky LLM replies.
+        path = os.path.join(_fresh_data_dir(self), "character_guide.json")
+        replies = [
+            _guide_reply({"label": "I", "about": "Tells the story."}, {"label": "GIRL", "gender": "female"},
+                         told_by="I"),
+            json.dumps({"told_by": "I", "characters": [
+                {"label": "JOANNA", "also_called": "the girl", "replaces": "GIRL", "gender": True, "about": 123},
+                {"label": 999, "also_called": True, "replaces": {"x": 1}},
+            ]}),
+        ]
+        book = "\n\n".join(f"Section {n}. Joanna spoke to the girl. " * 100 for n in range(2))
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            built = character_guide.build_character_guide(
+                FakeClient(lambda m: (replies.pop(0), "stop")), "m", "book-id", book,
+                lambda text, max_size: text.split("\n\n"), len(book) // 2, 8192, "English", max_retries=0)
+        loaded = character_guide.load_for(os.path.dirname(path), "book-id", True)
+        self.assertEqual(built, loaded)
+        self.assertEqual([(e["label"], e["also_called"], e["gender"], e["about"]) for e in loaded],
+                         [("I", [], "unknown", "Tells the story."),
+                          ("JOANNA", ["girl", "the girl"], "female", "")])
+
 
 class GuideOfTheBookTests(unittest.TestCase):
     """The working project has one character_guide.json. Books A and B both have a Вера and a landlady: in A
@@ -3944,15 +4029,46 @@ class GuideOfTheBookTests(unittest.TestCase):
     def test_a_damaged_guide_is_an_error_where_it_is_read(self):
         book = utils.source_id(self.b)
         self.assertEqual(character_guide.load_for(self.root, book, True), [])   # no file
-        for content, reason in (("{broken", "Expecting"), ("[]", "not an object"),
-                                (json.dumps({"source_id": book}), "no list of characters"),
-                                (json.dumps({"source_id": book, "guide": [{"also_called": []}]}), "no list of characters")):
+        bad_entries = (
+            "ANNA",
+            {"also_called": []},
+            {"label": ""},
+            {"label": "   "},
+            {"label": 123},
+            {"label": True},
+            {"label": ["ANNA"]},
+            {"label": "ANNA", "also_called": "Bob"},
+            {"label": "ANNA", "also_called": 123},
+            {"label": "ANNA", "also_called": True},
+            {"label": "ANNA", "also_called": None},
+            {"label": "ANNA", "also_called": {"alias": "Bob"}},
+            {"label": "ANNA", "also_called": [None]},
+            {"label": "ANNA", "also_called": [123]},
+            {"label": "ANNA", "also_called": [["Bob"]]},
+            {"label": "ANNA", "gender": None},
+            {"label": "ANNA", "gender": True},
+            {"label": "ANNA", "gender": 123},
+            {"label": "ANNA", "about": None},
+            {"label": "ANNA", "about": 123},
+            {"label": "ANNA", "about": ["short"]},
+        )
+        cases = [("{broken", "Expecting"), ("[]", "not an object"),
+                 (json.dumps({"source_id": book}), "no list of characters"),
+                 *((json.dumps({"source_id": book, "guide": [entry]}), "no list of characters")
+                   for entry in bad_entries)]
+        for content, reason in cases:
             with self.subTest(content):
                 with open(self.path("character_guide.json"), "w", encoding="utf-8") as f:
                     f.write(content)
                 with self.assertRaisesRegex(utils.ProjectFileError, f"{reason}.* or delete the file"):
                     character_guide.load_for(self.root, book, True)
                 self.assertEqual(character_guide.load_for(self.root, book, False), [])
+        for valid in ([{"label": "ANNA"}],
+                      [{"label": "ANNA", "also_called": ["Annie"], "gender": "female", "about": "A nurse."}]):
+            with self.subTest(valid=valid):
+                with open(self.path("character_guide.json"), "w", encoding="utf-8") as f:
+                    json.dump({"source_id": book, "guide": valid}, f)
+                self.assertEqual(character_guide.load_for(self.root, book, True), valid)
 
 
 class ReviewTests(unittest.TestCase):
@@ -13971,7 +14087,10 @@ class ProjectApiTests(ProjectAppCase):
             return asyncio.run(app.get_project_status())["error"]
         entries = [{"label": "ANNA", "also_called": []}]
         for content, refused in (({"source_id": self.source_id, "guide": entries}, False), ([], True),
-                                 ({"source_id": self.source_id}, True), ({"source_id": "another"}, False)):
+                                 ({"source_id": self.source_id}, True), ({"source_id": "another"}, False),
+                                 ({"source_id": self.source_id, "guide": [{"label": "ANNA", "also_called": "Bob"}]}, True),
+                                 ({"source_id": self.source_id, "guide": [{"label": "ANNA", "also_called": 123}]}, True),
+                                 ({"source_id": self.source_id, "guide": [{"label": 123}]}, True)):
             with self.subTest(content):
                 utils.atomic_json_write(content, os.path.join(self.root, "character_guide.json"))
                 for enabled in (110000, 0):

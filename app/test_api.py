@@ -1871,12 +1871,20 @@ def test_speaker_checks_read_the_guide_of_the_book():
             error = get("/api/project/status").json()["error"] or ""
             if r.json().get("file") != "character_guide.json" or "character_guide.json" not in error:
                 raise TestFailure(f"The damaged guide is not named: {r.text}, {error}")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"source_id": current_source_id()}, f)
-        error = get("/api/project/status").json()["error"] or ""
-        assert_status(get("/api/speaker_checks"), 409)
-        if "character_guide.json" not in error:
-            raise TestFailure(f"A guide without characters is not named: {error}")
+        for bad_guide in (
+            {"source_id": current_source_id()},
+            {"source_id": current_source_id(), "guide": [{"label": "XYLOPHA", "also_called": "Bob"}]},
+            {"source_id": current_source_id(), "guide": [{"label": "XYLOPHA", "also_called": 123}]},
+            {"source_id": current_source_id(), "guide": [{"label": "XYLOPHA", "also_called": [None]}]},
+            {"source_id": current_source_id(), "guide": [{"label": 123}]},
+        ):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(bad_guide, f)
+            error = get("/api/project/status").json()["error"] or ""
+            r = get("/api/speaker_checks")
+            assert_status(r, 409, f"bad guide {bad_guide}")
+            if r.json().get("file") != "character_guide.json" or "character_guide.json" not in error:
+                raise TestFailure(f"A guide with bad fields ({bad_guide}) is not named: {r.text}, {error}")
     finally:
         if os.path.exists(path):
             os.remove(path)
