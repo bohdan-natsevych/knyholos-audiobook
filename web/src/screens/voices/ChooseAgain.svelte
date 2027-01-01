@@ -28,8 +28,10 @@
   <Button kind="link" onclick={onall}>All</Button>
   <Button kind="link" onclick={onnone}>None</Button>
   <span class="note">{wait ?? note}</span>
-  <Button onclick={oncancel}>Cancel</Button>
-  <Button kind="primary" disabled={!chosen || !!wait} title={wait} onclick={onmake}>Make {count(chosen, 'new version')}</Button>
+  <div class="buttons">
+    <Button onclick={oncancel}>Cancel</Button>
+    <Button kind="primary" disabled={!chosen || !!wait} title={wait} onclick={onmake}>Make {count(chosen, 'new version')}</Button>
+  </div>
 </Card>
 
 <style>
@@ -44,8 +46,14 @@
     font-weight: 600;
   }
   .note {
-    margin-left: auto;
+    flex: 1;
+    text-align: right;
     font-size: 14px;
     color: var(--sub);
+  }
+  .buttons {
+    display: flex;
+    gap: 12px;
+    margin-left: auto;
   }
 </style>
