@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting
-    url: https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#troubleshooting
+    url: https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/docs/troubleshooting.md
     about: Check here first — most common issues are already documented.
   - name: README (First Launch Guide)
     url: https://github.com/bohdan-natsevych/knyholos-audiobook/blob/main/README.md#first-launch--what-to-expect
