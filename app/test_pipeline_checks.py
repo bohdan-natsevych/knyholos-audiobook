@@ -2403,6 +2403,348 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual((entry["label"], entry["also_called"], entry["replaces"]),
                          ("ГРАФИНЯ", ["графиня ***"], ["СТАРУХА"]))
 
+    def test_parse_script_reply_skips_bracketed_prose_preambles(self):
+        expected = [{"speaker": "NARRATOR", "text": "Hello world.", "instruct": "Calm."}]
+        payload = json.dumps(expected)
+        for name, reply in (
+                ("bracketed part header", f"[Part 1 of 3]\n{payload}"),
+                ("numeric footnote", f"Note [1]: {payload}"),
+                ("multiple non-object arrays", f'Note [1, 2] and ["draft"]:\n{payload}'),
+                ("unclosed bracket prose", f"[Part 1 (draft\n{payload}"),
+                ("unclosed numeric bracket", f"[1: {payload}"),
+                ("stray quote inside bracketed prose", f'["stray quote\n{payload}'),
+                ("stray quote before bracketed note", f'Height 5" [Note 1]:\n{payload}'),
+                ("thinking block before bracketed header",
+                 f'<think>Draft [{{"speaker": "WRONG", "text": "No.", "instruct": "x"}}]</think>\n[Part 1]\n{payload}'),
+                ("double-wrapped array", f"[{payload}]"),
+                ("array nested inside non-object outer array", f'Note {{"prose": 1}}\n[1, {payload}]')):
+            with self.subTest(name):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(generate_script.parse_script_reply(reply), expected)
+                self.assertNotIn("Dropped", out.getvalue())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mixed = generate_script.parse_script_reply(f'["intro", {json.dumps(expected[0])}]')
+        self.assertEqual(mixed, expected)
+        self.assertEqual(out.getvalue().count("Dropped 1 non-object entries"), 1)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertIsNone(generate_script.repair_json_array("[1]"))
+        self.assertEqual(out.getvalue(), "")
+
+        for empty_reply in ("", "no json at all", "[Part 1 of 3]", "Note [1]: nothing here", "[]", "[{}]"):
+            with self.subTest(empty=empty_reply):
+                self.assertIsNone(generate_script.parse_script_reply(empty_reply))
+
+    def test_parse_script_reply_preserves_triple_backticks_inside_strings(self):
+        expected = [{"speaker": "NARRATOR", "text": "Use ```code``` here.", "instruct": "Calm."}]
+        payload = json.dumps(expected)
+        for name, reply in (
+                ("unfenced triple backticks in text", payload),
+                ("outer json fence with inner backticks", f"```json\n{payload}\n```"),
+                ("prose plus outer fence with inner backticks", f"Here is the script:\n```json\n{payload}\n```"),
+                ("prose with earlier inline backticks",
+                 f"Avoid ```bad``` tags.\n```json\n{payload}\n```"),
+                ("unclosed outer fence with inner backticks", f"```json\n{payload}"),
+                ("crlf uppercase fence wrapping bare object",
+                 '```JSON\r\n{"speaker": "NARRATOR", "text": "Use ```code``` here.", "instruct": "Calm."}\r\n```')):
+            with self.subTest(name):
+                self.assertEqual(generate_script.parse_script_reply(reply), expected)
+
+        multiline = [{"speaker": "NARRATOR", "text": "Line 1\n```\nLine 2", "instruct": "Calm."}]
+        fenced_multiline = (
+            '```json\n'
+            '[{"speaker": "NARRATOR", "text": "Line 1\n```\nLine 2", "instruct": "Calm."}]\n'
+            '```'
+        )
+        self.assertEqual(generate_script.parse_script_reply(fenced_multiline), multiline)
+
+        bare_with_brackets = (
+            '```json\n'
+            '{"speaker": "NARRATOR", "meta": [{"k": 1}], "text": "See [{}] and ```code```.", "instruct": "Calm."}\n'
+            '```'
+        )
+        self.assertEqual(generate_script.parse_script_reply(bare_with_brackets),
+                         [{"speaker": "NARRATOR", "meta": [{"k": 1}],
+                           "text": "See [{}] and ```code```.", "instruct": "Calm."}])
+
+    def test_parse_script_reply_recovers_unclosed_arrays_and_control_chars(self):
+        two = [
+            {"speaker": "A", "text": "First line.", "instruct": "Calm."},
+            {"speaker": "B", "text": "Second line.", "instruct": "Warm."},
+        ]
+        # Missing only the closing `]` must keep the last complete object, not drop B.
+        missing_close = json.dumps(two)[:-1]
+        self.assertEqual(generate_script.parse_script_reply(missing_close), two)
+        self.assertEqual(generate_script.repair_json_array(missing_close), two)
+
+        # Single complete object with missing `]`.
+        self.assertEqual(generate_script.parse_script_reply(json.dumps(two[:1])[:-1]), two[:1])
+
+        # Unclosed array with raw control characters inside string values.
+        raw_ctrl = (
+            '[{"speaker": "A", "text": "Line 1\nLine 2\tTab", "instruct": "Calm."}, '
+            '{"speaker": "B", "text": "CR\r\nVT\x0bEnd.", "instruct": "Warm."}'
+        )
+        cleaned = generate_script.clean_json_string(raw_ctrl)
+        self.assertIsNotNone(cleaned)
+        expected_ctrl = [
+            {"speaker": "A", "text": "Line 1\nLine 2\tTab", "instruct": "Calm."},
+            {"speaker": "B", "text": "CR\r\nVT\x0bEnd.", "instruct": "Warm."},
+        ]
+        self.assertEqual(json.loads(cleaned), expected_ctrl)
+        self.assertEqual(generate_script.repair_json_array(raw_ctrl), expected_ctrl)
+        self.assertEqual(generate_script.parse_script_reply(raw_ctrl), expected_ctrl)
+
+        # Unclosed array with truncated third object and string containing literal `},`.
+        truncated_third = (
+            json.dumps(two)[:-1]
+            + ', {"speaker": "C", "text": "cut off}, mid-string'
+        )
+        self.assertEqual(generate_script.parse_script_reply(truncated_third), two)
+
+        # Unclosed array after bracketed preamble with literal newline and nested object field.
+        prefixed_unclosed = (
+            '[Part 1 of 2]\n'
+            '[{"speaker": "A", "meta": {"n": 1}, "text": "Line 1\nLine 2", "instruct": "Calm."}, '
+            '{"speaker": "B", "text": "Done.", "instruct": "Warm."}'
+        )
+        self.assertEqual(generate_script.parse_script_reply(prefixed_unclosed), [
+            {"speaker": "A", "meta": {"n": 1}, "text": "Line 1\nLine 2", "instruct": "Calm."},
+            {"speaker": "B", "text": "Done.", "instruct": "Warm."},
+        ])
+
+        # Unclosed array truncated right after an inner nested dict's `}` must drop the incomplete outer object.
+        truncated_nested = (
+            '[{"speaker": "A", "text": "First.", "instruct": "Calm."}, '
+            '{"speaker": "B", "meta": {"n": 1}'
+        )
+        self.assertEqual(generate_script.parse_script_reply(truncated_nested), [
+            {"speaker": "A", "text": "First.", "instruct": "Calm."},
+        ])
+
+        # Unclosed array with a nested list-of-dicts inside an object preserves both complete objects.
+        nested_in_object_unclosed = (
+            '[{"speaker": "A", "meta": [{"k": 1}], "text": "First.", "instruct": "Calm."}, '
+            '{"speaker": "B", "text": "Second.", "instruct": "Warm."}'
+        )
+        self.assertEqual(
+            json.loads(generate_script.clean_json_string(nested_in_object_unclosed)),
+            [
+                {"speaker": "A", "meta": [{"k": 1}], "text": "First.", "instruct": "Calm."},
+                {"speaker": "B", "text": "Second.", "instruct": "Warm."},
+            ],
+        )
+
+        # Unclosed array with a nested list-of-dicts between complete A and truncated B must close after A,
+        # not inside the nested list.
+        nested_list_between = (
+            '[{"speaker": "A", "text": "First.", "instruct": "Calm."}, '
+            '[{"x": 1}], {"speaker": "B", "text": "cut'
+        )
+        self.assertEqual(
+            json.loads(generate_script.clean_json_string(nested_list_between)),
+            [{"speaker": "A", "text": "First.", "instruct": "Calm."}],
+        )
+
+        # Direct repair_json_array on an unclosed array with a bare string closes the array and logs drop once.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            unclosed_mixed = generate_script.repair_json_array(
+                '["intro", {"speaker": "A", "text": "First.", "instruct": "Calm."}'
+            )
+        self.assertEqual(unclosed_mixed, [{"speaker": "A", "text": "First.", "instruct": "Calm."}])
+        self.assertEqual(out.getvalue().count("Dropped 1 non-object entries"), 1)
+
+    def test_repair_json_array_does_not_corrupt_string_contents(self):
+        expected = [
+            {"speaker": "A", "text": 'Keep a,]b and a} {b and " } { " intact.', "instruct": "Calm, ] steady."},
+            {"speaker": "B", "text": "Also keep a, ]b and a,}b intact.", "instruct": "Warm} {tone."},
+        ]
+        # Valid JSON already containing `,]`, `} {`, `,}` inside strings.
+        self.assertEqual(generate_script.parse_script_reply(json.dumps(expected)), expected)
+
+        # Missing comma between objects while string values contain `} {` and `,]`.
+        missing_comma = (
+            '[{"speaker": "A", "text": "Keep a,]b and a} {b and \\" } { \\" intact.", '
+            '"instruct": "Calm, ] steady."} '
+            '{"speaker": "B", "text": "Also keep a, ]b and a,}b intact.", "instruct": "Warm} {tone."}]'
+        )
+        self.assertEqual(generate_script.repair_json_array(missing_comma), expected)
+        self.assertEqual(generate_script.parse_script_reply(missing_comma), expected)
+
+        # Trailing comma before `]` alone must not silently corrupt `"a,]b"` -> `"a]b"`.
+        trailing_array_comma = (
+            '[{"speaker": "A", "text": "Keep a,]b intact.", "instruct": "Calm."},]'
+        )
+        self.assertEqual(generate_script.repair_json_array(trailing_array_comma),
+                         [{"speaker": "A", "text": "Keep a,]b intact.", "instruct": "Calm."}])
+
+        # Trailing commas before `}` and `]` while string values contain `,]`, `, ]`, `,}`.
+        trailing_commas = (
+            '[{"speaker": "A", "text": "Keep a,]b and a} {b and \\" } { \\" intact.", '
+            '"instruct": "Calm, ] steady.",}, '
+            '{"speaker": "B", "text": "Also keep a, ]b and a,}b intact.", "instruct": "Warm} {tone.",},]'
+        )
+        self.assertEqual(generate_script.repair_json_array(trailing_commas), expected)
+
+        # Combined missing comma + trailing commas + unclosed array.
+        combined = (
+            '[{"speaker": "A", "text": "Keep a,]b and a} {b and \\" } { \\" intact.", '
+            '"instruct": "Calm, ] steady.",}\n'
+            '{"speaker": "B", "text": "Also keep a, ]b and a,}b intact.", "instruct": "Warm} {tone.",},'
+        )
+        self.assertEqual(generate_script.parse_script_reply(combined), expected)
+
+        # Bare objects without brackets (both standalone and after prose) preserve string contents.
+        bare = (
+            'Here are the entries:\n'
+            '{"speaker": "A", "text": "Keep a,]b and a} {b and \\" } { \\" intact.", '
+            '"instruct": "Calm, ] steady.",}\n'
+            '{"speaker": "B", "text": "Also keep a, ]b and a,}b intact.", "instruct": "Warm} {tone."}'
+        )
+        self.assertEqual(generate_script.parse_script_reply(bare), expected)
+
+        # Backslash-escaped closing quotes (`\\"` vs `\\\"`) and bare object with nested array of objects.
+        escaped_bs = (
+            '[{"speaker": "A", "text": "trail\\\\", "instruct": "a,]b quote\\\\\\" } { still"}, '
+            '{"speaker": "B", "text": "ok", "instruct": "ok",},]'
+        )
+        self.assertEqual(generate_script.repair_json_array(escaped_bs), [
+            {"speaker": "A", "text": "trail\\", "instruct": 'a,]b quote\\" } { still'},
+            {"speaker": "B", "text": "ok", "instruct": "ok"},
+        ])
+        nested_missing_comma = (
+            '[{"speaker": "A", "meta": [{"x": 1} {"y": 2}], "text": "Keep a} {b.", "instruct": "Calm."}]'
+        )
+        self.assertEqual(generate_script.repair_json_array(nested_missing_comma), [
+            {"speaker": "A", "meta": [{"x": 1}, {"y": 2}], "text": "Keep a} {b.", "instruct": "Calm."},
+        ])
+        bare_nested = '{"speaker": "A", "meta": [{"k": 1}], "text": "Keep outer.", "instruct": "Calm."}'
+        self.assertEqual(generate_script.parse_script_reply(bare_nested), [
+            {"speaker": "A", "meta": [{"k": 1}], "text": "Keep outer.", "instruct": "Calm."},
+        ])
+
+    def test_salvage_json_entries_handles_any_key_order_and_unicode_escapes(self):
+        broken_array = (
+            '[{"text": "Hello \\u2014 \\u00abworld\\u00bb \\\\n \\\\\\" \\/ \\ud83d\\ude00", '
+            '"speaker": "**\\u0410\\u041d\\u041d\\u0410**", "instruct": "Calm\\tsoft."}, '
+            'BROKEN_ENTRY, '
+            '{"instruct": "Warm.", "text": "\\u041f\\u0440\\u0438\\u0432\\u0435\\u0442 } still.", '
+            '"speaker": "NARRATOR",}]'
+        )
+        expected_salvaged = [
+            {"text": 'Hello \u2014 \u00abworld\u00bb \\n \\" / \U0001f600',
+             "speaker": "**АННА**", "instruct": "Calm\tsoft."},
+            {"instruct": "Warm.", "text": "Привет } still.", "speaker": "NARRATOR"},
+        ]
+        self.assertEqual(generate_script.salvage_json_entries(broken_array), expected_salvaged)
+        self.assertEqual(generate_script.repair_json_array(broken_array), expected_salvaged)
+        parsed = generate_script.parse_script_reply(broken_array)
+        self.assertEqual(parsed, [
+            {"text": 'Hello \u2014 \u00abworld\u00bb \\n \\" / \U0001f600',
+             "speaker": "АННА", "instruct": "Calm\tsoft."},
+            {"instruct": "Warm.", "text": "Привет } still.", "speaker": "NARRATOR"},
+        ])
+
+        # Raw control chars + nested JSON-like object inside a string value must not be split out.
+        embedded = (
+            '{"speaker": "NARRATOR", '
+            '"text": "Line 1\nHe wrote {\\"speaker\\": \\"FAKE\\", \\"text\\": \\"x\\", \\"instruct\\": \\"y\\"}", '
+            '"instruct": "Calm."}'
+        )
+        self.assertEqual(generate_script.salvage_json_entries(embedded), [
+            {"speaker": "NARRATOR",
+             "text": 'Line 1\nHe wrote {"speaker": "FAKE", "text": "x", "instruct": "y"}',
+             "instruct": "Calm."},
+        ])
+
+        # Truncated object with unclosed quote before a valid reversed-key object.
+        after_broken_quote = (
+            '[{"speaker": "CUT", "text": "unclosed, '
+            '{"text": "Recovered.", "speaker": "ANNA", "instruct": "Calm."}]'
+        )
+        self.assertEqual(generate_script.salvage_json_entries(after_broken_quote), [
+            {"text": "Recovered.", "speaker": "ANNA", "instruct": "Calm."},
+        ])
+
+        # Prose JSON object before a broken array must not leak into the salvaged entries.
+        prose_obj_then_broken = (
+            'Note {"prose": 1}\n'
+            '[{"text": "One \\u2014 two.", "speaker": "ANNA", "instruct": "Calm."}, '
+            'BROKEN, '
+            '{"speaker": "BOB", "text": "Three.", "instruct": "Warm."}]'
+        )
+        self.assertEqual(generate_script.parse_script_reply(prose_obj_then_broken), [
+            {"text": "One \u2014 two.", "speaker": "ANNA", "instruct": "Calm."},
+            {"speaker": "BOB", "text": "Three.", "instruct": "Warm."},
+        ])
+
+        # Salvaging a nested object with trailing commas preserves the full outer object,
+        # and a closed `[{...` broken array outranks an earlier unclosed `[1 {...` fragment.
+        ranked_broken = (
+            '[1 {"prose": 1}\n'
+            '[{"speaker": "ANNA", "meta": {"n": 1,}, "text": "One.", "instruct": "Calm.",}, BROKEN]'
+        )
+        self.assertEqual(generate_script.parse_script_reply(ranked_broken), [
+            {"speaker": "ANNA", "meta": {"n": 1}, "text": "One.", "instruct": "Calm."},
+        ])
+
+    def test_parse_script_reply_review_compatibility_and_pathological_bounds(self):
+        # End-to-end review_script.review_batch compatibility with all five hardened cases combined.
+        batch = [
+            {"speaker": "NARRATOR", "text": "Use ```code``` and a,]b here.", "instruct": "Calm."},
+            {"speaker": "NARRATOR", "text": "Keep a} {b \u2014 always.", "instruct": "Steady."},
+        ]
+        messy_review_reply = (
+            '[Batch 1 of 2] Note [1]:\n'
+            '```json\n'
+            '[{"text": "Use ```code``` and a,]b here.", "speaker": "NARRATOR", "instruct": "Calm.",} '
+            '{"instruct": "Steady.", "speaker": "ANNA", "text": "Keep a} {b \\u2014 always.",}\n'
+            '```'
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            reviewed = review_script.review_batch(
+                FakeClient(lambda messages: (messy_review_reply, "stop")),
+                "m", batch, 1, 2, language="English", **SAMPLING,
+            )
+        self.assertEqual(reviewed, [
+            {"text": "Use ```code``` and a,]b here.", "speaker": "NARRATOR", "instruct": "Calm."},
+            {"instruct": "Steady.", "speaker": "ANNA", "text": "Keep a} {b \u2014 always."},
+        ])
+
+        # Missing required field stays visible to entry_problems for actionable retry feedback.
+        missing_instruct = generate_script.parse_script_reply('[{"speaker": "ANNA", "text": "Hello."}]')
+        self.assertEqual(missing_instruct, [{"speaker": "ANNA", "text": "Hello."}])
+        self.assertEqual(script_check.entry_problems(missing_instruct), ['entry 0 has no "instruct"'])
+
+        # Pathological / deeply nested inputs stay linear-time and never raise RecursionError.
+        start = time.monotonic()
+        for bad in (
+                "[" * 20000,
+                "{" * 20000,
+                "[{" * 10000,
+                "[{" * 10000 + "}]",
+                '[{"a":' * 4000 + "}]",
+                '{"a":' * 12000 + "}",
+                '{"a":' * 700 + "[" + "1," * 60000 + "x}",
+                '{"a": 1, ' * 4000 + "x}",
+                '{"a": 1, ]' * 8000 + "}",
+        ):
+            with self.subTest(bad_prefix=bad[:16], length=len(bad)):
+                self.assertIsNone(generate_script.parse_script_reply(bad))
+
+        # Many prose footnotes or a huge bracketed preamble before a valid reply still succeed fast.
+        valid = [{"speaker": "NARRATOR", "text": "Still works.", "instruct": "Calm."}]
+        many_footnotes = "[1] " * 5000 + json.dumps(valid)
+        self.assertEqual(generate_script.parse_script_reply(many_footnotes), valid)
+        long_preamble = "[Part " + "a" * 20000 + "]\n" + json.dumps(valid)
+        self.assertEqual(generate_script.parse_script_reply(long_preamble), valid)
+        self.assertLess(time.monotonic() - start, 1.0)
+
 
 class ScriptRetryTests(unittest.TestCase):
     """Generate Script for the failed parts of a finished script alone (--only-failed): it asks only

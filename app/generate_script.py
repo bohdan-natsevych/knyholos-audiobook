@@ -27,78 +27,272 @@ from utils import (MULTI_VOICE, ProjectFileError, atomic_json_write, chat_reques
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
 SINGLE_SPEAKER_MAX_CHARS = 500
 
+_JSON_DECODER = json.JSONDecoder(strict=False)
+_OPEN_FENCE_RE = re.compile(r'\A```[a-zA-Z0-9_-]*[ \t]*\r?\n')
+_CLOSE_FENCE_RE = re.compile(r'\r?\n[ \t]*```\Z')
+_CTRL_CHAR_RE = re.compile(r'[\x00-\x1f]')
+_CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+_REPAIR_STOP_RE = re.compile(r'[",}]')
+_ARRAY_STOP_RE = re.compile(r'["\[\]{}]')
+_OBJECT_STOP_RE = re.compile(r'["{}]')
+_JSON_ARRAY_STARTS = '{"-0123456789tfn'
+
+
+def _skip_ws(text, pos):
+    """Index of the first non-JSON-whitespace character at or after `pos`."""
+    n = len(text)
+    while pos < n and text[pos] in ' \t\r\n':
+        pos += 1
+    return pos
+
+
+def _scan_string_end(text, start):
+    """Index right after the closing quote of the JSON string starting at `start`, or -1 if unclosed."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        q = text.find('"', i)
+        if q == -1:
+            return -1
+        bs = q - 1
+        while bs >= i and text[bs] == '\\':
+            bs -= 1
+        if (q - 1 - bs) % 2 == 0:
+            return q + 1
+        i = q + 1
+    return -1
+
+
+def _escape_control_chars(text):
+    """Escape raw ASCII control characters inside double-quoted JSON strings."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        q = text.find('"', i)
+        if q == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:q])
+        end = _scan_string_end(text, q)
+        if end == -1:
+            out.append(text[q:])
+            break
+        segment = text[q:end]
+        if _CTRL_CHAR_RE.search(segment):
+            segment = _CTRL_CHAR_RE.sub(
+                lambda m: _CONTROL_ESCAPES.get(m.group(0), f"\\u{ord(m.group(0)):04x}"),
+                segment,
+            )
+        out.append(segment)
+        i = end
+    return "".join(out)
+
+
+def _repair_outside_strings(text):
+    """Repair missing commas between objects and trailing commas strictly outside quoted strings."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        m = _REPAIR_STOP_RE.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        pos = m.start()
+        if pos > i:
+            out.append(text[i:pos])
+        ch = m.group(0)
+        if ch == '"':
+            end = _scan_string_end(text, pos)
+            if end == -1:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:end])
+            i = end
+        elif ch == ',':
+            j = _skip_ws(text, pos + 1)
+            if j < n and text[j] in ']}':
+                out.append(text[pos + 1:j])
+            else:
+                out.append(text[pos:j])
+            i = j
+        else:  # ch == '}'
+            j = _skip_ws(text, pos + 1)
+            if j < n and text[j] == '{':
+                out.append('},')
+                out.append(text[pos + 1:j])
+            else:
+                out.append(text[pos:j])
+            i = j
+    return "".join(out)
+
+
+def _scan_array_span(text, start):
+    """Scan a JSON array from `start` (`text[start] == '['`) with string-awareness.
+
+    Returns `(end, closed, has_object, scanned)`:
+    - Balanced array: `(end, True, has_object, end - start)`
+    - Unclosed array: `(last_obj_end, False, last_obj_end != -1, len(text) - start)`
+    """
+    n = len(text)
+    bracket_count = 0
+    brace_depth = 0
+    has_object = False
+    last_obj_end = -1
+    i = start
+    while i < n:
+        m = _ARRAY_STOP_RE.search(text, i)
+        if m is None:
+            return last_obj_end, False, last_obj_end != -1, n - start
+        pos = m.start()
+        ch = m.group(0)
+        if ch == '"':
+            str_end = _scan_string_end(text, pos)
+            if str_end == -1:
+                return last_obj_end, False, last_obj_end != -1, n - start
+            i = str_end
+            continue
+        if ch == '[':
+            bracket_count += 1
+        elif ch == ']':
+            bracket_count -= 1
+            if bracket_count == 0:
+                return pos + 1, True, has_object, (pos + 1) - start
+        elif ch == '{':
+            if bracket_count == 1:
+                brace_depth += 1
+        else:  # ch == '}'
+            if bracket_count == 1 and brace_depth > 0:
+                brace_depth -= 1
+                if brace_depth == 0:
+                    has_object = True
+                    last_obj_end = pos + 1
+        i = pos + 1
+    return last_obj_end, False, last_obj_end != -1, n - start
+
+
+def _scan_object_span(text, start):
+    """Index right after the matching `}` of `{...}` at `start`, or `-1`, plus chars scanned."""
+    n = len(text)
+    depth = 0
+    i = start
+    while i < n:
+        m = _OBJECT_STOP_RE.search(text, i)
+        if m is None:
+            return -1, n - start
+        pos = m.start()
+        ch = m.group(0)
+        if ch == '"':
+            str_end = _scan_string_end(text, pos)
+            if str_end == -1:
+                return -1, n - start
+            i = str_end
+            continue
+        if ch == '{':
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return pos + 1, (pos + 1) - start
+        i = pos + 1
+    return -1, n - start
+
+
+def _unwrap_outer_fence(text):
+    """Strip a single outer markdown code fence wrapping the reply without touching backticks in JSON strings."""
+    stripped = text.strip()
+    m = _OPEN_FENCE_RE.match(stripped)
+    if not m:
+        return stripped
+    inner = _CLOSE_FENCE_RE.sub("", stripped[m.end():])
+    return inner.strip()
+
+
+def _filter_entries(lst, *, warn=True):
+    """Keep only dict entries; LLMs sometimes emit bare strings in the array."""
+    filtered = [e for e in lst if isinstance(e, dict)]
+    if warn and filtered and len(filtered) < len(lst):
+        print(f"  Warning: Dropped {len(lst) - len(filtered)} non-object entries from LLM JSON array")
+    return filtered if filtered else None
+
+
+def _decode_dict_list(json_text, *, warn=True):
+    """Decode `json_text` as a JSON list containing at least one dict, or None."""
+    try:
+        result = _JSON_DECODER.decode(json_text)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if isinstance(result, list):
+        return _filter_entries(result, warn=warn)
+    return None
+
+
+def _extract_bare_objects_json(text):
+    """Wrap bare top-level JSON objects (when the model omitted `[` `]`) into a JSON array string."""
+    objs = salvage_json_entries(text)
+    return json.dumps(objs, ensure_ascii=False) if objs else None
+
+
 def clean_json_string(text):
     """The JSON array of an LLM's reply, or None. Of an array that is not closed only the complete entries are
     returned."""
-    text = without_thinking(text)
-
-    # Remove markdown code blocks
-    if "```" in text:
-        # Find content between ```json and ``` or just ``` and ```
-        match = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
-        if match:
-            text = match.group(1).strip()
-
-    # CLAUDE CODE: Models sometimes return the entries without the surrounding
-    # [ ]. Wrap them; repair_json_array adds any missing commas between objects.
-    stripped = text.strip()
-    if stripped.startswith('{'):
-        text = '[' + stripped + ']'
-
-    # Find the JSON array - match from first [ to its closing ]
-    # Use a bracket counter to find the correct closing bracket
-    start = text.find('[')
-    if start == -1:
+    text = _unwrap_outer_fence(without_thinking(text or ""))
+    if '{' not in text or '}' not in text:
         return None
 
-    bracket_count = 0
-    end = -1
-    in_string = False
-    escape_next = False
+    # CLAUDE CODE: Models sometimes return the entries without the surrounding [ ].
+    tried_bare = False
+    if text.startswith('{'):
+        k_obj = _skip_ws(text, 1)
+        if k_obj < len(text) and text[k_obj] == '"':
+            tried_bare = True
+            bare = _extract_bare_objects_json(text)
+            if bare:
+                return bare
 
-    for i, char in enumerate(text[start:], start):
-        if escape_next:
-            escape_next = False
+    n = len(text)
+    max_scan = max(n * 4, 65536)
+    scanned_total = 0
+    best_fallback = None
+    best_fallback_score = (-1, -1)
+
+    pos = text.find('[')
+    while pos != -1:
+        k = _skip_ws(text, pos + 1)
+        if k >= n or text[k] not in _JSON_ARRAY_STARTS:
+            pos = text.find('[', pos + 1)
             continue
-        if char == '\\':
-            escape_next = True
+        if text[k] == '{':
+            k2 = _skip_ws(text, k + 1)
+            if k2 >= n or text[k2] != '"':
+                pos = text.find('[', pos + 1)
+                continue
+        if scanned_total >= max_scan:
+            break
+        end, closed, has_object, scanned = _scan_array_span(text, pos)
+        scanned_total += scanned
+        if not has_object:
+            next_start = end if (closed and '[' not in text[pos + 1:end]) else pos + 1
+            pos = text.find('[', next_start)
             continue
-        if char == '"' and not escape_next:
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if char == '[':
-            bracket_count += 1
-        elif char == ']':
-            bracket_count -= 1
-            if bracket_count == 0:
-                end = i + 1
-                break
+        candidate = text[pos:end] if closed else text[pos:end] + ']'
+        candidate = _escape_control_chars(candidate)
+        if _decode_dict_list(candidate, warn=False) is not None:
+            return candidate
+        repaired = _repair_outside_strings(candidate)
+        if repaired != candidate and _decode_dict_list(repaired, warn=False) is not None:
+            return candidate
+        score = (text[k] == '{', closed)
+        if score > best_fallback_score:
+            best_fallback = candidate
+            best_fallback_score = score
+        pos = text.find('[', pos + 1)
 
-    if end == -1:
-        # No closing bracket found, try to salvage
-        last_complete = text.rfind('},')
-        if last_complete > start:
-            return text[start:last_complete+1] + ']'
-        return None
+    if best_fallback and salvage_json_entries(best_fallback):
+        return best_fallback
 
-    json_text = text[start:end]
-
-    # Clean control characters inside strings (common LLM issue)
-    # Replace literal newlines/tabs inside JSON strings with escaped versions
-    def fix_control_chars(match):
-        s = match.group(0)
-        # Replace unescaped control characters
-        s = s.replace('\n', '\\n')
-        s = s.replace('\r', '\\r')
-        s = s.replace('\t', '\\t')
-        return s
-
-    # Fix control characters inside string values
-    json_text = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', fix_control_chars, json_text)
-
-    return json_text
+    return None if tried_bare else _extract_bare_objects_json(text)
 
 
 def repair_json_array(json_text):
@@ -106,89 +300,74 @@ def repair_json_array(json_text):
     if not json_text:
         return None
 
-    def _filter_entries(lst):
-        """Keep only dict entries; LLMs sometimes emit bare strings in the array."""
-        filtered = [e for e in lst if isinstance(e, dict)]
-        if len(filtered) < len(lst):
-            print(f"  Warning: Dropped {len(lst) - len(filtered)} non-object entries from LLM JSON array")
-        return filtered if filtered else None
-
-    # Try parsing as-is first
-    try:
-        result = json.loads(json_text)
-        if isinstance(result, list):
-            return _filter_entries(result)
-    except json.JSONDecodeError:
-        pass
-
-    # Fix 1: Add missing commas between objects (}\s*{" -> },\n{")
-    fixed = re.sub(r'\}\s*\{', '},\n{', json_text)
-    try:
-        result = json.loads(fixed)
-        if isinstance(result, list):
-            return _filter_entries(result)
-    except json.JSONDecodeError:
-        pass
-
-    # Fix 2: Remove trailing commas before ]
-    fixed = re.sub(r',\s*\]', ']', fixed)
-    try:
-        result = json.loads(fixed)
-        if isinstance(result, list):
-            return _filter_entries(result)
-    except json.JSONDecodeError:
-        pass
-
-    # Fix 3: Try to extract individual entries and rebuild
-    entries = []
-    # Match individual JSON objects
-    pattern = r'\{\s*"speaker"\s*:\s*"[^"]*"\s*,\s*"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"instruct"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}'
-    matches = re.findall(pattern, json_text, re.DOTALL)
-
-    for match in matches:
-        try:
-            entry = json.loads(match)
-            entries.append(entry)
-        except json.JSONDecodeError:
-            continue
-
-    if entries:
+    # Try parsing as-is first (strict=False tolerates raw control chars if called directly).
+    entries = _decode_dict_list(json_text)
+    if entries is not None:
         return entries
 
-    # Fix 4: Last resort - find last complete entry and truncate
-    last_complete = json_text.rfind('},')
-    if last_complete > 0:
-        try:
-            truncated = json_text[:last_complete+1] + ']'
-            # Ensure it starts with [
-            if not truncated.strip().startswith('['):
-                truncated = '[' + truncated
-            result = json.loads(truncated)
-            if isinstance(result, list):
-                return _filter_entries(result)
-        except json.JSONDecodeError:
-            pass
+    # Add missing commas between objects and strip trailing commas strictly outside quoted strings.
+    fixed = _repair_outside_strings(json_text)
+    if fixed != json_text:
+        entries = _decode_dict_list(fixed)
+        if entries is not None:
+            return entries
 
-    return None
+    # Close an unclosed array after its last complete top-level object.
+    stripped = json_text.lstrip()
+    if stripped.startswith('['):
+        end, closed, has_object, _ = _scan_array_span(stripped, 0)
+        if not closed and has_object:
+            truncated = _repair_outside_strings(stripped[:end] + ']')
+            entries = _decode_dict_list(truncated)
+            if entries is not None:
+                return entries
+
+    return salvage_json_entries(json_text)
+
 
 def salvage_json_entries(json_text):
-    """Last resort: extract individual valid entries with regex."""
+    """Last resort: extract individual valid JSON objects with string-aware scanning."""
+    if not json_text or '{' not in json_text or '}' not in json_text:
+        return None
     entries = []
-    # Match individual JSON objects with speaker, text, instruct fields
-    pattern = r'\{\s*"speaker"\s*:\s*"([^"]*)"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"instruct"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}'
-    matches = re.finditer(pattern, json_text, re.DOTALL)
-
-    for match in matches:
-        try:
-            entry = {
-                "speaker": match.group(1),
-                "text": match.group(2).replace('\\"', '"').replace('\\n', '\n'),
-                "instruct": match.group(3).replace('\\"', '"').replace('\\n', '\n')
-            }
-            entries.append(entry)
-        except Exception:
+    n = len(json_text)
+    last_rbrace = json_text.rfind('}')
+    max_failed_scan = max(n * 4, 65536)
+    failed_scanned = 0
+    pos = json_text.find('{')
+    while pos != -1 and pos < last_rbrace:
+        k = _skip_ws(json_text, pos + 1)
+        if k >= n or json_text[k] != '"':
+            pos = json_text.find('{', pos + 1)
             continue
-
+        if failed_scanned >= max_failed_scan:
+            break
+        try:
+            obj, end = _JSON_DECODER.raw_decode(json_text, pos)
+        except RecursionError:
+            failed_scanned += max(4096, n // 2)
+            pos = json_text.find('{', pos + 1)
+            continue
+        except json.JSONDecodeError as err:
+            failed_scanned += max(1, err.pos - pos)
+            if (failed_scanned < max_failed_scan and err.pos < n
+                    and json_text[err.pos] in ',]}'):
+                obj_end, scanned = _scan_object_span(json_text, pos)
+                failed_scanned += scanned
+                if obj_end != -1:
+                    repaired = _repair_outside_strings(json_text[pos:obj_end])
+                    try:
+                        obj = _JSON_DECODER.decode(repaired)
+                    except (json.JSONDecodeError, RecursionError):
+                        pass
+                    else:
+                        entries.append(obj)
+                        pos = json_text.find('{', obj_end)
+                        continue
+            pos = json_text.find('{', pos + 1)
+            continue
+        entries.append(obj)
+        pos = json_text.find('{', end)
     return entries if entries else None
 
 
@@ -345,7 +524,7 @@ def parse_script_reply(text):
     json_text = clean_json_string(text or "")
     if not json_text:
         return None
-    entries = repair_json_array(json_text) or salvage_json_entries(json_text)
+    entries = repair_json_array(json_text)
     for entry in entries or []:
         if isinstance(entry.get("speaker"), str):
             entry["speaker"] = label_text(entry["speaker"])
