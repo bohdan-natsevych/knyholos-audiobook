@@ -15,7 +15,7 @@ const BOOK = path.resolve(import.meta.dirname, '../../qualification/books/book1_
 const chunks = (app: TestApp) => app.get<Line[]>('/api/chunks')
 const said = (lines: Line[]) => lines.map(({ speaker, text, instruct }) => ({ speaker, text, instruct }))
 const row = (page: Page, uid: string) => page.locator(`[data-uid="${uid}"]`)
-const go = (page: Page, app: TestApp, screen: string) => page.goto(`${app.url}/next/#/${screen}`)
+const go = (page: Page, app: TestApp, screen: string) => page.goto(`${app.url}/#/${screen}`)
 
 // The keys scroll smoothly: wait until the last line is there.
 async function toEnd(page: Page, last: string) {

@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fakeApi, Refused } from '../../test/fakeApi'
 import { job, jobs as reply } from '../../test/samples'
 import { jobs, reset } from './jobs.svelte'
 import { notices, reset as resetNotices } from './notices.svelte'
+import { route } from './route.svelte'
 
 beforeEach(() => {
   localStorage.clear()
@@ -34,6 +35,55 @@ describe('jobs', () => {
     fakeApi({ 'POST /api/generate_script': new Refused(400, { detail: 'No input file selected' }) })
     expect(await jobs.start('/api/generate_script', {})).toBeNull()
     expect(notices.list.map(n => [n.tone, n.text, n.buttons.map(b => b.text)])).toEqual([['bad', 'No input file selected', ['Show log']]])
+  })
+
+  it('offers the Settings and the same work again for a model that is not there', async () => {
+    const api = fakeApi({
+      'POST /api/review_script': new Refused(409, { detail: 'The text model is not downloaded.', model_error: true }),
+      'GET /api/jobs': reply(),
+    })
+    const started = vi.fn()
+    expect(await jobs.start('/api/review_script', { a: 1 }, { started })).toBeNull()
+    expect(notices.list.map(n => [n.tone, n.text, n.buttons.map(b => b.text)])).toEqual([
+      ['plain', 'The text model is not downloaded.', ['Show log', 'Open Settings', 'Try again']],
+    ])
+    notices.list[0]!.buttons[1]!.press()
+    expect([route.screen, route.section]).toEqual(['settings', 'models'])
+    api.replies['POST /api/review_script'] = { status: 'started', job_id: 'j' }
+    notices.list[0]!.buttons[2]!.press()
+    await expect.poll(() => started.mock.calls).toEqual([[{ status: 'started', job_id: 'j' }]])
+    expect(api.calls.filter(c => c.method === 'POST').map(c => c.body)).toEqual([{ a: 1 }, { a: 1 }])
+    expect(notices.list).toEqual([])
+  })
+
+  it('offers the Settings for a graphics card that is not there', async () => {
+    fakeApi({ 'POST /api/generate_batch_fast': new Refused(409, { detail: 'This PC has no graphics card 1.', device_error: true }) })
+    await jobs.start('/api/generate_batch_fast', {})
+    expect(notices.list.map(n => [n.tone, n.text, n.buttons.map(b => b.text)])).toEqual([
+      ['plain', 'This PC has no graphics card 1.', ['Open Settings']],
+    ])
+  })
+
+  it('shows one refusal, that of the last start', async () => {
+    fakeApi({ 'POST /api/generate_script': new Refused(400, { detail: 'No.' }) })
+    await jobs.start('/api/generate_script', {})
+    await jobs.start('/api/generate_script', {})
+    expect(notices.list.map(n => n.text)).toEqual(['No.'])
+  })
+
+  it('can start work again whose model did not start', async () => {
+    const api = fakeApi({ 'POST /api/review_script': { status: 'started', job_id: 'j1' }, 'GET /api/jobs': reply() })
+    await jobs.start('/api/review_script', { a: 1 })
+    api.replies['GET /api/jobs'] = reply({ ended: { review: job({ kind: 'review', state: 'failed', error: 'x' }) } })
+    await jobs.refresh()
+    jobs.again!()
+    await expect.poll(() => api.calls.filter(c => c.method === 'POST').map(c => c.body)).toEqual([{ a: 1 }, { a: 1 }])
+  })
+
+  it('cannot start work again that another window started', async () => {
+    fakeApi({ 'GET /api/jobs': reply({ ended: { review: job({ id: 'other', kind: 'review', state: 'failed', error: 'x' }) } }) })
+    await jobs.refresh()
+    expect([jobs.ended?.id, jobs.again]).toEqual(['other', null])
   })
 
   it('shows the first job of the order, and neither checks of clips nor training', async () => {

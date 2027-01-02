@@ -10,7 +10,7 @@ def changed_speakers(before: list[dict], after: list[dict], now: list[dict]) -> 
     """{uid: the label before} of the lines `now` (the rows of chunks.json) that the check gave another speaker and
     that still have it. `before` are the lines that the check started from, `after` the script that it wrote. A line
     had before and after the check the label of most of its words: the words of the three are aligned, since the check
-    and the Editor split and join lines."""
+    and the app split and join lines."""
     owners, line_words = [], []
     for index, row in enumerate(now):
         for word in words(row.get("text")):

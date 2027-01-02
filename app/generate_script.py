@@ -857,7 +857,7 @@ def script_items(client, model_name, items, fingerprint, character_guide, system
         saved = save_progress()
         print(f"Validation stats: {json.dumps(stats)}")
         print(f"Error: the LLM API failed on chunk {chunk_num}/{len(chunks)}: {e}. "
-              + ("Progress is saved; run Generate Script again to resume from this chunk." if saved else
+              + ("Progress is saved; make the script again to resume from this chunk." if saved else
                  "Nothing was saved; the earlier checkpoint, which cannot be used here, is kept."))
         sys.exit(1)
     print(f"Validation stats: {json.dumps(stats)}")
@@ -875,7 +875,7 @@ class _Failed(NamedTuple):
     same_settings: bool     # whether the script was written with these settings and this guide
     guide: list             # the character guide that the retry has
     script: list
-    rows: list              # the Editor's
+    rows: list              # those of chunks.json
     parts: list             # those to ask for, and
     kept: list              # the rows without their speakers that stay: both as failed_parts.find returns them
 
@@ -923,7 +923,7 @@ def retry_finished_script(client, model_name, failed, chunks, marks, system_prom
                           language):
     """Ask the LLM again for the parts of the finished script that have no speakers; `failed` is what
     _find_failed returned. The answers go into the checkpoint only: the app puts them into the script and the
-    Editor's rows (failed_parts), which nothing else here changes. Exits with 1 when parts are left."""
+    rows of chunks.json (failed_parts), which nothing else here changes. Exits with 1 when parts are left."""
     checkpoint = {k: v for k, v in failed_parts.finished_checkpoint(SCRIPT_PROGRESS_PATH).items()
                   if k not in ("script", "retried")}
     stats, results = {**new_stats(), **checkpoint["stats"]}, []
@@ -948,7 +948,7 @@ def retry_finished_script(client, model_name, failed, chunks, marks, system_prom
         except LLMCallError as e:
             print(f"Validation stats: {json.dumps(stats)}")
             print(f"Error: the LLM API failed on {place}: {e}. The parts before it are done; retry the others with "
-                  "Generate Script (same settings).")
+                  "\"Ask it again\" (same settings).")
             sys.exit(1)
         if left:
             not_done.append(f"{place}: {left}")
@@ -966,8 +966,8 @@ def retry_finished_script(client, model_name, failed, chunks, marks, system_prom
         print(f"\nPARTIAL SCRIPT: {len(not_done)} part(s) are left without speakers:")
         for line in not_done:
             print(f"  {line}")
-        print("Give these lines their speakers in the Editor or mark Speaker is fine, or retry those that a reply "
-              "was rejected for with Generate Script (same settings). See logs/llm_responses.log for the rejected "
+        print("Choose or keep the speakers of these lines on Script, or retry those that a reply "
+              "was rejected for with \"Ask it again\" (same settings). See logs/llm_responses.log for the rejected "
               "replies.")
         sys.exit(1)
 
@@ -1125,7 +1125,7 @@ def main():
         print(f"\nPARTIAL SCRIPT: {len(failed)} of {len(chunks)} chunks have parts that could not be turned into a "
               f"script that matches their text: chunk(s) {', '.join(map(str, failed))}. The text of these parts is "
               f"in the script as NARRATOR lines.")
-        print("Generate Script (same settings) can retry only these parts: every other line stays as it is then. "
+        print("\"Ask it again\" on Script (same settings) retries only these parts: every other line stays as it is then. "
               "See logs/llm_responses.log for the rejected replies.")
         sys.exit(1)
     os.remove(SCRIPT_PROGRESS_PATH)

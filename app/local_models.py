@@ -215,7 +215,7 @@ class LocalServers:
             # Sampling stays at the server's defaults (the settings Drama 3 was tested with).
             model = {"id": model_id, "family": "fish_drama3", "path": path,
                      # Offline mode: the reference prefix (clip + text) is prefilled once and reused while lines of the
-                     # same voice follow, as Render Pending renders them; the codec decodes 32-frame windows while
+                     # same voice follow, as a render of many lines sends them; the codec decodes 32-frame windows while
                      # generation goes on. Measured on 40 lines grouped by voice: 11% less render time than streaming.
                      # Reusing the prefill changes the sampled audio for a given seed.
                      "task": "tts", "mode": "offline",

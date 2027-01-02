@@ -1404,13 +1404,13 @@ def test_get_voices():
     data = r.json()
     if not isinstance(data, list):
         raise TestFailure(f"Expected list, got {type(data).__name__}")
-    # CLAUDE CODE: The voice cards are the speakers of the Editor's lines.
+    # CLAUDE CODE: The voices are those of the speakers of the lines.
     chunks = get("/api/chunks").json()
     if isinstance(chunks, list) and chunks:
         speakers = {(c.get("speaker") or "").strip() for c in chunks} - {""}
         names = {v["name"] for v in data}
         if names != speakers:
-            raise TestFailure(f"Voices differ from the Editor's speakers: only voices {sorted(names - speakers)}, "
+            raise TestFailure(f"Voices differ from the speakers of the lines: only voices {sorted(names - speakers)}, "
                               f"only Editor {sorted(speakers - names)}")
 
 
@@ -1517,7 +1517,7 @@ def test_voices_list_similar_speakers():
 
 
 def save_voices(voice):
-    """Give every speaker of the Editor's lines this voice."""
+    """Give every speaker of the lines this voice."""
     assert_status(post_voices({v["name"]: voice for v in get("/api/voices").json()}), 200)
 
 
@@ -3442,7 +3442,7 @@ def test_zero_pause_round_trip():
 
 
 def test_exports_lists_current_and_outdated():
-    """On a server of its own: what the Results view shows and offers after an export, an edit, a preview and an open."""
+    """On a server of its own: what GET /api/exports says after an export, an edit, a preview and an open."""
     global BASE_URL
     shared_url = BASE_URL
     process, BASE_URL, root = start_test_server(None)
@@ -3463,7 +3463,7 @@ def test_exports_lists_current_and_outdated():
         ok(upload_text(f"{TEST_PREFIX}exports.txt", ("Lorem ipsum dolor sit amet. " * 40).encode()))
         generate_with_one_narrator("Olga")
         save_voices(RYAN)
-        ok(get("/api/chunks"))      # makes the Editor's lines
+        ok(get("/api/chunks"))      # divides the script into lines
         render_without_tts(root)
         require("before the first", {}, {}, 404)
         ended_job(post("/api/export_audacity", json={}))
@@ -3494,7 +3494,7 @@ def test_script_export():
     lines = r.json()
     if not isinstance(lines, list) or [line["text"] for line in lines] != [
             c["text"] for c in get("/api/chunks").json()]:
-        raise TestFailure(f"The export does not hold the Editor's lines: {str(lines)[:300]}")
+        raise TestFailure(f"The export does not hold the lines: {str(lines)[:300]}")
     if not all(set(line) - {"structure"} == {"speaker", "text", "instruct"} for line in lines):
         raise TestFailure(f"Unexpected fields: {str(lines)[:300]}")
 
@@ -3905,7 +3905,7 @@ def test_review_script():
 
 
 def lines_with_a_voice():
-    """The Editor's lines, their speakers with the voice that test_voice_design_preview made."""
+    """The lines, their speakers with the voice that test_voice_design_preview made."""
     require_chunks()
     if not shared.get("preview_file"):
         raise TestFailure("SKIP: no designed voice to render the lines with")

@@ -1,5 +1,5 @@
 """How far the script of the working project got: which language it was made for, whether it was reviewed and whether
-the Editor's lines still say what it says. The script and review runs write what this reads. Loads nothing heavy: they
+the lines of chunks.json still say what it says. The script and review runs write what this reads. Loads nothing heavy: they
 import it."""
 import hashlib
 import json
@@ -45,7 +45,7 @@ def review_state(root: str, entries: list[dict]) -> str:
 
 
 def edited(rows: list[dict], grouped: list[dict]) -> bool:
-    """Whether the Editor's `rows` say something else than `grouped`, the script's entries as lines: other words, speaker,
+    """Whether the `rows` of chunks.json say something else than `grouped`, the script's entries as lines: other words, speaker,
     direction or pause, or a speaker marked as fine. The same however the speech is divided into lines, which depends
     on settings and voices."""
     def spoken(lines):

@@ -1,6 +1,7 @@
 // How far the recording is, and how long the rest of it takes.
 import type { Job, Line } from '../api/types'
 import { checkOf, isRecorded, stateOf } from './lineState'
+import { num } from './numbers'
 
 export interface Counts {
   total: number // lines with a word
@@ -44,6 +45,15 @@ export function failureOf(job: Job, lines: Line[]): string | undefined {
     if (line && (line.status === 'error' || (line.check_blocks && checkOf(line)?.state === 'failed'))) return why
   }
   return undefined
+}
+
+// `numbers`: the lines whose direction leaves no room for their words.
+export function tooLongText(numbers: number[]): string {
+  if (numbers.length === 1)
+    return `The direction of line ${num(numbers[0]!)} is too long for the speech model. Shorten it.`
+  const all = numbers.map(num)
+  const named = all.length > 6 ? [...all.slice(0, 5), `${all.length - 5} more`] : all
+  return `The directions of lines ${named.slice(0, -1).join(', ')} and ${named.at(-1)} are too long for the speech model. Shorten them.`
 }
 
 const FIRST_GUESS = 6.8 // characters a second, until enough lines were seen getting done

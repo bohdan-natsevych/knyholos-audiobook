@@ -1,5 +1,5 @@
 """correct_speakers.py URL ROOT EXPECTED: gives the words that compare.py finds with another speaker their expected one, through
-the endpoints of the Editor, as a person would: a line that is wrong as a whole gets the speaker, one that is wrong in part
+the endpoints of the lines, as a person would: a line that is wrong as a whole gets the speaker, one that is wrong in part
 is split first. URL is the app that works on the data root ROOT. The label is the one that the script has for this speaker,
 else the expected name. Prints every correction and their number; the lines must have every word of the book."""
 import json

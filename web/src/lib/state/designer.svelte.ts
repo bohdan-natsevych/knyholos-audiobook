@@ -76,20 +76,22 @@ class Designer {
   async make(): Promise<void> {
     const text = this.sample
     this.drop()
-    const reply = await jobs.start('/api/voice_design/sample', { description: this.description, sample_text: text })
-    if (!reply) return
-    this.waits = { job: reply.job_id, text }
+    const body = { description: this.description, sample_text: text }
+    await jobs.start('/api/voice_design/sample', body, { started: reply => void this.wait(reply.job_id, text) })
+  }
+
+  private async wait(id: string, text: string): Promise<void> {
+    this.drop()
+    this.waits = { job: id, text }
     // One that has ended already is in no list of active jobs, so nothing tells when it ends.
-    if (!jobs.active.some(job => job.id === reply.job_id))
-      this.take(await get<Job>(`/api/jobs/${reply.job_id}`).catch(() => null))
+    if (!jobs.active.some(job => job.id === id)) this.take(await get<Job>(`/api/jobs/${id}`).catch(() => null))
   }
 
   private take(job: Job | null): void {
     const waits = this.waits
     if (!job || !waits || job.id !== waits.job || job.state === 'queued' || job.state === 'running') return
     this.waits = null
-    if (job.state === 'failed') return notices.failed(job.error)
-    if (job.state !== 'succeeded') return
+    if (job.state !== 'succeeded') return // the foot of the page says why
     const out = job.outputs as { audio_url: string; language: string; duration: number; warning?: string }
     this.preview = {
       file: out.audio_url.split('/').at(-1)!,

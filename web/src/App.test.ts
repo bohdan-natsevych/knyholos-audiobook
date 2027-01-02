@@ -98,6 +98,20 @@ describe('the frame', () => {
     expect(screen.queryByText('The run wrote no script.')).toBeNull()
   })
 
+  it('offers the Settings and the work again when a model did not start', async () => {
+    const reason = 'The speech model did not start: its program was not found.'
+    const failed = job({
+      id: 'r', kind: 'render', state: 'failed', error: reason, outputs: { failed: 2 }, finished_at: 5,
+      models: { needs: ['speech'], closes: [], opens: ['speech'], why: '', state: 'failed' },
+    })
+    open({ 'GET /api/jobs': jobs({ ended: { render: failed } }) })
+    await screen.findByText(reason)
+    const names = () => within(screen.getByRole('status')).getAllByRole('button').map(b => b.textContent || b.ariaLabel)
+    expect(names()).toEqual(['Show log', 'Open Settings', 'Hide this message']) // another window started it
+    await fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }))
+    expect(location.hash).toBe('#/settings/models')
+  })
+
   it('offers what an interrupted open needs, and hides the rest of the project', async () => {
     const interrupted = { revision: 'Before the voices', backup: 'auto-1', upload: null, started_at: '2027-01-01T12:41:00' }
     const api = open({
@@ -110,6 +124,8 @@ describe('the frame', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Open the backup of 12:41' }))
     await screen.findByText('1 file was damaged and is not in the opened version: a.mp3.')
     await screen.findByText('12 recordings were changed outside Knyholos. They are recorded again with the rest.')
+    await fireEvent.click(screen.getByRole('button', { name: 'Show them' }))
+    expect(location.hash).toBe('#/recording/waiting')
     expect(api.calls.filter(c => c.method === 'POST').map(c => c.path)).toEqual(['/api/projects/auto-1/open'])
   })
 

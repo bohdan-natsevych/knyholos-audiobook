@@ -2,12 +2,13 @@
 <script lang="ts">
   import { FILE_OF } from '../logic/finals'
   import { countsOf, failureOf } from '../logic/recording'
-  import { endedText } from '../logic/work'
+  import { endedText, withoutModel } from '../logic/work'
   import { facts } from '../state/facts.svelte'
   import { files } from '../state/files.svelte'
   import { jobs } from '../state/jobs.svelte'
   import { lines as list } from '../state/lines.svelte'
   import { log } from '../state/log.svelte'
+  import { OPEN_MODELS } from '../state/notices.svelte'
   import Button from '../ui/Button.svelte'
   import Icon from '../ui/Icon.svelte'
 
@@ -33,6 +34,10 @@
   <section role="status" class={{ bad: job.state === 'failed' }}>
     <strong>{text}</strong>
     {#if job.state === 'failed'}<Button onclick={() => (log.open = true)}>Show log</Button>{/if}
+    {#if withoutModel(job)}
+      <Button onclick={OPEN_MODELS.press}>{OPEN_MODELS.text}</Button>
+      {#if jobs.again}<Button onclick={jobs.again}>Try again</Button>{/if}
+    {/if}
     <button type="button" aria-label="Hide this message" onclick={() => jobs.dismiss()}><Icon name="close" /></button>
   </section>
 {/if}

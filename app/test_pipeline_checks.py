@@ -2449,7 +2449,7 @@ class ScriptGenerationTests(unittest.TestCase):
 
 
 class ScriptRetryTests(unittest.TestCase):
-    """Generate Script for the failed parts of a finished script alone (--only-failed): it asks only
+    """A script run for the failed parts of a finished script alone (--only-failed): it asks only
     for these parts, and the app puts the answers into the lines."""
 
     PARTS = (("Alpha opens the old gate.", "Anna waits for him behind the wall."),
@@ -3435,8 +3435,8 @@ class CharacterGuideTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()), \
                     self.assertRaises(character_guide.GuideSectionFailed) as caught:
                 character_guide.build_character_guide(FakeClient(lambda m: reply), "m", *args)
-            self.assertEqual("raise Max Tokens" in str(caught.exception), advised)
-            self.assertIn("lower Character Guide Section", str(caught.exception))
+            self.assertEqual('raise "Longest answer"' in str(caught.exception), advised)
+            self.assertIn('lower "List of characters: text per request"', str(caught.exception))
 
     def test_cut_off_guide_reply_is_rejected(self):
         """Wherever a reply ends, and also when the server does not say that it was cut off."""
@@ -3900,7 +3900,7 @@ class GuideOfTheBookTests(unittest.TestCase):
 
     def outcome(self):
         """What the guide changes: (it is in the review's prompts, the labels after the review, it is in the
-        prompts of the personas, the aliases they made, the speaker checks of the Editor)."""
+        prompts of the personas, the aliases they made, the speaker checks)."""
         self.save_script()
         flags = [(f["index"], f["kind"], f["speaker"]) for f in project.ProjectManager(self.root).speaker_checks()]
         os.remove(self.path("chunks.json"))
@@ -5009,7 +5009,7 @@ class ReviewRunTests(unittest.TestCase):
                     lambda batch: ["Другие слова."] if batch == 3 else reviewed[2 * batch - 2:2 * batch], prompts=first)
                 self.assertEqual(code, 1, output)
                 self.assertEqual([e["speaker"] for e in self.script()][-2:], [label, label])
-                # The Editor's lines, which the relabel was about, are gone.
+                # The lines of chunks.json, which the relabel was about, are gone.
                 self.assertEqual(utils.read_narration(self.root),
                                  {"mode": "multi", "narrator": label, "unreviewed": True})
 
@@ -5070,7 +5070,7 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertIn("merged 2 consecutive narrator entries", output)
                 with open(os.path.join(self.root, "review_result.json"), encoding="utf-8") as f:
                     self.assertEqual([reviewed[start:end] for start, end in json.load(f)["ranges"]], [[reviewed[7]]])
-                # A retry of the script finds the lines without speakers, in the script and in the Editor's rows.
+                # A retry of the script finds the lines without speakers, in the script and in chunks.json.
                 for rows in ([], pm.load_chunks()):
                     [part], kept = failed_parts.find(reviewed, rows)
                     self.assertEqual((reviewed[slice(*part.entries)], kept), (reviewed[2:4], []))
@@ -5677,48 +5677,6 @@ class ConfigStoreTests(unittest.TestCase):
                     self.assertNotIn("sk-SECRET", "".join(traceback.format_exception(error)))
                     self.assertNotIn("sk-SECRET", str(error.problems))
 
-    def test_the_form_has_the_limits_of_the_settings(self):
-        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
-            page = f.read()
-        inputs = {tag["id"]: tag for tag in (dict(re.findall(r'([\w-]+)="([^"]*)"', text))
-                                             for text in re.findall(r"<input ([^>]*)>", page)) if "id" in tag}
-        fields = re.search(r"const CONFIG_FIELDS = \{\n(.*?)\n {8}\};", page, re.S)[1]
-        compared = 0
-        for section, names in re.findall(r"(\w+): \{(.*?)\}", fields, re.S):
-            model = config_store.AppConfig if section == "app" else type(getattr(config_store.AppConfig(), section))
-            for name, field_id in re.findall(r"(\w+): '([\w-]+)'", names):
-                tag = inputs.get(field_id, {})
-                if tag.get("type") != "number":
-                    continue
-                compared += 1
-                with self.subTest(setting=f"{section}.{name}"):
-                    limits = {k: getattr(m, k) for m in model.model_fields[name].metadata
-                              for k in ("ge", "le") if hasattr(m, k)}
-                    self.assertEqual({k: float(tag[k]) for k in ("min", "max") if k in tag},
-                                     {k: limits[limit] for k, limit in (("min", "ge"), ("max", "le")) if limit in limits})
-        self.assertEqual(compared, page.split('id="config-form"')[1].split("</form>")[0].count('type="number"'))
-
-    def test_the_page_renders_only_what_the_release_offers(self):
-        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
-            page = f.read()
-        rendered = re.sub(r"<template\b.*?</template>", "", page, flags=re.S)
-        tabs = re.findall(r'class="nav-link[^"]*" data-tab="([^"]+)"', rendered)
-        self.assertEqual(tabs, ["setup", "script", "voices", "editor", "audio", "designer"])
-        self.assertEqual(sorted(re.findall(r'<div id="([\w-]+)-tab" class="tab-content"', rendered)), sorted(tabs))
-        # The options come from GET /api/capabilities; the page has the name of each.
-        names = re.search(r"const OFFERED_NAMES = \{\n(.*?)\n {8}\};", page, re.S)[1]
-        for field in ("tts-language", "tts-clone-engine", "tts-mode"):
-            self.assertEqual(re.search(rf'id="{field}"[^>]*>(.*?)</select>', rendered, re.S)[1].strip(), "", field)
-        for capability in ("clone_engines", "voice_types", "tts_modes"):
-            for value in config_store.CAPABILITIES[capability]:
-                self.assertRegex(names, rf"\b{value}: '")
-
-    def test_the_page_offers_only_devices_that_can_be_saved(self):
-        with open(os.path.join(paths.APP_DIR, "static", "index.html"), encoding="utf-8") as f:
-            values = re.findall(r'<option value="([^"]*)"', re.search(r'id="tts-device">(.*?)</select>', f.read(), re.S)[1])
-        self.assertEqual(values, ["auto", "cuda:0"])
-        self.assertTrue(all(map(config_store.is_device, values)))
-
     def test_the_stages_have_no_llm_settings_of_their_own(self):
         for call in (generate_script.process_chunk, review_script.review_batch, character_guide.build_character_guide):
             defaults = [name for name, p in inspect.signature(call).parameters.items()
@@ -5863,7 +5821,7 @@ class PersonaTests(unittest.TestCase):
         saver = generate_personas.VoiceConfigSaver(path)
         voice_config = saver.load()
         voice_config["ANNA"] = {"type": "clone", "ref_audio": "a.wav"}
-        # The user edits BOB and adds CAROL in the Voices tab while the run works on ANNA.
+        # The user edits BOB and adds CAROL on the page while the run works on ANNA.
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"ANNA": {"type": "custom"}, "BOB": {"type": "design"}, "CAROL": {}}, f)
         saver.save(voice_config)
@@ -6321,7 +6279,7 @@ class PersonaTests(unittest.TestCase):
         redesign("МЕЕХАЛА")
         self.assertNotEqual(voice_config["МЕЕХАЛА"]["ref_audio"], shared["ref_audio"])
         self.assertEqual([path for path in kept if not os.path.isfile(os.path.join(root, path))], [])
-        # The library still has the clip, so its card in the Voices tab can show it.
+        # The library still has the clip, so the page can show it.
         self.assertIn(os.path.basename(shared["ref_audio"]),
                       [voice["filename"] for voice in voice_assets.read_library(root, voice_assets.DESIGNED)])
         voice_config["C"] = None
@@ -10953,7 +10911,8 @@ class RenderRequestTests(unittest.TestCase):
         import torch
         oom = "CUDA out of memory. Tried to allocate 2.00 GiB."
         voices = {"A": {"type": "custom", "voice": "Ryan", "seed": 3}, "B": self.clone}
-        for most, advice in ((2, "lower Max Items/Batch in Setup and render these lines again"), (1, "lower Max New Tokens")):
+        for most, advice in ((2, 'lower "Most lines in a group" in Settings and record these lines again'),
+                             (1, 'lower "Longest recording of a line"')):
             with self.subTest(most):
                 shutil.rmtree(os.path.join(self.root, "voicelines"), ignore_errors=True)
                 self.rendered(voices, [("A", f"Line {n}.", "") for n in range(6)], "line")
@@ -11000,7 +10959,7 @@ class RenderRequestTests(unittest.TestCase):
                 with _CapturedRequests(engine) as captured:
                     captured.before_call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory."))
                     pm.generate_chunk_audio("u0")
-                self.assertIn("lower Max New Tokens", pm.load_chunks()[0]["error"])
+                self.assertIn('lower "Longest recording of a line"', pm.load_chunks()[0]["error"])
 
     def test_clips_are_kept_when_the_next_model_cannot_be_loaded(self):
         """One call of the engine renders with two models; the second one breaks it off."""
@@ -11089,7 +11048,7 @@ class RenderRequestTests(unittest.TestCase):
         long = "x" * 305
         for mode, instruct, style, advice in (("line_only", long, "", "at least 48 characters"),
                                               ("line_and_traits", "x" * 200, "y" * 100, "at least 45 characters"),
-                                              ("line_and_traits", "Sad.", "y" * 290, "Line emotion only")):
+                                              ("line_and_traits", "Sad.", "y" * 290, "By the direction of the line")):
             utils.atomic_json_write({"tts": {"clone_instruct_mode": mode, "check_clips": False}}, self.config)
             utils.atomic_json_write({"A": {**self.clone, "character_style": style}}, os.path.join(self.root, "voice_config.json"))
             for how in ("line", "parallel", "batch"):
@@ -12127,7 +12086,7 @@ class ProjectTests(unittest.TestCase):
         self.pm.update_chunk(uid_at(self.pm, 1), {"instruct": "tense"})
         line = self.pm.load_chunks()[1]
         self.assertEqual((line["status"], project.check_failed(line, True)), ("done", True))
-        # Saving unchanged fields (the Editor saves a row before rendering it) keeps the status.
+        # Saving unchanged fields (the page saves a line before recording it) keeps the status.
         self.pm.update_chunk(uid_at(self.pm, 2), {"text": "Three!", "instruct": "", "speaker": "A"})
         self.assertEqual(self.pm.load_chunks()[2]["status"], "done")
 
@@ -12363,7 +12322,7 @@ class ProjectTests(unittest.TestCase):
 
 
 class TextIntegrityTests(unittest.TestCase):
-    """The lines of the script or the Editor compared with the whole book."""
+    """The lines of the script or of chunks.json compared with the whole book."""
     BOOK = ("Глава 1\n\nВечер был холодным. Ветер стих.\n\n– Где Ясарик? – спросил Вальдор.\n\n***\n\n"
             "Никто не ответил ему. Огни погасли один за другим.\n")
     LINES = [structure_entry(HEADING, "Глава 1"),
@@ -12728,7 +12687,7 @@ class TextIntegrityTests(unittest.TestCase):
         self.assertEqual(pm.text_check()["fallback_rows"], [])
         pm.relabel_speaker("РАССКАЗЧИК", "NARRATOR")
         self.assertEqual(pm.text_check()["fallback_rows"], marked)
-        # "Speaker is fine" was said about the speaker the row had then.
+        # The user kept the speaker that the row had then.
         for change in (lambda new: pm.update_chunk(uid_at(pm, len(rows) - 2), {"speaker": new}),
                        lambda new: pm.relabel_speaker(pm.load_chunks()[-2]["speaker"], new)):
             pm.set_speaker_ok(uid_at(pm, len(rows) - 2), True)
@@ -14351,8 +14310,8 @@ class ProjectApiTests(ProjectAppCase):
         for name, call in calls.items():
             with self.subTest(name):
                 reply = self.refused_reply(call)
-                self.assertEqual(reply["detail"], "1 text discrepancies are unresolved: fix or approve them in the "
-                                                  "Editor (Text check).")
+                self.assertEqual(reply["detail"], "1 text discrepancies are unresolved: settle the differences "
+                                                  "from the book on Script.")
                 self.assertEqual([(d["kind"], d["book_text"], d["line_text"]) for d in reply["discrepancies"]],
                                  [("changed", "Two.", "Three.")])
         self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
@@ -14462,12 +14421,12 @@ class ProjectApiTests(ProjectAppCase):
                 self.assertIn("1 line(s) are not rendered", " ".join(self.logs("audio")))
         reply = self.refused_reply(self.renders()["line"])
         self.assertEqual(reply["fallback_rows"], [uid])
-        self.assertIn("Speaker is fine", reply["detail"])
+        self.assertIn("choose or keep its speaker on Script", reply["detail"])
         for name, call in self.exports(False).items():
             with self.subTest(name):
                 self.assertEqual(self.refused_reply(call), {
-                    "detail": "1 lines lost their speakers in a failed script chunk: relabel them or mark Speaker is fine, "
-                              "or generate the script again.", "fallback_rows": [uid]})
+                    "detail": "1 lines lost their speakers in a failed script chunk: choose or keep the speaker of each "
+                              "on Script, or make the script again.", "fallback_rows": [uid]})
         self.assertEqual((self.tasks.tasks, self.app._project_busy()), ([], None))
         tasks = self.app.BackgroundTasks()
         for name, call in self.exports(True, tasks).items():
@@ -14494,11 +14453,11 @@ class ProjectApiTests(ProjectAppCase):
         return 0
 
     def script_request(self, only_failed):
-        """Generate Script with voices."""
+        """A new script with voices."""
         return self.app.GenerateScriptRequest(source_id=self.source_id, only_failed=only_failed)
 
     def generate_voices(self, only_failed, failing=(), put=None):
-        """(the reply of Generate Script with voices, the arguments of its process, the log of the task). `put`
+        """(the reply to a script run with voices, the arguments of its process, the log of the task). `put`
         replaces put_retried_parts while the task runs."""
         tasks, arguments = self.app.BackgroundTasks(), []
 
@@ -15040,7 +14999,7 @@ class ProjectApiTests(ProjectAppCase):
         self.put_labels("A", " ")
         errors = self.errors()
         self.assertEqual((list(errors), self.errors(impact=True)), (["(no speaker)"], errors))
-        self.assertIn("give it one in the Editor", errors["(no speaker)"])
+        self.assertIn("give it one on Script", errors["(no speaker)"])
         for name, call in self.renders().items():
             with self.subTest(name):
                 reply = self.refused_reply(call)
@@ -15183,7 +15142,7 @@ class ProjectApiTests(ProjectAppCase):
         app = self.app
         lora = {"type": "lora", "adapter_id": "b1", "adapter_path": "lora_models/b1", "character_style": "low"}
         utils.atomic_json_write({**_custom_voices("A"), "B": lora}, app.VOICE_CONFIG_PATH)
-        # What the Voices tab sends for all its cards: no type for a voice whose type it cannot offer.
+        # What a page sends for all speakers: no type for a voice whose type it cannot offer.
         both = {"A": app.VoiceConfigItem(type="custom", voice="Serena", alias_of=None), "B": app.VoiceConfigItem(alias_of=None)}
         asyncio.run(self.voices_request(both))
         self.assertEqual(json.loads(self.read("voice_config.json")), {"A": {"type": "custom", "voice": "Serena"}, "B": lora})
@@ -15208,7 +15167,7 @@ class ProjectApiTests(ProjectAppCase):
                 detail = self.refused(422, save, aliases)
                 self.assertTrue(detail.startswith(f"{speaker}: ") and reason in detail, detail)
                 self.assertEqual(json.loads(self.read("voice_config.json")), stored)
-        # What the Voices tab sends for all its cards: the aliases that were broken before stop no save.
+        # What a page sends for all speakers: the aliases that were broken before stop no save.
         same = {speaker: voice["alias_of"] for speaker, voice in stored.items() if "alias_of" in voice}
         save(same, A=item(type="custom", voice="Serena"))
         self.assertEqual(json.loads(self.read("voice_config.json")), {**stored, "A": {"type": "custom", "voice": "Serena"}})
@@ -17995,7 +17954,7 @@ class RenderByUidTests(ProjectAppCase):
     BATCHES = ("/api/generate_batch", "/api/generate_batch_fast")
 
     def test_how_many_lines_a_batch_render_gives_the_engine(self):
-        """Max Items/Batch says it, for the retries of both buttons too; Parallel Workers is the number of parallel requests."""
+        """tts.sub_batch_max_items says it, for the retries of both buttons too; Parallel Workers is the number of parallel requests."""
         for configured, lines in ((3, 3), (0, 16)):
             utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 2, "sub_batch_max_items": configured}},
                                     self.config)
@@ -18272,7 +18231,7 @@ class RenderByUidTests(ProjectAppCase):
                 self.assert_ended(job, requested=3, attempts=3, **(dict(state="succeeded", done=3) if ok else dict(
                     state="failed", error=f"1 of 3 line(s) failed: {why}", done=2, failed=1, second_hearings=1,
                     reasons={"u0": why})))
-                self.assertFalse([line for line in job.logs if "press Accept" in line])     # it has another clip
+                self.assertFalse([line for line in job.logs if 'press "It is fine"' in line])     # it has another clip
                 self.assertEqual(self.pm.load_chunks()[0]["check"]["reason"], "ends early")
 
     def test_a_retry_leaves_a_line_to_another_render(self):
@@ -18420,7 +18379,7 @@ class RenderByUidTests(ProjectAppCase):
             with mock.patch.object(self.pm, "reset_engine", lambda save: save()):      # the fake engine stays
                 self.assertEqual(self.request("POST", "/api/config", {"tts": {"check_clips": on}}).status_code, 200)
         uids = [f"u{n}" for n in range(12)]
-        for name, task, takes in (("Check Clips", "audio", 40), ("the queue", "clip_check", 40), ("a render", "audio", 40),
+        for name, task, takes in (("a check", "audio", 40), ("the queue", "clip_check", 40), ("a render", "audio", 40),
                                   ("a check that hangs", "audio", 3600)):
             with (self.subTest(name), contextlib.redirect_stdout(io.StringIO()),
                   mock.patch.object(project, "time", clock), mock.patch.object(jobs, "time", clock)):
@@ -18701,9 +18660,9 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(unchecked_uids(self.pm), ["u0", "u1", "u2"])
         refusal = self.final_export()
         self.assertIn("#1 (not checked: no TinyASR)", refusal)
-        self.assertIn("Check Clips", refusal)
+        self.assertIn("Check it", refusal)
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u1", "u2"])    # they can be heard
-        # A start does not queue them again (they would only fail again), Check Clips does.
+        # A start does not queue them again (they would only fail again), a check that the user starts does.
         self.pm.save_check_results()
         started = project.ProjectManager(self.root)
         started.clip_checker = self.pm.clip_checker
@@ -18728,7 +18687,7 @@ class RenderByUidTests(ProjectAppCase):
         with mock.patch.object(self.app, "_queue_unheard_clips"):
             self.switch_checks(True)
         refusal = self.final_export()
-        for words in ("#1 (not checked: the clip checks are off)", "press Check Clips", "Accept",
+        for words in ("#1 (not checked: the clip checks are off)", 'press "Check it"', "It is fine",
                       "a partial preview leaves out lines whose check failed or is uncertain."):
             self.assertIn(words, refusal)
         self.assertEqual(self.final_export(allow_partial=True), ["u0", "u1", "u2"])
@@ -19181,7 +19140,7 @@ class RenderByUidTests(ProjectAppCase):
         self.hears(check)
         job = self.render_job("/api/generate_batch_fast", ["u0"])
         self.assertEqual(self.pm.line("u0")[1]["status"], "error")
-        self.assertFalse([line for line in job.logs if "press Accept" in line], job.logs)
+        self.assertFalse([line for line in job.logs if 'press "It is fine"' in line], job.logs)
 
     def test_checked_clips_are_heard_again(self):
         heard = []
@@ -20874,7 +20833,7 @@ class ReferenceCheckTests(ProjectAppCase):
                          {"A": [], "B": [], "C": []})
 
     def test_a_save_refuses_only_the_clips_it_changes(self):
-        """The Voices tab sends all its cards."""
+        """A page sends the voices of all speakers."""
         self.bad_clips()
         self.clip("good.wav")
         self.voices(A="silent.wav", B="good.wav")
@@ -21214,7 +21173,7 @@ class PersonaStageTests(ProjectAppCase):
             self.assertEqual((run.code, run.designs, run.checks), (0, [], 0), run.output)
             self.assertEqual(self.status(), {"stage": stage, "speakers": speakers, "lines_current": True,
                                              "compile_current": stage == "compiled"})
-        # The two lines of the narrator are one line of the Editor, which is opened only now.
+        # The two lines of the narrator are one line of chunks.json, which is made only now.
         self.assertEqual([line["text"] for line in self.read("persona_lines.json")["lines"]],
                          ["It was late. She came in.", "Good evening, everyone.", "You are late again."])
         self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))
@@ -21370,7 +21329,7 @@ class PersonaStageTests(ProjectAppCase):
                 self.settings(max_tokens=1000 + len(mode))
                 run = self.run_personas(*mode, design=fails)
                 self.assertEqual((run.code, len(run.designs)), (1, 3))
-                self.assertRegex(run.output, r"Error: 1 speaker\(s\) did not get a generated voice: ANNA\..*Run Generate Personas again")
+                self.assertRegex(run.output, r"Error: 1 speaker\(s\) did not get a generated voice: ANNA\..*Press Create again on Voices to")
                 before = self.read("voice_config.json")
                 self.assertEqual(before["ANNA"], lora)
                 self.assertEqual(self.status()["stage"], "compiled")
@@ -21502,7 +21461,7 @@ class PersonaStageTests(ProjectAppCase):
                     self.assertEqual((run.code, run.designs), (0, ["High."] * (2 if single else 1)), run.output)
 
     def test_a_named_speaker_gets_a_new_voice(self):
-        """Generate Selected: also instead of a voice of the user. A run that was stopped goes on with the rest."""
+        """Create for chosen speakers: also instead of a voice of the user. A run that was stopped goes on with the rest."""
         _write_tone(self.path("mine.wav"))
         self.write("voice_config.json", {"ANNA": {"type": "clone", "ref_audio": "mine.wav", "ref_text": "Mine."}})
         self.run_personas()
@@ -21515,8 +21474,8 @@ class PersonaStageTests(ProjectAppCase):
         named = ("--speakers", "BORIS,ANNA")
         run = self.run_personas(*named, design=fails)
         self.assertEqual((run.code, run.llm, run.designs), (1, ["ANNA", "BORIS"], self.voice_of("ANNA", "BORIS")))
-        # Generate Personas would leave out BORIS, who has a voice, with "Only speakers without a voice".
-        self.assertRegex(run.output, r"did not get a generated voice: BORIS\..*Use Generate Selected again")
+        # A run for every speaker without a voice would leave out BORIS, who has one.
+        self.assertRegex(run.output, r"did not get a generated voice: BORIS\..*Press Create again on Voices for the same")
         after = self.clips()
         self.assertEqual([s for s in before if before[s] != after[s]], ["ANNA"])
         run = self.run_personas(*named)
@@ -21531,7 +21490,7 @@ class PersonaStageTests(ProjectAppCase):
                                          "BORIS": {"alias_of": "ANNA", "alias_source": "spelling"}})
         for _ in range(2):
             self.assertEqual(self.run_personas(*named).designs, self.voice_of("ANNA"))
-        self.assertIn("; use Generate Selected again to resume", self.run_personas(*named, llm=False).output)
+        self.assertIn("; press Create again on Voices for the same speakers to resume", self.run_personas(*named, llm=False).output)
 
     def test_a_named_speaker_gets_the_persona_that_no_voice_has(self):
         self.run_personas(self.ADVANCED, "--compile-only")
@@ -21737,7 +21696,7 @@ class PersonaStageTests(ProjectAppCase):
         with mock.patch.object(generate_personas, "_chat", stops_after_two):
             self.assertEqual(self.run_personas(self.ADVANCED, "--batch-size", "1").code, 1)
         run = self.run_personas(self.ADVANCED, "--batch-size", "1", "--discovery-only")
-        self.assertEqual(run.llm, ["discover"] * 1)      # 3 lines in the Editor's grouping
+        self.assertEqual(run.llm, ["discover"] * 1)      # 3 lines in the grouping of chunks.json
         # A speaker that is not in it gets a discovery of its own, the others keep theirs.
         self.write("persona_progress.json", {**(progress := self.read("persona_progress.json")), "discovery": {
             **progress["discovery"], "done": ["NARRATOR", "ANNA"]}})
@@ -22099,7 +22058,7 @@ class ProjectRevisionTests(unittest.TestCase):
             self._open()
 
     def test_a_changed_clip_in_a_revision_without_lines(self):
-        """A backup after Generate Script has the clips, and no chunks.json yet."""
+        """A backup after a script run has the clips, and no chunks.json yet."""
         os.remove(self._path("chunks.json"))
         self._save(allow_damaged=True)
         with open(self._path(self.CLIP), "ab") as f:
@@ -22996,7 +22955,7 @@ class ClipCheckRenderTests(unittest.TestCase):
                 self.pm.clip_checker.wait()
             self.assertEqual(len(self.pm.clip_checker.jobs()), 0)
             self.assertEqual(write.call_count, 0)
-            # Not in the file yet, but in every read and in the Editor's tag.
+            # Not in the file yet, but in every read and in the tag of the lines.
             with open(self.pm.chunks_path, encoding="utf-8") as f:
                 self.assertEqual([project.check_state(c) for c in json.load(f)], ["checking"] * 3)
             self.assertEqual([project.check_state(c) for c in self.pm.load_chunks()], ["passed"] * 3)
@@ -23213,7 +23172,7 @@ class ClipCheckRenderTests(unittest.TestCase):
 
         def first_pass(idx):
             result = self.pm.generate_chunks_batch(idx, 3)
-            self.pm.delete_chunk(uid_at(self.pm, 0))   # the Editor deletes a row above while the render runs
+            self.pm.delete_chunk(uid_at(self.pm, 0))   # the user deletes a row above while the render runs
             return result
 
         with contextlib.redirect_stdout(io.StringIO()):
@@ -23246,7 +23205,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.pm.generate_chunk_audio(uid_at(self.pm, 1))
             self.assertTrue(started.wait(5))
-            self.pm.generate_chunk_audio(uid_at(self.pm, 1))   # the Editor renders the line again
+            self.pm.generate_chunk_audio(uid_at(self.pm, 1))   # the user records the line again
             release.set()
             self.pm.clip_checker.wait()
         chunk = self.pm.load_chunks()[1]
@@ -23268,7 +23227,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         chunk = self.pm.load_chunks()[1]
         self.assertEqual((chunk["status"], chunk["check"]["state"], chunk["check"]["accepted"]["take"]),
                          ("done", "failed", version))
-        self.assertEqual(chunk["clip_version"], version)   # same clip: the Editor keeps its player
+        self.assertEqual(chunk["clip_version"], version)   # same clip: the page keeps its player
         self.assertFalse(self.pm.clip_review(uid_at(self.pm, 1))[0]["can_accept"])
         self.assertEqual(self.pm.export_plan()[1], [])
         self.assertEqual(self.pm.accept_clips(seen_takes(self.pm, uids_at(self.pm, [0])), "x"), ([], uids_at(self.pm, [0])))   # it passed
@@ -23725,7 +23684,7 @@ class StageStateTests(ProjectAppCase):
         self.assertEqual(self.stages(), {**self.NEW, "to_render": uids_at(self.pm, (0, 1))})
         os.remove(os.path.join(self.root, "chunks.json"))
         self.assertEqual(self.stages(), {**self.NEW, "to_render": None})
-        self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))      # the Editor divides the script when it is opened
+        self.assertFalse(os.path.exists(self.app.CHUNKS_PATH))      # the script is divided into lines when they are asked for
         os.remove(os.path.join(self.root, "annotated_script.json"))
         self.assertEqual(self.stages(), self.NEW)
 
@@ -23852,9 +23811,6 @@ class StagePlanTests(unittest.TestCase):
     def test_the_choice_offers_what_the_app_does(self):
         self.assertEqual(sorted(stage_plan.OPTIONS["language"]), sorted(config_store.CAPABILITIES["languages"]))
         self.assertEqual(sorted(stage_plan.OPTIONS["clone_engine"]), sorted(config_store.CAPABILITIES["clone_engines"]))
-        with open(os.path.join(os.path.dirname(stage_plan.__file__), "static", "index.html"), encoding="utf-8") as f:
-            page = f.read()
-        self.assertIn(f"const AVAILABLE_VOICES = {json.dumps(list(stage_plan.PRESET_VOICES))};", page)
 
     def test_every_kind_of_run_has_its_stages_and_servers(self):
         script = [("import", self.APP), ("script", self.APP)]
@@ -24017,7 +23973,7 @@ class StagePlanTests(unittest.TestCase):
         for choice, change, why in (
                 ({}, {}, None), ({"book": "/b/book.txt"}, {"same_book": False}, "/b/book.txt is not the book of the project (book.txt)"),
                 ({"book": "/b/a.txt"}, {"same_book": False, "book": None}, "not the book of the project (its file is gone)"),
-                ({}, {"narration": "single"}, "converts it to a multi-voice book"), (self.ONE, {}, 'for "multi" narration'),
+                ({}, {"narration": "single"}, "changes it to a voice for every character"), (self.ONE, {}, 'for "multi" narration'),
                 ({"language": "English"}, {}, "made as Russian, not English"), ({"language": "English"}, {"script_language": None}, None),
                 ({"book": "/b/a.txt"}, {"lines": 0, "same_book": False}, None), ({}, {"other_book": True}, None),
                 ({"book": "/b/a.txt"}, {"other_book": True, "same_book": False}, "not the book of the project")):
@@ -24418,7 +24374,7 @@ class ReadinessTests(ProjectAppCase):
         self.assertIn("no voice", self.ready("drama3")[1]["drama3: test clip"])
         self.configure(clone_engine="qwen")
         failed = self.ready("drama3")[1]
-        self.assertIn("Clone Voice Engine", failed["drama3: settings"])
+        self.assertIn("The engine of the speech model in Settings", failed["drama3: settings"])
         self.assertEqual(self.spoken(), [])
         # Preset voices need nothing of the project.
         self.configure(voices={})
@@ -25013,7 +24969,8 @@ class ModelNeedsTests(ProjectAppCase):
                           ("/api/voice_design/preview", {"description": "Low.", "sample_text": "Hello."})):
             with self.subTest(url):
                 reply = self.request("POST", url, body)
-                self.assertEqual((reply.status_code, reply.json()["detail"]), (409, "This work needs too much."))
+                self.assertEqual((reply.status_code, reply.json()),
+                                 (409, {"detail": "This work needs too much.", "model_error": True}))
         self.assertEqual([self.pm.jobs.latest(task) for task in jobs.TASKS], [None] * len(jobs.TASKS))
         self.assertEqual((self.read("chunks.json"), self.revisions()), before)      # and no backup
 
@@ -25024,6 +24981,13 @@ class ModelNeedsTests(ProjectAppCase):
         job = self.pm.jobs.get(reply.json()["job_id"])
         self.assertEqual((job.state, job.error, run.called), ("failed", "The text model is not downloaded yet.", False))
         self.assertIn("Error: The text model is not downloaded yet.", job.logs)
+        # The page offers other buttons for it than for work that failed.
+        self.assertEqual((job.models["needs"], job.models["state"]), (["text"], "failed"))
+
+    def test_a_device_that_cannot_be_used_is_told_apart(self):
+        with mock.patch.object(self.app.devices, "resolve", side_effect=devices.DeviceError("This PC has no card 1.")):
+            reply = self.request("POST", "/api/generate_batch", self.batch([0]).model_dump())
+        self.assertEqual((reply.status_code, reply.json()), (409, {"detail": "This PC has no card 1.", "device_error": True}))
 
     def test_lines_that_were_not_reached_are_counted(self):
         self.models.error = model_manager.ModelError("no")
@@ -25476,10 +25440,10 @@ class StageRunnerTests(unittest.TestCase):
         self.app.events.append("start llm")
 
     def test_an_interrupted_open_or_upload_stops_the_run(self):
-        for upload, told in ((None, "opening a project was interrupted. In the browser, 2. Script: open one of the "
-                                    "projects it names."),
-                             ("new.txt", "replacing the book by new.txt was interrupted. In the browser, 2. Script: "
-                                         "open the backup it names, then run this step again.")):
+        for upload, told in ((None, "opening a project was interrupted. In the browser open one of the versions "
+                                    "that it names."),
+                             ("new.txt", "replacing the book by new.txt was interrupted. In the browser "
+                                         "open the backup that it names, then run this step again.")):
             journal = {"revision": "auto-1", "backup": "auto-1", "upload": upload, "started_at": "x"}
             reply = self.app.reply
 
@@ -25608,7 +25572,7 @@ class StageRunnerTests(unittest.TestCase):
                         if choice["voice_source"] == "designed_once":
                             # The user listens to the voice first.
                             self.assertFalse(done)
-                            self.assertIn("Listen to it in 3. Voices (Narrator)", output)
+                            self.assertIn("Listen to it on Voices (Narrator)", output)
                             self.assertNotIn("/api/generate_batch_fast", self.app.events)
                             done, output = self.run_choice(choice)
                         self.assertTrue(done, output)
@@ -25982,7 +25946,7 @@ class StageRunnerTests(unittest.TestCase):
                 for again in range(2):
                     done, output = self.run_choice(self.ONE, resume=resume)
                     self.assertEqual((done, self.did(""), self.app.voices), (False, [], {"Narrator": mine}), output)
-                    for words in ("Narrator", "3. Voices", 'SAVED_VOICE = "keep"', 'SAVED_VOICE = "replace"'):
+                    for words in ("Narrator", "voice", 'SAVED_VOICE = "keep"', 'SAVED_VOICE = "replace"'):
                         self.assertIn(words, output)
                 with self.assertRaisesRegex(stage_runner.Stopped, "SAVED_VOICE"):
                     self.runner().plan({**self.ONE, "book": self.book, "resume": resume})
@@ -26977,11 +26941,33 @@ class PageBuildTests(ProjectAppCase):
                     self.assertEqual(limits[key], {"min": int(found[1]), "max": int(found[2])})
         self.assertGreater(told, 10)
 
+    def test_the_page_has_a_name_for_every_engine(self):
+        with open(os.path.join(self.WEB, "src", "lib", "settings", "list.ts"), encoding="utf-8") as f:
+            names = re.search(r"const ENGINES: [^=]+ = \{(.*?)\}", f.read(), re.S)[1]
+        self.assertEqual(re.findall(r"(\w+): '[^']+'", names), config_store.CAPABILITIES["clone_engines"])
+
+    def test_the_page_offers_only_devices_that_can_be_saved(self):
+        values = re.findall(r"value: '([^']*)'", self.listed_settings()["tts.device"].split("],")[0])
+        self.assertEqual(values, ["auto", "cuda:0", "cuda:1"])
+        self.assertTrue(all(map(config_store.is_device, values)))
+
     def test_the_page_is_served(self):
-        reply = self.request("GET", "/next/")
+        reply = self.request("GET", "/")
         self.assertEqual((reply.status_code, reply.headers["cache-control"]), (200, "no-cache, no-store, must-revalidate"))
         script = re.search(r'src="(/static/app/assets/[^"]+\.js)"', reply.text)[1]
         self.assertEqual(self.request("GET", script).status_code, 200)
+
+    def test_there_is_one_page(self):
+        self.assertEqual(self.request("GET", "/next/").status_code, 404)
+        self.assertEqual(os.listdir(os.path.dirname(self.BUILT)), ["app"])
+
+    def test_no_text_sends_the_user_to_the_old_page(self):
+        old = re.compile(r"Render Pending|Generate Script|Generate Personas|Generate Selected|Voices tab|Text check\)|Setup tab|Save Configuration"
+                         r"|Merge All|Results? view|[1-5]\. (?:Setup|Script|Voices|Editor|Result)|in the Editor|mark Speaker is fine")
+        for name in sorted(os.listdir(paths.APP_DIR)):
+            if name.endswith(".py") and not name.startswith("test_"):
+                with self.subTest(name), open(os.path.join(paths.APP_DIR, name), encoding="utf-8") as f:
+                    self.assertEqual([text for text in old.findall(f.read())], [])
 
 
 if __name__ == "__main__":

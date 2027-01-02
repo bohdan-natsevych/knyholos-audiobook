@@ -216,7 +216,7 @@ def conflict(choice: dict, state: dict) -> str | None:
         return None
     if state["narration"] != choice["narration"]:
         return (f'the script of the project was made for "{state["narration"]}" narration, not "{choice["narration"]}"'
-                + (" (2. Script in the browser converts it to a multi-voice book, with its lines and clips)"
+                + (" (Book in the browser changes it to a voice for every character, with its lines and clips)"
                    if choice["narration"] == "multi" else ""))
     if state["script_language"] not in (None, choice["language"]):
         return f"the script of the project was made as {state['script_language']}, not {choice['language']}"
@@ -242,7 +242,7 @@ def voice_conflict(choice: dict, state: dict, done=()) -> str | None:
         state = {**state, **_voices_that_stay(choice, state)}
     if state["voice"] != "other" or state["narrator"] not in state["routes"]:
         return None
-    return f"{state['narrator']} has a voice in 3. Voices that is not the one of the choice"
+    return f"{state['narrator']} has a voice that is not the one of the choice"
 
 
 def lacking_stages(choice: dict, state: dict) -> set[str]:
@@ -346,7 +346,7 @@ def preflight(stage: dict, available: dict) -> list[dict]:
                 f"are free. Programs that use the GPU: {', '.join(available['gpu_programs']) or 'none that Windows names'}. ")
         if len(stage["gpu"]) > 1:
             text += ("Its lines have voices of Drama 3 and of Qwen, whose models are then on the GPU together. Use one engine for "
-                     'all voices: Qwen as the Clone Voice Engine in 1. Setup, or clone voices in place of the preset voices in 3. Voices. '
+                     'all voices: Qwen as the engine of the speech model in Settings, or clone voices in place of the preset voices on Voices. '
                      f"Or raise {_LAYER_SETTINGS['drama3']} in app\\local_models.py and run Step 1.")
         else:
             text += "Close those that you do not need" + "".join(

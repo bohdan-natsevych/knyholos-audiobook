@@ -1,7 +1,7 @@
 """What the stages of persona generation (discovery, compilation, voice design) work on and have done.
 
 persona_lines.json holds the lines that a run started with, and every later stage reads them there: an edit
-or a new script makes them stale, opening the Editor does not. persona_progress.json is the checkpoint.
+or a new script makes them stale, dividing the script into lines does not. persona_progress.json is the checkpoint.
 generate_personas.py runs the stages; the app only asks for their status. Loads no engine and no torch.
 """
 import hashlib
@@ -31,7 +31,7 @@ def _digest(value) -> str:
 
 def lines_digest(lines: list[dict]) -> str:
     """Who says what in `lines` ({"speaker", "text"}): the same however the speech of one speaker is divided
-    into lines, since the Editor's grouping depends on settings and voices."""
+    into lines, which depends on settings and voices."""
     runs = []
     for line in lines:
         if not has_word(line["text"]):
@@ -143,9 +143,9 @@ def speakers_to_voice(speakers, voice_config: dict, config: dict, new_only: bool
 
 
 def _report_similar(name, labels, reason, log):
-    """The user decides in the Voices tab whether `name` is one of `labels`: nothing is merged."""
-    log(f"Check: {name} may be {' or '.join(labels)} ({reason}). If so, choose that speaker under "
-        f"\"Alias of\" on {name}'s card in the Voices tab, so that both use one voice.")
+    """The user decides on the page whether `name` is one of `labels`: nothing is merged."""
+    log(f"Check: {name} may be {' or '.join(labels)} ({reason}). If so, press "
+        f"\"Same person\" at {name} on Voices, so that both use one voice.")
 
 
 def same_person_candidates(speakers, guide):
@@ -186,7 +186,7 @@ def apply_guide_aliases(selected_speakers, script_speakers, voice_config, guide,
     guide character's name (guide_aliases), in voice_config.
 
     Returns (speakers that still need a persona, {speaker: label} newly aliased).
-    alias_source marks such an alias and stays when the Voices tab clears or
+    alias_source marks such an alias and stays when the user clears or
     changes alias_of, so later runs keep that choice: no persona while an alias
     is set, a persona once it is cleared."""
     decided = {s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "guide"}
@@ -226,7 +226,7 @@ def apply_same_spelling_aliases(selected_speakers, names, voice_config, log=prin
 
     Returns (speakers that still need a persona, {speaker: name} newly aliased). Like
     apply_guide_aliases, alias_source marks the alias so a later run keeps the user's
-    choice once the Voices tab clears or changes it."""
+    choice once they clear or change it."""
     decided = [s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "spelling"]
     # A speaker that already has an alias uses that voice and is no candidate.
     names = [n for n in names if not voice_config.get(n, {}).get("alias_of")]

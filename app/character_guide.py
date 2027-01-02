@@ -356,8 +356,8 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
             except openai.BadRequestError as e:
                 print(f"  ERROR: the LLM server rejected the section ({e}).")
                 print("  The section is probably larger than the server's context window. Raise the "
-                      "server context (LLM_CONTEXT in the local notebook, cell 1; 49152 fits 110000-char "
-                      "sections) or lower Character Guide Section in Setup -> Prompt Settings "
+                      "server context (49152 tokens fit 110000-char sections) or lower "
+                      "\"List of characters: text per request\" in Settings "
                       "(generation.character_guide_section_chars in config.json; 0 = off).")
                 print("  Continuing without the rest of the character guide.")
                 return guide
@@ -386,12 +386,11 @@ def _read_sections(client, model_name, source_id, book_content, split_into_chunk
             # retries it; the guide built from earlier sections stays saved.
             raise GuideSectionFailed(
                 f"section {i}/{len(sections)} of the character guide got no usable reply after "
-                f"{max_retries + 1} attempts. The guide from sections 1-{i - 1} is saved; run Generate "
-                f"Script again to retry from section {i}. "
-                + (f"The last reply was cut off at Max Tokens ({max_tokens}): raise Max Tokens or " if cut_off
+                f"{max_retries + 1} attempts. The guide from sections 1-{i - 1} is saved; make the "
+                f"script again to retry from section {i}. "
+                + (f"The last reply was cut off at {max_tokens} tokens: raise \"Longest answer\" or " if cut_off
                    else "If it keeps failing, ")
-                + "lower Character Guide Section in Setup -> Prompt Settings, or set it to 0 to write the script "
-                  "without a guide.")
+                + "lower \"List of characters: text per request\" in Settings; 0 writes the script without a guide.")
         told_by, changes = spelling.correct(*reply, guide)
         guide, counts = _merge_changes(guide, _with_teller(told_by, changes, guide, language))
         # CLAUDE CODE: Merged before the next section, so its prompt shows one entry per person.

@@ -63,7 +63,7 @@ def _check_engine(check, project_manager, config, engine, installed_only):
     """An engine of routing.Route: what it needs, then a clip that it makes."""
     route = {"qwen_design": routing.design_route, "qwen_custom": routing.custom_route}.get(engine, routing.clone_route)(config)
     if route.engine != engine:
-        check(f"{engine}: settings", f"Clone Voice Engine in 1. Setup is {config['tts']['clone_engine']}, so nothing is "
+        check(f"{engine}: settings", f"The engine of the speech model in Settings is {config['tts']['clone_engine']}, so nothing is "
                                      f"rendered by {engine}.", None)
         return
     local = route.provider == "local"

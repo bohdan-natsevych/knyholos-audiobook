@@ -16,7 +16,7 @@ const LONG = 'Тихий вечер опускался на город. В са�
 
 const voices = (app: TestApp) => app.get<Voice[]>('/api/voices')
 const voice = async (app: TestApp, label: string) => (await voices(app)).find(v => v.name === label)!
-const go = (page: Page, app: TestApp, screen: string) => page.goto(`${app.url}/next/#/${screen}`)
+const go = (page: Page, app: TestApp, screen: string) => page.goto(`${app.url}/#/${screen}`)
 const row = (page: Page, name: string) => page.getByRole('article', { name, exact: true })
 const stages = (page: Page) => page.getByRole('region', { name: 'Making the voices' })
 const panel = (page: Page) => page.getByRole('complementary', { name: 'Edit voice' })

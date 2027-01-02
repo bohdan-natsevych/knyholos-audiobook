@@ -250,16 +250,16 @@ def batch(app, uids, fast=False):
 
 
 def pending(app):
-    """The lines that Render Pending renders."""
+    """The lines that are left to render."""
     return [line["uid"] for line in app.lines()
             if line["has_word"] and (line["status"] != "done" or (line.get("check") or {}).get("state") == "failed")]
 
 
 def render_pending(check, what, app, expected=None):
-    """Render Pending; the requests to Drama 3 are one for each line that it takes."""
+    """A render of the rest; the requests to Drama 3 are one for each line that it takes."""
     uids, since = pending(app), len(app.fakes.asked)
     if expected is not None:
-        check(f"{what}: the lines that Render Pending takes", sorted(uids), sorted(expected))
+        check(f"{what}: the lines that are left to render", sorted(uids), sorted(expected))
     job_id, asked = batch(app, uids, fast=True)
     job = app.wait(job_id)
     out = counts(check, what, job, asked)
@@ -271,7 +271,7 @@ def render_pending(check, what, app, expected=None):
 # --- Every way to render --------------------------------------------------------------------------------------------------
 
 def renders(book, check, fakes, work):
-    """Gen, fast and parallel batches, Render Pending, one speaker again, all again, and missing clips; a supplied clip,
+    """One line, fast and parallel batches, the rest, one speaker again, all again, and missing clips; a supplied clip,
     designed voices and an alias."""
     app = setup(fakes, work, book)
     lines = app.lines()
@@ -292,7 +292,7 @@ def renders(book, check, fakes, work):
                                                        {"voice_revision": app.lists()["voice_revision"]})["job_id"])
     only("a fast batch of 5 lines", uids[1:6], lambda: batch(app, uids[1:6], fast=True)[0])
     only("a parallel batch of 5 lines", uids[6:11], lambda: batch(app, uids[6:11])[0])
-    render_pending(check, "Render Pending of the rest", app, uids[11:])
+    render_pending(check, "a render of the rest", app, uids[11:])
 
     voices = app.json("voice_config.json")
     alias, owner = next((name, voice["alias_of"]) for name, voice in voices.items() if voice.get("alias_of"))
@@ -314,7 +314,7 @@ def renders(book, check, fakes, work):
     for line in gone:
         os.remove(app.path(line["audio_path"]))
     check("3 deleted clips: those lines are pending", statuses(app)["pending"], 3)
-    render_pending(check, "Render Pending of the missing clips", app, [line["uid"] for line in gone])
+    render_pending(check, "a render of the missing clips", app, [line["uid"] for line in gone])
     end_check(check, "renders", app)
 
 
@@ -371,7 +371,7 @@ def retries(check, fakes, work):
     clip = after[a["uid"]]["audio_path"]
     check("the clip of A is its two halves joined, with all its words", words(said_in(app, fakes, clip)), words(a["text"]))
     check("one clip for each line, no other left", clips(app), named(app))
-    check("the failed lines are done with a failed check, and Render Pending takes them",
+    check("the failed lines are done with a failed check, and a render of the rest takes them",
           (sorted(pending(app)) == sorted([b["uid"], c["uid"], *[x["uid"] for x in app.lines() if x["status"] != "done"]]),
            [after[x["uid"]]["status"] for x in (b, c)]), (True, ["done", "done"]))
     job_id, asked = batch(app, [b["uid"], c["uid"]], fast=True)
@@ -511,7 +511,7 @@ def voiced(app):
 
 
 def design(book, check, fakes, work):
-    """Generate Personas cancelled, killed and resumed, and its voices written late."""
+    """Persona generation cancelled, killed and resumed, and its voices written late."""
     app = setup(fakes, work, book, voices=False)
     speakers = [voice["name"] for voice in app.get("/api/voices")]
 
@@ -611,7 +611,7 @@ def render(book, check, fakes, work):
           (job["state"], done == out["done"], done >= 3, statuses(app)["pending"]), ("cancelled", True, True, total - done))
     end_check(check, "cancel", app)
 
-    # Cancel of a fast batch, as Render Pending makes it: the group of lines that the engine has (Max Items/Batch) is
+    # Cancel of a fast batch, as "Record the rest" makes it: the group of lines that the engine has (tts.sub_batch_max_items) is
     # rendered to its end, and no other is made.
     group, since = app.get("/api/config")["tts"]["sub_batch_max_items"] or 16, len(fakes.asked)
     with held_at(fakes, "drama3", skip=2) as (arrived, go):
@@ -710,7 +710,7 @@ def render(book, check, fakes, work):
     check("edit during the render: they keep the clip they had, which is out of date now",
           [(lines[uid]["status"], lines[uid]["audio_path"] == old[uid]) for uid in (x, y)], [("pending", True)] * 2)
     check("edit during the render: the clips of the old direction are not kept", clips(app), named(app))
-    render_pending(check, "edit during the render, then Render Pending", app, [x, y])
+    render_pending(check, "edit during the render, then a render of the rest", app, [x, y])
     check("its requests have the new direction",
           [request["body"]["input"].startswith("[much louder]") for request in sent(fakes, "drama3")[-2:]], [True, True])
     end_check(check, "edit during the render", app)
@@ -859,7 +859,7 @@ def checks(book, check, fakes, work):
           (job["state"], states["passed"] >= 2, states["passed"] + states["unverified"]), ("cancelled", True, total))
     since = len(fakes.heard)
     job = app.work("/api/check_clips", {})
-    check("cancel: Check Clips then hears the others, each once, and all pass",
+    check("cancel: a check then hears the others, each once, and all pass",
           (len(fakes.heard) - since, job["outputs"]["checked"], job["outputs"]["failed"], check_states(app.lines())),
           (states["unverified"], states["unverified"], 0, Counter(passed=total)))
     end_check(check, "cancel", app)

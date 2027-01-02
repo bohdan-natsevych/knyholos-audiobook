@@ -189,7 +189,7 @@ async def route_error(request: Request, e: routing.RouteError):
 
 @app.exception_handler(devices.DeviceError)
 async def device_error(request: Request, e: devices.DeviceError):
-    return JSONResponse({"detail": str(e)}, status_code=409)
+    return JSONResponse({"detail": str(e), "device_error": True}, status_code=409)
 
 @app.exception_handler(LinesNotReady)
 async def lines_not_ready(request: Request, e: LinesNotReady):
@@ -201,7 +201,7 @@ async def job_conflict(request: Request, e: jobs.JobConflict):
 
 @app.exception_handler(model_manager.ModelError)
 async def model_error(request: Request, e: model_manager.ModelError):
-    return JSONResponse({"detail": str(e)}, status_code=409)
+    return JSONResponse({"detail": str(e), "model_error": True}, status_code=409)
 
 @app.exception_handler(LineGone)
 async def line_gone(request: Request, e: LineGone):
@@ -217,7 +217,7 @@ _put_error: str | None = None       # why the last _put_retried_parts failed
 def _answers_wait() -> str:
     reason = f" ({_put_error})" if _put_error else ""
     return (f"The answers of the last script retry wait: they could not be put into the lines{reason}. Once that is "
-            "possible, a retry with Generate Script puts them in without asking the LLM for them again.")
+            "possible, \"Put them in\" does it without asking the LLM for them again.")
 
 
 def _put_retried_parts(log) -> dict | None:
@@ -690,11 +690,13 @@ async def _on_a_job_thread(run, *args):
 
 def _with_models(work, needs: tuple, not_started: dict | None, failed_before, job: jobs.Job):
     """work(job) with the models `needs`, which stay open while it works. When they cannot be there, the job fails with
-    the outputs failed_before(error), else `not_started`, and work is not called."""
+    the outputs failed_before(error), else `not_started`, its models have the state "failed", and work is not called."""
     try:
         release = models.acquire(needs, job)
     except model_manager.ModelError as e:
         job.log(f"Error: {e}")
+        plan = job.models or {"needs": list(needs), "closes": [], "opens": [], "why": ""}
+        job.models = {**plan, "state": "failed"}
         raise jobs.JobFailed(str(e), failed_before(str(e)) if failed_before else not_started)
     except jobs.JobCancelled:
         raise jobs.JobCancelled(not_started)
@@ -845,7 +847,7 @@ def _require_lines_kept():
 
 
 def _require_text_integrity() -> str:
-    """409 while a difference between the book and the Editor's lines is neither fixed nor
+    """409 while a difference between the book and the lines is neither fixed nor
     approved. Call it for every render and export, a preview included, after the checks that
     the project is complete and idle, and without an await before the work starts. Returns the
     lines_digest of the checked lines. An export must hand it to its job, which reads the lines
@@ -857,8 +859,8 @@ def _require_text_integrity() -> str:
     unresolved = [d for d in check["discrepancies"] if not d["approved"]]
     if unresolved:
         raise LinesNotReady(text_integrity.OTHER_BOOK if unresolved[0].get("other_book") else
-                            f"{len(unresolved)} text discrepancies are unresolved: fix or approve them in the "
-                            "Editor (Text check).", discrepancies=unresolved[:5])
+                            f"{len(unresolved)} text discrepancies are unresolved: settle the differences from the "
+                            "book on Script.", discrepancies=unresolved[:5])
     return check["lines_digest"]
 
 
@@ -870,16 +872,16 @@ def _require_lines_of_this_book():
 
 
 def _require_final(plan=None) -> tuple[str, str]:
-    """409 unless the lines can make a final export: the one rule for making one, for its download and for what the
-    Results view shows. After the text gate no line may lack its speaker (ProjectManager.fallback_rows: renders skip
+    """409 unless the lines can make a final export: the one rule for making one, for its download and for what
+    GET /api/exports says. After the text gate no line may lack its speaker (ProjectManager.fallback_rows: renders skip
     them, so only a preview can do without them), and every line needs a current clip whose check does not block
     (ProjectManager.final_refusal; `unready`: {uid: why}). `plan`: ProjectManager.export_plan, when it was made just
     now. Returns (the lines_digest of _require_text_integrity, the timeline of that final)."""
     lines_digest = _require_text_integrity()
     rows = project_manager.fallback_rows()
     if rows:
-        raise LinesNotReady(f"{len(rows)} lines lost their speakers in a failed script chunk: relabel them or mark "
-                            "Speaker is fine, or generate the script again.", fallback_rows=rows[:5])
+        raise LinesNotReady(f"{len(rows)} lines lost their speakers in a failed script chunk: choose or keep the speaker of each "
+                            "on Script, or make the script again.", fallback_rows=rows[:5])
     plan = plan or project_manager.export_plan()
     refusal = project_manager.final_refusal(plan)
     if refusal:
@@ -981,7 +983,7 @@ def _log_skipped_rows(job: jobs.Job, skipped: List[str], empty: List[str]):
     if skipped:
         job.log(
             f"{len(skipped)} line(s) are not rendered, because they lost their speakers in a failed script chunk: "
-            "relabel them or mark Speaker is fine in the Editor.")
+            "choose or keep the speaker of each on Script.")
 
 
 def _finish_script_run(log):
@@ -1020,7 +1022,7 @@ def _require_lines_to_retry() -> int:
         detail = "No line can be asked for again."
     if kept:
         detail += (f" {kept} failed line(s) were edited since the script was written, or the app cannot tell them from "
-                   "others with the same words: give them their speakers in the Editor or mark Speaker is fine.")
+                   "others with the same words: choose or keep the speaker of each on Script.")
     elif not report:
         detail += (" A retry needs lines that lost their speakers in a script written with the current book, settings "
                    "and character guide.")
@@ -1200,11 +1202,7 @@ _PAGE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 
 @app.get("/")
 async def read_index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"), headers=_PAGE_HEADERS)
-
-@app.get("/next/")
-async def read_next():
-    """The new page: the build of web/."""
+    """The page: the build of web/."""
     path = os.path.join(STATIC_DIR, "app", "index.html")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="The page is not built: run npm run build in web/.")
@@ -1874,7 +1872,7 @@ async def get_activity(since: int = 0):
     return activity_log.since(since)
 
 def _record_needs() -> tuple[str, ...]:
-    """The models that record what Render Pending would: by its lines, and while the script is not divided into lines,
+    """The models that "Record the rest" needs: by its lines, and while the script is not divided into lines,
     by the engine of clone voices."""
     try:
         to_render = project_manager.stages()["to_render"]
@@ -1926,8 +1924,8 @@ async def get_voices(response: Response):
     except ProjectFileError:
         settings = None     # the page reports it; the voices can be read all the same
 
-    # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
-    # relabelled or added there gets a voice card.
+    # CLAUDE CODE: Speakers of the lines of chunks.json, so a speaker
+    # relabelled or added there gets a voice.
     lines = editor_lines(DATA_DIR, settings) if settings else load_speaker_lines(DATA_DIR)
     counts = collections.Counter(line["speaker"] for line in lines if line["speaker"])
     voices_list = sorted(counts)
@@ -2423,7 +2421,7 @@ _exports_now = (None, None)     # what _current_timelines found last: (what it d
 
 def _current_timelines() -> dict:
     """{"final": (timeline of the lines as they are now, why they make no final), "preview": (timeline, None)}.
-    CLAUDE CODE: The Results view asks every few seconds and a download in parts for each part, so the lines are read
+    CLAUDE CODE: The page asks often and a download in parts for each part, so the lines are read
     again only after a change."""
     global _exports_now
     depends = [project_manager.chunks_tag()]
@@ -2541,7 +2539,7 @@ async def get_export_to_listen(kind: str, name: str):
 # --- Chunk Management Endpoints ---
 
 def _with_spoken(chunks):
-    """The lines as the Editor gets them: with "spoken" where one is spoken otherwise than written."""
+    """The lines as the page gets them: with "spoken" where one is spoken otherwise than written."""
     notes = project_manager.spoken_notes(chunks)
     return [{**chunk, "spoken": notes[chunk["uid"]]} if chunk.get("uid") in notes else chunk for chunk in chunks]
 
@@ -2699,8 +2697,8 @@ async def generate_chunk_endpoint(uid: str, request: RenderRequest, background_t
     _require_text_integrity()
     _, skipped = _without_fallback_rows([uid])
     if skipped:
-        raise LinesNotReady("This line lost its speaker in a failed script chunk: relabel it or mark Speaker is fine, "
-                            "or generate the script again.", fallback_rows=skipped)
+        raise LinesNotReady("This line lost its speaker in a failed script chunk: choose or keep its speaker on Script, "
+                            "or make the script again.", fallback_rows=skipped)
     _require_routes([uid])
     needs = _line_needs([uid])
     models.plan(needs)
@@ -2917,16 +2915,16 @@ def _render(job: jobs.Job, requested: List[str], skipped: Dict[str, str], render
     return outputs
 
 def _failed_clips_text(uids, row_numbers) -> str:
-    return (f"{len(uids)} line(s) fail the clip check{row_numbers(uids)}. Listen to them in the Editor and press Accept "
-            "if the line is complete, or render them again.")
+    return (f"{len(uids)} line(s) fail the clip check{row_numbers(uids)}. Listen to them on Recording and press \"It is fine\" "
+            "if the line is complete, or record them again.")
 
 def _uncertain_clips_texts(uncertain: Dict[str, str], row_numbers) -> List[str]:
     """One text for each kind of the lines `uncertain` {uid: kind}."""
     by_kind = collections.defaultdict(list)
     for uid, kind in uncertain.items():
         by_kind[kind].append(uid)
-    return [f"{len(uids)} line(s) are uncertain ({kind}){row_numbers(uids)}: the check cannot tell; listen to them in "
-            "the Editor and press Accept if the line is complete, or render them again." for kind, uids in by_kind.items()]
+    return [f"{len(uids)} line(s) are uncertain ({kind}){row_numbers(uids)}: the check cannot tell; listen to them on "
+            "Recording and press \"It is fine\" if the line is complete, or record them again." for kind, uids in by_kind.items()]
 
 def _start_render(background_tasks: BackgroundTasks, kind: str, requested: List[str], skipped: Dict[str, str], render,
                   scope: str = "project", needs=()) -> jobs.Job:
@@ -3024,7 +3022,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
-    or request.uids). Render Pending renders the lines again whose clip fails the check, never those whose check is
+    or request.uids). "Record the rest" renders the lines again whose clip fails the check, never those whose check is
     uncertain: the user listens to them."""
     _require_lines_kept()
     project_manager.jobs.require_free("check_clips")
@@ -3379,7 +3377,7 @@ async def set_narration(request: NarrationRequest):
 
 @app.get("/api/script/export")
 async def export_script():
-    """The script lines as a JSON download: the Editor's, else the generated script's."""
+    """The script lines as a JSON download: those of chunks.json, else the generated script's."""
     entries = []
     for path in (CHUNKS_PATH, SCRIPT_PATH):
         if not entries and os.path.exists(path):

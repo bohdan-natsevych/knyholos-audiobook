@@ -1,11 +1,12 @@
 <!-- The lines of the book and their recordings. -->
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
+  import type { ApiError } from '../../lib/api/client'
   import type { Line } from '../../lib/api/types'
   import { isRecorded, stateOf } from '../../lib/logic/lineState'
   import { displayName } from '../../lib/logic/names'
   import { count, num } from '../../lib/logic/numbers'
-  import { countsOf } from '../../lib/logic/recording'
+  import { countsOf, tooLongText } from '../../lib/logic/recording'
   import { waits } from '../../lib/logic/work'
   import { checks } from '../../lib/state/checks.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
@@ -58,18 +59,29 @@
   const described = $derived(owners.every(label => voices.list.find(row => row.label === label)?.description))
 
   // --- Recording ---
+  function tooLong(error: ApiError) {
+    const uids = Object.keys((error.body.direction_errors ?? {}) as Record<string, string>)
+    if (!uids.length) return null
+    const press = () => {
+      route.go('recording')
+      lines.wanted = uids[0]!
+    }
+    const text = tooLongText(uids.map(uid => lines.numberOf(uid)))
+    return { text, tone: 'plain' as const, buttons: [{ text: 'Show the line', press }] }
+  }
   const record = (uids: () => string[]) => {
     const batch = () => ({ uids: uids(), voice_revision: voices.revision, chunks_version: lines.version })
-    void jobs.start('/api/generate_batch_fast', batch(), async error => {
+    const renewed = async (error: ApiError) => {
       if (!error.body.lines_changed && !error.body.voices_changed) return null
       await Promise.all([lines.refresh(), voices.refresh(), project.refresh()])
       return batch()
-    })
+    }
+    void jobs.start('/api/generate_batch_fast', batch(), { renewed, tell: tooLong })
   }
   const rest = () => project.status?.stages?.to_render ?? []
   async function recordLine(uid: string) {
     const body = { voice_revision: voices.revision }
-    if (!(await jobs.start(`/api/chunks/${uid}/generate`, body))) await lines.refresh().catch(() => {})
+    if (!(await jobs.start(`/api/chunks/${uid}/generate`, body, { tell: tooLong }))) await lines.refresh().catch(() => {})
   }
 
   // --- Playing ---
@@ -83,7 +95,7 @@
     if (uid) untrack(() => void list?.show(uid, 'center', true))
   })
 
-  // --- The footer's "To check" ---
+  // --- One line: of the footer, or of a message ---
   async function goTo(uid: string) {
     if (!shown.some(line => line.uid === uid)) {
       tab = 'all'
@@ -91,6 +103,15 @@
     }
     await list?.show(uid, 'center', true)
   }
+  $effect(() => {
+    const uid = lines.wanted
+    if (!uid) return
+    untrack(() => {
+      lines.wanted = null
+      lines.open(uid)
+      void goTo(uid)
+    })
+  })
   $effect(() => {
     const ids = lines.all.filter(inTab.check).map(line => line.uid)
     untrack(() => checks.set(ids, uid => void goTo(uid)))

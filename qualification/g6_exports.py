@@ -529,7 +529,7 @@ def case_hearing_down(check, fakes, work):
         print(f"    why: {next(iter(job['outputs']['reasons'].values()))[:300]}", flush=True)
         check("no final is made", refusals(app), every((409, "unready")))
         again = app.wait(app.post("/api/check_clips", {})["job_id"])
-        check("Check Clips fails and says why", again["state"], "failed")
+        check("a check of the clips fails and says why", again["state"], "failed")
         print(f"    error: {str(again['error'])[:300]}", flush=True)
         check("still no final", refusals(app), every((409, "unready")))
         check("a preview is made", refusals(app, allow_partial=True), every(200))

@@ -5,7 +5,7 @@ import type { Line, VoiceRow } from '../../lib/api/types'
 import { route } from '../../lib/state/route.svelte'
 import { everything, resetAll } from '../../test/app'
 import { Answer, fakeApi, Refused } from '../../test/fakeApi'
-import { config, job, status } from '../../test/samples'
+import { config, job, jobs, status } from '../../test/samples'
 import { media } from '../../test/setup'
 import { made, posts, linesOf, listed } from '../../test/voices'
 
@@ -134,6 +134,19 @@ describe('design a voice', () => {
     expect(posts(api)).toEqual([['POST /api/voice_design/sample', { description: 'Deep.', sample_text: field('Sample it reads').value }]])
     await press('Play the new sample')
     expect(media.sound!.getAttribute('src')).toBe('/designed_voices/previews/p1.wav')
+  })
+
+  it('says once why a sample was not made', async () => {
+    const failed = job({ id: 's1', kind: 'voices', state: 'failed', error: 'The voice model did not start.', finished_at: 5 })
+    await show({
+      'POST /api/voice_design/sample': { status: 'started', job_id: 's1' },
+      'GET /api/jobs/s1': failed,
+      'GET /api/jobs': jobs({ ended: { voices: failed } }),
+    })
+    await type('Description', 'Deep.')
+    await press('Make a sample')
+    await expect.poll(() => screen.queryAllByText('The voice model did not start.')).toHaveLength(1)
+    expect(off('Make a sample')).toBe(false)
   })
 
   it('a designed voice becomes the voice of a speaker', async () => {

@@ -1,5 +1,5 @@
-"""The real part of G5 (g5_recovery.py --real runs it): on copies of finished projects of the four books, Gen of one line,
-Render Pending, one speaker again, a fast and a parallel batch, book 2's supplied and persona voices together, and an app
+"""The real part of G5 (g5_recovery.py --real runs it): on copies of finished projects of the four books, one line alone,
+the rest, one speaker again, a fast and a parallel batch, book 2's supplied and persona voices together, and an app
 killed in the middle of a render and resumed, with Drama 3 on the card and with Qwen3-TTS in the app. TinyASR checks the
 clips. The results go to WORK/g5_real.json.
 
@@ -99,11 +99,11 @@ class Project:
         self.judged(what, self.app.wait(job_id, JOB_SECONDS), [uid], before, began)
 
     def lose(self, what, uids):
-        """Delete the clips of these lines: they are pending then, and Render Pending takes exactly them."""
+        """Delete the clips of these lines: they are pending then, and a render of the rest takes exactly them."""
         for line in self.lines():
             if line["uid"] in uids:
                 os.remove(self.app.path(line["audio_path"]))
-        self.check(f"{what}: the lines that Render Pending takes after their clips are gone", sorted(pending(self.app)), sorted(uids))
+        self.check(f"{what}: the lines that a render of the rest takes after their clips are gone", sorted(pending(self.app)), sorted(uids))
 
     def short_lines(self, speaker=None, n=1, skip=()):
         """The uids of the n shortest lines of 4 words or more, of the speaker."""
@@ -112,7 +112,7 @@ class Project:
         return [line["uid"] for line in sorted(lines, key=lambda line: len(line["text"]))[:n]]
 
     def kill_and_resume(self, what, asked):
-        """Render Pending in parallel; the app killed when some lines are recorded and the others are not."""
+        """The rest in parallel; the app killed when some lines are recorded and the others are not."""
         self.lose(what, asked)
         job_id, _ = batch(self.app, asked)
         until(f"{what}: two lines recorded", lambda: sum(disk_lines(self.app)[uid]["status"] == "done" for uid in asked) >= 2,
@@ -130,7 +130,7 @@ class Project:
                     sorted(pending(self.app)), Counter(line["status"] for line in lines.values())["generating"]),
                    (True, sorted(set(asked) - set(kept)), 0))
         self.note(f"{what}: killed", recorded=len(kept), of=len(asked), start_seconds=round(time.time() - began))
-        self.render(f"{what}: resumed with Render Pending", pending(self.app), fast=True)
+        self.render(f"{what}: resumed with the rest", pending(self.app), fast=True)
 
     def end(self):
         stages = self.app.get("/api/runtime")["stages"]
@@ -141,12 +141,12 @@ class Project:
 
 
 def every_way(project, kill_lines=8):
-    """Gen, Render Pending, one speaker again, a fast and a parallel batch, and a kill with resume."""
+    """One line, the rest, one speaker again, a fast and a parallel batch, and a kill with resume."""
     name = f"book {project.book}"
     project.gen(f"{name}: Gen of one line", project.short_lines()[0])
     lost = project.short_lines(n=3, skip=project.short_lines())
     project.lose(f"{name}: 3 clips deleted", lost)
-    project.render(f"{name}: Render Pending", pending(project.app), fast=True)
+    project.render(f"{name}: the rest", pending(project.app), fast=True)
     by_speaker = Counter(line["speaker"] for line in project.lines() if line["has_word"])
     speaker = min((s for s in by_speaker if by_speaker[s] >= 2), key=by_speaker.get)
     project.render(f"{name}: one speaker again ({speaker})",
@@ -180,7 +180,7 @@ def qwen(check, results, books, work):
         one, two = project.short_lines(), project.short_lines(n=2, skip=project.short_lines())
         project.gen(f"book {book}: Gen of one line", one[0])
         project.lose(f"book {book}: 2 clips deleted", two)
-        project.render(f"book {book}: Render Pending", pending(project.app), fast=True)
+        project.render(f"book {book}: the rest", pending(project.app), fast=True)
         project.end()
 
 

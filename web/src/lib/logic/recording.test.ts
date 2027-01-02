@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Line, LineCheck } from '../api/types'
 import { job, line } from '../../test/samples'
-import { charactersLeft, countsOf, failureOf, Speed } from './recording'
+import { charactersLeft, countsOf, failureOf, Speed, tooLongText } from './recording'
 
 const check = (state: LineCheck['state']): LineCheck => ({ state, take: 't1', reason: null, heard: null, accepted: null })
 const done = (uid: string, state: LineCheck['state'], blocks: boolean) =>
@@ -55,4 +55,12 @@ describe('why lines were not recorded', () => {
     expect(failureOf(failed, [sample[2]!])).toBe('ends early')
     expect(failureOf(failed, [])).toBeUndefined()
   })
+})
+
+it('names the lines whose direction is too long', () => {
+  expect(tooLongText([41])).toBe('The direction of line 41 is too long for the speech model. Shorten it.')
+  expect(tooLongText([2, 41])).toBe('The directions of lines 2 and 41 are too long for the speech model. Shorten them.')
+  expect(tooLongText([1, 2, 3, 4, 5, 1006, 7])).toBe(
+    'The directions of lines 1, 2, 3, 4, 5 and 2 more are too long for the speech model. Shorten them.',
+  )
 })

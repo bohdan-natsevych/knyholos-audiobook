@@ -1,5 +1,5 @@
 """The parts of a script that the LLM could not script (entries marked "fallback"): where they stand in the
-script and in the Editor's rows, and how the answers of a retry get there.
+script and in the lines of chunks.json, and how the answers of a retry get there.
 
 A retry (generate_script) reads the script and the rows but writes only its checkpoint. The app, which writes
 the rows as well, puts the answers into both (ProjectManager.put_retried_parts).
@@ -29,7 +29,7 @@ NOT_TOLD_APART = "the app cannot tell it from another part of the script with th
 
 class Part(NamedTuple):
     """Consecutive lines without their speaker: the characters `chars` (start, end) of the script's entries
-    `entries` (first, end), all of them marked, and the Editor's `rows` (first, end), None without rows.
+    `entries` (first, end), all of them marked, and the `rows` of chunks.json (first, end), None without rows.
     Characters are counted without spaces, since rows join and split the entries' text at spaces."""
     entries: tuple[int, int]
     chars: tuple[int, int]
@@ -46,7 +46,7 @@ def finished_checkpoint(path: str) -> dict | None:
 
 
 def script_and_rows(root_dir: str) -> tuple[list[dict], list[dict]]:
-    """The entries of the project's script and the Editor's rows, each [] without its file."""
+    """The entries of the project's script and the rows of chunks.json, each [] without its file."""
     paths = (os.path.join(root_dir, name) for name in ("annotated_script.json", "chunks.json"))
     return tuple(read_json_list(path) if os.path.exists(path) else [] for path in paths)
 
@@ -73,7 +73,7 @@ def groups(lines: list[dict], wanted, first: int = 0, end: int | None = None) ->
 
 def _content(lines):
     """What marked entries and the rows made from them have in common; None for rows with one that was made
-    from no entry (added in the Editor)."""
+    from no entry (added by the user)."""
     sources, texts, pauses = set(), [], []
     for line in lines:
         source, instruct = line.get("src"), line.get("instruct") or ""
@@ -156,8 +156,8 @@ def _paired(script, runs, rows):
 
 def find(script: list[dict], rows: list[dict]) -> tuple[list[Part], list[tuple[int, int, str]]]:
     """(the parts that a retry may replace; (first, end, why) of the lost rows that it has to leave as they are:
-    EDITED or NOT_TOLD_APART). `rows` are the Editor's, [] without any. A line that got a character or is marked
-    "Speaker is fine" is in neither."""
+    EDITED or NOT_TOLD_APART). `rows` are those of chunks.json, [] without any. A line that got a character or whose
+    speaker the user kept is in neither."""
     runs = groups(script, lambda entry: entry.get("fallback"))
     lines, (pairs, unknown) = (rows, _paired(script, runs, rows)) if rows else (script, (dict(zip(runs, runs)), {}))
     parts, kept = [], []
@@ -228,5 +228,5 @@ def quoted(lines: list[dict]) -> str:
 
 
 def place(rows: list[dict], first: int, end: int) -> str:
-    """The rows from `first` to `end` for a message: their numbers in the Editor and how their text starts."""
+    """The rows from `first` to `end` for a message: their numbers on the page and how their text starts."""
     return f"{f'line {end}' if end - first == 1 else f'lines {first + 1}-{end}'} ({quoted(rows[first:end])})"

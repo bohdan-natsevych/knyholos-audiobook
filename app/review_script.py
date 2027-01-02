@@ -794,7 +794,7 @@ def main():
             print(f"\nPost-processing: merged {narrator_merges} consecutive narrator entries "
                   f"({pre_merge_count} -> {len(output)} entries)")
     else:
-        print("\nNarrator merging: disabled (enable in Setup > Advanced)")
+        print("\nNarrator merging: disabled (\"Join narrator lines\" in Settings)")
 
     failed_ranges = _failed_ranges(output)
     for entry in output:

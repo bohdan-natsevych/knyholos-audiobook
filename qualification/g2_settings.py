@@ -332,7 +332,7 @@ def made_again(check, fakes, work):
         return {line["uid"]: line.get("spoken") or line["text"] for line in app.lines()}
 
     def render(what, uids, language="Russian", **sent):
-        """Render Pending: Drama 3 gets exactly these lines, and the clip check hears them in this language."""
+        """The rest is recorded: Drama 3 gets exactly these lines, and the clip check hears them in this language."""
         asked, heard = len(fakes.asked), len(fakes.heard)
         page, texts = app.lists(), said()
         page["uids"] = [line["uid"] for line in app.lines() if line["status"] == "pending"]
@@ -389,7 +389,7 @@ def made_again(check, fakes, work):
     print(f"         (it says: {(reply.text if job is None else job['error'])[:200]})")
 
 
-# {what changes between two runs of Generate Personas: (settings, whether the LLM is asked for each persona again,
+# {what changes between two runs of persona generation: (settings, whether the LLM is asked for each persona again,
 # whether each voice is designed again)}
 PERSONA_CHANGES = {
     "nothing": ({}, False, False),
@@ -404,7 +404,7 @@ PERSONA_CHANGES = {
 
 
 def personas(check, fakes, work):
-    """Generate Personas again after one change: which personas and references it makes anew."""
+    """Persona generation again after one change: which personas and references it makes anew."""
     app = App(work / "app", fakes)
     app.upload(RU_BOOK)
     app.make_script()

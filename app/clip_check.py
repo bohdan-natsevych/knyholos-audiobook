@@ -4,7 +4,7 @@ A TTS model can end a clip before the end of its line (sampling can emit the
 end-of-speech token early, more often on long lines). TinyASR transcribes the
 last seconds of each clip on the CPU while the GPU keeps rendering; a clip
 whose last words are not heard fails its check, so the render retries it and
-a final export refuses it until a new take passes or this one is accepted in the Editor.
+a final export refuses it until a new take passes or the user accepts this one.
 
 Drama 3 clips get the whole-line check instead (whole=True, policy "whole_line"): TinyASR hears the
 whole clip, which also catches skipped words, repeated phrases and drawn-out
@@ -1349,7 +1349,7 @@ class CheckJob:
     batch: object = field(default=None, compare=False, repr=False)
 
 
-# The ranks of the queue: the clip of a line rendered on its own, those of batch renders and Check Clips, and the clips
+# The ranks of the queue: the clip of a line rendered on its own, those of batch renders and of checks that the user starts, and the clips
 # that nobody heard, which a start or turning the checks on queues: a render never waits behind thousands of them.
 LINE_RANK, BATCH_RANK, QUEUE_RANK = 0, 1, 2
 

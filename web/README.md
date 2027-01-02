@@ -1,6 +1,6 @@
-# The new page of Knyholos
+# The page of Knyholos
 
-Served by the app at `/next/`. Needs Node.js 24; run in this folder:
+Served by the app at `/`. Needs Node.js 24; run in this folder:
 
     npm ci           # install
     npm run dev      # the page against an app on 127.0.0.1:4200

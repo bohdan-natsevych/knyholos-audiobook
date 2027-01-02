@@ -20,7 +20,7 @@ export interface JobModels {
   closes: ModelId[]
   opens: ModelId[]
   why: string
-  state: 'closing' | 'opening' | 'ready'
+  state: 'closing' | 'opening' | 'ready' | 'failed' // failed: they could not be there, so the work did not begin
 }
 export interface Job {
   id: string

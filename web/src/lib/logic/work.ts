@@ -208,7 +208,11 @@ function exportedText(job: Job, now: Made): string {
   return now.preview ? `The preview is ready: ${now.file}.` : `The audiobook is ready: ${now.file}.`
 }
 
+// Whether a job failed because its models could not be there.
+export const withoutModel = (job: Job): boolean => job.state === 'failed' && job.models?.state === 'failed'
+
 export function endedText(job: Job, now: Made): string {
+  if (withoutModel(job) && job.error) return job.error
   const voices = job.kind === 'persona' ? describedText(job, now) : job.kind === 'voices' ? voicesText(job, now) : null
   if (voices) return voices
   if (job.kind === 'render') return recordedText(job, now)

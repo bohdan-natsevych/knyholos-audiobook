@@ -92,10 +92,10 @@ def segments_for(request: RenderRequest, route: routing.Route, speaker: str) -> 
 
 def _too_long(request, route, excess):
     without = text_budget(replace(request, direction=""), route)
-    what = "the direction (Emotion / Style) and the traits of the voice are" if request.traits else \
-        "the direction (Emotion / Style) is"
+    what = "the direction and the traits of the voice are" if request.traits else \
+        "the direction is"
     advice = f"shorten the direction by at least {excess} characters" if without >= MIN_TEXT_CHARS else \
-        "choose \"Line emotion only\" for Clone Voice Instructions in Setup"
+        "choose \"By the direction of the line\" for \"How lines are spoken\" in Settings"
     return (f"{what} too long: at least {MIN_TEXT_CHARS} of the {route.max_input_chars} characters that the engine reads "
             f"in one pass must be left for the text: {advice}")
 

@@ -117,13 +117,13 @@ def check_satisfied(chunk):
 
 def check_blocks(chunk, checks_on):
     """Whether the check of the current take of a rendered line keeps it out of a final: the one rule for the exports,
-    the project status, the results of renders and the Editor, which gets it with each line. With tts.check_clips off
+    the project status, the results of renders and the page, which gets it with each line. With tts.check_clips off
     (`checks_on` false) every clip counts as checked, whatever its check says."""
     return checks_on and not check_satisfied(chunk)
 
 
 def check_failed(chunk, checks_on):
-    """True for a line whose take a failed check keeps out of a final: retries and Render Pending render it again (an
+    """True for a line whose take a failed check keeps out of a final: retries and "Record the rest" render it again (an
     "uncertain" one is left to the user)."""
     return check_state(chunk) == "failed" and check_blocks(chunk, checks_on)
 
@@ -375,7 +375,7 @@ class RowSnapshot:
 
 
 class _Batch:
-    """The clip checks of one render job or, with `asked`, of Check Clips, which hears also while the checks are off.
+    """The clip checks of one render job or, with `asked`, of a check that the user started, which hears also while the checks are off.
     What they said, also of clips whose lines have another clip or are gone by now: `submitted` {audio_path}, of these
     `passed` {audio_path}, `failed` {audio_path: the CheckResult with "heard", the words heard} (failed or uncertain),
     `errors` {audio_path: why the check could not run} and `heard_twice` {audio_path}, those that got a second hearing
@@ -425,14 +425,14 @@ def chunk_text_limit(voice_config, config):
 
 
 def _grouped(entries, voice_config, config):
-    """The script's `entries` as the Editor groups them into lines."""
+    """The script's `entries` grouped into the lines of chunks.json."""
     return group_into_chunks(entries, max_chars=config["tts"]["max_chunk_chars"],
                              text_limit=chunk_text_limit(voice_config, config))
 
 
 def editor_lines(root_dir, config):
-    """[{"speaker", "text"}] of the Editor's lines; before the Editor was opened, of the lines that the script
-    becomes then. Writes nothing. Raises ProjectFileError for a file that cannot be used."""
+    """[{"speaker", "text"}] of the lines of chunks.json; before there are any, of those that the script
+    becomes. Writes nothing. Raises ProjectFileError for a file that cannot be used."""
     lines = load_speaker_lines(root_dir)
     try:
         if not lines or read_lines(os.path.join(root_dir, "chunks.json")):
@@ -685,7 +685,7 @@ class ProjectManager:
             return
         if refused:
             raise RuntimeError(f"no voice of the project can be rendered by {engine_name}: {'; '.join(refused)}")
-        raise RuntimeError(f"the project has no voice yet that {engine_name} can render: give a speaker one in 3. Voices")
+        raise RuntimeError(f"the project has no voice yet that {engine_name} can render: give a speaker one on Voices")
 
     def get_engine(self):
         """The engine of engine_and_settings."""
@@ -912,7 +912,7 @@ class ProjectManager:
         of its clip (_clip_status). While nobody can tell whether the clip that it has is current (`lines` None: the
         voices or the settings cannot be read, or the reference of its voice is in use) it stays "generating", and
         _refresh releases it. Returns whether it was released. Caller holds _chunks_lock.
-        CLAUDE CODE: A render that did not get to a line takes nothing from it: a cancelled Regenerate All leaves
+        CLAUDE CODE: A render that did not get to a line takes nothing from it: a cancelled render of every line leaves
         every current clip done."""
         if chunk.get("status") != "generating" or chunk["uid"] in rendering:
             return False
@@ -1160,7 +1160,7 @@ class ProjectManager:
     def _unheard(chunk):
         """Whether the queue of a start takes up the check of the line's take: a "done" line with a take
         (clip_version) whose check is "pending", "checking" or "unverified" and not satisfied.
-        CLAUDE CODE: Not one whose checker could not run: it would fail again at every start; Check Clips takes it."""
+        CLAUDE CODE: Not one whose checker could not run: it would fail again at every start; a check that the user starts takes it."""
         return (chunk.get("status") == "done" and bool(chunk.get("audio_path"))
                 and check_state(chunk) in ("pending", "checking", "unverified") and not check_satisfied(chunk)
                 and not (take_check(chunk) or {}).get("error"))
@@ -1264,7 +1264,7 @@ class ProjectManager:
     def wait_for_checks(self, batch, cancel_check=None, log=print):
         """Wait for the clip checks of this _Batch and no others; on cancel drop those that have not begun. False when
         cancelled, here or by the cancel of the checks' own job. Once the checks are switched off a render does not wait
-        for them any more, and Check Clips is cancelled.
+        for them any more, and a check that the user started is cancelled.
         CLAUDE CODE: While clips are heard, `log` gets a line every CHECKS_LOG_SECONDS: a job that writes nothing for long
         counts as one that hangs (stage_runner.QUIET_WAIT)."""
         def mine(job):
@@ -1371,7 +1371,7 @@ class ProjectManager:
         return None
 
     def speaker_checks(self):
-        """speaker_checks.check_lines flags of the Editor's lines, each with the line's
+        """speaker_checks.check_lines flags of the lines, each with the line's
         `uid` and `id`, leaving out lines marked fine (`speaker_ok`); [] for a book with one
         narrator, None when the uploaded book is gone (the checks read its dialogue marks)."""
         return self.prepare_speaker_checks()()
@@ -1401,7 +1401,7 @@ class ProjectManager:
         return check
 
     def text_check(self, force=False):
-        """The comparison of the whole book with the lines the app would read (the Editor's, else
+        """The comparison of the whole book with the lines the app would read (those of chunks.json, else
         the script's); None without lines. {"source_id", "lines_digest", "checked_at", "seconds",
         "discrepancies": those of text_integrity.book_discrepancies, each with "approved" and
         "note", "unresolved": how many are not approved, "fallback_lines": how many
@@ -1422,7 +1422,7 @@ class ProjectManager:
         return bool(lines) and text_integrity.made_from_another_book(self._book_text(source[0]), lines)
 
     def approve_text_discrepancies(self, ids, note):
-        """Approve the discrepancies `ids` of the Editor's lines as they are now, with `note`;
+        """Approve the discrepancies `ids` of the lines as they are now, with `note`;
         returns the new text_check. Raises KeyError for an id that the check does not have (any
         more) and ValueError for lines made from another book, and stores nothing then."""
         self.load_chunks()
@@ -1521,7 +1521,7 @@ class ProjectManager:
                 "fallback_lines": len(lost), "fallback_rows": [line["uid"] for line in lost if line.get("uid")]}
 
     def fallback_rows(self):
-        """The "fallback_rows" of text_check for the Editor's rows, without the comparison."""
+        """The "fallback_rows" of text_check for the rows of chunks.json, without the comparison."""
         return [line["uid"] for line in text_integrity.fallback_lines(self.load_chunks())]
 
     def _lines_to_read(self):
@@ -1683,7 +1683,7 @@ class ProjectManager:
         "unverified" takes, whatever made them so. With `again` also those whose check has ended, except the clips that
         the user accepted and those that need no check.
 
-        Lines whose clip fails the check have a failed check; Render Pending re-renders
+        Lines whose clip fails the check have a failed check; "Record the rest" re-renders
         them. Returns {"checked": how many clips were heard, "failed" and "uncertain": {uid: reason} of them that failed
         and that the check cannot tell (one that passes by a confirmed hearing is in neither), "unchecked": {uid: why it
         was not heard}, "invalidated": {uid: why} of the lines that lost their clip before it was heard, "stopped": whether
@@ -2015,7 +2015,7 @@ class ProjectManager:
                 data = {**data, "speaker": get_speaker(data)}
             content_changed = any(key in data and data[key] != chunk.get(key)
                                   for key in ("text", "instruct", "speaker"))
-            # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
+            # CLAUDE CODE: The user kept the speaker for this speaker and text.
             if any(key in data and data[key] != chunk.get(key) for key in ("speaker", "text")):
                 chunk.pop("speaker_ok", None)
             # Update fields
@@ -2175,8 +2175,7 @@ class ProjectManager:
         """What is left of the work on the lines, for GET /api/project/status:
         "script_language", "review" (script_stages.review_state) and "edited": whether the lines have edits that a new
         review of the script would drop; "other_book": whether the script was made from another book than the current
-        one (False when nobody knows); "to_render": the uids of the lines that Render Pending renders (its rule in
-        index.html is the same), None while the script is not divided into lines yet (GET /api/chunks does that);
+        one (False when nobody knows); "to_render": the uids of the lines that "Record the rest" renders, None while the script is not divided into lines yet (GET /api/chunks does that);
         "clips": how many lines have one; "unheard": how many clips wait for a check, 0 while the checks are off. Reads
         the project, never writes it. Raises ProjectFileError or OSError."""
         script = read_json_list(self.script_path) if os.path.exists(self.script_path) else []
@@ -2457,7 +2456,7 @@ class ProjectManager:
         A problem is a line of _spoken_lines without an up-to-date, existing clip, whose last render failed, or whose
         clip failed its check or is uncertain where that blocks (check_blocks); the last two are `unchecked` too. A
         final needs a plan without both. A line whose clip is found missing or changed is "pending" from here on, so
-        that Render Pending renders it.
+        that "Record the rest" renders it.
         """
         chunks, damaged, lines = self._refresh(every_clip=True)
         checks_on = self._load_config()["tts"]["check_clips"]
@@ -2499,12 +2498,12 @@ class ProjectManager:
             return "The script has no lines"
         heard = {id(c) for c, _ in unchecked}
         unrendered = [(c, why) for c, why in problems if id(c) not in heard]
-        parts = [self._problem_summary(unrendered, total) + ". Render them (Render Pending) first, or merge a partial "
+        parts = [self._problem_summary(unrendered, total) + ". Record them first (\"Record the rest\"), or merge a partial "
                  "preview."] if unrendered else []
         if unchecked:
-            ways = ["listen to them and Accept them", "render them again"]
+            ways = ["listen to them and press \"It is fine\"", "record them again"]
             if any(check_state(c) not in ("failed", "uncertain") for c, _ in unchecked):
-                ways.insert(0, "press Check Clips")
+                ways.insert(0, "press \"Check it\"")
             parts.append(f"{len(unchecked)} of {total} lines have a clip that no check passed: "
                          f"{self._rows_text(unchecked)}. To finish the book, {', or '.join(ways)}; a partial preview "
                          "leaves out lines whose check failed or is uncertain.")
@@ -3219,7 +3218,7 @@ class ProjectManager:
             stopped.update(repeated)
             if repeated:
                 log(f"Clip check: {len(repeated)} line(s) failed the same way twice and are not rendered again "
-                    f"(review them in the Editor){self.row_numbers()(repeated)}")
+                    f"(listen to them on Recording){self.row_numbers()(repeated)}")
             failed = [uid for uid in retry if uid not in stopped]
             if not failed:
                 break

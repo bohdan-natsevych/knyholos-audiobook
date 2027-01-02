@@ -133,20 +133,18 @@ class Voices {
   }
 
   // `labels`: null for every speaker without a voice; one that has a voice gets a version beside it.
-  async create(labels: string[] | null): Promise<StartReply | null> {
+  create(labels: string[] | null): Promise<StartReply | null> {
     const rows = this.rows
-    const reply = (await jobs.start('/api/voices/create', { speakers: labels })) as
-      | (StartReply & { speakers?: string[] })
-      | null
-    if (reply) {
-      const before = (reply.speakers ?? []).map(label => {
-        const voice = rows.find(v => v.name === label)
-        const has = !!voice?.has_voice && !voice.type_refused && !voice.problems.length
-        return [label, { signature: signature(voice), kind: has ? 'version' : 'voice' }] as const
-      })
-      this.started = { job: reply.job_id, before: new Map(before) }
-    }
-    return reply
+    return jobs.start('/api/voices/create', { speakers: labels }, {
+      started: (reply: StartReply & { speakers?: string[] }) => {
+        const before = (reply.speakers ?? []).map(label => {
+          const voice = rows.find(v => v.name === label)
+          const has = !!voice?.has_voice && !voice.type_refused && !voice.problems.length
+          return [label, { signature: signature(voice), kind: has ? 'version' : 'voice' }] as const
+        })
+        this.started = { job: reply.job_id, before: new Map(before) }
+      },
+    })
   }
 
   private versionOf(label: string): string | undefined {

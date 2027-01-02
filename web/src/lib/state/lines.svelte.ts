@@ -41,6 +41,7 @@ const rebased = (draft: Draft, line: Line): Draft => ({
 class Lines {
   version: string | null = null
   drafts = new SvelteMap<string, Draft>()
+  wanted = $state<string | null>(null) // the line that Recording opens next
   private shown = $state.raw<Line[]>([])
   private listed: Line[] = [] // the list that `version` names, without the edits made since
   private etag: string | null = null
@@ -135,7 +136,7 @@ class Lines {
   }
 
   private async failed(error: unknown, uid?: string): Promise<void> {
-    if (!(error instanceof ApiError && error.body.line_gone)) return notices.failed(error)
+    if (!(error instanceof ApiError && error.body.line_gone)) return void notices.failed(error)
     if (uid) this.drafts.delete(uid)
     this.tellChanged()
     await this.refresh().catch(() => {}) // the poll asks again

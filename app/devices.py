@@ -95,8 +95,8 @@ def resolve(setting: str) -> Device:
     there = "; ".join(f"{device.torch_name} ({device.name}{': ' + problem if problem else ''})" for device, problem in cards)
     if setting == "auto" or not cards:
         raise DeviceError(f"Qwen models in Knyholos need an NVIDIA GPU: {there or _why_no_card()}.")
-    raise DeviceError(f"The device {setting} of the settings cannot be used. This PC has: {there}. Choose another Device "
-                      "in Setup.")
+    raise DeviceError(f"The device {setting} of the settings cannot be used. This PC has: {there}. Choose another card "
+                      "in Settings.")
 
 
 def precision(device: Device) -> Literal["bfloat16", "float32"]:

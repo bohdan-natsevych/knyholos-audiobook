@@ -59,7 +59,7 @@ export class SettingDraft {
     } catch (error) {
       if (this.typed !== typed) return
       const problems = error instanceof ApiError && error.status === 422 ? ((error.body.problems ?? []) as string[]) : null
-      if (!problems) return notices.failed(error)
+      if (!problems) return void notices.failed(error)
       const own = problems.map(problemOf).find(problem => problem.key === setting.key)
       this.refusal = own ? own.reason.replace(/ \(value: .*\)$/s, '') : problems.join('; ') // the field shows the value
     } finally {

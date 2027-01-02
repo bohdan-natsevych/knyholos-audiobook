@@ -91,7 +91,7 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     voice stands in."""
     speaker = speaker.strip()
     if not speaker:
-        raise RouteError(speaker, "the line has no speaker: give it one in the Editor")
+        raise RouteError(speaker, "the line has no speaker: give it one on Script")
     canonical = canonical_speaker(speaker, voice_config)
     voice = voice_config.get(canonical) or {}
     voice_type = voice.get("type")
@@ -104,7 +104,7 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
     if voice_type == "clone":
         reference = voice.get("ref_audio")
         if not reference or not voice.get("ref_text"):
-            raise RouteError(speaker, "its clone voice has no reference clip with a transcript: set both in the Voices tab")
+            raise RouteError(speaker, "its clone voice has no reference clip with a transcript: set both on Voices")
         if not os.path.isfile(data_path(reference)):
             raise RouteError(speaker, f"the reference clip of its voice is missing: {reference}")
         # The designer and the upload record it; the language of any other clip is not known.
@@ -115,7 +115,7 @@ def resolve(speaker: str, voice_config: dict, config: dict) -> Route:
         return clone_route(config)
     if voice_type == "custom" and voice.get("voice"):
         return custom_route(config)
-    raise RouteError(speaker, "no voice: choose one in the Voices tab" if canonical == speaker
+    raise RouteError(speaker, "no voice: choose one on Voices" if canonical == speaker
                      else f"no voice: it is an alias of {canonical}, which has none")
 
 

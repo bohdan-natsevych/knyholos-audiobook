@@ -351,7 +351,7 @@ class VoiceConfigSaver:
     """Loads voice_config.json and saves only the speakers this run changed, and of these none whose voice the user
     changed since this run read or wrote it.
 
-    A persona run takes minutes to hours, and the user can choose voices in the Voices tab meanwhile. `kept` has the
+    A persona run takes minutes to hours, and the user can choose voices on the page meanwhile. `kept` has the
     speakers whose new voice or alias was not saved because of that.
     """
 
@@ -397,7 +397,7 @@ class VoiceConfigSaver:
         return True
 
     def save(self, voice_config):
-        with file_lock(self.path):      # the app saves the voices of the Voices tab during a run
+        with file_lock(self.path):      # the app saves what the user does to the voices during a run
             current = self._read()
             for speaker, entry in list(voice_config.items()):
                 if self._saved.get(speaker) != entry and not self.keep_changed(voice_config, speaker, current):
@@ -614,7 +614,7 @@ def shorten_ref_text(text, max_chars):
 REF_MATCH_GOOD = 0.97
 # Below this the clip may say something other than ref_text, or TinyASR did not
 # understand it (an accent or a lisp spelled out in the book). The best take is
-# still used, and the Voices tab asks the user to choose take and text (Fix).
+# still used, and the page asks the user to choose take and text ("Fix").
 REF_MATCH_MIN = 0.8
 # Clip length preferred among takes that match their text equally well.
 REF_TARGET_SECONDS = 30.0
@@ -699,7 +699,7 @@ def _design_reference(engine, description, ref_text, route, takes=1, log=print):
     else:
         check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
         log(f"The best take matches its text only {best['match']:.0%} (speech recognition may not understand this voice). "
-              "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
+              "It is used with the script text; listen to the takes and choose with \"Fix\" on Voices.")
     _remove_files(rejected)
     return best["path"], best["text"], check
 
@@ -1261,7 +1261,7 @@ def main():
         read_or_exit(voice_assets.read_library, root, voice_assets.DESIGNED)
         multi_voice_or_exit(root)
 
-    # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
+    # CLAUDE CODE: The lines of chunks.json, so speakers relabelled there get voices.
     lines, lines_current = read_or_exit(persona_stages.run_lines, root, config)
     script = lines["lines"]
     if not script:
@@ -1372,8 +1372,8 @@ def main():
     design_opts = {"takes": config["generation"]["persona_voice_takes"], "route": routing.clone_route(config)}
 
     failed = []
-    # Generate Personas can leave out a named speaker whose old voice can still be used (--new-only).
-    again = f"{'use Generate Selected' if named else 'run Generate Personas'} again"
+    # A run for every speaker can leave out a named one whose old voice can still be used (--new-only).
+    again = f"press Create again on Voices{' for the same speakers' if named else ''}"
     try:
         if args.alias_check and not args.advanced:
             # CLAUDE CODE: Aliases are decided against the voices as they were before this run. A resumed run
@@ -1396,7 +1396,7 @@ def main():
             _discover(progress, lines["digest"], guide, config, to_compile, args.batch_size, script, samples, voice_config,
                       client, root, checkpoint)
         if stop_after == "discovery":
-            print("Discovery done. Run Generate Personas (Advanced) again to compile the personas and design their voices.")
+            print("Discovery done. Run it again to compile the personas and design their voices.")
             return
 
         described = by_llm(selected_speakers)
@@ -1468,8 +1468,8 @@ def main():
               f"voices changed. {again[0].upper()}{again[1:]} to retry only those.")
         sys.exit(1)
     if stop_after:
-        print("Personas compiled. Run Generate Personas (Advanced) again with the voice design server to design their "
-              "voices; it needs no LLM.")
+        print("Personas compiled. Run it again with the voice design server to design their voices; it needs no "
+              "LLM.")
 
 
 if __name__ == '__main__':

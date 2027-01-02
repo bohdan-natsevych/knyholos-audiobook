@@ -214,7 +214,7 @@ class Editor:
 
 
 def make_edits(app):
-    """What a person changes in the Editor: a direction, a pause, a relabel, a line inserted and one deleted with its text
+    """What a person changes in the lines: a direction, a pause, a relabel, a line inserted and one deleted with its text
     moved into the next, and an approved difference with the book. Returns how the lines differ, after each, from those
     before it with exactly what was sent."""
     editor = Editor(app)

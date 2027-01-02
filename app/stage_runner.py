@@ -97,7 +97,7 @@ def job_end(job):
     if "requested" in lines:
         text += f" {lines['done']} of {lines['requested']} line(s) are done"
         text += "".join(f", {lines[key]} {name}" for key, name in (
-            ("failed", "failed"), ("uncertain", "uncertain (listen to them in the Editor)"),
+            ("failed", "failed"), ("uncertain", "uncertain (listen to them on Recording)"),
             ("cancelled", "not rendered"), ("skipped", "skipped"),
             ("invalidated", "changed meanwhile")) if lines[key]) + "."
     return text
@@ -141,9 +141,9 @@ class Runner:
         config, status = self.get("/api/config"), self.get("/api/project/status")
         if interrupted := status["interrupted_open"]:
             if interrupted["upload"]:
-                raise Stopped(f"replacing the book by {interrupted['upload']} was interrupted. In the browser, 2. Script: "
-                              "open the backup it names, then run this step again.")
-            raise Stopped("opening a project was interrupted. In the browser, 2. Script: open one of the projects it names.")
+                raise Stopped(f"replacing the book by {interrupted['upload']} was interrupted. In the browser "
+                              "open the backup that it names, then run this step again.")
+            raise Stopped("opening a project was interrupted. In the browser open one of the versions that it names.")
         if status["error"]:
             raise Stopped(status["error"])
         multi = choice["narration"] == "multi" and status["narration"]["mode"] == "multi" and status["lines"]
@@ -330,7 +330,7 @@ class Runner:
         """Stop when the choice goes on with lines that are not its own, or with a voice that somebody else chose."""
         replaces = not choice["resume"] and "script" not in done
         if not replaces and (why := stage_plan.conflict(choice, state)):
-            raise Stopped(f"{why}. Open the project that you mean (2. Script in the browser), change the choice, or start over "
+            raise Stopped(f"{why}. Open the project that you mean (Saved versions on Book in the browser), change the choice, or start over "
                           "with RESUME = False" + ("" if choice["resume"] else f" after deleting {self.record_path}") + ".")
         if why := stage_plan.voice_conflict(choice, state, done):
             raise Stopped(f'{why}. To make the audiobook with the voice that is there, set SAVED_VOICE = "keep" in the choice; '
@@ -367,7 +367,7 @@ class Runner:
         except ValueError as e:
             raise Stopped(str(e)) from None
         if self._is_narrator_voice(choice, name) and state["voice"] == "other" and choice["saved_voice"] != "replace":
-            raise Stopped(f"{state['narrator']} has another voice in 3. Voices. To replace it by the voice of the choice, set "
+            raise Stopped(f"{state['narrator']} has another voice. To replace it by the voice of the choice, set "
                           'SAVED_VOICE = "replace".')
         self._require_details(choice, [stage])
         self.make_ready(stage)
@@ -444,7 +444,7 @@ class Runner:
             why = final["outdated"] if final else "The project has no final MP3 any more."
             raise Stopped(f"{why} It changed during the run: run this cell again.")
         print(f"\nDone ({time.strftime('%H:%M')}). The audiobook is {final['path']} in the Knyholos folder; "
-              "5. Result in the browser downloads it and makes an M4B.")
+              "Audiobook in the browser downloads it and makes an M4B.")
 
     def make_ready(self, stage):
         """Free the GPU of what the stage does not use, make sure that there is room for it, get what is missing, and
@@ -472,7 +472,7 @@ class Runner:
             self._write_record(choice=script, done=[], unknown=None)
         elif self.record.get("unknown"):
             raise Stopped("Nobody knows whether the new script was written before Knyholos was started again. Look at "
-                          "4. Editor in the browser. If it has the new lines, set RESUME = True; if not, delete "
+                          "Script in the browser. If it has the new lines, set RESUME = True; if not, delete "
                           f"{self.record_path}. Then run this cell again.")
         elif self.record["done"]:
             print("Going on with the run that has started over. To start over once more, delete "
@@ -482,12 +482,12 @@ class Runner:
         try:
             current = self.get("/api/config")
         except Refused as e:
-            raise Stopped(f"{e}. In the browser, 1. Setup: correct the settings and save them.") from None
+            raise Stopped(f"{e}. Correct them in Settings in the browser.") from None
         changes = stage_plan.settings_changes(current, wanted)
         if changes:
             raise Stopped("the settings of Knyholos are not those of the choice:\n"
                           + "\n".join(f"  {name}: {now!r}, the choice needs {new!r}" for name, now, new in changes)
-                          + "\nSave those of the choice in 1. Setup, or change the choice.")
+                          + "\nSet those of the choice in Settings, or change the choice.")
 
     def _say_what_it_does(self, choice, state, plan):
         names = [stage["name"] for stage in plan]
@@ -496,14 +496,14 @@ class Runner:
             status = self.get("/api/project/status")
             whose = f"another book than {state['book']}" if state["other_book"] else state["book"]
             print(f"The new script replaces the {state['lines']} lines of {whose} with their edits and clips; "
-                  "Knyholos saves the project as an automatic backup first (2. Script, Projects).")
+                  "Knyholos saves the project as an automatic backup first (Saved versions on Book).")
             if status["retry_excluded"]:
                 print(f"{status['retry_excluded']} of them lost their speakers in failed script chunks. The LLM could be asked "
                       "for these alone only with the settings and the character guide of that script.")
         if "script" in names or "import" in names:
             return
         if choice["narration"] == "single" and state["voice"] == "other" and choice["saved_voice"] == "keep":
-            print(f"{state['narrator']} keeps the voice that it has in 3. Voices, which is not the one of the choice.")
+            print(f"{state['narrator']} keeps the voice that it has, which is not the one of the choice.")
         if choice["narration"] == "multi" and choice["review"] != "none" and "review" not in names and state["review"] != "done":
             print("The script has no complete review, but a review would drop the edits and clips of the lines: "
                   "Step 5 reviews it if you want that.")
@@ -525,7 +525,7 @@ class Runner:
         if stage["name"] in ("import", "script", "review"):     # they change the lines or their speakers
             return
         if nobody := state["routes"].get(stage_plan.NO_SPEAKER):
-            raise Stopped(f"Some lines have no speaker ({nobody['error']}). Give them one in 4. Editor, then run this cell again.")
+            raise Stopped(f"Some lines have no speaker ({nobody['error']}). Give them one on Script, then run this cell again.")
         # Persona generation gives each character a voice, the choice only the narrator.
         voices = self._voices_text({speaker: route for speaker, route in state["routes"].items()
                                     if not (speaker == state["narrator"] and self._is_narrator_voice(choice, stage["name"]))})
@@ -534,8 +534,8 @@ class Runner:
         if stage["name"] in ("render", "export"):
             check = self.get("/api/text_check", timeout=600)
             if check["unresolved"] or check["fallback_lines"]:
-                raise Stopped(f"{text_check_text(check)}\nIn the browser, 4. Editor: fix or approve each difference (Text check), "
-                              "and give these lines their speakers or mark Speaker is fine. Then run this cell again.")
+                raise Stopped(f"{text_check_text(check)}\nIn the browser settle the differences from the book on Script, "
+                              "and choose or keep the speakers of these lines. Then run this cell again.")
 
     @staticmethod
     def _is_narrator_voice(choice, name):
@@ -547,7 +547,7 @@ class Runner:
         """What to do about the speakers without a voice; "" when each has one."""
         errors = [f"{speaker}: {route['error']}" for speaker, route in routes.items() if "error" in route]
         return ("\n  ".join(["these speakers have no voice that can be used:", *errors[:_SHOWN]])
-                + "\nGive them one in 3. Voices, then run this cell again." if errors else "")
+                + "\nGive them one on Voices, then run this cell again." if errors else "")
 
     def _do(self, stage, choice, state):
         """Do one stage. Returns False when other work was in its way: the plan is made again."""
@@ -578,9 +578,9 @@ class Runner:
             return True
         self._write_record(done=[*self.record["done"], name])
         if name == "design":
-            raise Stopped(f"the narrator's voice is designed. Listen to it in 3. Voices ({state['narrator'] or stage_plan.NARRATOR}). "
+            raise Stopped(f"the narrator's voice is designed. Listen to it on Voices ({state['narrator'] or stage_plan.NARRATOR}). "
                           "If it is right, run this cell again: it goes on with this voice. If not, change DESCRIPTION or SAMPLE "
-                          'and run it again, or choose another voice in 3. Voices and set SAVED_VOICE = "keep".')
+                          'and run it again, or choose another voice on Voices and set SAVED_VOICE = "keep".')
         return True
 
     def _narrator_voice(self, choice, state):

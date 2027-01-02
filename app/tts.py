@@ -93,10 +93,10 @@ def _failure(error, lines):
     if not _out_of_memory(error):
         return str(error)
     if lines > 1:
-        return (f"the GPU ran out of memory with {lines} lines in one call: lower Max Items/Batch in Setup and render "
+        return (f"the GPU ran out of memory with {lines} lines in one call: lower \"Most lines in a group\" in Settings and record "
                 f"these lines again")
     return ("the GPU ran out of memory with one line in the call: stop other programs that use the GPU, split the line or "
-            "lower Max New Tokens in Setup, and render it again")
+            "lower \"Longest recording of a line\" in Settings, and record it again")
 
 
 # CLAUDE CODE: Held for each use of a model in this process, whichever engine it belongs to: two calls at the same time
@@ -288,7 +288,7 @@ class TTSEngine:
                    for chars in text_chars]
         cap = effective_batch_cap(self.placement.device, lengths, self._batch_lines, bytes_per_token)
         print(f"At most {cap} line(s) in one call on {self.placement.device.torch_name} "
-              f"({max(lengths)} tokens in the longest, Max Items/Batch {self._batch_lines})")
+              f"({max(lengths)} tokens in the longest, at most {self._batch_lines})")
         return cap
 
     def _build_sub_batches(self, texts, cap):
@@ -707,7 +707,7 @@ class TTSEngine:
     def _cut_off_message(self, seconds):
         return (f"audio stopped at the max_new_tokens limit ({seconds:.0f}s, max_new_tokens="
                 f"{self._max_new_tokens}); the end of the line is missing. Split the line or raise "
-                f"Max New Tokens in Setup")
+                f"\"Longest recording of a line\" in Settings")
 
     @staticmethod
     def _character_style(voice_data):

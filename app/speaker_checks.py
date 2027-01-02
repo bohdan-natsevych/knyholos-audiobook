@@ -578,7 +578,7 @@ def undecided_note(book_text, language):
         return None
     return (f"Note: in {undecided} of the book's {len(paragraphs)} paragraphs ({undecided / len(paragraphs):.0%}) the "
             f"quotation marks and dashes do not tell what is speech. Their lines get no speaker hints: check the "
-            f"speakers in the Editor. Is the Language setting ({language}) right?")
+            f"speakers on Script. Is the Language setting ({language}) right?")
 
 
 def _align(book_words, line_words):

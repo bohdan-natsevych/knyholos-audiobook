@@ -2,7 +2,7 @@
 import { SvelteSet } from 'svelte/reactivity'
 import { ApiError, get, send } from '../api/client'
 import type { Job, JobsReply, Kind, StartReply } from '../api/types'
-import { notices } from './notices.svelte'
+import { notices, type Notice } from './notices.svelte'
 import { changed, schedule, work } from './schedule'
 
 // The kinds that the page shows, the first in front.
@@ -11,6 +11,15 @@ const SHOWN: Kind[] = [
 ]
 const DISMISSED = 'knyholos.dismissed' // in localStorage: the ended job whose card was closed
 
+interface StartOptions {
+  // The body to send once more after a refusal, null for none.
+  renewed?(error: ApiError): Promise<object | null>
+  // What to say of a refusal in place of its own text.
+  tell?(error: ApiError): Omit<Notice, 'id'> | null
+  // Called when the job has started, also by a later "Try again".
+  started?(reply: StartReply): void
+}
+
 class Jobs {
   active = $state.raw<Job[]>([])
   stopping = new SvelteSet<string>()
@@ -18,6 +27,8 @@ class Jobs {
   private dismissed = $state(localStorage.getItem(DISMISSED))
   told = $state<string | null>(null) // what the page says itself, in the place of the work that ended
   private starting = false
+  private refusal = 0 // the notice of the last start, when it was refused
+  private asked = $state.raw<{ job: string; again(): void } | null>(null) // the last start of this page
   private listeners = new Set<(job: Job) => void>()
 
   shown: Job | null = $derived.by(() => {
@@ -40,6 +51,9 @@ class Jobs {
     }
     return last && last.id !== this.dismissed ? last : null
   })
+
+  // Starts the work again that ended last; null when this page did not start it.
+  again: (() => void) | null = $derived(this.ended && this.ended.id === this.asked?.job ? this.asked.again : null)
 
   async refresh(): Promise<void> {
     const reply = await get<JobsReply>('/api/jobs')
@@ -82,15 +96,13 @@ class Jobs {
     this.dismissed = job.id
   }
 
-  // Null when no job was started; a notice says why. Null too while an earlier call is under way. `renewed` gives the
-  // body to send once more after a refusal, null for none.
-  async start(
-    path: string,
-    body?: unknown,
-    renewed?: (error: ApiError) => Promise<object | null>,
-  ): Promise<StartReply | null> {
+  // Null when no job was started; a notice says why. Null too while an earlier call is under way.
+  async start(path: string, body?: unknown, options: StartOptions = {}): Promise<StartReply | null> {
     if (this.starting) return null
+    const { renewed, tell, started } = options
+    const again = () => void this.start(path, body, options)
     this.starting = true
+    notices.close(this.refusal)
     try {
       const reply = await send<StartReply>('POST', path, body).catch(async error => {
         const next = error instanceof ApiError && renewed ? await renewed(error) : null
@@ -99,13 +111,16 @@ class Jobs {
       })
       this.told = null
       this.dismiss()
+      this.asked = { job: reply.job_id, again }
       await this.refresh().catch(() => {}) // the poll asks again
+      started?.(reply)
       return reply
     } catch (error) {
+      const text = error instanceof ApiError ? tell?.(error) : null
       if (error instanceof ApiError && error.status === 409 && error.body.job) {
         notices.show({ text: error.message, tone: 'plain', buttons: [], seconds: 8 })
         await this.refresh().catch(() => {})
-      } else notices.failed(error)
+      } else this.refusal = text ? notices.show(text) : notices.failed(error, again)
       return null
     } finally {
       this.starting = false

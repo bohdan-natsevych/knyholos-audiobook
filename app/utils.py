@@ -263,7 +263,7 @@ ONE_NARRATOR = "This book has one narrator: convert it to a multi-voice book fir
 def read_narration(root_dir):
     """How the project's script was made: {"mode": "single" (one narrator reads the whole book)
     or "multi", "narrator": the label of the narration in the script}, and for the lines of one narrator:
-    "relabelled": the label that the Editor's lines have instead, "unreviewed": True from the conversion
+    "relabelled": the label that the lines of chunks.json have instead, "unreviewed": True from the conversion
     to a multi-voice book until a review has been through the whole script.
     Raises as read_json_object does."""
     path = os.path.join(root_dir, "state.json")
@@ -390,7 +390,7 @@ def remove_with_retries(path, max_retries=5):
 
 
 def clear_lines_or_exit(chunks_path):
-    """Delete chunks.json, so that the Editor makes its lines from the new script: for a script or review process at its
+    """Delete chunks.json, so that the lines are made from the new script: for a script or review process at its
     end, under lines_lock and before it writes anything. While another program keeps the file open, the process ends
     with exit code 1 and the old script keeps its lines."""
     if not os.path.exists(chunks_path):
@@ -501,8 +501,8 @@ def get_speaker(entry):
 
 
 def load_speaker_lines(root_dir):
-    """[{"speaker", "text"}] of every script line: from chunks.json (the Editor's
-    lines, with its relabels and edits) when it has lines, else from
+    """[{"speaker", "text"}] of every script line: from chunks.json (with the
+    relabels and edits of the user) when it has lines, else from
     annotated_script.json; [] when neither does. Raises as read_lines does for
     a file that is there but cannot be read.
 

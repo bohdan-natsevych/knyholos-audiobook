@@ -95,6 +95,34 @@ describe('starting and pausing', () => {
     expect(posts(api)).toHaveLength(2)
   })
 
+  it('shows the line whose direction is too long', async () => {
+    const api = await show(few, {
+      'POST /api/generate_batch_fast': new Refused(409, { detail: 'Lines whose direction is too long (1): …', direction_errors: { b: 'too long' } }),
+    })
+    await fireEvent.click(button('Start recording'))
+    await screen.findByText('The direction of line 2 is too long for the speech model. Shorten it.')
+    await fireEvent.click(button(/^Recorded/))
+    expect(row('b')).toBeNull()
+    await fireEvent.click(button('Show the line'))
+    await expect.poll(() => row('b') && within(row('b')).queryByLabelText('How it is spoken')).toBeTruthy()
+    expect(posts(api)).toHaveLength(1)
+  })
+
+  it('starts the same lines again when their model is there', async () => {
+    let asked = 0
+    const failed = job({
+      id: 'r1', kind: 'render', state: 'failed', error: 'The speech model did not start.', finished_at: 5,
+      models: { needs: ['speech'], closes: [], opens: ['speech'], why: '', state: 'failed' },
+    })
+    const api = await show(few, { 'POST /api/generate_batch_fast': () => (asked++, started) })
+    await fireEvent.click(button('Start recording'))
+    await expect.poll(() => asked).toBe(1)
+    api.replies['GET /api/jobs'] = jobs({ ended: { render: failed } })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Try again' }, { timeout: 5000 }))
+    await expect.poll(() => asked).toBe(2)
+    expect(posts(api)[1]).toEqual(posts(api)[0])
+  })
+
   it('waits until the pause has ended', async () => {
     const running = job({ id: 'r1', kind: 'render', title: 'Recording the lines' })
     const api = await show(few, { 'GET /api/jobs': jobs({ active: [running] }), 'POST /api/jobs/r1/cancel': {} })
