@@ -132,6 +132,34 @@ describe('what a row shows', () => {
     ])
   })
 
+  it('cancels the checks that have not ended', async () => {
+    let rows = [done('a', check('checking'), { text: 'Раз.' }), done('b', check('checking'), { text: 'Два.' }), done('c', check('passed'), { text: 'Три.' })]
+    const listening = job({ id: 'q1', kind: 'clip_check', title: 'Checking recordings' })
+    const api = await show(rows, { 'GET /api/chunks': () => list(rows), 'POST /api/jobs/q1/cancel': { status: 'cancelling' } })
+    expect(row('a').getByText('The recording is being listened to.')).toBeDefined()
+    expect(row('c').queryByRole('button', { name: 'Cancel the check' })).toBeNull()
+    api.replies['GET /api/jobs'] = jobs({ active: [listening] }) // the page did not know of it before the press
+    await fireEvent.click(row('a').getByRole('button', { name: 'Cancel the check' }))
+    await expect.poll(() => posts(api)).toEqual([['POST /api/jobs/q1/cancel', null]])
+    await expect.poll(() => (row('b').getByRole('button', { name: 'Cancel the check' }) as HTMLButtonElement).disabled).toBe(true)
+    const left = (r: Line) => (r.uid === 'c' ? r : { ...r, check: check('unverified', { reason: 'its check did not end' }), check_blocks: true })
+    rows = rows.map(left)
+    api.replies['GET /api/jobs'] = jobs({ ended: { clip_check: { ...listening, state: 'cancelled' } } })
+    window.dispatchEvent(new Event('focus'))
+    expect(await row('b').findByText('Its check did not end.')).toBeDefined()
+    expect(row('b').getByRole('button', { name: 'Check it' })).toBeDefined()
+    expect(screen.queryByRole('button', { name: 'Cancel the check' })).toBeNull()
+  })
+
+  it('a check that ended before the press leaves nothing to cancel', async () => {
+    let rows = [done('a', check('checking'))]
+    const api = await show(rows, { 'GET /api/chunks': () => list(rows) })
+    rows = [done('a', check('passed'))]
+    await press('Cancel the check')
+    await expect.poll(() => screen.queryByRole('button', { name: 'Cancel the check' })).toBeNull()
+    expect(posts(api)).toEqual([])
+  })
+
   it('records a failed or an outdated line again', async () => {
     const api = await show(
       [line({ uid: 'a', status: 'error', error: 'No GPU.' }), line({ uid: 'b', text: 'Три.', status: 'pending', audio_path: 'voicelines/b.wav' })],

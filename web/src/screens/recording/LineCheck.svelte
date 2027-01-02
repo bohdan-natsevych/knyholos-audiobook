@@ -66,6 +66,14 @@
       notices.show({ text: `${count(passed.length, 'line passes', 'lines pass')} the check now.`, tone: 'ok', buttons: [], seconds: 8 })
   }
 
+  // The checks that wait are one job, as in the app: a cancel ends them all. What was heard is kept.
+  const listening = $derived(jobs.active.find(job => job.kind === 'clip_check'))
+  async function cancelChecks() {
+    await jobs.refresh().catch(() => {}) // it can have begun or ended since
+    if (listening) await jobs.stop(listening)
+    await lines.refresh().catch(() => {})
+  }
+
   async function checkNow() {
     if (!(await jobs.start('/api/check_clips', { uids: [line.uid] }))) await lines.refresh().catch(() => {})
   }
@@ -108,6 +116,11 @@
   <div class="plain">
     <span>The text, the speaker or the voice was changed. It is recorded again with the rest.</span>
     <Button disabled={!!recordWait} title={recordWait} onclick={onrecord}>Record now</Button>
+  </div>
+{:else if state === 'checking'}
+  <div class="plain">
+    <span>The recording is being listened to.</span>
+    <Button disabled={!!listening && jobs.stopping.has(listening.id)} onclick={cancelChecks}>Cancel the check</Button>
   </div>
 {:else if state === 'not_checked'}
   <div class="plain">
