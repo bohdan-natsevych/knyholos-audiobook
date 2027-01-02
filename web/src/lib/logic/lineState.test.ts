@@ -13,6 +13,7 @@ const accepted = { take: 't1', at: '', note: 'fine', state: 'failed' }
 const states: [string, Line, LineState][] = [
   ['a line without a word', line({ has_word: false, status: 'done' }), 'not_spoken'],
   ['being recorded', line({ status: 'generating' }), 'recording'],
+  ['of the run, before its turn', line({ status: 'generating', queued: true }), 'waiting'],
   ['that failed to record', line({ status: 'error', error: 'x' }), 'error'],
   ['changed since it was recorded', line({ status: 'pending', audio_path: 'voicelines/a.wav' }), 'outdated'],
   ['never recorded', line({ status: 'pending' }), 'waiting'],

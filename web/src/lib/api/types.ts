@@ -121,6 +121,7 @@ export interface Line {
   has_word: boolean
   check_blocks: boolean
   spoken?: string
+  queued?: boolean // "generating", but its turn has not come
   check?: LineCheck | null
 }
 export interface LinesChange {

@@ -27,7 +27,7 @@ export const checkOf = (line: Line): LineCheck | null =>
 // The first that applies.
 export function stateOf(line: Line): LineState {
   if (!line.has_word) return 'not_spoken'
-  if (line.status === 'generating') return 'recording'
+  if (line.status === 'generating') return line.queued ? 'waiting' : 'recording'
   if (line.status === 'error') return 'error'
   if (line.status === 'pending') return line.audio_path ? 'outdated' : 'waiting'
   const check = checkOf(line)

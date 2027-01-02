@@ -10913,13 +10913,14 @@ class RenderRequestTests(unittest.TestCase):
         pm, uids = project.ProjectManager(self.root), [f"u{n}" for n in range(4)]
         write_lines(pm, [{"id": n, "uid": uid, "speaker": "A", "text": f"Строка {n}.", "instruct": "",
                           "status": "pending", "audio_path": None} for n, uid in enumerate(uids)])
-        seen, told = [], []
+        seen, told, queued = [], [], []
 
         def look(body):
             """What the file says when the server is asked for a line; line 3 cannot be rendered."""
             if body["input"] != "OK.":
                 with open(pm.chunks_path, encoding="utf-8") as f:
                     seen.append([c["status"] for c in json.load(f)])
+                queued.append(sorted(pm.queued_lines()))
                 if "Строка 1." in body["input"]:
                     change_lines(pm, {"u0": {"text": "Другая строка."}})      # a line that is recorded is free again
                 return "Строка 2." in body["input"]
@@ -10931,6 +10932,8 @@ class RenderRequestTests(unittest.TestCase):
         g, d = "generating", "done"
         self.assertEqual(seen, [[g, g, g, g], [d, g, g, g], [d, d, g, g], [d, d, g, g]])
         self.assertEqual(told, [(1, 0, 4), (2, 0, 4), (3, 0, 4), (3, 1, 4)])
+        # The line after one that failed is known only when it has its clip: the engine tells no failure before the end.
+        self.assertEqual([*queued, sorted(pm.queued_lines())], [["u1", "u2", "u3"], ["u2", "u3"], ["u3"], ["u3"], []])
         self.assertEqual((results["completed"], [uid for uid, _ in results["failed"]], results["attempts"]),
                          (["u0", "u1", "u3"], ["u2"], 4))
         self.assertEqual([(c["text"], c["status"]) for c in pm.refresh_stale()],
@@ -17517,6 +17520,25 @@ class RenderByUidTests(ProjectAppCase):
         self.assertEqual(single, [(project.INVALIDATED, project.NEWER_CLIP)])
         self.assertEqual((batch_clip["status"], self.pm.load_chunks()[1]), ("done", batch_clip))
         self.assert_clips_belong_to_their_rows()
+
+    def test_the_list_says_which_lines_wait_for_their_turn(self):
+        """All lines of a render are "generating": only those that the engine has are being recorded."""
+        for size, expected in ((1, [["generating", "queued", "queued"], ["done", "generating", "queued"]]),
+                               (3, [["generating"] * 3] * 2)):
+            with self.subTest(lines_in_a_call=size):
+                self.new_lines()
+                seen, tags = [], []
+
+                def look():
+                    reply = self.request("GET", "/api/chunks")
+                    seen.append(["queued" if c.get("queued") else c["status"] for c in reply.json()])
+                    tags.append(reply.headers["etag"])
+                self.engine.during.update({"One.": look, "Two.": look})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.pm.generate_chunks_batch(["u0", "u1", "u2"], size)
+                self.assertEqual(seen, expected)
+                self.assertEqual(tags[0] == tags[1], size == 3)
+                self.assertFalse([c for c in self.request("GET", "/api/chunks").json() if "queued" in c])
 
     def test_a_queued_line_that_got_a_clip_meanwhile_is_not_rendered_again(self):
         for path in ("parallel", "batch", "line by line"):

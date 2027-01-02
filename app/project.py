@@ -602,6 +602,8 @@ class ProjectManager:
         # that say which take of a line began last (guarded by _chunks_lock).
         self._rendering = set()
         self._orders = itertools.count(1)
+        # CLAUDE CODE: The uids of the lines of a batch render that no model call has taken up yet.
+        self._queued = set()
         # CLAUDE CODE: {uid: (clip_version, order of its take)} of the clips recorded since the app started.
         self._clip_orders = {}
         # CLAUDE CODE: Clips that lost their line or never got it, deleted once chunks.json names them no more
@@ -2263,8 +2265,13 @@ class ProjectManager:
         stats += [stat(p) for p in (self.chunks_path, self.script_path, self.config_path, self.confirmed_path)]
         damaged = sorted(self._damaged_clips(self._done_clips), key=str)
         unknown = uuid.uuid4().hex if self._references_in_use else None
-        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats, damaged, unknown])
+        # While a render goes on its queue only gets shorter, and a render begins with a write of the lines.
+        payload = json.dumps([_PROCESS_TAG, self._unsaved_version, stats, damaged, unknown, len(self._queued)])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def queued_lines(self):
+        """The uids of the lines that are "generating" since a batch render has taken them, and wait for their turn."""
+        return set(self._queued)
 
     def chunk_list_changes(self, chunks, since=None):
         """CLAUDE CODE: (version, changes) for a chunk list as refresh_stale returns it.
@@ -3030,6 +3037,8 @@ class ProjectManager:
         waiting = self._take_lines(uids, _LineRoutes(voice_config, config).read_references(), results, mark=True,
                                    retry_of=retry_of)
         total = len(waiting) + len(results["invalidated"])
+        taken = [row.uid for row in waiting]
+        self._queued.update(taken)
         group_by_type = config["tts"]["batch_group_by_type"]
         print(f"Starting batch generation of {len(waiting)} chunks (batch_size={batch_size}, "
               f"group_by_type={group_by_type})...")
@@ -3057,6 +3066,7 @@ class ProjectManager:
                     progress_callback(results, total)
             results["cancelled"] += [row.uid for row in waiting]
         finally:
+            self._queued.difference_update(taken)
             self._end_renders([_RenderEnd(row) for row in waiting])
 
         results["wall_seconds"] = time.time() - t_start
@@ -3108,6 +3118,8 @@ class ProjectManager:
                 continue
             requests[row.uid] = row.lines.requests(
                 row.content(), attempt, call_seed if row.route.one_seed_per_call else None, split_parts)
+        alone = [uid for uid in requests if not ends[uid].row.route.one_seed_per_call]      # in the order of their turns
+        self._queued.difference_update(ends.keys() - set(alone[1:]))
         parts = {uid: [uid] if len(asked) == 1 else [f"{uid}_{n}" for n in range(len(asked))] for uid, asked in requests.items()}
         line_of = {part: uid for uid in parts for part in parts[uid]}
         waiting = {uid: set(parts[uid]) for uid in parts}
@@ -3139,7 +3151,8 @@ class ProjectManager:
             if waiting[uid] or ends[uid].fields:
                 return
             check = store(uid)
-            if not ends[uid].row.route.one_seed_per_call:
+            if uid in alone:
+                self._queued.difference_update(alone[:alone.index(uid) + 2])    # the next one has its turn
                 del requests[uid]
                 self._end_and_count([ends.pop(uid)], results, submit([check]))
                 if ends and on_line:

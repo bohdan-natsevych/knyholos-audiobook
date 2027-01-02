@@ -2554,11 +2554,13 @@ async def get_chunks(request: Request, since: Optional[str] = None):
     # check_blocks: whether the check of the clip of a rendered line keeps it out of a final (project.check_blocks).
     # has_word: false for a line that is not rendered and is in no export (script_check.has_word).
     # spoken: what is said for a line that is spoken otherwise than written (ProjectManager.spoken_notes).
+    # queued: for a "generating" line whose turn has not come (ProjectManager.queued_lines).
     etag = f'"{project_manager.chunks_tag()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
-    checks_on = project_manager.checks_on()
-    chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on), "has_word": has_word(chunk.get("text", ""))}
+    checks_on, queued = project_manager.checks_on(), project_manager.queued_lines()
+    chunks = [{**chunk, "check_blocks": check_blocks(chunk, checks_on), "has_word": has_word(chunk.get("text", "")),
+               **({"queued": True} if chunk.get("status") == "generating" and chunk["uid"] in queued else {})}
               for chunk in _with_spoken(project_manager.refresh_stale())]
     version, changes = project_manager.chunk_list_changes(chunks, since)
     headers = {"ETag": etag, "Cache-Control": "no-cache", "X-Chunks-Version": version}
