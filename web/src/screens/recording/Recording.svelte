@@ -69,16 +69,23 @@
     const text = tooLongText(uids.map(uid => lines.numberOf(uid)))
     return { text, tone: 'plain' as const, buttons: [{ text: 'Show the line', press }] }
   }
-  const record = (uids: () => string[]) => {
+  // `before`: what is asked for at each start.
+  const record = (uids: () => string[], before?: () => Promise<void>) => {
     const batch = () => ({ uids: uids(), voice_revision: voices.revision, chunks_version: lines.version })
+    const first = async () => {
+      await before?.()
+      const body = batch()
+      return body.uids.length ? body : null
+    }
     const renewed = async (error: ApiError) => {
       if (!error.body.lines_changed && !error.body.voices_changed) return null
       await Promise.all([lines.refresh(), voices.refresh(), project.refresh()])
       return batch()
     }
-    void jobs.start('/api/generate_batch_fast', batch(), { renewed, tell: tooLong })
+    void jobs.start('/api/generate_batch_fast', first, { renewed, tell: tooLong })
   }
-  const rest = () => project.status?.stages?.to_render ?? []
+  // A line that was recorded since the page last asked what is left is not recorded twice.
+  const recordRest = () => record(() => project.status?.stages?.to_render ?? [], () => project.refresh())
   async function recordLine(uid: string) {
     const body = { voice_revision: voices.revision }
     if (!(await jobs.start(`/api/chunks/${uid}/generate`, body, { tell: tooLong }))) await lines.refresh().catch(() => {})
@@ -155,7 +162,7 @@
       buttons={[{ text: 'Go to Script', press: () => route.go('script') }]}
     />
   {/if}
-  <Progress {counts} blocked={differences > 0 || missing.length > 0} onrecord={() => record(rest)} />
+  <Progress {counts} blocked={differences > 0 || missing.length > 0} onrecord={recordRest} />
   <div class="bar">
     <LineTabs {tab} {counts} onpick={picked => (tab = picked)} />
     <span class="space"></span>

@@ -96,15 +96,22 @@ class Jobs {
     this.dismissed = job.id
   }
 
-  // Null when no job was started; a notice says why. Null too while an earlier call is under way.
-  async start(path: string, body?: unknown, options: StartOptions = {}): Promise<StartReply | null> {
+  // Null when no job was started; a notice says why. Null too while an earlier call is under way. `body` can be what
+  // makes it at each start, also at a later "Try again"; null from it: there is nothing to do.
+  async start(
+    path: string,
+    body?: object | (() => Promise<object | null>),
+    options: StartOptions = {},
+  ): Promise<StartReply | null> {
     if (this.starting) return null
     const { renewed, tell, started } = options
     const again = () => void this.start(path, body, options)
     this.starting = true
     notices.close(this.refusal)
     try {
-      const reply = await send<StartReply>('POST', path, body).catch(async error => {
+      const first = typeof body === 'function' ? await body() : body
+      if (first === null) return null
+      const reply = await send<StartReply>('POST', path, first).catch(async error => {
         const next = error instanceof ApiError && renewed ? await renewed(error) : null
         if (!next) throw error
         return send<StartReply>('POST', path, next)

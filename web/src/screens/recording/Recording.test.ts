@@ -75,6 +75,22 @@ describe('starting and pausing', () => {
     ])
   })
 
+  it('records no line twice that was recorded since the list of the rest came', async () => {
+    const api = await show(few, { 'POST /api/generate_batch_fast': started })
+    api.replies['GET /api/project/status'] = status({ lines: 2, stages: stages({ to_render: ['b'] }) })
+    await fireEvent.click(button('Start recording'))
+    await expect.poll(() => posts(api).map(([, body]) => body.uids)).toEqual([['b']])
+  })
+
+  it('starts nothing when nothing is left any more', async () => {
+    const api = await show(few)
+    api.replies['GET /api/project/status'] = status({ lines: 2, stages: stages({ to_render: [] }) })
+    await fireEvent.click(button('Start recording'))
+    await expect.poll(() => screen.queryByRole('button', { name: 'Start recording' })).toBeNull()
+    expect(posts(api)).toEqual([])
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('asks for new lists once when they changed', async () => {
     let asked = 0
     const api = await show(few, {
@@ -121,6 +137,20 @@ describe('starting and pausing', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Try again' }, { timeout: 5000 }))
     await expect.poll(() => asked).toBe(2)
     expect(posts(api)[1]).toEqual(posts(api)[0])
+  })
+
+  it('records only what is left when it starts again after a part of the run', async () => {
+    const failed = job({
+      id: 'r1', kind: 'render', state: 'failed', error: 'The second model did not start.', finished_at: 5,
+      models: { needs: ['speech'], closes: [], opens: ['speech'], why: '', state: 'failed' },
+    })
+    const api = await show(few, { 'POST /api/generate_batch_fast': started })
+    await fireEvent.click(button('Start recording'))
+    await expect.poll(() => posts(api).length).toBe(1)
+    api.replies['GET /api/project/status'] = status({ lines: 2, stages: stages({ to_render: ['b'] }) })
+    api.replies['GET /api/jobs'] = jobs({ ended: { render: failed } })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Try again' }, { timeout: 5000 }))
+    await expect.poll(() => posts(api).map(([, body]) => body.uids)).toEqual([['a', 'b'], ['b']])
   })
 
   it('waits until the pause has ended', async () => {
