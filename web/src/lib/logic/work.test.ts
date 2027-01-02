@@ -171,3 +171,16 @@ describe('how a check of the recordings ended', () => {
     [checked('cancelled'), now, 'Stopped. What was checked is kept.'],
   ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
 })
+
+describe('how an export ended', () => {
+  const now = { lines: 3, speakers: 1, percent: 100, voiced: 1, toCheck: 0, toRecord: 0, notChecked: 0, file: 'Book.m4b', preview: false }
+  const exported = (state: Job['state'], change: Partial<Job> = {}) => job({ kind: 'm4b_export', title: 'Making the audiobook', state, ...change })
+
+  it.each([
+    [exported('succeeded'), now, 'The audiobook is ready: Book.m4b.'],
+    [exported('succeeded'), { ...now, file: 'Book (preview).m4b', preview: true }, 'The preview is ready: Book (preview).m4b.'],
+    [exported('succeeded'), { ...now, file: null }, 'Making the audiobook: done.'],
+    [exported('cancelled'), now, 'Stopped. No file was made.'],
+    [exported('failed', { error: 'No ffmpeg.' }), now, 'No ffmpeg.'],
+  ])('tells how %# ended', (ended, facts, text) => expect(endedText(ended, facts)).toBe(text))
+})

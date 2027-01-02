@@ -3977,6 +3977,19 @@ def test_cancel_batch():
         raise TestFailure(f"{len(left)} line(s) are left generating")
 
 
+def test_m4b_cover():
+    picture = b"\xff\xd8\xff\xe0 a cover"
+    assert_status(delete("/api/m4b_cover"), 200)
+    assert_status(get("/api/m4b_cover"), 404)
+    assert_status(post("/api/m4b_cover", files={"file": ("cover.jpg", io.BytesIO(picture), "image/jpeg")}), 200)
+    r = get("/api/m4b_cover")
+    assert_status(r, 200)
+    if (r.content, r.headers.get("content-type")) != (picture, "image/jpeg"):
+        raise TestFailure(f"The cover came back as {r.headers.get('content-type')}: {r.content[:20]!r}")
+    assert_status(delete("/api/m4b_cover"), 200)
+    assert_status(get("/api/m4b_cover"), 404)
+
+
 def test_export_audacity():
     # A line whose clip failed its check stops all exports but a preview.
     r = post("/api/export_audacity", json={"allow_partial": True})
@@ -4174,6 +4187,7 @@ def run_all_tests():
     run_test("unknown_job_404", test_unknown_job_404)
 
     section("Merge / Export")
+    run_test("m4b_cover", test_m4b_cover)
     run_test("get_audiobook", test_get_audiobook)
     run_test("get_audiobook_m4b", test_get_audiobook_m4b)
     run_test("get_audacity_export", test_get_audacity_export)

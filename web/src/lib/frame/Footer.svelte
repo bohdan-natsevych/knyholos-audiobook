@@ -3,12 +3,14 @@
   import { footerOf, SCREEN_NAMES } from '../logic/steps'
   import { checks } from '../state/checks.svelte'
   import { facts } from '../state/facts.svelte'
+  import { footerButton } from '../state/footerButton.svelte'
   import { log } from '../state/log.svelte'
   import { route } from '../state/route.svelte'
   import Button from '../ui/Button.svelte'
   import Icon from '../ui/Icon.svelte'
 
   const foot = $derived(footerOf(route.screen, facts()))
+  const own = $derived(footerButton.current)
   const position = $derived(checks.at ? `${checks.items.indexOf(checks.at) + 1} of ` : '')
 
   function keys(event: KeyboardEvent) {
@@ -29,7 +31,7 @@
   <Button class="log-button" icon="log" aria-expanded={log.open} onclick={() => (log.open = !log.open)}>
     {log.open ? 'Hide log' : 'Show log'}
   </Button>
-  <span class="note">{foot.note}</span>
+  <span class="note">{own ? own.note : foot.note}</span>
   {#if checks.items.length}
     <div class="checks">
       <Icon name="warn" />
@@ -38,7 +40,9 @@
       <button type="button" title="Alt + Down" onclick={() => checks.next()}>Next<Icon name="right" size={16} /></button>
     </div>
   {/if}
-  {#if foot.next}
+  {#if own}
+    <Button kind="primary" disabled={own.disabled} onclick={() => own.press()}>{own.text}</Button>
+  {:else if foot.next}
     {const next = $derived(foot.next)}
     <Button kind="primary" disabled={!foot.on} onclick={() => route.go(next)}>{foot.nextText}</Button>
   {/if}

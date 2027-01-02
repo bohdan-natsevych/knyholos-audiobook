@@ -1,8 +1,10 @@
 <!-- How the last work ended, until it is closed. -->
 <script lang="ts">
+  import { FILE_OF } from '../logic/finals'
   import { countsOf, failureOf } from '../logic/recording'
   import { endedText } from '../logic/work'
   import { facts } from '../state/facts.svelte'
+  import { files } from '../state/files.svelte'
   import { jobs } from '../state/jobs.svelte'
   import { lines as list } from '../state/lines.svelte'
   import { log } from '../state/log.svelte'
@@ -15,7 +17,10 @@
     const { lines, speakers, percent, voiced } = facts()
     const { toCheck, waiting: toRecord, notChecked } = countsOf(list.all)
     const failure = job.kind === 'render' ? failureOf(job, list.all) : undefined
-    return endedText(job, { lines, speakers, percent, voiced, toCheck, toRecord, notChecked, failure })
+    const kind = FILE_OF[job.kind]
+    const made = kind ? files.madeSince(kind, job.started_at) : null
+    const now = { lines, speakers, percent, voiced, toCheck, toRecord, notChecked, failure }
+    return endedText(job, { ...now, file: made?.entry.file_name ?? null, preview: made?.role === 'preview' })
   })
 </script>
 

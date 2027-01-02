@@ -97,6 +97,18 @@ describe('jobs', () => {
     expect(told).toEqual(['j1'])
   })
 
+  it('notices work that began and ended between two looks', async () => {
+    const api = fakeApi({ 'GET /api/jobs': reply({ ended: { merge: job({ id: 'm', kind: 'merge', state: 'succeeded' }) } }) })
+    const told: string[] = []
+    jobs.whenEnded(ended => told.push(ended.id))
+    await jobs.refresh()
+    expect(told).toEqual([]) // it ended before the page was opened
+    api.replies['GET /api/jobs'] = reply({ ended: { merge: job({ id: 'n', kind: 'merge', state: 'succeeded' }) } })
+    await jobs.refresh()
+    await jobs.refresh()
+    expect(told).toEqual(['n'])
+  })
+
   it('asks a job to stop', async () => {
     const api = fakeApi({ 'POST /api/jobs/j1/cancel': { status: 'cancelling' }, 'GET /api/jobs': reply({ active: [job()] }) })
     await jobs.stop(job())

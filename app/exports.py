@@ -31,6 +31,8 @@ _ENTRY_FIELDS = {"path": str, "timeline": str, "complete": bool, "created_at": s
 # Where the copy of an export in the audiobook folder is and how large it is; with "folder_problem", why there is none,
 # these two are of the last copy of an export before it, if there is one (note_copy).
 _COPY_FIELDS = {"saved_as": str, "copy_size": int, "folder_problem": str}
+# CLAUDE CODE: How many of the book's lines with words the file holds, and how many there are; not in older lists.
+_COUNT_FIELDS = {"lines": int, "total": int}
 
 
 def made_as(rel: str) -> str | None:
@@ -88,7 +90,8 @@ def usable(listed) -> bool:
     def is_entry(kind, entry):
         return (kind in KINDS and isinstance(entry, dict)
                 and all(isinstance(entry.get(key), what) for key, what in _ENTRY_FIELDS.items())
-                and all(isinstance(entry[key], what) for key, what in _COPY_FIELDS.items() if key in entry)
+                and all(isinstance(entry[key], what) for key, what in {**_COPY_FIELDS, **_COUNT_FIELDS}.items()
+                        if key in entry)
                 and made_as(entry["path"]) == kind)
     return set(listed) <= set(ROLES) and all(
         isinstance(entries, dict) and all(is_entry(*item) for item in entries.items()) for entries in listed.values())
@@ -112,7 +115,7 @@ class Exports:
 
     def read(self) -> dict:
         """{"final": {kind: entry}, "preview": {kind: entry}}; an entry is {"path", "timeline" (timeline_digest),
-        "complete": it holds every line with text, "created_at", "duration_s", "format", "size"}. Raises
+        "complete": it holds every line with text, "created_at", "duration_s", "format", "size", "lines", "total"}. Raises
         ProjectFileError for a damaged list."""
         listed = utils.read_json_object(self.list_path)
         if not usable(listed):
@@ -137,7 +140,7 @@ class Exports:
             shutil.rmtree(folder, ignore_errors=True)
 
     def publish(self, made: str, role: str, kind: str, timeline: str, complete: bool, duration_s: float,
-                current) -> tuple[dict | None, str | None]:
+                current, lines: int | None = None, total: int | None = None) -> tuple[dict | None, str | None]:
         """Make the finished and checked file `made` the `role` of its kind. current() is the timeline of the lines
         as they are now, asked for at the last moment. The file of lines that have changed since takes the place of an
         older one too, but never of one that is current. Returns (its entry, None when it is not kept; that timeline)."""
@@ -153,6 +156,8 @@ class Exports:
             entry = {"path": rel, "timeline": timeline, "complete": complete,
                      "created_at": datetime.now().isoformat(timespec="seconds"), "duration_s": round(duration_s, 3),
                      "format": KINDS[kind], "size": os.path.getsize(made)}
+            if lines is not None:
+                entry.update(lines=lines, total=total)
             target = self.path(entry)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             utils.replace_with_retries(made, target, max_retries=5)

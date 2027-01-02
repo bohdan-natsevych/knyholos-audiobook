@@ -2700,7 +2700,7 @@ class ProjectManager:
                 entry, now = self.exports.publish(
                     made, "preview" if allow_partial else "final", kind,
                     _timeline_of([chunk for chunk, _, _ in timeline], plan.pauses), len(timeline) == len(plan.spoken),
-                    seconds, lambda: self.export_plan().timeline(allow_partial))
+                    seconds, lambda: self.export_plan().timeline(allow_partial), len(timeline), len(plan.spoken))
             if now != plan.timeline(allow_partial):
                 raise ExportBlocked(_CHANGED_MEANWHILE)
             if entry is None:

@@ -9,12 +9,14 @@
   import Sidebar from './lib/frame/Sidebar.svelte'
   import { connection } from './lib/state/connection.svelte'
   import { facts } from './lib/state/facts.svelte'
+  import { files } from './lib/state/files.svelte'
   import { voices } from './lib/state/voices.svelte'
   import { project } from './lib/state/project.svelte'
   import { route } from './lib/state/route.svelte'
   import { schedule } from './lib/state/schedule'
   import Question from './lib/ui/Question.svelte'
   import Book from './screens/book/Book.svelte'
+  import Audiobook from './screens/audiobook/Audiobook.svelte'
   import OldPage from './screens/OldPage.svelte'
   import Recording from './screens/recording/Recording.svelte'
   import SavedVoices from './screens/saved-voices/SavedVoices.svelte'
@@ -62,6 +64,17 @@
         {:else}<Recording />{/if}
       {:else if route.screen === 'saved-voices'}
         <SavedVoices />
+      {:else if route.screen === 'audiobook'}
+        <!-- Files of an earlier script stay downloadable while there is none. -->
+        {#if !loaded}<span></span>
+        {:else if !f.scripted && !files.list.length}
+          <NeedsFirst
+            title="Audiobook needs the script"
+            text="The speakers are found while the script is made."
+            screen="script"
+            button="Go to Script"
+          />
+        {:else}<Audiobook />{/if}
       {:else}
         <OldPage />
       {/if}

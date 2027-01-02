@@ -16625,6 +16625,13 @@ class ExportTests(ProjectAppCase):
             with self.subTest(speakers[0][:9]):
                 self.assertEqual(exports.track_names(speakers), dict(zip(speakers, names)))
 
+    def test_an_export_says_how_many_lines_it_holds(self):
+        final = self.exported("mp3")
+        self.assertEqual((final["lines"], final["total"]), (2, 2))
+        change_lines(self.pm, {uid_at(self.pm, 1): {"status": "pending"}})
+        preview = self.exported("mp3", "preview")
+        self.assertEqual((preview["lines"], preview["total"]), (1, 2))
+
     def test_a_preview_of_every_line_is_still_no_final(self):
         preview = self.exported("mp3", "preview")
         self.assertEqual((preview["complete"], self.listed()["final"], self.download()[0]), (True, {}, 404))
@@ -19977,7 +19984,8 @@ class VoiceAssetTests(ProjectAppCase):
 
     def test_capabilities_name_the_preset_voices(self):
         self.assertEqual(self.request("GET", "/api/capabilities").json(),
-                         {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES)})
+                         {**config_store.CAPABILITIES, "preset_voices": list(stage_plan.PRESET_VOICES),
+                          "limits": config_store.limits()})
 
     def test_a_design_is_saved_from_a_preview_only(self):
         preview = os.path.basename(self.take(1))

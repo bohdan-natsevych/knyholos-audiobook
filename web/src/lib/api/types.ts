@@ -352,6 +352,8 @@ export interface ExportEntry {
   duration_s: number
   format: string
   size: number
+  lines?: number // of the book that the file holds
+  total?: number // lines with a word that the book had
   file_name: string
   saved_as: string | null
   folder_problem: string | null
@@ -359,6 +361,15 @@ export interface ExportEntry {
   outdated: string | null
 }
 export type ExportKind = 'mp3' | 'm4b' | 'audacity'
+// GET and PUT /api/project/details
+export interface Details {
+  title: string
+  author: string
+  narrator: string
+  year: string
+  description: string
+  chapter_per_line: boolean
+}
 export interface ExportsReply {
   final: Partial<Record<ExportKind, ExportEntry>>
   preview: Partial<Record<ExportKind, ExportEntry>>

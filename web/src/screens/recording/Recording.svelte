@@ -25,7 +25,13 @@
   import Progress from './Progress.svelte'
   import RecordedLine from './RecordedLine.svelte'
 
+  const TABS: Tab[] = ['all', 'check', 'recorded', 'waiting']
   let tab = $state<Tab>('all')
+  // An address can name the tab, as a link of another screen does.
+  $effect(() => {
+    const named = TABS.find(id => id === route.section)
+    if (named) tab = named
+  })
   let list = $state<ReturnType<typeof VirtualList<Line>>>()
 
   const counts = $derived(countsOf(lines.all))

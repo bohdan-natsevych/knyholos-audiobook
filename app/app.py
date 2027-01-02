@@ -2846,6 +2846,14 @@ async def upload_m4b_cover(file: UploadFile = File(...)):
         f.write(content)
     return {"status": "uploaded", "path": cover_path}
 
+@app.get("/api/m4b_cover")
+async def get_m4b_cover():
+    """CLAUDE CODE: The cover for the M4B export, 404 without one."""
+    cover_path = os.path.join(DATA_DIR, "m4b_cover.jpg")
+    if not os.path.exists(cover_path):
+        raise HTTPException(status_code=404, detail="There is no cover.")
+    return FileResponse(cover_path, media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
 @app.delete("/api/m4b_cover")
 async def delete_m4b_cover():
     """Remove the uploaded cover image."""

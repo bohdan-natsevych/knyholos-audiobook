@@ -134,6 +134,8 @@ export interface Made {
   toRecord: number
   notChecked: number
   failure?: string // why a render failed
+  file?: string | null // the name of the file that an export made
+  preview?: boolean // whether that file is a preview
 }
 
 // A run that only describes names the speakers that it left without a description.
@@ -199,11 +201,19 @@ function checkedText(job: Job, now: Made): string {
   return `All recordings are checked: ${num(now.toCheck)} ${now.toCheck === 1 ? 'needs' : 'need'} your ear.`
 }
 
+function exportedText(job: Job, now: Made): string {
+  if (job.state === 'cancelled') return 'Stopped. No file was made.'
+  if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
+  if (!now.file) return `${job.title}: done.`
+  return now.preview ? `The preview is ready: ${now.file}.` : `The audiobook is ready: ${now.file}.`
+}
+
 export function endedText(job: Job, now: Made): string {
   const voices = job.kind === 'persona' ? describedText(job, now) : job.kind === 'voices' ? voicesText(job, now) : null
   if (voices) return voices
   if (job.kind === 'render') return recordedText(job, now)
   if (job.kind === 'check_clips') return checkedText(job, now)
+  if (screenOf(job.kind) === 'audiobook') return exportedText(job, now)
   if (job.state === 'failed') return job.error ?? `${job.title}: failed.`
   const done = job.state === 'succeeded'
   if (job.kind === 'script') {

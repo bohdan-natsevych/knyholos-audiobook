@@ -14,7 +14,7 @@ const DISMISSED = 'knyholos.dismissed' // in localStorage: the ended job whose c
 class Jobs {
   active = $state.raw<Job[]>([])
   stopping = new SvelteSet<string>()
-  private ends = $state.raw<Partial<Record<Kind, Job>>>({})
+  private ends = $state.raw<Partial<Record<Kind, Job>> | null>(null)
   private dismissed = $state(localStorage.getItem(DISMISSED))
   told = $state<string | null>(null) // what the page says itself, in the place of the work that ended
   private starting = false
@@ -32,7 +32,7 @@ class Jobs {
   ended: Job | null = $derived.by(() => {
     if (this.shown || this.told) return null
     let last: Job | null = null
-    for (const job of Object.values(this.ends)) {
+    for (const job of Object.values(this.ends ?? {})) {
       if (job.kind === 'clip_check' || job.kind === 'lora_training') continue
       if (job.kind === 'line' && job.state === 'succeeded') continue
       if (job.kind === 'voices' && job.state === 'succeeded' && job.outputs.audio_url) continue // a sample of the Designer
@@ -45,11 +45,14 @@ class Jobs {
     const reply = await get<JobsReply>('/api/jobs')
     const before = this.active.map(job => job.id)
     const now = new Set(reply.active.map(job => job.id))
+    // Short work can begin and end between two looks. What ended before the first look is no news.
+    const known = new Set([...before, ...Object.values(this.ends ?? reply.ended).map(job => job.id)])
+    const short = Object.values(reply.ended).map(job => job.id).filter(id => !known.has(id))
     this.active = reply.active
     this.ends = reply.ended
     if (reply.active.length) this.told = null
     work.kinds = reply.active.map(job => job.kind)
-    const over = before.filter(id => !now.has(id))
+    const over = [...before.filter(id => !now.has(id)), ...short]
     for (const id of this.stopping) if (!now.has(id)) this.stopping.delete(id)
     if (over.length || reply.active.some(job => !before.includes(job.id))) {
       changed()
