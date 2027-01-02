@@ -30,6 +30,13 @@ describe('what is asked', () => {
     expect(new Set(checksOf(lines, text, flags).map(c => c.id)).size).toBe(3)
   })
 
+  it('asks nothing when the answer is the speaker that the line has', () => {
+    // The lines of one narrator, who is called as the narrator of a book with several voices is.
+    const narration = flag({ uid: 'a', kind: 'narration_as_character', speaker: 'NARRATOR' })
+    const asked = (speaker: string) => checksOf([line({ uid: 'a', speaker })], textCheck([]), [narration]).length
+    expect([asked('Narrator'), asked('Anna')]).toEqual([0, 1])
+  })
+
   it('gives a difference without uids to its row, without rows to the first line', () => {
     const text = textCheck([difference({ uids: [], rows: [1] }), difference({ id: 'd2', uids: [], rows: [] })])
     expect(checksOf(lines, text, []).filter(c => c.kind === 'difference').map(c => c.uid)).toEqual(['a', 'b'])

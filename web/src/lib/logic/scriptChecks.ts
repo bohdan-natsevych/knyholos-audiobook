@@ -23,12 +23,16 @@ export function checksOf(lines: Line[], text: TextCheck | null, flags: SpeakerFl
     else found.set(check.uid, [check])
   }
   const fine = new Set<string>()
+  const readAs = new Map(lines.map(line => [line.uid, displayName(line.speaker)]))
   for (const line of lines) {
     if (line.speaker_ok) fine.add(line.uid)
     else if (line.fallback) add({ id: `l:${line.uid}`, uid: line.uid, kind: 'lost' })
   }
-  for (const flag of flags)
-    if (!fine.has(flag.uid)) add({ id: `s:${flag.uid}:${flag.kind}`, uid: flag.uid, kind: 'speaker', flag })
+  for (const flag of flags) {
+    // One narrator who is called "Narrator" is no other speaker than NARRATOR for the user.
+    const asks = !flag.speaker || displayName(flag.speaker) !== readAs.get(flag.uid)
+    if (asks && !fine.has(flag.uid)) add({ id: `s:${flag.uid}:${flag.kind}`, uid: flag.uid, kind: 'speaker', flag })
+  }
   for (const difference of text?.discrepancies ?? []) {
     // A script of another book is no difference to answer.
     if (difference.approved || difference.other_book) continue
