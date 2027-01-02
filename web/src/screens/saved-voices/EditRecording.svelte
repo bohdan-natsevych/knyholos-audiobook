@@ -30,7 +30,7 @@
   }
 </script>
 
-<Card class="recording" aria-label="Your recording">
+<Card class="own-recording" aria-label="Your recording">
   <h2>Your recording</h2>
   <div>
     <label for="recording-name">Name</label>
@@ -47,7 +47,7 @@
 </Card>
 
 <style>
-  :global(.recording) {
+  :global(.own-recording) {
     flex: 0 1 440px; /* both columns give way in a small window */
     min-width: 360px;
     display: flex;

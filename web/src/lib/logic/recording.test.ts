@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Line, LineCheck } from '../api/types'
 import { job, line } from '../../test/samples'
-import { charactersLeft, countsOf, failureOf, Speed, tooLongText } from './recording'
+import { charactersLeft, countsOf, endOfRecording, Speed, tooLongText } from './recording'
 
 const check = (state: LineCheck['state']): LineCheck => ({ state, take: 't1', reason: null, heard: null, accepted: null })
 const done = (uid: string, state: LineCheck['state'], blocks: boolean) =>
@@ -47,13 +47,28 @@ describe('the progress of the recording', () => {
   })
 })
 
-describe('why lines were not recorded', () => {
-  it('is the reason of the first line that has one of its own', () => {
-    const failed = job({ kind: 'render', outputs: { reasons: { a: 'it has no words', b: 'No GPU.', c: 'ends early' } } })
+describe('how a recording ended', () => {
+  const failed = job({
+    kind: 'render', state: 'failed', error: '2 of 9 line(s) failed', outputs: { failed: 2, reasons: { a: 'it has no words', b: 'No GPU.', c: 'ends early' } },
+  })
+
+  it('counts only the lines that have no recording, with the reason of the first', () => {
     const rows = [line({ uid: 'a', has_word: false }), line({ uid: 'b', status: 'error' }), sample[2]!]
-    expect(failureOf(failed, rows)).toBe('No GPU.')
-    expect(failureOf(failed, [sample[2]!])).toBe('ends early')
-    expect(failureOf(failed, [])).toBeUndefined()
+    expect(endOfRecording(failed, rows)).toMatchObject({ state: 'failed', error: 'No GPU.', outputs: { failed: 1 } })
+  })
+
+  it('is no failure when every line was recorded and a check failed', () =>
+    expect(endOfRecording(failed, [sample[2]!])).toMatchObject({ state: 'succeeded' }))
+
+  it('waits for the lines of after the end', () =>
+    expect(endOfRecording(failed, [line({ uid: 'b', status: 'generating' })])).toBeNull())
+
+  it('is as the app says for the rest', () => {
+    expect(endOfRecording(failed, [])).toBe(failed)
+    const without = job({ kind: 'render', state: 'failed', error: 'No GPU.' })
+    expect(endOfRecording(without, sample)).toBe(without)
+    const paused = job({ kind: 'render', state: 'cancelled' })
+    expect(endOfRecording(paused, sample)).toBe(paused)
   })
 })
 

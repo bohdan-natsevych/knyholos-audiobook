@@ -37,14 +37,16 @@ export function charactersLeft(lines: Line[], toRender: string[]): number {
   return lines.reduce((sum, line) => (left.has(line.uid) ? sum + line.text.length : sum), 0)
 }
 
-// Why a render job failed: the reason of the first line that has no recording for a reason of its own.
-export function failureOf(job: Job, lines: Line[]): string | undefined {
-  const byUid = new Map(lines.map(line => [line.uid, line]))
-  for (const [uid, why] of Object.entries((job.outputs.reasons ?? {}) as Record<string, string>)) {
-    const line = byUid.get(uid)
-    if (line && (line.status === 'error' || (line.check_blocks && checkOf(line)?.state === 'failed'))) return why
-  }
-  return undefined
+// How a recording of lines ended for the user. A line that was recorded and failed its check is no failure: it is one of
+// those that need an ear. Null while the list of the lines is still that of before the end.
+export function endOfRecording(job: Job, lines: Line[]): Job | null {
+  if (job.state !== 'failed') return job
+  const reasons = (job.outputs.reasons ?? {}) as Record<string, string>
+  const named = lines.filter(line => line.uid in reasons)
+  if (named.some(line => line.status === 'generating')) return null
+  const failed = named.filter(line => line.status === 'error')
+  if (failed.length) return { ...job, error: reasons[failed[0]!.uid]!, outputs: { ...job.outputs, failed: failed.length } }
+  return named.some(line => line.check_blocks && checkOf(line)?.state === 'failed') ? { ...job, state: 'succeeded' } : job
 }
 
 // `numbers`: the lines whose direction leaves no room for their words.

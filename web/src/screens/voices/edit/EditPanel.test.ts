@@ -49,6 +49,17 @@ describe('the panel', () => {
     expect(screen.getByText('How the voice should sound')).not.toBeNull()
   })
 
+  it('takes the focus and gives it back to the speaker', async () => {
+    await show([made(K, 3), made('БЕРГ', 2)])
+    await edit('Кеннет')
+    expect(document.activeElement).toBe(panel())
+    await edit('Берг')
+    await expect.poll(() => panel().textContent).toContain('2 lines')
+    expect(document.activeElement).toBe(panel())
+    await press('Close')
+    await expect.poll(() => document.activeElement).toBe(screen.getByRole('button', { name: 'Edit Берг' }))
+  })
+
   it('creates the voice from what was typed last', async () => {
     const api = await show([noVoice(K, 1)], { ...writes, 'POST /api/voices/create': { status: 'started', job_id: 'c1', speakers: [K] } })
     await edit('Кеннет')

@@ -2,16 +2,19 @@
 ends, removing its data root, when its standard input closes. Run with the app's Python.
 
 POST to `control`:
-  /project {"book": true, "script": false, "lines": 0}  a new project, the app on the same port: with the Russian book of
-                                                        the qualification, with its script too ({"stage": "script"}
-                                                        says the same), or with a book of `lines` lines and the lines
-                                                        of it
+  /project {"book": true, "stage": null, "lines": 0}    a new project, the app on the same port: with the Russian book of
+                                                        the qualification and what the stage has: its "script", the
+                                                        "voices" too, or the lines "recorded" too; or with a book of
+                                                        `lines` lines, the lines of it and a voice for each speaker.
+                                                        {"script": true} is the stage "script"
+  /settings {"tts": {"check_clips": true}}              a save of the settings
   /delay {"llm": 0.3}, /hold {"server": "llm"}, /release, /status {"llm": 500}, /wrong {"text": "heard"}
   /seconds {"design": 8}                                how long a clip of the voice design server is (0: as the fakes)
   /stop, /start                                         the app, on the same port and data root
+  /interrupt {"revision": "a", "backup": "b"}           the app starts anew and finds an open of "a" that did not finish
 GET from `control`:
-  /asked                                                what the voice design server was asked for since the project
-                                                        began, as [{"text", "description"}]"""
+  /asked/design, /asked/drama3                          what this server was asked for since the project began, as
+                                                        [{"text", "description", "voice"}]"""
 import http.server
 import io
 import json
@@ -26,13 +29,14 @@ from pathlib import Path
 
 QUALIFICATION = Path(__file__).resolve().parents[2] / "qualification"
 sys.path.insert(0, str(QUALIFICATION))
-from harness import App, Fakes, RU_BOOK
+from harness import App, Fakes, PROBE, RU_BOOK
 
 # The app and its stages, as in the qualification: no graphics card, no download, and the fake hearing.
 os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", PYTHONPATH=str(QUALIFICATION / "fake_hearing"),
                   PYTHONDONTWRITEBYTECODE="1")
 
 import numpy as np
+import project_store
 import soundfile as sf
 
 
@@ -80,7 +84,7 @@ def removed(folder):
 
 
 def long_book(count):
-    """A project whose book and lines are `count` lines, in the Editor's file."""
+    """A project whose book and lines are `count` lines, and a voice for each of its speakers."""
     names = ["NARRATOR", "АННА", "БОРИС", "ВЕРА", "ГЛЕБ"]
     speakers = [names[n % len(names)] for n in range(count)]
     texts = [("" if speaker == "NARRATOR" else "— ") + f"Строка номер {n + 1}." for n, speaker in enumerate(speakers)]
@@ -92,6 +96,7 @@ def long_book(count):
              "audio_path": None} for n, (speaker, text) in enumerate(zip(speakers, texts))]
     app.write("chunks.json", json.dumps(rows, ensure_ascii=False).encode("utf-8"))
     app.start()
+    app.save_voices({name: app.design(name) for name in names})
 
 
 def project(book=True, script=False, lines=0, stage=None):
@@ -107,9 +112,20 @@ def project(book=True, script=False, lines=0, stage=None):
         long_book(lines)
     elif book:
         app.upload(RU_BOOK)
-        if script or stage == "script":
+        if script or stage:
             app.make_script()
+        if stage in ("voices", "recorded"):
+            app.work("/api/voices/describe", {"again": False})
+            app.work("/api/voices/create", {"speakers": None})
+        if stage == "recorded":
+            app.render()
     began = len(fakes.asked)
+
+
+def interrupt(**journal):
+    app.kill()
+    app.write(project_store.OPEN_JOURNAL, json.dumps({"upload": None, "started_at": None, **journal}).encode())
+    app.start()
 
 
 def hold(server):
@@ -128,13 +144,16 @@ ACTIONS = {
     "/seconds": lambda body: setattr(fakes, "seconds", body["design"]),
     "/stop": lambda body: app.kill(),
     "/start": lambda body: app.start(),
+    "/settings": lambda body: app.post("/api/config", body),
+    "/interrupt": lambda body: interrupt(**body),
 }
 
 
 class Control(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        asked = [{"text": a["text"], "description": a["body"].get("options", {}).get("instruct")}
-                 for a in fakes.asked[began:] if a["server"] == "design"]
+        server = self.path.removeprefix("/asked/")
+        asked = [{"text": a["text"], "description": a["body"].get("options", {}).get("instruct"), "voice": a["body"].get("voice_ref")}
+                 for a in fakes.asked[began:] if a["server"] == server and a["text"] != PROBE]
         self.reply(200, asked)
 
     def reply(self, status, body):

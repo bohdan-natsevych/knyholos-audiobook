@@ -40,7 +40,7 @@
     {#if editing}<LineEditor {line} />{/if}
   </div>
   {#if controls}
-    <button type="button" class="pencil" aria-label="Edit line {number}" title="Edit line {number}" onclick={() => lines.open(line.uid)}>
+    <button type="button" class="pencil" aria-label="Edit line {number}" title="Edit line {number}" onclick={() => lines.edit(line.uid)}>
       <Icon name="pencil" />
     </button>
   {/if}

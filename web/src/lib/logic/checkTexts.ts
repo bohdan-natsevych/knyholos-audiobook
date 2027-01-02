@@ -24,6 +24,7 @@ const REASONS: Record<string, string> = {
   'too long': 'The recording is too long for its text.',
   identifier: 'A code or a number was heard in another form.',
   'latin word': 'A word in Latin letters was heard in another form.',
+  'protected word': 'A number or a “not” was heard differently.',
 }
 
 export const reasonText = (check: LineCheck): string =>

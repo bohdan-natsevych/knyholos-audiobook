@@ -10869,6 +10869,34 @@ class RenderRequestTests(unittest.TestCase):
                                   results["attempts"]), (1, 1, 5, [], 1))
                 self.assertEqual(sorted(c["status"] for c in pm.load_chunks()), ["done"] + ["pending"] * 5)
 
+    def test_a_cancel_ends_a_group_of_drama3_after_the_line_that_is_rendered(self):
+        """Drama 3 renders the lines of a group one by one: the others wait for their turn, and a pause does not."""
+        server = _FakeDrama3Server()
+        self.addCleanup(server.close)
+        utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, "drama3_url": server.url}}, self.config)
+        utils.atomic_json_write({"A": self.clone}, os.path.join(self.root, "voice_config.json"))
+        uids = [f"u{n}" for n in range(6)]
+        for name, before in (("first line", 0), ("third line", 2)):
+            with self.subTest(name):
+                pm = project.ProjectManager(self.root)
+                write_lines(pm, [{"id": n, "uid": uid, "speaker": "A", "text": self.LINE, "instruct": "",
+                                  "status": "pending", "audio_path": None} for n, uid in enumerate(uids)])
+                cancelled, rendered = threading.Event(), []
+
+                def cancel_in_a_line(body):
+                    if body["input"] != "OK.":
+                        rendered.append(1)
+                        if len(rendered) > before:
+                            cancelled.set()
+                    return False
+                server.refuse = cancel_in_a_line
+                with contextlib.redirect_stdout(io.StringIO()):
+                    results = pm.generate_chunks_batch(uids, 6, cancel_check=cancelled.is_set)
+                made = before + 1
+                self.assertEqual((len(rendered), results["completed"], results["cancelled"], results["failed"],
+                                  results["attempts"]), (made, uids[:made], uids[made:], [], made))
+                self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * made + ["pending"] * (6 - made))
+
     def test_the_seed_of_a_line_and_its_record(self):
         """The voice's, else the batch's, else a drawn one; a retry draws a new one. The line says which."""
         custom = {"type": "custom", "voice": "Ryan"}
@@ -26975,6 +27003,31 @@ class PageBuildTests(ProjectAppCase):
         with open(os.path.join(self.WEB, "src", "lib", "settings", "list.ts"), encoding="utf-8") as f:
             names = re.search(r"const ENGINES: [^=]+ = \{(.*?)\}", f.read(), re.S)[1]
         self.assertEqual(re.findall(r"(\w+): '[^']+'", names), config_store.CAPABILITIES["clone_engines"])
+
+    def test_a_style_for_the_whole_page_reaches_one_component(self):
+        """`:global(.name)` at the start of a selector styles every element of that class, those of other files too."""
+        sources = {}
+        for folder, _, files in os.walk(os.path.join(self.WEB, "src")):
+            for name in files:
+                if name.endswith(".svelte"):
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        sources[name] = f.read()
+        names = {(name, file) for file, text in sources.items() for name in re.findall(r"(?m)^ *:global\(\.([\w-]+)", text)}
+        self.assertGreater(len(names), 10)
+        for name, file in sorted(names):
+            with self.subTest(name):
+                self.assertEqual([other for other, text in sources.items()
+                                  if re.search(rf"(?<![\w-])\.{name}(?![\w-])", text.partition("<style>")[2])], [file])
+
+    def test_the_page_has_a_text_for_every_finding_of_a_check(self):
+        with open(os.path.join(paths.APP_DIR, "clip_check.py"), encoding="utf-8") as f:
+            source = f.read()
+        found = {*re.findall(r'check_result\("\w+", "([^"]+)"', source),
+                 *re.findall(r'"([^"]+)"', re.search(r"for kind in (\(.*?\)):", source)[1])}
+        with open(os.path.join(self.WEB, "src", "lib", "logic", "checkTexts.ts"), encoding="utf-8") as f:
+            texts = set(re.findall(r"^  '?([a-z ]+)'?: '", re.search(r"const REASONS[^{]+\{(.*?)\n\}", f.read(), re.S)[1], re.M))
+        self.assertLess({"ends early", "misses words", "latin word"}, found)
+        self.assertEqual(texts, found)
 
     def test_the_page_offers_only_devices_that_can_be_saved(self):
         values = re.findall(r"value: '([^']*)'", self.listed_settings()["tts.device"].split("],")[0])

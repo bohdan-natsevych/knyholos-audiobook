@@ -150,8 +150,8 @@ describe('how a recording ended', () => {
     [render('succeeded'), { ...now, toRecord: 1 }, 'Recording the lines: done.'],
     [render('cancelled'), now, 'Paused. The recorded lines are kept.'],
     [
-      render('failed', { error: '12 of 12 line(s) failed: No GPU.', outputs: { failed: 12 } }),
-      { ...now, failure: 'No GPU.' },
+      render('failed', { error: 'No GPU.', outputs: { failed: 12 } }),
+      now,
       '12 lines were not recorded: No GPU.',
     ],
     [render('failed', { error: 'No GPU.', outputs: { failed: 1 } }), now, '1 line was not recorded: No GPU.'],

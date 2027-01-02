@@ -1,6 +1,6 @@
 // The checks of the finished script, their answers, and what the last check of the speakers changed.
 import { ApiError, get, send } from '../api/client'
-import type { ReviewChanges, SpeakerChecks, SpeakerFlag, TextCheck } from '../api/types'
+import type { ProjectStatus, ReviewChanges, SpeakerChecks, SpeakerFlag, TextCheck } from '../api/types'
 import { checksOf, type Answer, type Check } from '../logic/scriptChecks'
 import { jobs } from './jobs.svelte'
 import { lines } from './lines.svelte'
@@ -25,6 +25,7 @@ class ScriptChecks {
   changed = $state.raw<Record<string, string>>({}) // uid: the speaker before the last check of the speakers
   private flags = $state.raw<SpeakerFlag[]>([])
   private seen: string | null = null // the version of the lines that was checked
+  private refused: ProjectStatus | null = null // the project for which there was no comparison with the book
   private asking = false
 
   list: Check[] = $derived(checksOf(lines.all, this.text, this.flags))
@@ -41,7 +42,7 @@ class ScriptChecks {
   async refresh(): Promise<void> {
     if (this.asking) return
     this.asking = true
-    const version = lines.version
+    const [version, status] = [lines.version, project.status]
     try {
       const [text, speakers, review] = await Promise.all([
         asked<TextCheck>('/api/text_check'),
@@ -52,15 +53,18 @@ class ScriptChecks {
       this.flags = speakers?.flags ?? []
       this.changed = review?.speakers ?? {}
       this.seen = version
+      this.refused = text ? null : status
     } finally {
       this.asking = false
     }
   }
 
-  // Asked again only for other lines: the comparison takes a while for a long book.
+  // Asked again only for other lines, or when the project may have a comparison now: it takes a while for a long book.
   async poll(): Promise<void> {
-    const scripted = !!project.status?.lines && !project.status.stages?.other_book
-    if (!['script', 'recording', 'audiobook'].includes(route.screen) || !scripted || lines.version === null || lines.version === this.seen) return
+    const status = project.status
+    const scripted = !!status?.lines && !status.stages?.other_book && !status.interrupted_open
+    if (!['script', 'recording', 'audiobook'].includes(route.screen) || !scripted || lines.version === null) return
+    if (lines.version === this.seen && (!this.refused || this.refused === status)) return
     await this.refresh()
   }
 

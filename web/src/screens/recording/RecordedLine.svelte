@@ -54,7 +54,7 @@
     aria-label="Edit line {number}"
     title={locked ?? `Edit line ${number}`}
     disabled={!!locked}
-    onclick={() => lines.open(line.uid)}
+    onclick={() => lines.edit(line.uid)}
   >
     <Icon name="pencil" />
   </button>

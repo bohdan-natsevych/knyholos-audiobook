@@ -1,8 +1,7 @@
 <!-- The finished files, and what stands in the way of the next one. -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import { conditionsOf, MAKE, requestOf, WAITS_FOR } from '../../lib/logic/finals'
-  import { count } from '../../lib/logic/numbers'
+  import { conditionsOf, MAKE, previewHintOf, previewLines, requestOf, WAITS_FOR } from '../../lib/logic/finals'
   import { countsOf } from '../../lib/logic/recording'
   import { waits } from '../../lib/logic/work'
   import { details } from '../../lib/state/details.svelte'
@@ -34,13 +33,7 @@
   const wait = $derived(blocking ? waits(blocking) : undefined)
 
   const differing = $derived(conditions.find(condition => !condition.ok && condition.screen === 'script' && differences))
-  const previewHint = $derived(
-    !counts.recorded
-      ? 'A preview needs at least one recorded line.'
-      : (differing?.text ??
-          wait ??
-          `A preview holds the ${count(counts.recorded, 'line')} recorded so far. Needs no model.`),
-  )
+  const previewHint = $derived(previewHintOf(counts, differing?.text ?? wait))
 
   async function make(preview: boolean) {
     if (!details.value) return
@@ -84,7 +77,7 @@
       conditions={known ? conditions : conditions.slice(1)}
       previewText={files.reply?.preview[kind] ? 'Make the preview again' : 'Make a preview now'}
       {previewHint}
-      previewOff={!counts.recorded || !!differences || !!wait || !details.value}
+      previewOff={!previewLines(counts) || !!differences || !!wait || !details.value}
       onpreview={() => void make(true)}
     />
   </div>

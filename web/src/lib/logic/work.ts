@@ -133,7 +133,6 @@ export interface Made {
   toCheck: number // recordings that the user has to hear
   toRecord: number
   notChecked: number
-  failure?: string // why a render failed
   file?: string | null // the name of the file that an export made
   preview?: boolean // whether that file is a preview
 }
@@ -183,7 +182,7 @@ function recordedText(job: Job, now: Made): string {
   if (job.state === 'cancelled') return 'Paused. The recorded lines are kept.'
   if (job.state === 'failed') {
     const failed = Number(job.outputs.failed ?? 0)
-    if (failed) return `${count(failed, 'line was', 'lines were')} not recorded: ${now.failure ?? job.error}`
+    if (failed) return `${count(failed, 'line was', 'lines were')} not recorded: ${job.error}`
     return job.error ?? `${job.title}: failed.`
   }
   // Lines that were changed while they were recorded wait for the next start.

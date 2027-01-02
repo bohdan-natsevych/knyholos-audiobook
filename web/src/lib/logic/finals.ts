@@ -61,6 +61,17 @@ export function conditionsOf(
   ]
 }
 
+// A preview is made without the lines whose recording is to check.
+export const previewLines = (c: Counts): number => c.recorded - c.toCheck
+
+// What is said at the button of the preview. `hindrance`: why none can be made now.
+export function previewHintOf(c: Counts, hindrance: string | undefined): string {
+  if (!c.recorded) return 'A preview needs at least one recorded line.'
+  if (!previewLines(c)) return 'A preview needs at least one recorded line that is not to check.'
+  const held = c.toCheck ? `${num(previewLines(c))} of the ${count(c.recorded, 'line')}` : `the ${count(c.recorded, 'line')}`
+  return hindrance ?? `A preview holds ${held} recorded so far. Needs no model.`
+}
+
 const PATHS: Record<FileKind, string> = { mp3: '/api/merge', m4b: '/api/merge_m4b', audacity: '/api/export_audacity' }
 
 export function requestOf(kind: FileKind, preview: boolean, details: Details): { path: string; body: object } {

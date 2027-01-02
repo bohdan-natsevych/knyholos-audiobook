@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Details } from '../api/types'
-import { conditionsOf, fileTime, fileSize, requestOf } from './finals'
+import { conditionsOf, fileTime, fileSize, previewHintOf, requestOf } from './finals'
 import type { Counts } from './recording'
 
 const counts = (change: Partial<Counts> = {}): Counts => ({
@@ -38,6 +38,28 @@ describe('what the final file needs', () => {
 const details: Details = {
   title: 'Книга', author: 'A', narrator: 'N', year: '2020', description: 'D', chapter_per_line: true,
 }
+
+describe('what is said at the preview', () => {
+  const counted = (recorded: number, toCheck: number): Counts => ({
+    total: 40, recorded, passed: recorded - toCheck, checking: 0, toCheck, waiting: 40 - recorded, notChecked: 0,
+  })
+
+  it('is how many lines it holds', () =>
+    expect(previewHintOf(counted(36, 0), undefined)).toBe('A preview holds the 36 lines recorded so far. Needs no model.'))
+
+  it('leaves out the lines to check', () =>
+    expect(previewHintOf(counted(36, 2), undefined)).toBe(
+      'A preview holds 34 of the 36 lines recorded so far. Needs no model.',
+    ))
+
+  it('is why there is none', () => {
+    expect(previewHintOf(counted(36, 2), '1 difference from the book')).toBe('1 difference from the book')
+    expect(previewHintOf(counted(0, 0), undefined)).toBe('A preview needs at least one recorded line.')
+    expect(previewHintOf(counted(1, 1), undefined)).toBe(
+      'A preview needs at least one recorded line that is not to check.',
+    )
+  })
+})
 
 describe('the request for a file', () => {
   it.each([

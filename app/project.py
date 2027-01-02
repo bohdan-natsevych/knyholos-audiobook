@@ -3051,7 +3051,7 @@ class ProjectManager:
                 batch, waiting = self._next_batch(waiting, batch_size, results, retry_of)
                 if batch:
                     print(f"Batch of {len(batch)} chunks, {len(waiting)} more wait")
-                    self._render_batch(batch, unusable, engine, voice_config, config, attempt, split_parts, results)
+                    self._render_batch(batch, unusable, engine, voice_config, config, attempt, split_parts, results, cancel_check)
                 if progress_callback:
                     progress_callback(results, total)
             results["cancelled"] += [row.uid for row in waiting]
@@ -3089,9 +3089,10 @@ class ProjectManager:
         """Where TTSEngine.generate_batch writes the clip of the request `key`."""
         return os.path.join(self.root_dir, f"temp_batch_{key}.wav")
 
-    def _render_batch(self, rows, unusable, engine, voice_config, config, attempt, split_parts, results):
+    def _render_batch(self, rows, unusable, engine, voice_config, config, attempt, split_parts, results, cancel_check=None):
         """Render these lines (RowSnapshot) with one call of the engine, except those that cannot be: `unusable` is
-        _reference_errors. Their ends are recorded when it returns or raises."""
+        _reference_errors. A cancel ends the call before the next line of an engine that renders one at a time. Their
+        ends are recorded when it returns or raises."""
         ends = {row.uid: _RenderEnd(row) for row in rows}
         requests, checks = {}, []     # requests: {uid: those of the line's parts}
         # CLAUDE CODE: The lines that one call renders share their random seed, or each would need a call of its own.
@@ -3141,10 +3142,11 @@ class ProjectManager:
         try:
             if requests:
                 results["attempts"] += len(requests)
-                rendered = engine.generate_batch(
-                    [{"uid": part, "speaker": ends[uid].row.canonical, "request": request}
-                     for uid in requests for part, request in zip(parts[uid], requests[uid])],
-                    voice_config, self.root_dir, on_item=on_item)
+                with dropped_when(cancel_check):
+                    rendered = engine.generate_batch(
+                        [{"uid": part, "speaker": ends[uid].row.canonical, "request": request}
+                         for uid in requests for part, request in zip(parts[uid], requests[uid])],
+                        voice_config, self.root_dir, on_item=on_item)
                 completed, errors = set(rendered["completed"]), dict(rendered["failed"])
                 for uid in requests:
                     if ends[uid].fields:
@@ -3156,6 +3158,11 @@ class ProjectManager:
                         ends[uid].fields = self._failed_fields("; ".join(dict.fromkeys(missing)))
                     else:
                         checks.append(store(uid))
+        except JobCancelled:
+            # CLAUDE CODE: The engine had not finished these lines when the cancel came: they stay as they were.
+            left = [uid for uid in requests if not ends[uid].fields]
+            results["cancelled"] += left
+            results["attempts"] -= len(left)
         except BaseException as e:
             # CLAUDE CODE: The lines of the call that broke off failed, also those that keep an older clip.
             for uid in requests:

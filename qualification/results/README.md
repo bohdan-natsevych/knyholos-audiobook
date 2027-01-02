@@ -28,6 +28,21 @@ Books: 1 «Пиковая дама» chapter I (Russian, TXT), 2 "The Gift of th
 | Fresh install from a clean folder | a Russian story with several voices, stopped and resumed | [install](install.md) |
 | State, settings, cancel, kill and resume | fake servers; kills during a render with the real engines | G1, G2, G5 |
 
+## The new page
+
+2027-01-02: the browser tests of `web/e2e` with the fake model servers of `harness.py`, in Chromium on Linux without a graphics
+card. They press the buttons of the page; the app behind it, the exports and ffmpeg are the real ones.
+
+| Part | What was run | Result |
+|---|---|---|
+| The whole way | book 1 from Book to the M4B in the audiobook folder, with lines to check and a preview | passed |
+| Interrupted work | pause and go on with a recording, stop and go on with a script and with the voices, an interrupted open | passed |
+| Changes meanwhile | another speaker for a line while it is recorded | passed: the line is recorded again with the rest |
+| 5,000 lines | Recording during a render with changing lines | no task over 200 ms |
+| 5,000 lines, nothing runs | 10 s without an entry or a sound | nothing drawn; less than 2 % of one processor core |
+
+Not run yet: book 1 from Book to the M4B on this page with the real models, where Knyholos opens and closes them by itself.
+
 ## Removed
 
 Nothing: no option of `config_store.CAPABILITIES` failed. Never offered, so not tested: other languages, the external TTS server,

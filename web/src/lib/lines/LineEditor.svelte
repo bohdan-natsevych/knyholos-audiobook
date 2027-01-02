@@ -1,5 +1,6 @@
 <!-- The editor of a line. It works on lines.drafts, so that nothing typed is lost when the row leaves the view. -->
 <script lang="ts">
+  import { onMount } from 'svelte'
   import type { Line } from '../api/types'
   import { lines, pauseText, type Draft } from '../state/lines.svelte'
   import Button from '../ui/Button.svelte'
@@ -14,6 +15,13 @@
 
   const draft = $derived(lines.drafts.get(line.uid))
   let form = $state<HTMLFormElement>()
+  let words = $state<HTMLTextAreaElement>()
+
+  onMount(() => {
+    if (lines.toType !== line.uid) return
+    lines.toType = null
+    words?.focus()
+  })
 
   const put = (change: Partial<Draft>) => draft && lines.drafts.set(line.uid, { ...draft, ...change })
   const typed = (d: Draft) => d.text !== d.base.text || d.instruct !== d.base.instruct || d.pause !== pauseText(d.base)
@@ -38,7 +46,7 @@
 
   async function addBelow() {
     const uid = await lines.insertAfter(line.uid)
-    if (uid) lines.open(uid)
+    if (uid) lines.edit(uid)
   }
 
   function keys(event: KeyboardEvent) {
@@ -52,7 +60,13 @@
   <form bind:this={form} novalidate onsubmit={event => (event.preventDefault(), void save())} onkeydown={keys}>
     <div class="wide">
       <label for="text-{line.uid}">Text</label>
-      <textarea id="text-{line.uid}" class="book-type" rows="3" value={draft.text} oninput={e => put({ text: e.currentTarget.value })}
+      <textarea
+        bind:this={words}
+        id="text-{line.uid}"
+        class="book-type"
+        rows="3"
+        value={draft.text}
+        oninput={e => put({ text: e.currentTarget.value })}
       ></textarea>
     </div>
     <div>

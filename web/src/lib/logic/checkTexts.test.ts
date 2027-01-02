@@ -13,7 +13,8 @@ describe('what a check found', () => {
     ['too long', 'The recording is too long for its text.'],
     ['identifier', 'A code or a number was heard in another form.'],
     ['latin word', 'A word in Latin letters was heard in another form.'],
-    ['protected word', 'The check is not sure: protected word.'],
+    ['protected word', 'A number or a “not” was heard differently.'],
+    ['something new', 'The check is not sure: something new.'],
   ])('%s', (reason, text) => expect(reasonText(failed(reason))).toBe(text))
 
   it('makes a sentence of a reason of the server', () => {

@@ -17,7 +17,7 @@ import config_store
 import devices
 import drama3_tts
 import routing
-from jobs import stop_if_dropped
+from jobs import JobCancelled, stop_if_dropped
 from paths import data_dir, data_path
 from ref_check import reference_problems
 from render_request import RenderRequest, engine_input
@@ -787,6 +787,8 @@ class TTSEngine:
             try:
                 self._drama3_generate_clone(chunk["request"], chunk["route"], chunk["speaker"], voice_config,
                                             output_path)
+            except JobCancelled:        # before its turn (jobs.dropped_when): those after it are not rendered either
+                raise
             except Exception as e:
                 # A line that cannot be rendered fails alone; the batch goes on.
                 print(f"Error generating Drama 3 clone for '{chunk['speaker']}': {e}")
@@ -1003,6 +1005,9 @@ class TTSEngine:
         Returns:
             dict with 'completed' (list of uids) and 'failed' (list of (uid, error) tuples).
             Every chunk is in exactly one of the two lists.
+
+        Raises:
+            JobCancelled: The work was cancelled before the turn of a chunk (jobs.dropped_when)
         """
         results = {"completed": [], "failed": []}
 

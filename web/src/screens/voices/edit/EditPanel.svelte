@@ -33,6 +33,7 @@
   // The settings of a voice that a press of "Use this voice" saves: what differs here is recorded again.
   const RENDERED = ['type', 'ref_audio', 'ref_text', 'voice', 'character_style', 'alias_of']
 
+  let panel = $state<HTMLElement>()
   let change = $state<Change | null>(null)
   let refused = $state<string | null>(null) // why the voice was not saved
 
@@ -42,6 +43,11 @@
   $effect(() => {
     const now = row
     untrack(() => voiceDraft.follow(now))
+  })
+  // It opens at a press of the user, who goes on in it.
+  $effect(() => {
+    void row.label
+    panel?.focus({ preventScroll: true })
   })
   // What was refused was about the source and the speaker before.
   $effect(() => {
@@ -74,7 +80,7 @@
   }
 </script>
 
-<aside aria-label="Edit voice">
+<aside bind:this={panel} tabindex="-1" aria-label="Edit voice">
   <header>
     <div>
       <h2>{row.name}</h2>
@@ -123,6 +129,9 @@
     flex-direction: column;
     border-left: 1px solid var(--line);
     background: #fff;
+  }
+  aside:focus-visible {
+    outline-offset: -3px;
   }
   header {
     display: flex;

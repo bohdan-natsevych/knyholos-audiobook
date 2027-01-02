@@ -108,6 +108,18 @@
     void voicesView.open(row, { opening: row.label === narrator?.label ? openingSample(lines.all) : '', fix })
   }
 
+  const rowOf = (label: string | null) =>
+    [...(list?.querySelectorAll<HTMLElement>('[data-label]') ?? [])].find(e => e.dataset.label === label)
+
+  // The button that opened the panel has the focus again.
+  async function closePanel() {
+    const label = voicesView.edit
+    await voicesView.close()
+    if (voicesView.edit) return // what was typed is not saved
+    await tick()
+    rowOf(label)?.querySelector<HTMLElement>('.edit')?.focus({ preventScroll: true })
+  }
+
   function toggle(row: Row) {
     if (voicesView.edit === row.label && !voicesView.fix) void voicesView.close()
     else open(row)
@@ -121,9 +133,8 @@
   )
   async function goTo(label: string) {
     await tick()
-    const row = [...(list?.querySelectorAll<HTMLElement>('[data-label]') ?? [])].find(e => e.dataset.label === label)
     const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches
-    row?.scrollIntoView?.({ block: 'center', behavior: smooth ? 'smooth' : 'auto' })
+    rowOf(label)?.scrollIntoView?.({ block: 'center', behavior: smooth ? 'smooth' : 'auto' })
   }
   $effect(() => {
     const ids = toCheck
@@ -208,7 +219,7 @@
     </div>
   </div>
   {#if editing}
-    <EditPanel row={editing} onclose={() => void voicesView.close()} />
+    <EditPanel row={editing} onclose={() => void closePanel()} />
   {/if}
 </div>
 {/if}

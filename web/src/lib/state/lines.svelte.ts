@@ -42,6 +42,7 @@ class Lines {
   version: string | null = null
   drafts = new SvelteMap<string, Draft>()
   wanted = $state<string | null>(null) // the line that Recording opens next
+  toType: string | null = null // the line whose editor takes the focus when it appears
   private shown = $state.raw<Line[]>([])
   private listed: Line[] = [] // the list that `version` names, without the edits made since
   private etag: string | null = null
@@ -65,6 +66,12 @@ class Lines {
     const line = this.get(uid)
     if (line && !this.drafts.has(uid))
       this.drafts.set(uid, { text: line.text, instruct: line.instruct, pause: pauseText(line), base: line })
+  }
+
+  // Open it at a press of the user, who types next.
+  edit(uid: string): void {
+    if (!this.drafts.has(uid)) this.toType = uid
+    this.open(uid)
   }
 
   numberOf(uid: string): number {
@@ -93,6 +100,8 @@ class Lines {
       if (saves !== this.saves) continue
       if (!reply.body) return
       this.take(reply.body)
+      // The app divides a new script into lines when it is asked for them, and only then knows what is left to record.
+      if (Array.isArray(reply.body) || reply.body.order) schedule.now('project')
       this.version = reply.headers.get('x-chunks-version')
       this.etag = reply.headers.get('etag')
       return

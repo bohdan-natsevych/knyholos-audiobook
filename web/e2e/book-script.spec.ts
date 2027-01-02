@@ -1,7 +1,7 @@
 // The Book and Script screens against the app.
 import path from 'node:path'
 import type { Page } from '@playwright/test'
-import { expect, test, type TestApp } from './fixtures'
+import { expect, test, toEnd, type TestApp } from './fixtures'
 
 interface Line {
   uid: string
@@ -17,14 +17,6 @@ const said = (lines: Line[]) => lines.map(({ speaker, text, instruct }) => ({ sp
 const row = (page: Page, uid: string) => page.locator(`[data-uid="${uid}"]`)
 const go = (page: Page, app: TestApp, screen: string) => page.goto(`${app.url}/#/${screen}`)
 
-// The keys scroll smoothly: wait until the last line is there.
-async function toEnd(page: Page, last: string) {
-  const lines = page.getByRole('region', { name: 'The lines' })
-  await expect(async () => {
-    await lines.press('End')
-    await expect(lines.getByText(last, { exact: true })).toBeInViewport({ timeout: 1000 })
-  }).toPass()
-}
 const ready = (lines: Line[]) =>
   `The script is ready: ${lines.length} lines, ${new Set(lines.map(l => l.speaker)).size} speakers.`
 

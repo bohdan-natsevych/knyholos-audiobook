@@ -1,7 +1,7 @@
 <!-- How the last work ended, until it is closed. -->
 <script lang="ts">
   import { FILE_OF } from '../logic/finals'
-  import { countsOf, failureOf } from '../logic/recording'
+  import { countsOf, endOfRecording } from '../logic/recording'
   import { endedText, withoutModel } from '../logic/work'
   import { facts } from '../state/facts.svelte'
   import { files } from '../state/files.svelte'
@@ -12,15 +12,19 @@
   import Button from '../ui/Button.svelte'
   import Icon from '../ui/Icon.svelte'
 
-  const job = $derived(jobs.ended)
+  const job = $derived.by(() => {
+    const ended = jobs.ended
+    if (ended?.kind !== 'render' && ended?.kind !== 'line') return ended
+    const end = endOfRecording(ended, list.all)
+    return end?.kind === 'line' && end.state === 'succeeded' ? null : end
+  })
   const text = $derived.by(() => {
     if (!job) return ''
     const { lines, speakers, percent, voiced } = facts()
     const { toCheck, waiting: toRecord, notChecked } = countsOf(list.all)
-    const failure = job.kind === 'render' ? failureOf(job, list.all) : undefined
     const kind = FILE_OF[job.kind]
     const made = kind ? files.madeSince(kind, job.started_at) : null
-    const now = { lines, speakers, percent, voiced, toCheck, toRecord, notChecked, failure }
+    const now = { lines, speakers, percent, voiced, toCheck, toRecord, notChecked }
     return endedText(job, { ...now, file: made?.entry.file_name ?? null, preview: made?.role === 'preview' })
   })
 </script>

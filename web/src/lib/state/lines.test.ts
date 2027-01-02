@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Answer, fakeApi, Refused } from '../../test/fakeApi'
 import { line, stages, status } from '../../test/samples'
 import { lines, reset } from './lines.svelte'
 import { notices, reset as resetNotices } from './notices.svelte'
 import { project, reset as resetProject } from './project.svelte'
+import { schedule } from './schedule'
 
 const a = line({ uid: 'a', text: 'A' })
 const b = line({ uid: 'b', id: 1, speaker: 'КЕННЕТ', text: 'B' })
@@ -39,6 +40,21 @@ describe('the lines', () => {
     api.replies['GET /api/chunks'] = new Answer(null, {}, 304)
     await lines.refresh()
     expect([lines.version, lines.all.length]).toEqual(['v2', 3])
+  })
+
+  it('ask what is left to record once the app has divided a script into lines', async () => {
+    const now = vi.spyOn(schedule, 'now')
+    const api = fakeApi({ 'GET /api/chunks': list([a, b]) })
+    await lines.refresh()
+    expect(now.mock.calls).toEqual([['project']])
+    const changes = (order: string[] | null, rows: unknown[]) => new Answer({ since: 'v1', order, rows }, { 'X-Chunks-Version': 'v1' })
+    api.replies['GET /api/chunks'] = changes(null, [{ ...b, status: 'done' }]) // a recorded line
+    await lines.refresh()
+    expect(now).toHaveBeenCalledTimes(1)
+    api.replies['GET /api/chunks'] = changes(['c'], [c]) // another script
+    await lines.refresh()
+    expect(now).toHaveBeenCalledTimes(2)
+    now.mockRestore()
   })
 
   it('undoes an edit that was undone before the next answer', async () => {

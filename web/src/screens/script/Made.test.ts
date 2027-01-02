@@ -29,6 +29,7 @@ describe('the finished script', () => {
     const many = Array.from({ length: 400 }, (_, i) => line({ uid: `u${i}`, text: `Строка ${i}.` }))
     const api = await show({}, many)
     await fireEvent.click(screen.getByRole('button', { name: 'Edit line 1' }))
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Text' }))
     await fireEvent.input(within(row('u0')).getByRole('textbox', { name: 'How it is spoken' }), { target: { value: 'Loudly.' } })
     const box = screen.getByRole('region', { name: 'The lines' })
     box.scrollTop = 300 * 80
@@ -37,6 +38,7 @@ describe('the finished script', () => {
     box.scrollTop = 0
     await fireEvent.scroll(box)
     expect((within(row('u0')).getByRole('textbox', { name: 'How it is spoken' }) as HTMLInputElement).value).toBe('Loudly.')
+    expect(row('u0').contains(document.activeElement)).toBe(false) // only at the press of the pencil
     expect(posts(api)).toEqual([])
   })
 
