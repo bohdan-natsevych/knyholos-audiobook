@@ -29,6 +29,7 @@
   </div>
   <div class="what">
     <p class="book-type" {lang}>{line.text}</p>
+    {#if line.spoken}<p class="note">Spoken: <span {lang}>{line.spoken}</span></p>{/if}
     <p class="note">{line.instruct}</p>
     {#if line.heading}<p class="note">Chapter title</p>{/if}
     {#if line.scene_break_after}<p class="note">Scene break after this line</p>{/if}

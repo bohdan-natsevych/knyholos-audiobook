@@ -1989,21 +1989,16 @@ class ProjectManager:
 
     def spoken_notes(self, chunks):
         """{uid: what is said for it} of the lines of `chunks` that are spoken otherwise than written (spoken_text)
-        by the voices and settings of now; a line that nothing renders has none, and none has one while these cannot
-        be read."""
-        numerals, notes = [chunk for chunk in chunks if chunk.get("chapter_numeral")], {}
+        in the language of now, which every voice speaks; none has one while the settings cannot be read."""
+        numerals = [chunk for chunk in chunks if chunk.get("chapter_numeral")]
         if not numerals:
-            return notes
+            return {}
         try:
-            lines = _LineRoutes(self._load_voice_config(), self._load_config())
+            language = self._load_config()["language"]
         except (ProjectFileError, OSError):    # an edit is saved by now and must not fail for this
-            return notes
-        for chunk in numerals:
-            with contextlib.suppress(routing.RouteError):
-                said = spoken_text(chunk, lines.voice(chunk)[1].language)
-                if said != chunk.get("text", ""):
-                    notes[chunk["uid"]] = said
-        return notes
+            return {}
+        said = {chunk["uid"]: spoken_text(chunk, language) for chunk in numerals}
+        return {chunk["uid"]: said[chunk["uid"]] for chunk in numerals if said[chunk["uid"]] != chunk.get("text", "")}
 
     def update_chunk(self, uid, data):
         """Change these fields of the line `uid`. Returns the line. Raises LineGone."""

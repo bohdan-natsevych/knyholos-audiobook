@@ -120,7 +120,7 @@ export interface Line {
   speaker_ok?: boolean
   has_word: boolean
   check_blocks: boolean
-  spoken?: string
+  spoken?: string // what is said, where that is not the text
   queued?: boolean // "generating", but its turn has not come
   check?: LineCheck | null
 }

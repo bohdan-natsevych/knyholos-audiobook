@@ -39,6 +39,12 @@ const row = (uid: string) => document.querySelector<HTMLElement>(`[data-uid="${u
 const button = (name: string | RegExp) => screen.getByRole('button', { name }) as HTMLButtonElement
 const started = { status: 'started', job_id: 'r1' }
 
+it('says how a heading is spoken that is not spoken as written', async () => {
+  await show([line({ uid: 'a', text: 'III', heading: true, spoken: 'Глава третья' }), line({ uid: 'b', text: 'Вторая.' })])
+  expect(row('a').textContent).toContain('Spoken: Глава третья')
+  expect(row('b').textContent).not.toContain('Spoken')
+})
+
 describe('the progress', () => {
   it('says how far the recording is', async () => {
     await show([done('a'), line({ uid: 'b', text: 'Вторая.' }), done('c', { text: 'Третья.' })])

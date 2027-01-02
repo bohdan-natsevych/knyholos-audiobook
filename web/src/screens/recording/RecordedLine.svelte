@@ -41,6 +41,7 @@
   </div>
   <div class="what">
     <p class="book-type" {lang}>{line.text}</p>
+    {#if line.spoken}<p class="note">Spoken: <span {lang}>{line.spoken}</span></p>{/if}
     <p class="note">{line.instruct}</p>
     <LineCheck {line} {recordWait} {onrecord} />
     {#if lines.drafts.has(line.uid) && !locked}

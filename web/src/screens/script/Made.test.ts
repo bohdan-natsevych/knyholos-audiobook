@@ -25,6 +25,12 @@ const posts = (api: ReturnType<typeof fakeApi>) => api.calls.filter(c => c.metho
 const row = (uid: string) => document.querySelector<HTMLElement>(`[data-uid="${uid}"]`)!
 
 describe('the finished script', () => {
+  it('says how a heading is spoken that is not spoken as written', async () => {
+    await show({}, [line({ uid: 'a', text: 'III', heading: true, spoken: 'Глава третья' }), few[1]!])
+    expect(row('a').textContent).toContain('Spoken: Глава третья')
+    expect(row('b').textContent).not.toContain('Spoken')
+  })
+
   it('keeps what was typed when the row leaves the view', async () => {
     const many = Array.from({ length: 400 }, (_, i) => line({ uid: `u${i}`, text: `Строка ${i}.` }))
     const api = await show({}, many)

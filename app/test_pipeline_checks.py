@@ -17254,10 +17254,11 @@ class HeadingNumeralEditorTests(ProjectAppCase):
         line = asyncio.run(self.app.update_chunk(uid, self.app.ChunkUpdate(text="IV")))
         self.assertEqual((line["text"], line.get("spoken")), ("IV", None))
 
-    def test_a_line_without_a_voice_says_nothing(self):
+    def test_a_line_without_a_voice_says_it_too(self):
+        """The script is read before any voice is made."""
         utils.atomic_json_write({}, os.path.join(self.root, "voice_config.json"))
         change_lines(self.pm, {uid_at(self.pm, 0): self.CHAPTER})
-        self.assertNotIn("spoken", self.lines()[0])
+        self.assertEqual(self.lines()[0].get("spoken"), "Глава третья")
 
     def test_an_undone_delete_brings_the_chapter_back_and_a_new_line_below_is_none(self):
         uid = uid_at(self.pm, 0)
