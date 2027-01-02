@@ -50,8 +50,7 @@ describe('what a row shows', () => {
   it('shows the words that differ', async () => {
     await show([failed()])
     expect(await row('a').findByText('The end was not heard.')).toBeDefined()
-    const marked = [...document.querySelectorAll('.differs')].map(e => e.textContent)
-    expect(marked).toEqual(['три.'])
+    await expect.poll(() => [...document.querySelectorAll('.differs')].map(e => e.textContent)).toEqual(['три.'])
     expect(row('a').getByText('In the line')).toBeDefined()
     expect(row('a').getByText('Heard')).toBeDefined()
     expect(row('a').getByRole('button', { name: 'Record again' })).toBeDefined()

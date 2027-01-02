@@ -405,6 +405,9 @@ describe('another source', () => {
     const api = await show([made('БЕРГ', 3), alias, made('ЦИВ', 2)], {
       ...saved, 'POST /api/voices/create': { status: 'started', job_id: 'c1', speakers: ['АНДАН'] },
     })
+    // The list has the revision of the save, as the app's.
+    api.replies['GET /api/voices'] = () =>
+      new Answer([made('БЕРГ', 3), alias, made('ЦИВ', 2)], { 'X-Voices-Revision': posts(api).length ? 'r2' : 'r1' })
     await edit('Андан')
     expect(inPanel().getByRole('button', { name: 'Same as another speaker' }).getAttribute('aria-pressed')).toBe('true')
     const select = inPanel().getByRole('combobox', { name: 'Use the voice of' }) as HTMLSelectElement
@@ -413,10 +416,9 @@ describe('another source', () => {
     await press('Use this voice')
     await expect.poll(() => posts(api)).toEqual([['POST /api/save_voice_config', { revision: 'r1', voices: { АНДАН: { alias_of: 'ЦИВ' } } }]])
     await source('From the description')
-    api.replies['GET /api/voices'] = listed([made('БЕРГ', 3), alias, made('ЦИВ', 2)])
     await press('Create only this voice')
     await expect.poll(() => posts(api).slice(1)).toEqual([
-      ['POST /api/save_voice_config', { revision: 'r1', voices: { АНДАН: { alias_of: null } } }],
+      ['POST /api/save_voice_config', { revision: 'r2', voices: { АНДАН: { alias_of: null } } }],
       ['POST /api/voices/create', { speakers: ['АНДАН'] }],
     ])
   })
