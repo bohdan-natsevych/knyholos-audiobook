@@ -182,6 +182,16 @@ def _parts(rows):
 _running = []       # the processes of the apps that a case started
 
 
+def _kill_tree(pid):
+    """SIGKILL for a process and those that it started; server_process does it on Windows."""
+    import psutil
+    with contextlib.suppress(psutil.NoSuchProcess):
+        process = psutil.Process(pid)
+        for each in (process, *process.children(recursive=True)):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                each.kill()
+
+
 class App:
     """An app of this checkout on the data root `root` (made when it is missing), whose model servers are `fakes`."""
 
@@ -210,7 +220,9 @@ class App:
         """TerminateProcess, on Windows: the app gets no chance to finish anything. Returns when it has ended. The
         python.exe of a venv runs the interpreter as a child of its own, which is what must have ended: a file that was held
         for the app to wait at may be closed after this."""
-        if record := server_process.identity(self.process.pid):
+        if os.name != "nt":
+            _kill_tree(self.process.pid)
+        elif record := server_process.identity(self.process.pid):
             server_process.stop(record)         # with its children
         self.process.wait(30)
 

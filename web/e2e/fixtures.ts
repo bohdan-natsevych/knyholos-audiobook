@@ -16,7 +16,10 @@ export interface TestApp {
 }
 
 // What the browser logs for an answer that the page expects and handles.
-const EXPECTED = [{ status: 404, path: '/api/book' }] // a project without a book
+const EXPECTED = [
+  { status: 404, path: '/api/book' }, // a project without a book
+  { status: 404, path: '/api/m4b_cover' }, // an audiobook without a cover
+]
 
 export const test = base.extend<{ allowed: RegExp[] }, { app: TestApp }>({
   app: [
@@ -53,7 +56,7 @@ export const test = base.extend<{ allowed: RegExp[] }, { app: TestApp }>({
     page.on('console', message => {
       if (message.type() !== 'error') return
       const url = message.location().url
-      if (EXPECTED.some(e => url.endsWith(e.path) && message.text().includes(`status of ${e.status}`))) return
+      if (EXPECTED.some(e => url.split('?')[0]!.endsWith(e.path) && message.text().includes(`status of ${e.status}`))) return
       errors.push(`${message.text()} ${url}`)
     })
     page.on('pageerror', error => errors.push(String(error)))
