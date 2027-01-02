@@ -10897,6 +10897,38 @@ class RenderRequestTests(unittest.TestCase):
                                   results["attempts"]), (made, uids[:made], uids[made:], [], made))
                 self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * made + ["pending"] * (6 - made))
 
+    def test_a_line_of_drama3_is_recorded_before_the_next_one_of_its_group(self):
+        """A line takes about 12 s: it can be heard, and a stop of the app keeps it, before the rest of its group."""
+        server = _FakeDrama3Server()
+        self.addCleanup(server.close)
+        utils.atomic_json_write({"language": "Russian", "tts": {"check_clips": False, "drama3_url": server.url}}, self.config)
+        utils.atomic_json_write({"A": self.clone}, os.path.join(self.root, "voice_config.json"))
+        pm, uids = project.ProjectManager(self.root), [f"u{n}" for n in range(4)]
+        write_lines(pm, [{"id": n, "uid": uid, "speaker": "A", "text": f"Строка {n}.", "instruct": "",
+                          "status": "pending", "audio_path": None} for n, uid in enumerate(uids)])
+        seen, told = [], []
+
+        def look(body):
+            """What the file says when the server is asked for a line; line 3 cannot be rendered."""
+            if body["input"] != "OK.":
+                with open(pm.chunks_path, encoding="utf-8") as f:
+                    seen.append([c["status"] for c in json.load(f)])
+                if "Строка 1." in body["input"]:
+                    change_lines(pm, {"u0": {"text": "Другая строка."}})      # a line that is recorded is free again
+                return "Строка 2." in body["input"]
+            return False
+        server.refuse = look
+        with contextlib.redirect_stdout(io.StringIO()):
+            results = pm.generate_chunks_batch(uids, 4, lambda results, total: told.append(
+                (len(results["completed"]), len(results["failed"]), total)))
+        g, d = "generating", "done"
+        self.assertEqual(seen, [[g, g, g, g], [d, g, g, g], [d, d, g, g], [d, d, g, g]])
+        self.assertEqual(told, [(1, 0, 4), (2, 0, 4), (3, 0, 4), (3, 1, 4)])
+        self.assertEqual((results["completed"], [uid for uid, _ in results["failed"]], results["attempts"]),
+                         (["u0", "u1", "u3"], ["u2"], 4))
+        self.assertEqual([(c["text"], c["status"]) for c in pm.refresh_stale()],
+                         [("Другая строка.", "pending"), ("Строка 1.", "done"), ("Строка 2.", "error"), ("Строка 3.", "done")])
+
     def test_the_seed_of_a_line_and_its_record(self):
         """The voice's, else the batch's, else a drawn one; a retry draws a new one. The line says which."""
         custom = {"type": "custom", "voice": "Ryan"}

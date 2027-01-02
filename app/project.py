@@ -3051,7 +3051,8 @@ class ProjectManager:
                 batch, waiting = self._next_batch(waiting, batch_size, results, retry_of)
                 if batch:
                     print(f"Batch of {len(batch)} chunks, {len(waiting)} more wait")
-                    self._render_batch(batch, unusable, engine, voice_config, config, attempt, split_parts, results, cancel_check)
+                    self._render_batch(batch, unusable, engine, voice_config, config, attempt, split_parts, results,
+                                       cancel_check, progress_callback and functools.partial(progress_callback, results, total))
                 if progress_callback:
                     progress_callback(results, total)
             results["cancelled"] += [row.uid for row in waiting]
@@ -3089,10 +3090,12 @@ class ProjectManager:
         """Where TTSEngine.generate_batch writes the clip of the request `key`."""
         return os.path.join(self.root_dir, f"temp_batch_{key}.wav")
 
-    def _render_batch(self, rows, unusable, engine, voice_config, config, attempt, split_parts, results, cancel_check=None):
+    def _render_batch(self, rows, unusable, engine, voice_config, config, attempt, split_parts, results, cancel_check=None,
+                      on_line=None):
         """Render these lines (RowSnapshot) with one call of the engine, except those that cannot be: `unusable` is
-        _reference_errors. A cancel ends the call before the next line of an engine that renders one at a time. Their
-        ends are recorded when it returns or raises."""
+        _reference_errors. A cancel ends the call before the next line of an engine that renders one at a time. The end
+        of a line that such an engine rendered is recorded at once, and on_line() tells it while others of the call are
+        left; the ends of the other lines are recorded when the call returns or raises."""
         ends = {row.uid: _RenderEnd(row) for row in rows}
         requests, checks = {}, []     # requests: {uid: those of the line's parts}
         # CLAUDE CODE: The lines that one call renders share their random seed, or each would need a call of its own.
@@ -3109,9 +3112,10 @@ class ProjectManager:
         line_of = {part: uid for uid in parts for part in parts[uid]}
         waiting = {uid: set(parts[uid]) for uid in parts}
 
-        def submit(outdated):
-            """The checks of the clips stored at the end of the call, which their lines got."""
-            self._submit_checks([job for job in checks if job and job.uid not in outdated], results["checks"])
+        def submit(checks):
+            """The on_recorded of _end_renders that starts these checks, of the clips that their lines got."""
+            return lambda outdated: self._submit_checks(
+                [job for job in checks if job and job.uid not in outdated], results["checks"])
 
         def store(uid):
             """Move a rendered line's clip into voicelines/; returns its check job or None."""
@@ -3126,14 +3130,21 @@ class ProjectManager:
             return check
 
         # CLAUDE CODE: The engine reports each line when its clip is written: the clip is stored and its check starts at
-        # once, while the batch renders on. Its end waits in _unsaved_clips (where a check result that comes first is
-        # applied) and is recorded with the batch.
+        # once, while the batch renders on. A line that was rendered alone is recorded too: the rest of its group takes
+        # minutes. The ends of lines that were rendered together are recorded with the batch, in one write, and wait in
+        # _unsaved_clips (where a check result that comes first is applied).
         def on_item(part):
             uid = line_of[part]
             waiting[uid].discard(part)
             if waiting[uid] or ends[uid].fields:
                 return
             check = store(uid)
+            if not ends[uid].row.route.one_seed_per_call:
+                del requests[uid]
+                self._end_and_count([ends.pop(uid)], results, submit([check]))
+                if ends and on_line:
+                    on_line()
+                return
             with self._chunks_lock.in_process():
                 self._unsaved_clips[uid] = ends[uid]
             if check:
@@ -3168,12 +3179,12 @@ class ProjectManager:
             for uid in requests:
                 if not ends[uid].fields:
                     ends[uid].fields = self._failed_fields(str(e) or type(e).__name__)
-            self._end_and_count(list(ends.values()), results, submit)
+            self._end_and_count(list(ends.values()), results, submit(checks))
             raise
         finally:
             for key in (*line_of, *parts):
                 _remove_unless_in_use(self._temp_batch_path(key))
-        self._end_and_count(list(ends.values()), results, submit)
+        self._end_and_count(list(ends.values()), results, submit(checks))
 
     def render_with_checks(self, uids, first_pass, batch_size, progress_callback=None,
                            cancel_check=None, log=print):
