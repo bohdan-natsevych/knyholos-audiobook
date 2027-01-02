@@ -322,6 +322,8 @@ A speaker without a voice is not recorded: no other voice stands in. When a voic
 
 With **Listen to every recording** off in **Settings**, every recording counts as checked. Turning it on again checks those that nobody heard.
 
+**Cancel the check** on a line that says **Checking** stops every check that waits. These recordings are kept as **Not checked**: **Check it** checks one, and the next start of Knyholos checks them all.
+
 **More** has **Record one speaker again**, **Record everything again**, **Check all recordings again** and **Accept recordings without a check**.
 
 #### How a line is recorded
