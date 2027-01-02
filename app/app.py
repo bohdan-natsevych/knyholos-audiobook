@@ -3269,7 +3269,8 @@ async def open_project(name: str):
         project_store.validate_revision(DATA_DIR, name)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    backup = _backup_before(f'before "{name}" was opened', protect=name)
+    opened_name = "a backup" if name.startswith(project_store.AUTO_PREFIX) else f'"{name}"'
+    backup = _backup_before(f"before {opened_name} was opened", protect=name)
     try:
         opened = project_store.open_revision(DATA_DIR, CONFIG_PATH, name, backup=backup)
     except OSError as e:

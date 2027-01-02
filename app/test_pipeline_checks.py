@@ -16102,6 +16102,14 @@ class ProjectApiTests(ProjectAppCase):
         self.assertEqual((backup.call_args.args[2], backup.call_args.kwargs), ('before "a" was opened', {"protect": "a"}))
         self.assertEqual(opened.call_args.kwargs, {"backup": "auto-x"})
 
+    def test_a_backup_is_not_told_by_the_name_of_its_folder(self):
+        """A backup has no name of the user's, and the list of the saved versions shows why each one was made."""
+        self.save()
+        backup = self.open()["backup"]
+        self.assertEqual(self.request("POST", f"/api/projects/{backup}/open").status_code, 200)
+        reasons = [r["reason"] for r in self.request("GET", "/api/projects").json() if r["kind"] == "auto"]
+        self.assertEqual(sorted(reasons), ['before "a" was opened', "before a backup was opened"])
+
     def test_open_stopped_by_a_file_in_use_can_be_repeated(self):
         self.save()
         with mock.patch.object(project_store.utils, "atomic_copy", side_effect=PermissionError(13, "in use", "x.json")):
