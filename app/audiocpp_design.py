@@ -1,5 +1,5 @@
 """Client for Qwen3-TTS VoiceDesign served by the audio.cpp server (persona reference clips,
-Designer previews).
+previews of Saved voices).
 
 The server owns the model and its precision settings (the notebook writes its config);
 this client sends the description, the text, the language and the seed.
@@ -15,7 +15,7 @@ REQUEST_TIMEOUT_SECONDS = 1800
 
 # CLAUDE CODE: The server runs one request per model at a time and answers a
 # waiting request with HTTP 503 after its busy timeout, so requests from this
-# process (Designer previews, dataset samples) queue here instead.
+# process (previews of Saved voices, dataset samples) queue here instead.
 _REQUEST_LOCK = threading.Lock()
 
 

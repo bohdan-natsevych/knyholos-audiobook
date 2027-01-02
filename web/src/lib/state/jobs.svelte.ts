@@ -46,7 +46,7 @@ class Jobs {
     for (const job of Object.values(this.ends ?? {})) {
       if (job.kind === 'clip_check' || job.kind === 'lora_training') continue
       if (job.kind === 'line' && job.state === 'succeeded') continue
-      if (job.kind === 'voices' && job.state === 'succeeded' && job.outputs.audio_url) continue // a sample of the Designer
+      if (job.kind === 'voices' && job.state === 'succeeded' && job.outputs.audio_url) continue // a sample for a saved voice
       if (!last || (job.finished_at ?? 0) > (last.finished_at ?? 0)) last = job
     }
     return last && last.id !== this.dismissed ? last : null

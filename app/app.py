@@ -2113,7 +2113,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.append("--new-only")
     check = None if partial else _voices_made(request.speakers or known - {""})
     # CLAUDE CODE: Dropping the engine leaves the GPU memory of its models reserved. The job unloads them, since that
-    # waits for a call of a model that runs (the Designer's preview).
+    # waits for a call of a model that runs (a preview of Saved voices).
     job = _start_stage(background_tasks, "persona", command, check=check, before=tts.unload_models, needs=needs)
     return {"status": "started", "job_id": job.id,
             "advanced": request.advanced, "speakers": request.speakers, "new_only": request.new_only,
@@ -2546,7 +2546,7 @@ def _with_spoken(chunks):
 @app.get("/api/chunks")
 async def get_chunks(request: Request, since: Optional[str] = None):
     # Lines whose clip no longer matches their text, voice or engine show as pending.
-    # CLAUDE CODE: The Editor polls this every 2 s during a render; a request whose
+    # CLAUDE CODE: The page polls this during a render; a request whose
     # If-None-Match is the current tag gets 304 without reading or sending the list.
     # X-Chunks-Version names the list sent; a request with since=<that version> gets
     # {"since", "order", "rows"} with only the rows that changed (ProjectManager.chunk_list_changes),
@@ -2779,7 +2779,7 @@ async def unload_models_endpoint():
     rendering = project_manager.jobs.active("render", "line")
     if rendering:
         raise jobs.JobConflict(rendering)
-    # CLAUDE CODE: In a thread: it waits for the call of a model that runs, as the Designer's preview does.
+    # CLAUDE CODE: In a thread: it waits for the call of a model that runs, as a preview of Saved voices does.
     unloaded = await run_in_threadpool(tts.unload_models)
     return {"status": "ok", "unloaded": unloaded}
 
@@ -3069,7 +3069,7 @@ async def chunk_check_review(uid: str):
 
 @app.get("/api/speaker_checks")
 async def get_speaker_checks():
-    """CLAUDE CODE: Editor lines whose speaker does not fit the dialogue marks of the
+    """CLAUDE CODE: The lines whose speaker does not fit the dialogue marks of the
     uploaded book (speaker_checks.check_lines), except lines marked fine. `available` is
     false when the book file is gone. The check takes about a second, so it runs in a
     thread, on data read here: see open_project."""
@@ -3394,7 +3394,7 @@ async def export_script():
     return Response(json.dumps(lines, ensure_ascii=False, indent=2), media_type="application/json",
                     headers={"Content-Disposition": f"attachment; {disposition}"})
 
-## ── Voice Designer ──────────────────────────────────────────────
+## ── Voice design ────────────────────────────────────────────────
 
 def _library_voice(library: list, voice_id: str) -> dict:
     entry = next((v for v in library if v["id"] == voice_id), None)
@@ -3753,7 +3753,7 @@ async def lora_upload_dataset(file: UploadFile = File(...)):
 @app.post("/api/lora/generate_dataset")
 @deferred("LoRA training")
 async def lora_generate_dataset(request: LoraGenerateDatasetRequest, background_tasks: BackgroundTasks):
-    """Generate a LoRA training dataset using Voice Designer.
+    """Generate a LoRA training dataset with the voice design model.
 
     Generates multiple audio samples with the same voice description,
     saving them as a ready-to-train dataset.

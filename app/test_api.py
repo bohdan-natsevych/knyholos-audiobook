@@ -510,7 +510,7 @@ def test_invalid_config_file_409():
 
 
 def test_save_config_keeps_unsent_settings():
-    """CLAUDE CODE: The Setup page sends only the settings it shows; one it leaves
+    """CLAUDE CODE: A page can send only the settings it shows; one it leaves
     out (here tts.drama3_model) keeps its saved value instead of its default."""
     r = get("/api/config")
     assert_status(r, 200)
@@ -1411,7 +1411,7 @@ def test_get_voices():
         names = {v["name"] for v in data}
         if names != speakers:
             raise TestFailure(f"Voices differ from the speakers of the lines: only voices {sorted(names - speakers)}, "
-                              f"only Editor {sorted(speakers - names)}")
+                              f"only lines {sorted(speakers - names)}")
 
 
 def test_save_voice_config():

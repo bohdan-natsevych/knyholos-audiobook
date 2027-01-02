@@ -13516,7 +13516,7 @@ class ProjectApiTests(ProjectAppCase):
         _write_tone(os.path.join(self.root, "ref.wav"))
         clone = {"type": "clone", "ref_audio": "ref.wav", "ref_text": "Ref."}
         utils.atomic_json_write({"A": clone, "B": clone}, os.path.join(self.root, "voice_config.json"))
-        # The Designer's preview says it too.
+        # A preview of Saved voices says it too.
         with contextlib.redirect_stdout(io.StringIO()):
             r = self.request("POST", "/api/generate_batch_fast", self.batch([0, 1]).model_dump())
             self.assertEqual(r.status_code, 200, r.text)
@@ -18029,7 +18029,7 @@ class RenderByUidTests(ProjectAppCase):
     BATCHES = ("/api/generate_batch", "/api/generate_batch_fast")
 
     def test_how_many_lines_a_batch_render_gives_the_engine(self):
-        """tts.sub_batch_max_items says it, for the retries of both buttons too; Parallel Workers is the number of parallel requests."""
+        """tts.sub_batch_max_items says it, for the retries of both endpoints too; tts.parallel_workers is the number of parallel requests."""
         for configured, lines in ((3, 3), (0, 16)):
             utils.atomic_json_write({"tts": {"check_clips": False, "parallel_workers": 2, "sub_batch_max_items": configured}},
                                     self.config)
@@ -19038,7 +19038,7 @@ class RenderByUidTests(ProjectAppCase):
     # --- The checks switched off: no check blocks anything --------------------
 
     def switch_checks(self, on):
-        """Save the setting as Setup does; the fake engine stays."""
+        """Save the setting as Settings does; the fake engine stays."""
         with mock.patch.object(self.pm, "reset_engine", lambda save: save()):
             reply = self.request("POST", "/api/config", {"tts": {"check_clips": on}})
         self.assertEqual(reply.status_code, 200, reply.text)
@@ -23831,7 +23831,7 @@ class StageStateTests(ProjectAppCase):
                 self.assertFalse(self.stages()["edited"])
                 self.pm.update_chunk(uid, change)
                 self.assertTrue(self.stages()["edited"])
-        # The Editor divides the same words into other lines when the settings change: no edit.
+        # The app divides the same words into other lines when the settings change: no edit.
         self.write("annotated_script.json", [{"speaker": "A", "text": "One is long. Two is long.", "instruct": ""}])
         for texts in (["One is long. Two is long."], ["One is long.", "Two is long."]):
             write_lines(self.pm, [{"speaker": "A", "text": text, "instruct": "", "status": "pending"} for text in texts])
@@ -27093,14 +27093,15 @@ class PageBuildTests(ProjectAppCase):
 
     def test_no_text_sends_the_user_to_the_old_page(self):
         old = re.compile(r"Render Pending|Generate Script|Generate Personas|Generate Selected|Voices tab|Text check\)|Setup tab|Save Configuration"
-                         r"|Merge All|Results? view|[1-5]\. (?:Setup|Script|Voices|Editor|Result)|in the Editor|mark Speaker is fine")
-        for name in sorted(os.listdir(paths.APP_DIR)):
-            if name.endswith(".py") and not name.startswith("test_"):
-                with self.subTest(name), open(os.path.join(paths.APP_DIR, name), encoding="utf-8") as f:
-                    self.assertEqual([text for text in old.findall(f.read())], [])
-        for name in ("knyholos_local_steps_run.ipynb", "knyholos_colab_run.ipynb", "knyholos_kaggle_run.ipynb", "README.md",
-                     "README_UA.md", "TODO.md", ".github/CONTRIBUTING.md", ".github/ISSUE_TEMPLATE/bug_report.yml"):
-            with self.subTest(name), open(os.path.join(paths.REPO_DIR, name), encoding="utf-8") as f:
+                         r"|Merge All|Results? view|[1-5]\. (?:Setup|Script|Voices|Editor|Result)|mark Speaker is fine"
+                         r"|\bEditor\b|\bDesigner\b|Setup page|Regenerate All|Clone Voice Engine|\b(?:Dataset|Training)\W+tab\b")
+        sources = [os.path.join(folder, name) for folder in (paths.APP_DIR, os.path.join(paths.REPO_DIR, "qualification"))
+                   for name in sorted(os.listdir(folder)) if name.endswith(".py") and not name.startswith("test_")]
+        texts = [os.path.join(paths.REPO_DIR, name) for name in (
+            "knyholos_local_steps_run.ipynb", "knyholos_colab_run.ipynb", "knyholos_kaggle_run.ipynb", "README.md",
+            "README_UA.md", "TODO.md", "lora.md", ".github/CONTRIBUTING.md", ".github/ISSUE_TEMPLATE/bug_report.yml")]
+        for path in [*sources, *texts]:
+            with self.subTest(os.path.relpath(path, paths.REPO_DIR)), open(path, encoding="utf-8") as f:
                 self.assertEqual(old.findall(f.read()), [])
 
 

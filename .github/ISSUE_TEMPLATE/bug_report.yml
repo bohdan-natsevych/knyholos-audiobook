@@ -69,7 +69,7 @@ body:
   - type: dropdown
     id: clone_engine
     attributes:
-      label: Clone Voice Engine
+      label: Speech engine (Settings > Models)
       options:
         - Fish Audio Drama 3
         - Qwen3-TTS

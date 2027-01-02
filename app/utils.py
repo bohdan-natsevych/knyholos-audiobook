@@ -496,7 +496,7 @@ def fix_mixed_script_speakers(entries, extra_known_labels=()):
 
 
 def get_speaker(entry):
-    """The speaker label of a script entry or an Editor row: its text without outer spaces, "" for none."""
+    """The speaker label of a script entry or a line of chunks.json: its text without outer spaces, "" for none."""
     return str(entry.get("speaker") or entry.get("type") or "").strip()
 
 

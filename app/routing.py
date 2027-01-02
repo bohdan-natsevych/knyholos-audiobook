@@ -137,7 +137,7 @@ def clone_route(config: dict) -> Route:
 
 
 def design_route(config: dict) -> Route:
-    """The route of voice design: the reference clips of personas and the Designer. No line has it."""
+    """The route of voice design: the reference clips of personas and of Saved voices. No line has it."""
     tts = config["tts"]
     if tts["voice_design_engine"] == "audiocpp":
         return Route("qwen_design", f"audiocpp:{tts['voice_design_url']}", config["language"], None, "ending",

@@ -540,7 +540,7 @@ _PROCESS_TAG = uuid.uuid4().hex
 # CLAUDE CODE: Longest time a clip check result waits in memory for a chunks.json write.
 CHECK_RESULT_SAVE_SECONDS = 60
 # CLAUDE CODE: How many recently sent chunk lists chunk_list_changes can diff against
-# (one per Editor tab is enough; a tab further behind gets the whole list).
+# (one per window of the page is enough; one that is further behind gets the whole list).
 CHUNK_LISTS_KEPT = 8
 _CLIP_NAME = re.compile(r"voiceline_([^_]+)_.*\.wav")
 
@@ -735,7 +735,7 @@ class ProjectManager:
         line (spoken_text), `request` the RenderRequest that made it, `route` the routing.Route of its voice.
 
         CLAUDE CODE: clip_version is new for every rendered clip, and it is the take that its check belongs to; the
-        Editor puts it in the audio URL so the browser fetches a clip again only after it was re-rendered."""
+        page puts it in the audio URL so the browser fetches a clip again only after it was re-rendered."""
         take = uuid.uuid4().hex[:12]
         if not clip_check.needs_check(text, route.check):
             check = new_check("exempt", take)

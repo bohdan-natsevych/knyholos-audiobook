@@ -1,4 +1,4 @@
-<!-- The voices that every book can use, and the Designer. -->
+<!-- The voices that every book can use, and where a new one is designed. -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import { send } from '../../lib/api/client'

@@ -15,7 +15,7 @@ REQUEST_TIMEOUT_SECONDS = 1800
 
 # CLAUDE CODE: The server runs one request per model at a time and answers a
 # waiting request with HTTP 503 after its busy timeout, so every client in the
-# process (parallel render workers, Editor auditions) queues here instead.
+# process (parallel render workers, single lines) queues here instead.
 _REQUEST_LOCK = threading.Lock()
 
 # The references that a server has read: {(url, model): {(path, size, mtime), ...}}. A server that stops

@@ -44,7 +44,7 @@
 
 ### Using the Dataset Builder (recommended)
 
-1. Go to the **Dataset** tab in Knyholos
+1. Create a dataset with the dataset builder (`/api/dataset_builder/create`; the page of this release has no screen for it)
 2. Enter a voice description and add rows (emotion + text pairs)
 3. Generate samples — each row produces a WAV via VoiceDesign
 4. Pick a clear, representative line as the **reference sample** (used as `ref.wav` for speaker embedding during training)

@@ -244,7 +244,7 @@ def corrected_rows(book_text: str, lines: list[dict], language: str | None, disc
 
 
 def book_discrepancies(book_text: str, lines: list[dict], language: str | None) -> list[dict]:
-    """Every place where the words of `lines` (Editor rows or script entries, in order) are not
+    """Every place where the words of `lines` (lines of chunks.json or script entries, in order) are not
     those of the book, in book order; the allowed differences are those of
     script_check.word_differences.
 

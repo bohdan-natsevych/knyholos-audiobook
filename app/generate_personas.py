@@ -752,7 +752,7 @@ def design_clip(root, engine, speaker, persona, config, log=print) -> dict:
 def _put_in_library(root, speaker, clip, **fields):
     """Give the speaker's new persona clip its entry in the library of designed voices, instead of the entries
     that persona generation made for this speaker of this book before and whose clip no voice has any more. The
-    other entries stay, also under the speaker's name: those that the user saved in the Designer have no mark, and
+    other entries stay, also under the speaker's name: those that the user saved in Saved voices have no mark, and
     all projects share the library, so that of another book's NARRATOR can be here too. Returns the clips of the
     entries that went. Call it when the voice is saved."""
     mark = voice_assets.persona_mark(root, speaker)

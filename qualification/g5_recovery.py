@@ -650,11 +650,11 @@ def render(book, check, fakes, work):
 
     # Kill while all lines are rendered again: every line keeps a clip that is good.
     old = {line["uid"]: line["audio_path"] for line in app.lines()}
-    killed("kill of Regenerate All", uids, 4, total)
+    killed("kill while everything is recorded again", uids, 4, total)
     lines = app.lines()
-    check("kill of Regenerate All: every line is still done, with its old or its new clip",
+    check("kill while everything is recorded again: every line is still done, with its old or its new clip",
           (statuses(app), sum(line["audio_path"] == old[line["uid"]] for line in lines) > 0), (Counter(done=total), True))
-    end_check(check, "kill of Regenerate All", app)
+    end_check(check, "kill while everything is recorded again", app)
 
     # The write at the end of a call waits for chunks.json.
     def delayed(what, gone):

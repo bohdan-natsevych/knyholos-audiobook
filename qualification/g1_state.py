@@ -167,7 +167,7 @@ def line_faults(expected, found):
     return faults
 
 
-class Editor:
+class LineEdits:
     """Sends changes of single lines. After each, the lines must be those before it with exactly what was sent; what
     differs is in `faults`."""
 
@@ -217,7 +217,7 @@ def make_edits(app):
     """What a person changes in the lines: a direction, a pause, a relabel, a line inserted and one deleted with its text
     moved into the next, and an approved difference with the book. Returns how the lines differ, after each, from those
     before it with exactly what was sent."""
-    editor = Editor(app)
+    editor = LineEdits(app)
     lines = [dict(line) for line in editor.lines]
     editor.change(lines[13]["uid"], instruct="Slowly, with a smile.")
     editor.change(lines[14]["uid"], pause_after=900)
@@ -332,7 +332,7 @@ def round_trip(check, fakes, work):
         if name != "a_empty":
             check(f"open {name}: no uid twice, and nothing of the other book", strangers(app, b if name[0] == "a" else a), [])
 
-    editor = Editor(app)
+    editor = LineEdits(app)
     watch("edit", lambda: editor.change(editor.lines[2]["uid"], instruct="An edit that nobody saved."))
     check("that edit changes what it sent, and no other line", editor.faults, [])
     unsaved = project(app)

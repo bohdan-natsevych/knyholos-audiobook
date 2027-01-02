@@ -42,7 +42,7 @@ NAMES = ("book1", "book2", "book3", "book4")
 DOWNLOADS = {"mp3": "/api/audiobook", "m4b": "/api/audiobook_m4b", "audacity": "/api/export_audacity"}
 ENDPOINTS = {"mp3": "/api/merge", "m4b": "/api/merge_m4b", "audacity": "/api/export_audacity"}
 TITLE = "Qualification"
-# The pauses of a config.json that names none (README, Setup).
+# The pauses of a config.json that names none (README, Settings).
 PAUSES = {"pause_between_speakers_ms": 500, "pause_same_speaker_ms": 250, "pause_scene_break_ms": 1500}
 
 

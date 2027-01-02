@@ -124,7 +124,7 @@ class TTSConfig(_Settings):
     clone_engine: Annotated[str, offered("clone_engines")] = "drama3"
     drama3_url: str = Field(default="http://127.0.0.1:8035", min_length=1)
     drama3_model: str = Field(default="drama-3", min_length=1)
-    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer previews):
+    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, previews of Saved voices):
     # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
     voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
     voice_design_url: str = Field(default="http://127.0.0.1:8036", min_length=1)
