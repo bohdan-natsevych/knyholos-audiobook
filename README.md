@@ -4,7 +4,7 @@
 
 English | [Українська](README_UA.md)
 
-Turns a book into an audiobook with a voice for each character, or with one narrator. An LLM splits the text into lines with speakers and voice directions, Fish Audio Drama 3 or Qwen3-TTS speaks them, and a browser-based editor lets you fix every line before the export.
+Turns a book into an audiobook with a voice for each character, or with one narrator. An LLM splits the text into lines with speakers and voice directions, Fish Audio Drama 3 or Qwen3-TTS speaks them, and a page in your browser takes you from the book to the finished file, where you can fix every line.
 
 *Knyholos* is Ukrainian: «книга» (book) + «голос» (voice).
 
@@ -16,13 +16,14 @@ Knyholos focuses on reading a book **verbatim**, with Russian as the main target
 
 - **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a word that a script reply changed is put back as the book has it, a rejected script chunk is retried as halves, and a cut-off reply is never accepted. The whole book is compared with the lines after every step, and rendering and export wait until each difference is fixed or approved. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
 - **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
-- **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review, personas and the Editor's speaker checks all read it, but only the guide of the current book.
+- **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, speaker check, voice descriptions and the questions about speakers all read it, but only the guide of the current book.
 - **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_result.json`).
 - **Russian voices** - Clone voices are rendered by default with [Fish Audio Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF) (Q4_K_S GGUF) on an [audio.cpp](https://github.com/0xShug0/audio.cpp) server (`tts.drama3_url`, default `http://127.0.0.1:8035`). Each line is sent as `[direction] text`, the direction coming from its instruct, so whispering, shouting, crying and laughing are performed; the text is plain (no stress marks), and the server renders one line at a time. Speech recognition ([TinyASR](https://github.com/dkaraush/tinyasr), on the CPU) hears every Drama 3 clip in full, and the app re-renders lines that end early, miss or repeat words, or are drawn out. Qwen3-TTS Base remains selectable.
-- **Persona voices** - Each persona gets several designed reference takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; the app keeps the one whose speech, as TinyASR hears it, matches its text. When no take matches 80%, the voice still gets the best take, and its card shows a **Text match** badge with a **Fix** button to listen to every take and choose the take and its text (the script's or what was heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **Clone Voice Instructions** is "line emotion + stable voice traits".
+- **Voices from descriptions** - The LLM describes how each speaker should sound; you can change the text before the voice is made. Each voice gets several designed takes of 260-340 characters (about 20-30 s) in the character's calm, usual tone; the app keeps the one whose speech, as TinyASR hears it, matches its text. When no take matches 80%, the voice still gets the best take, and **Voices** asks about it: **Fix** lets you listen to every take and choose the take and its text (the script's or what was heard). Clone voices keep a short stable `voice_traits` description, which Qwen and Drama 3 clones add to each line's direction when **How lines are spoken** is "By the direction and the traits of the voice".
 - **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
 - **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
-- **Local notebook** - `knyholos_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
+- **One graphics card** - On Windows, Knyholos opens the model that the work needs and closes those that do not fit beside it, and says so on the page.
+- **Local notebook** - `knyholos_local_steps_run.ipynb` installs and starts everything on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option A](#option-a-local-notebook-windows-one-nvidia-gpu)).
 
 ## What This Release Supports
 
@@ -33,20 +34,20 @@ Everything here was run on one PC (see [Requirements](#requirements)). **Tested*
 | Language of the book | Russian, English | Two short books in each ([one narrator](qualification/results/G3.md), [a voice per character](qualification/results/G4.md)) |
 | Narration | One narrator, or a voice for each character | Two books each ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
 | Engine for clone voices | Fish Audio Drama 3, Qwen3-TTS Base | Qwen in both languages. Drama 3 on Russian books with several voices, and with one narrator only on two short texts, one in each language; **no English book was made with it** ([G4](qualification/results/G4.md), [install](qualification/results/install.md)) |
-| Where a voice comes from | Personas, a clip you give, a voice designed once, a Qwen preset | Each at least once ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
-| Preset voices | Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian | One sentence each, in both languages ([G3](qualification/results/G3.md)); one book with Aiden |
-| Review of the script | None, ordinary, contextual | Ordinary on an English book, contextual on a Russian one ([G4](qualification/results/G4.md)); a book with one narrator has no review |
+| Where a voice comes from | A description by the LLM, a recording that you give, a saved voice, a ready-made voice of Qwen | Each at least once ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
+| Ready-made voices | Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian | One sentence each, in both languages ([G3](qualification/results/G3.md)); one book with Aiden |
+| Check of the speakers | None, line by line, with the lines around each line | The plain one on an English book, the one with the lines around on a Russian one ([G4](qualification/results/G4.md)); a book with one narrator has none |
 | Book files | TXT, Markdown, EPUB | One book or more of each ([G3](qualification/results/G3.md), [G4](qualification/results/G4.md)) |
 | Finished files | MP3, M4B with chapters, Audacity zip | Compared with the lines ([G6](qualification/results/G6.md)). The zip was not opened in Audacity |
-| Saving, cancelling, resuming | Projects, cancel, a restart after a crash | Mostly with fake model servers ([G1](qualification/results/G1.md), [G2](qualification/results/G2.md), [G5](qualification/results/G5.md)) |
+| Saving, stopping, going on | Saved versions, stop, a restart after a crash | Mostly with fake model servers ([G1](qualification/results/G1.md), [G2](qualification/results/G2.md), [G5](qualification/results/G5.md)) |
 | PC | Windows 10/11 (tested on 11), one NVIDIA GPU with 12 GB (RTX 3060), 48 GB of RAM, started by the local notebook | |
 
 ### Not Available in This Release
 
 Other languages than English and Russian (Auto included), an external Gradio TTS server, LoRA voices and their training, voices designed anew for every line (`design`), the dataset builder and the dataset preparer. The page does not offer them, and the API refuses them.
 
-- A `config.json` that names one of them is reported as invalid; check the settings and click **Save Configuration**
-- A voice of such a type stays in the project and its card says so, until you choose another type or an alias, or **Generate Personas** gives its speaker a new voice (the log names it, and the backup made before has the old one). Until then its lines are not rendered
+- A `config.json` that names one of them is reported as invalid; correct it in **Settings**
+- A voice of such a type stays in the project, and **Voices** says so, until you give its speaker another voice. Until then its lines are not recorded
 - Datasets and adapters that are already on disk are kept
 - Rendering on AMD (ROCm), Apple (MPS) or the CPU alone is not available either
 
@@ -56,48 +57,50 @@ Pinokio, Google Colab, Kaggle, Docker, Linux, macOS, other graphics cards, other
 
 ## Screenshots
 
-| Setup | Script |
-|-------|--------|
-| ![Setup tab](.github/images/setup.png) | ![Script tab](.github/images/script.png) |
-| **Voices** | **Editor** |
-| ![Voices tab](.github/images/voices.png) | ![Editor tab](.github/images/editor.png) |
+| Book | Script |
+|------|--------|
+| ![Book](.github/images/book.png) | ![Script](.github/images/script.png) |
+| **Voices** | **Recording** |
+| ![Voices](.github/images/voices.png) | ![Recording](.github/images/recording.png) |
+| **Audiobook** | |
+| ![Audiobook](.github/images/audiobook.png) | |
 
 ## Features
 
 ### AI-Powered Pipeline
-- **LLM over an API** - Scripts, reviews and personas come from an OpenAI-compatible server. Tested with llama.cpp; other servers and cloud APIs were not tested
+- **LLM over an API** - Scripts, speaker checks and voice descriptions come from an OpenAI-compatible server. Tested with llama.cpp; other servers and cloud APIs were not tested
 - **Automatic Script Annotation** - LLM parses text into JSON with speakers, dialogue, and TTS instruct directions
 - **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: moves attribution tags out of dialogue into NARRATOR entries (word for word), splits misattributed narration/dialogue, checks the speaker of every character line, merges over-split narrator entries, and validates instruct fields
-- **Persona Generation** - LLM analyzes the script to create voice descriptions for each character, then generates reference audio via VoiceDesign and assigns clone voices automatically — one click to go from script to fully-voiced cast
-- **Speaker Aliases** - Map multiple speaker names to the same voice (e.g. "YOUNG ELENA" → "ELENA") so variants share a single voice configuration
-- **Smart Chunking** - Groups consecutive lines by speaker (up to **Max Chunk Length**, default 500 chars) for natural flow; never across scene breaks or headings
+- **Voices for the Whole Cast** - The LLM describes the voice of each speaker and picks a passage of the book for its sample; VoiceDesign then makes the voices
+- **One Person, Two Names** - Speakers can share a voice (e.g. "YOUNG ELENA" → "ELENA")
+- **Smart Chunking** - Groups consecutive lines by speaker (up to **Longest line**, default 500 characters) for natural flow; never across scene breaks or headings
 - **Context Preservation** - Passes character roster, the last script entries, the preceding book text and the whole-book character guide between chunks for name and style continuity
 
 ### Voice Generation
-- **Built-in TTS Engine** - Qwen3-TTS runs inside the app, for preset voices and Qwen clone voices
+- **Built-in TTS Engine** - Qwen3-TTS runs inside the app, for ready-made voices and Qwen clone voices
 - **Clone Engines** - Clone voices are rendered by Fish Audio Drama 3 (on its own audio.cpp server) or by the built-in Qwen3-TTS
 - **Languages** - English and Russian
-- **Custom Voices** - 9 pre-trained voices with instruct-based emotion/tone control
+- **Ready-made Voices** - 9 voices of Qwen with instruct-based emotion/tone control
 - **Voice Cloning** - Clone a voice from a short reference clip and its transcript (up to 30 seconds for Drama 3)
-- **Voice Designer** - Create new voices from text descriptions (e.g. "A warm, deep male voice with a calm and steady tone")
+- **Designed Voices** - New voices from text descriptions (e.g. "A warm, deep male voice with a calm and steady tone"), kept in **Saved voices** for every book
 - **Batch Processing** - Renders many lines in one call of a Qwen model (measured speeds in [Performance](#performance))
 - **Non-verbal Sounds** - LLM writes natural vocalizations ("Ahh!", "Mmm...", "Haha!") with context-aware instruct directions
 - **Natural Pauses** - Configurable silence between speakers (default 500ms), same-speaker segments (default 250ms) and scene breaks (default 1500ms)
 
-### Web UI Editor
-- **Streamlined Interface** - 5-step core pipeline (Setup, Script, Voices, Editor, Result) plus the Voice Designer
-- **Chunk Editor** - Edit speaker, text, and instruct for any line
-- **Selective Regeneration** - Re-render individual chunks without regenerating everything
-- **Batch Processing** - Optimized batch rendering with sub-batching for efficient GPU utilization
-- **Live Progress** - Real-time logs and status tracking for all operations
-- **Audio Preview** - Play individual chunks or sequence through the entire audiobook
-- **Projects** - Save and open the complete project: book, script, voices, rendered clips and settings
+### The Page
+- **Five Steps** - Book, Script, Voices, Recording, Audiobook; each says what it has done and what it needs
+- **Models by Themselves** - On Windows Knyholos opens and closes the models, and shows which are open and how much GPU memory they take
+- **Every Line** - Change the speaker, text, direction or pause of any line, also while others are recorded; only the lines concerned are recorded again
+- **Questions Where They Belong** - Differences from the book, lost speakers and recordings that were heard differently stand at their line with their answers
+- **Live Progress** - The lines appear while the script is made; the log of all work is one press away
+- **Listening** - Play one line or all recorded lines in order
+- **Saved Versions** - The whole project (book, script, voices, recordings and settings) to open again; a backup is saved before anything is replaced
 
 ### Export Options
-- **Combined Audiobook** - Single MP3 with all voices and natural pauses
+- **M4B Audiobook** - Chapters (found in the book, or one for each line), title, author and cover, for audiobook players
+- **MP3** - One file with all voices and natural pauses
 - **Individual Voicelines** - Separate WAV per line for DAW editing (Audacity, etc.)
 - **Audacity Export** - One-click zip with per-speaker FLAC tracks, LOF project file, and labels for automatic multi-track import into Audacity
-- **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players
 
 ## Requirements
 
@@ -108,7 +111,7 @@ This release was tested on one PC:
 - 48 GB of RAM: the LLM of the notebook (Qwen4-35B) took up to 38 GB. A book with one narrator needs no LLM
 - Python 3.10-3.12 for the notebook's kernel, in VS Code
 - Free disk space: about 70 GB of downloads for a multi-voice book with Drama 3, about 9 GB more for the Qwen voices of the app, and the Python environment
-- An internet connection for the first downloads, and while you use the web page (it loads its styles from the internet)
+- An internet connection for the downloads. After them everything runs without it
 
 ### GPU Compatibility
 
@@ -130,9 +133,9 @@ This is the tested way.
 git clone https://github.com/bohdan-natsevych/knyholos-audiobook.git
 ```
 
-Open `knyholos_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app). Step 3 starts the app and opens it in the browser; Steps 4-10 make the audiobook there, one stage at a time.
+Open `knyholos_local_steps_run.ipynb` in VS Code with a Python kernel of 3.10-3.12. Run Step 1, and Step 2 once (it installs the app and downloads the models, about 66 GB). Step 3 starts the app and opens the page in your browser; in Step 4 you make the audiobook there.
 
-The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. You choose the book, its language and the voices in the web page. The GPU is shared, so each step starts only the servers that its stage needs, and downloads them the first time. Before the notebook starts a server, it checks the free GPU memory and disk space, and says what is missing; it stops only programs that it started itself. Every stage keeps its progress, so it goes on after a restart of the kernel or the PC. Models are kept in `knyholos_local_models/` next to the repo.
+The notebook installs and runs everything on one PC: a llama.cpp server with Qwen4-35B-A3B for the script and the descriptions, audio.cpp servers with Qwen3-TTS VoiceDesign for the voices and Fish Audio Drama 3 for the recordings, and the app. The GPU is shared, so Knyholos opens only the models that the work needs and closes those that do not fit beside them; it closes only what it or the notebook started. Before a model opens, the free GPU memory is checked, and the page says what is in the way. All work keeps its progress, so it goes on after a restart of the PC. Models are kept in `knyholos_local_models/` next to the repo.
 
 ### Option B: Pinokio (not tested in this release)
 
@@ -162,47 +165,47 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 If this is your first time running Knyholos, read this before anything else.
 
-### 1. You Need an LLM Server Running First
+### 1. The Text Model
 
-Knyholos does **not** include an LLM: it connects to one over an API. A multi-voice book needs one for the script, the review and the personas; a book with one narrator needs none. The local notebook starts llama.cpp with Qwen4-35B-A3B, which is also the default setting:
+Knyholos does **not** include an LLM: it connects to one over an API. A book with a voice for every character needs one for the script, the check of the speakers and the descriptions of the voices; a book with one narrator needs none. On Windows Knyholos opens llama.cpp with Qwen4-35B-A3B itself when it is needed, once Step 2 of the notebook has downloaded it. Elsewhere, or for another LLM, choose where it runs in **Settings**, **Models**:
 
-| Server | Default URL | Tested |
-|--------|-------------|--------|
-| llama.cpp (started by the notebook) | `http://127.0.0.1:8080/v1` | Yes |
+| Server | Address | Tested |
+|--------|---------|--------|
+| llama.cpp, opened by Knyholos | `http://127.0.0.1:8080/v1` | Yes |
 | [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | No |
 | [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | No |
 | [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | No |
 
-If the LLM server is not running when you click "Generate Annotated Script", the run fails and its log on the page says why.
+When a model cannot be opened or does not answer, the page says why before the work begins, with the way to the log and to **Settings**.
 
 ### 2. The First Run Downloads Models
 
 The models are **not** part of the install:
 
-- The Qwen3-TTS models of the app (preset voices, Qwen clone voices) and TinyASR (the clip check) download from Hugging Face when they are used first, about 4 GB per Qwen model and 33 MB for TinyASR
-- The local notebook downloads the LLM (about 35 GB), Drama 3 (about 25 GB) and voice design (about 4 GB) when a stage needs them
-- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF). **Knyholos neither installs nor starts these servers, nor the LLM server.** The local notebook does. Without it you have to run them yourself. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
+- The Qwen3-TTS models of the app (ready-made voices, Qwen clone voices) and TinyASR (the clip check) download from Hugging Face when they are used first, about 4 GB per Qwen model and 33 MB for TinyASR
+- Step 2 of the local notebook downloads the LLM (about 35 GB), Drama 3 (about 25 GB), voice design (about 4 GB) and their servers
+- Clone voices use Fish Audio Drama 3 by default, in every language, which needs its own audio.cpp server. Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF). Knyholos opens these servers and that of the LLM on Windows, from the folder that the local notebook fills. **It installs none of them.** Elsewhere, or without the notebook, you have to run them yourself and say so in **Settings**, **Models**. `GET /api/readiness` says whether a server answers with the model of the settings and makes audio
 - While a model downloads or loads, a job stays "running" for a long time. The app's console shows the download (with the notebook: `.local_run/knyholos_server.log`)
 - After the first download, models are cached and load in seconds
 
 > **Tip:** If a download fails, check your internet connection, restart the app and try again: it goes on where it stopped.
 
-### 3. The First Render Takes Longer
+### 3. The First Recording Takes Longer
 
-The first render after a start loads its model first.
+A model that is not open yet is loaded first, which takes 1 to 5 minutes. The page shows which one and why.
 
 ### 4. VRAM Determines What You Can Do
 
-On the tested 12 GB card the LLM, Drama 3 and voice design do not fit together. The notebook starts the servers that each stage needs and stops the others. If you run them yourself, run one GPU program at a time, and close games and other AI tools.
+On the tested 12 GB card the LLM, Drama 3 and voice design do not fit together. Knyholos opens those that the work needs and closes the others. If you run them yourself, run one GPU program at a time. Close games and other AI tools.
 
-- If you run out of VRAM, reduce **Max Items/Batch** in the Setup tab
-- Switching between voice types (Custom → Clone) unloads and reloads models, which frees VRAM for a while
+- If Qwen voices run out of VRAM, lower **Most lines in a group** in **Settings**, **Recording**
+- Lines of Drama 3 voices and of ready-made or Qwen voices need two models at once, which a 12 GB card cannot hold: use one engine for all voices of a book
 
 ### 5. Where to Look When Something Goes Wrong
 
-The web page shows the log of each job. The full logs are files:
+**Log** at the foot of the page shows what Knyholos did. The full logs are files:
 
-- `logs/<task>_<time>.log` in the Knyholos folder: one per script, review or persona run
+- `logs/<task>_<time>.log` in the Knyholos folder: one per run of the script, the speaker check or the descriptions
 - With the notebook, `.local_run/` has the logs of the servers (`llama_server.log`, `drama3_server.log`, `voice_design_server.log`) and of the app (`knyholos_server.log`)
 
 For common issues and solutions, see [Troubleshooting](#troubleshooting).
@@ -211,201 +214,157 @@ For common issues and solutions, see [Troubleshooting](#troubleshooting).
 
 ## Quick Start
 
-The interface is split into a **5-step core pipeline** (green tabs, numbered) and an **advanced tool**, the Voice Designer (blue tab, unnumbered). You only need the core pipeline to produce an audiobook.
+The page has **five steps** on its left side, with **Saved voices** and **Settings** under them. The button at the foot of each step leads to the next one.
 
-### Core Pipeline
+**Step 1: Book**
+- Choose your book file (.txt, .md or .epub), or drop it on the page
+- Choose the **Language of the book**, Russian (default) or English
+- Choose who reads it: **A voice for every character**, or **One narrator**, which needs no LLM
 
-**Step 1 — Setup**
-Configure your LLM connection and TTS engine. At minimum you need:
-- **LLM Base URL**: the address of your LLM server. The default, `http://127.0.0.1:8080/v1`, is llama.cpp as the notebook starts it
-- **LLM API Key**: Your API key (use `local` for local servers)
-- **LLM Model Name**: The model to use (default `qwen4-35b-a3b`)
-- **Language**: the book's language, Russian (default) or English
-- **Clone Voice Engine**: Fish Audio Drama 3 (default, needs its own audio.cpp server) or Qwen3-TTS (built in)
-- Click **Save Configuration** when done
+**Step 2: Script**
+- Press **Make the script**: the LLM reads the book and writes down who says what. The lines appear while it works
+- *(Optional)* Press **Check the speakers**: a second pass of the LLM corrects wrong speakers
+- Answer the questions at the lines: differences from the book, lines without a speaker and doubtful speakers. **To check** at the foot of the page leads from one to the next
+- **Read the speakers before you record.** The LLM gives some lines to the wrong speaker, and no check of the app sees it (in the tested books: 10.5% of the words of a Russian chapter, 2% of an English story)
 
-**Step 2 — Script**
-- Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
-- Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
-  - *(Optional)* Turn on **Single speaker mode** first to have one narrator read the whole book: no LLM is needed, and the book can have no review and no personas until you click **Convert to multi-voice**
-- *(Optional)* Click **Review Script** or **Contextual Review** if the generated script has issues — a second LLM pass fixes speaker misattributions or formatting problems
-- **Read the speakers in the Editor before you render.** The LLM gives some lines to the wrong speaker, and no check of the app sees it (in the tested books: 10.5% of the words of a Russian chapter, 2% of an English story)
-- **Save Project** under **Projects** keeps the whole book (script, voices, clips and settings) to open later; **Download Script** saves the lines as JSON
+**Step 3: Voices**
+- **Describe**: the LLM writes how each speaker should sound and picks a passage of the book for the sample. Read the texts and change what you like
+- **Create**: the voices are made from these texts
+- **Listen**: play the samples, one by one if you like. Edit a voice to change its text, or to use a recording of your own, a saved voice, a ready-made voice or the voice of another speaker instead
 
-**Step 3 — Voices**
-Each character detected in the script gets a voice card. For each speaker:
-- Choose a voice type: Custom Voice (easiest) or Voice Clone. For a voice from a description, design a reference in the Voice Designer, save it and pick it under Voice Clone
-- For Custom Voice, pick from 9 presets (Ryan, Serena, Aiden, etc.) and optionally set a character style (e.g., "Heavy Scottish accent")
-- A speaker without a voice is not rendered: no other voice stands in, and rendering its lines is refused with the reason
-- **Generate Personas** — Click to have the LLM analyze the script, create voice descriptions for each character, generate reference audio, and assign clone voices automatically. Toggle "Advanced" for batch size control. This is the fastest way to assign unique voices to all characters. Another click keeps the voices that you chose. With **Only speakers without a voice** (ticked by default once a speaker has a voice) it keeps every other voice too; without it, changed lines, prompts or settings give the generated voices anew
-- **Generate Selected** — A new voice for each speaker you ticked, whatever it has now, except one with an alias. The LLM describes it anew when a voice was already made from its description
-- **Speaker Aliases** — Use the "Alias of" dropdown on any voice card to map a speaker to another character's voice (e.g., set "YOUNG ELENA" as alias of "ELENA"). Aliased speakers use the target's voice config during generation
-- Changes save automatically — see [Voice Types](https://github.com/Finrandojin/alexandria-audiobook/wiki/Voice-Types) in the Wiki of Alexandria for guidance on each type
+**Step 4: Recording**
+- Press **Start recording**. You can close the page meanwhile, and change lines that are still waiting
+- Listen to the lines under **To check**, which the speech recognition is unsure of, and press **It is fine** or **Record again**
+- Edit any line and press **Save and record**
 
-**Step 4 — Editor**
-- Click **Render Pending** to generate audio for all chunks in batch. The render goes on when you close or reload the page, which then shows its **Cancel** and how it ended
-- Listen to individual chunks or click **Play Sequence** to preview in order
-- Edit any chunk's text, speaker, or instruct inline and regenerate it individually
-- When satisfied, click **Merge All** to combine everything into the final audiobook
+**Step 5: Audiobook**
+- Fill in the title and the author, choose a cover, and press **Make the audiobook**. MP3 and Audacity tracks are there too
+- A **Preview** can be made before all lines are recorded
+- The finished file is in the folder that the page names, under the title of the book
 
-**Step 5 — Result**
-- Listen to the finished audiobook in the browser and download it as MP3
-- Export an M4B with chapters, or click **Export to Audacity** for per-speaker FLAC tracks
-
-### Advanced Tool (Optional)
-
-- **Designer** — Create new voices from text descriptions (e.g., "A warm elderly woman with a gentle raspy voice"). Save them to use as clone references in the Voices tab
+**Saved versions** on **Book** keep the whole project (script, voices, recordings and settings) to open later, and **Download the script** there saves the lines as JSON.
 
 ## Web Interface
 
 To change the page, see [web/README.md](web/README.md).
 
-### Setup Tab
-Configure connections to your LLM and TTS engine. If `config.json` has settings that are unknown or invalid, the tab names them and shows the valid ones, with defaults in place of the rest; check them and click **Save Configuration**. Until then everything that needs the settings is refused.
+**Opening a screen never starts or closes anything.** Work begins only when you press its button. While it runs, a card above the screen shows which model is being closed or opened and why, how far the work is, and **Stop** (or **Pause recording**), which keeps what is finished.
 
-**TTS Settings:**
-- **Device** - The NVIDIA GPU of the Qwen models that run in Knyholos: `auto` (recommended, the first one that PyTorch can use) or `cuda:<index>`. This release renders on no other device; an index that is not there is refused before a render, with the GPUs that are
-- **Language** - The book's language, Russian (default) or English. It alone decides the prompts, speech, the clip checks and the comparison with the book, and which reference clips can be used: a clip designed or uploaded for a book in the other language renders nothing
-- **Max Items/Batch** - The most lines that a Qwen model in Knyholos gets in one call (default: 12; higher = more VRAM usage). It gets fewer when fewer fit the free VRAM; 0 = as many as fit, 16 at most
-- **Batch Seed** - Seed of every line whose voice has none of its own, however the line is rendered (empty or -1 = a new random seed for each render)
-- **Compile Codec** - `torch.compile` of the codec of the Qwen models. **Leave it off on Windows**: it needs Triton, which PyTorch on Windows does not have
-- **Sub-batching** - Also split batches by text length to reduce wasted GPU compute on padding (enabled by default)
-- **Min Sub-batch Size** - Minimum chunks per sub-batch before allowing a split (default: 4)
-- **Length Ratio** - Maximum longest/shortest text length ratio before forcing a sub-batch split (default: 5)
-- **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
-- **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
-- **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
-- **Clone Voice Engine** - Engine for clone voices, in every language: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit) or **Qwen3-TTS** (Base, follows instructions). Max Items/Batch, sub-batching and Max New Tokens do not affect Drama 3
-- **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
-- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips and the Designer: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Knyholos (PyTorch)** (not tested with the real model in this release)
-- **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
-- **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
-- **Clip check** - Speech recognition (TinyASR, on the CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It compares words only: it cannot hear a wrong stress, loud distortion passes, and a repeated word or ending can pass too, often where only the ending is checked ([what was measured](qualification/results/G6.md#the-clip-check-with-tinyasr)). So listen to your book. Failed lines are re-rendered after the others up to **Check Retry Passes** times (0-3, default 3, the last time in halves). A clip that failed or is uncertain is heard once more in another way first: a pass counts, and only a defect heard twice is re-rendered. On by default. With the checks on, a final merge or export takes a clip only once its check passed or you accepted it. A clip that nobody heard, because TinyASR could not run or its check did not end, is "unchecked": press **Check Clips**, or accept such clips with a note (**Accept unchecked** in the Editor); every start queues those still unheard (**Cancel** under **Check Clips** stops it). With the checks off every rendered clip counts as checked, also one that failed before, and a check that waits is dropped; what was heard stays in the Editor as information. Turning the checks on queues the clips that nobody heard at once, and the rule holds again. An acceptance holds for that clip only: a new render needs a new check, and a clip accepted unchecked that a check fails later is listed again
-- **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
-- **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
-- **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
+### Models
 
-**Prompt Settings (Advanced):**
-- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off everywhere, also one that is already built), **Voice Takes per Persona** (reference takes designed per speaker, default 3) and **Merge consecutive narrator lines** (the review joins neighbouring narrator lines with the same direction, off by default)
-- **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty. OpenAI and Gemini get no Top K, Min P and Banned Tokens, which they reject, and the reasoning models of OpenAI get no sampling parameters at all
-- **Banned Tokens** - Comma-separated list of tokens to ban from LLM output (useful for disabling thinking mode on models like GLM4, DeepSeek-R1, etc.)
-- **Prompt Customization** - System and user prompts used for script generation. The defaults are those of the book's language (`prompts/<language>/default_prompts.txt`); a prompt you changed stays when **Language** changes. They can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults of the selected language (picks up edits without restarting the app)
+The left side shows the models on this PC, which of them are open and how much memory they take. The button beside an open model closes it and frees the GPU memory; a model that is at work cannot be closed.
 
-### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, in the reading order that the EPUB gives. An EPUB with chapters that are missing or that the app cannot read (their encoding, their format or their end is wrong) is refused with the names of these files, and so are a copy-protected EPUB and a file name that the file system cannot keep; the current book stays. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud. The LLM converts your book into a structured JSON format with:
-- Speaker identification (NARRATOR vs character names), including Russian dash-led dialogue. The default annotation and review prompts separate intervening narration from the same character's resumed speech; persona matching keeps Cyrillic names in their original script.
-- Dialogue text with natural vocalizations (written as pronounceable text, not tags)
-- Style directions for TTS delivery
+On Windows, Knyholos opens the model that the work needs and closes those that do not fit beside it. A model that you opened yourself is used as it is and never closed. **Settings**, **Models** says for each model where it runs.
 
-Every script reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its text as NARRATOR lines and the log ends with `PARTIAL SCRIPT`. While there are such lines, **Generate Annotated Script** with the same settings offers to retry only them (with other settings it only says how many there are), also after a review or edits in the Editor: every other line and its clip stay as they are, and so does a failed line that got a character, was marked **Speaker is fine** or was edited. Writing the whole script again replaces all lines. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries. A heading that is only a Roman numeral ("III") is spoken as chapter and number («Глава третья», "Chapter Three") where it belongs to the count of the book: it is I, one more than the chapter number before it or one less than the numeral heading after it, or only headings stand before it. Any other one (a note signed "M.", sections lettered C and D) is spoken as written. The Editor shows how a chapter number is spoken at its line, and the text, the M4B chapter title and the exports keep it as written.
+### Book
 
-**Single speaker mode** gives every line, headings included, to the one speaker you name and uses no LLM. The project remembers it: Review Script and Generate Personas are hidden and refused (409) until **Convert to multi-voice**, which saves a backup and keeps every line and clip. `NARRATOR`, the label that the review gives the narration, then gets the narrator's voice, unless it has one. Generating the script again sets the mode of the new script; another book starts as a multi-voice book.
+EPUB files are converted to plain text, in the reading order that the EPUB gives. An EPUB with chapters that are missing or that the app cannot read (their encoding, their format or their end is wrong) is refused with the names of these files, and so are a copy-protected EPUB and a file name that the file system cannot keep; the current book stays. The text of a .txt or .epub file is saved with HTML entities decoded (`&lt;` → `<`) and image markers such as `[Картинка: _4.jpg]` and soft hyphens removed, so they are not read aloud.
 
-**Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors. **Contextual Review** does the same and shows the LLM a number of entries on each side of every batch (**Context Window**, 1-12, default 4):
-1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
-2. Narration mixed into character entries is split out as NARRATOR
-3. Dialogue embedded in narrator entries is extracted as the correct speaker
-4. Short consecutive narrator entries covering the same scene are merged
-5. Invalid instruct fields (physical actions instead of voice directions) are corrected
-6. The speaker of every character entry is checked against the book passage and the character guide
+**The language of the book** alone decides the prompts, speech, the checks and the comparison with the book, and which samples can be used: a voice designed or recorded for a book in the other language records nothing.
 
-Each review reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_result.json`, and the next review with the same settings reviews only those.
+**One narrator** gives every line, headings included, to the one speaker you name and uses no LLM. Later, **Change this book to a voice for every character** keeps every line and recording, after a backup. `NARRATOR`, the label that the speaker check gives the narration, then gets the narrator's voice, unless it has one.
 
-Review prompts are customizable in `prompts/<language>/review_prompts.txt` (same format as `default_prompts.txt`).
+**Another book** replaces the book with its script, voices and recordings, after a question and a backup. No speaker keeps a voice, also `NARRATOR`: voices belong to the characters of one book. **Saved voices** stay. Loading the same book again keeps its voices. A corrected text of the same book counts as another book. The cover of the audiobook stays: choose a new one before you make the file.
 
-### Voices Tab
-After script generation, voices are automatically loaded from the annotated script. For each speaker:
+**Saved versions** lists the versions that you saved and the last 10 automatic backups. Opening one replaces the whole project, after a backup of the one you have.
 
-**Persona Generation:**
-Click **Generate Personas** to automatically assign voices to all characters. The LLM analyzes dialogue in the script and produces a voice description and sample text for each speaker. These are fed to the VoiceDesign model to generate reference audio, which is saved and assigned as a clone voice. The result is a fully-voiced cast with no manual configuration.
+### Script
 
-Several takes are designed per speaker (**Voice Takes per Persona**); each is trimmed and transcribed by TinyASR, and the take whose speech best matches its text is kept. The speaker's short `voice_traits` (stable voice, no mood) become its character style. Facts come from the character guide. Speakers that may be the same person under two labels (the guide lists one as a name of the other, or one name is part of the other: "HOLMES" and "MR. HOLMES") are logged as "Check: ..." for you to alias, never merged automatically; the voice card names speakers with similar names too. Titles count: "MR. HOLMES" and "MRS. HOLMES" are two people.
+The LLM turns the book into lines with a speaker, the words and a direction for the voice ("Calm", "Whispers in fear"), Russian dash-led dialogue included.
 
-**Generate Personas** makes a voice for every speaker that has none that can be used. With **Only speakers without a voice** ticked it does nothing else. Without it, a voice that it made before is made again when something it was made from changed: the lines, the character guide, the model, the prompts or the language (the LLM describes every speaker again, and only a persona that comes out the same keeps its voice, so one edited line can give all generated voices anew), or the voice design engine, the number of takes or the narrator description (no LLM). A preset voice, an alias or a clip of your own stays, also one that you choose while it runs (the log names the speaker); when nothing can render it, for example after a change of the language, the log says so ("Check: ..."), also of an alias whose speaker has no usable voice. Clips made by an earlier version count as your own. **Generate Selected** always makes new voices, except for a speaker whose voice you change while it runs. The library of designed voices is shared by all projects: a new persona replaces only the entry of the same speaker of the same book. A speaker whose voice could not be designed keeps what it had and is named at the end of the log; the next click on the same button tries only those again, except a speaker that you gave another voice since. After **Generate Selected** that is **Generate Selected** again: **Generate Personas** leaves out a speaker whose old voice can still be used. The personas of the last run stay until the LLM has answered a run with other lines or settings, so a wrong model name or a stopped LLM loses nothing. **Narrator Voice Description** in Setup is used for the narrator, also under the name that a converted book gave it.
+Every reply must reproduce its part of the book word for word. Words that a reply changed inside a line are put back as the book has them (up to three in a row, but only one at a time where the book's dialogue marks do not make them narration), and narration it left out between two lines goes back to the narrator; a reply with any other difference is rejected, and the part is retried as halves. A part that stays rejected keeps its words as narrator lines, and the page says that the text model could not tell who speaks there: **Ask it again** asks only for these parts, also after a speaker check or edits. Every other line and its recording stay as they are, and so does a line whose speaker you chose or kept. Making the whole script again replaces all lines.
 
-- **Standard mode** — Processes all speakers at once
-- **Advanced mode** — Toggle "Advanced" to control batch size (default 40) for large casts. In advanced mode, speakers are processed in discovery batches, with the LLM receiving dialogue samples to infer voice characteristics
-- **Describe Voices** — In Advanced mode, the LLM's part alone: it describes the voices and makes no audio. **Generate Personas** then makes the voices without the LLM, for a GPU that cannot hold the LLM and the voice design server together. A change of the lines or the settings in between needs a new description
+Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries. A heading that is only a Roman numeral ("III") is spoken as chapter and number («Глава третья», "Chapter Three") where it belongs to the count of the book: it is I, one more than the chapter number before it or one less than the numeral heading after it, or only headings stand before it. Any other one (a note signed "M.", sections lettered C and D) is spoken as written. The page shows how it is spoken; the text, the chapter title and the files keep it as written.
 
-**Speaker Aliases:**
-Each voice card has an "Alias of" dropdown. Setting a speaker as an alias of another speaker means it will use the target's voice configuration during audio generation. Useful for:
-- Character name variants (e.g., "DR. SMITH" → "SMITH")
-- Age variants (e.g., "YOUNG ELENA" → "ELENA")
-- Reducing the number of voices to configure
+**Check the speakers** runs a second LLM pass over the script. **Read the lines around each line** shows the LLM some lines on each side (1-12, default 4):
+1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own narrator line, word for word
+2. Narration mixed into a character's line is split out
+3. Dialogue inside a narrator line gets its speaker
+4. Short consecutive narrator lines of the same scene are merged
+5. Directions that describe an action instead of a voice are corrected
+6. The speaker of every line is checked against the book and the list of characters
 
-Aliases resolve transitively (A → B → C uses C's config). Only a speaker that has a voice can be chosen; the others stand in the list as "(no voice yet)". An alias that leads in a circle is refused.
+Each reply is compared with its batch and with the book: it must keep the words of the batch, except where these differ from the book and the reply has the book's words. If some batches fail, the rest is saved, and the next check with the same settings takes only those (`review_result.json`). The prompts are in `prompts/<language>/review_prompts.txt`.
 
-**Another book:** uploading another book leaves no speaker with a voice, also `NARRATOR`: voices and aliases belong to the characters of one book. The page says so before the upload. The clips stay in the voice libraries, and the automatic backup has the voices. Uploading the same book again keeps them. A corrected text of the same book counts as another book: its voices are cleared too, and the backup and the libraries have them. The cover picture of the M4B stays, also for another book: choose a new one before you export.
+**The whole book is compared with the lines** after every step: missing, moved, extra, repeated and changed words stand at their line with an answer that corrects it and one that leaves it. Recording and the finished file wait until each is answered.
 
-**Saving:** the cards save themselves, and only the settings that you changed. A voice that was changed elsewhere meanwhile, for example by a running **Generate Personas**, is not overwritten: its card shows the new voice and the page says that your change was not saved. A render waits for the save and does not start when it fails; when the settings in Setup are changed but not saved, the page asks to save them first.
+**Speakers**: press a name to see only its lines, to rename it, or to give its lines to another speaker. Lines whose speaker does not fit the dialogue marks of the book have a question too.
 
-**Custom Voice Mode:**
-- Select from 9 pre-trained voices: Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian
-- Set a character style that appends persistent traits to every TTS instruct (e.g., "Heavy Scottish accent", "Refined aristocratic tone")
-- The style follows the line's instruct ("neutral" when it has none), whichever button renders the line
-- A fixed `seed` for a voice can be set over the API (`POST /api/save_voice_config`); a save of the card keeps it
+### Voices
 
-**Clone Voice Mode:**
-- Select a designed voice or enter a custom reference audio path
-- Provide the exact transcript of the reference
-- A clip that cannot work is refused with the reason: a file that is no audio, a silent one, one without its transcript, or one over 30 s for Drama 3. A voice that has such a clip already keeps it, and its card says what is wrong; its lines fail before the render starts. Drama 3 also gets one short test request for each new clip then, so a clip that its server cannot read fails only the lines of that voice
-- Local Qwen and Drama 3 clone voices receive each line's instruct and, if selected, the character style (see **Clone Voice Instructions** in Setup)
+**Describe** writes for every speaker how the voice should sound and what the sample says, with the LLM only. Your own changes to a text stay. What the whole book says about a person comes from the list of characters. **Create** makes the voices with the voice model only, so the two never have to be on the graphics card together.
 
-**A designed voice** is designed once, also for a single narrator: describe it in the Voice Designer, listen to the preview and save it, then select it here under **Voice Clone**. Every line is rendered from that one clip, so the voice stays the same through the book, and the voice design server is not needed any more. Designing each line anew from a description (voice type `design`) is not available: the card of such a voice says what to do.
+Several tries are made for each voice (**Tries for each voice** in **Settings**); each is trimmed and heard by TinyASR, and the one whose speech best matches its text is kept. When even the best one was heard differently, the page shows the words: **It is fine**, or **Fix** to choose the try and what it really says.
 
-### Voice Designer Tab
-Create new voices from text descriptions without needing reference audio.
+**Speakers that may be one person** under two names (the list of characters has one as a name of the other, or one name is part of the other: "HOLMES" and "MR. HOLMES") get the question **Same person** or **Different person**; nothing is merged by itself. Titles count: "MR. HOLMES" and "MRS. HOLMES" are two people.
 
-- **Describe a voice** in natural language (e.g., "A warm elderly woman with a gentle, raspy voice and a slight Southern drawl")
-- **Preview** the voice with sample text before saving
-- **Save to library** for use as clone voice references in the Voices tab
-- **Edit** a saved voice: **Save** changes it in place, **Save As** makes a new one. New audio also goes to the voices that use it, after a backup of the project; their rendered lines become pending
-- **Delete** takes a voice out of the library; its audio stays while a speaker uses it
-- Uses the Qwen3-TTS VoiceDesign model to synthesize voice characteristics from descriptions
+**Edit a voice** (the pencil):
+- **From the description**: change the text or the sample and press **Make a new version**. The old voice stays until you press **Use this one**
+- **My recording**: a clear clip of one person, 30 seconds at most, with its exact words. A clip that cannot work is refused with the reason
+- **Saved voice**: one that you kept, designed or recorded
+- **Ready-made voice** of Qwen (Aiden, Dylan, Eric, Ono_anna, Ryan, Serena, Sohee, Uncle_fu, Vivian), with a style such as "Heavy Scottish accent"
+- **Same as another speaker**, for one person with two names
 
-### Editor Tab
-Fine-tune your audiobook before export:
-- **View all chunks** in a table with status indicators
-- **Edit inline** - Click to modify speaker, text, or instruct
-- **Generate single** - Regenerate just one chunk after editing
-- **Batch render** - Process all pending chunks (see Render Modes below)
-- **Regenerate All**, **Regenerate Speaker** - Render finished chunks anew. These, and **Gen** of a finished chunk, first say how many finished clips they replace and ask
-- **Play sequence** - Preview audio playback in order
-- **Merge all** - Combine chunks into final audiobook
+A speaker without a voice is not recorded: no other voice stands in. When a voice changes, the page asks first if recorded lines would have to be recorded again.
 
-**Text check** above the table compares the words of the lines with the whole book and lists every difference with its place in both: missing, moved, extra, repeated and changed words. Rendering, merging and exporting wait until each one is fixed in its line or approved with a note. It also lists the lines that lost their speakers in a failed script chunk; they are not rendered until you give them a character or mark **Speaker is fine**.
+**Keep this voice for other books** puts a voice into **Saved voices**.
 
-A line may be longer than what Drama 3 reads in one pass (300 characters with its direction): it is rendered in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one clip. It stays one line with one clip check and one pause. A direction so long that fewer than 40 characters are left for the text is refused with the line's number and how much to shorten.
+### Recording
 
-Every clip records exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's reference clip and transcript, and the seed that you set. A line for which any of these changed shows as pending again, and so does a line whose audio file is missing or was changed by another program. Pauses, clip checks and server addresses change no clip. **Merge All** and the exports refuse missing or out-of-date lines, lines whose last render failed, and, with the clip checks on, clips whose check did not pass and that you did not accept; you can confirm a partial preview instead, which takes every clip that can be heard except those that failed their check or are uncertain.
+**Start recording** records every line that has no current recording; **Record the rest** goes on after a pause or a change. A line that you change is recorded again with the rest, and only that line. While lines are recorded you can go on editing: a line that you change then keeps no recording of this run and waits for **Record the rest**.
 
-A clip that the check cannot judge is **uncertain**, not failed: a code, a number or a negation was heard differently, a Latin word was spelled another way, or the two hearings disagree. Nothing renders it again, and a final takes it only once you accepted it. When the transcript has a code written its own way, **Accept this hearing of «…» for the whole book** in the line's review: every line whose code is heard that way then passes, without a render, and **Take back the hearing** there undoes it.
+**Knyholos listens to every line** with speech recognition (TinyASR, on the CPU): its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). It compares words only: it cannot hear a wrong stress, loud distortion passes, and a repeated word or ending can pass too, often where only the ending is checked ([what was measured](qualification/results/G6.md#the-clip-check-with-tinyasr)). So listen to your book. A line that fails is heard once more in another way, and only a defect heard twice is recorded again, up to **Times to record a failed line again** (0-3, default 3, the last time in halves).
 
-### Render Modes
+**To check** has the lines that only you can judge, with the words of the line beside what was heard:
+- **It is fine** accepts this recording. **Take it back** undoes that. A new recording needs a new check
+- **Record again**
+- **Right in the whole book**: when a code or a name is written its own way, every line where it is heard like that passes, without recording it again
 
-Knyholos offers two methods for batch rendering audio. Both, and **Gen** on a single line, send the engine the same text, direction and seed for a line: the seed of its voice, else the **Batch Seed**, else a random one. The seed that made a clip and where it came from are kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`); a retry after a failed clip check always takes a random one.
+With **Listen to every recording** off in **Settings**, every recording counts as checked. Turning it on again checks those that nobody heard.
 
-#### Render Pending (Standard)
-The Editor's button, which renders as Batch (Fast) below does. The API also has `/api/generate_batch`, which sends one TTS call per line, `tts.parallel_workers` of them at a time.
+**More** has **Record one speaker again**, **Record everything again**, **Check all recordings again** and **Accept recordings without a check**.
 
-- **Voice cloning support** - Works with both custom voices and cloned voices
+#### How a line is recorded
 
-#### Batch (Fast)
-High-speed rendering that sends multiple lines to the TTS engine in a single batched call. Chunks are sorted by text length and processed in optimized sub-batches to minimize padding waste.
+There is one way to record, for all lines or a single one: the engine gets the same text, direction and seed. The seed is that of the voice, else **Seed** in **Settings**, else a random one; the one that was used is kept with the line (`clip_seed`, `clip_seed_source` in `GET /api/chunks`). A line that failed its check is recorded again with a random one.
 
-- **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
-- **Random seeds** - The lines of one batched call share one random seed; Drama 3 lines get one each
-- **All voice types supported** - Custom and Qwen clone voices are batched; Drama 3 clones are sequential
-- **Max Items/Batch** setting limits the batch size (higher values use more VRAM). A call that runs out of VRAM fails only its own lines: lower the setting and render them again
+- **Drama 3** records one line at a time. A line may be longer than what it reads in one pass (300 characters with its direction): it is recorded in segments, cut at sentence ends, else at clause punctuation, else between words, and joined into one recording with one check and one pause. A direction so long that fewer than 40 characters are left for the text is refused, and the page leads to the line
+- **Qwen models** inside Knyholos record several lines in one call, sorted by length. A call that runs out of VRAM fails only its own lines: lower **Most lines in a group** and record them again
 
-### Result Tab
-Lists every export with its date and length: finals and partial previews, and whether each is of the book as it is now ("current") or of an earlier state ("outdated", with the reason). Every MP3 and M4B can be heard, also an outdated one; only a current final can be downloaded.
+Every recording keeps exactly what produced it: the text and direction as the engine got them, the engine and its model, the language, the voice's sample and its words, and the seed that you set. A line for which any of these changed waits again, and so does one whose audio file is missing or was changed by another program. Pauses, checks and server addresses change no recording.
 
-- **MP3** - Standard merged audiobook, made by **Merge All** in the Editor
-- **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
-- **Export to Audacity** - Zip with per-speaker FLAC tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
+### Audiobook
+
+**What do you need**: **Audiobook (M4B)** with chapters, title, author and cover; **Audio (MP3)**; or **Audacity tracks**, a zip with a track for every speaker.
+
+**Before the final file** says what is missing and leads to it. A final file needs every line with a current recording that passed its check or that you accepted. A **Preview** takes what can be heard now.
+
+**Chapters** start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"), or at every line if you choose so.
+
+**Your files** lists the finished files and previews with date, length and size, and whether each is still up to date. Each has a copy in the folder that the page names, under the title of the book. Only a copy that you have not changed is replaced by the next one. For the Audacity zip: unzip it and open `project.lof` in Audacity, then import `labels.txt` via File > Import > Labels.
 
 > **Note:** No player was tried with this release. Alexandria reports that its M4B works in VLC, Haruna and Audiobookshelf, and that some Linux players (e.g. Cozy) may not detect it.
+
+### Saved Voices
+
+Voices for every book: those that you designed, kept or recorded.
+
+- **Design a voice** from a description in plain words (e.g. "A warm elderly woman with a gentle, raspy voice and a slight Southern drawl") and a sample text, listen to it and save it, also directly for a speaker of this book
+- **Add a recording** with its name and its words
+- Changing a voice that this book uses changes it there too, after a question and a backup
+- Deleting takes a voice out of the list; its audio stays while a speaker uses it
+
+### Settings
+
+Each setting is saved when you leave its field; a value that cannot be used is refused with the reason, and the old one stays. If `config.json` has settings that are unknown or invalid, the page names them, and everything that needs the settings waits until they are corrected.
+
+- **Models** - Where each model runs: **This PC, Knyholos opens it** (Windows), **This PC, I open it myself**, or online (the text model only), with address, key and name; the engine of the recordings, **Drama 3** (default; 30 s of sample at most) or **Qwen3-TTS, inside Knyholos**; the program of the voice model (the audio.cpp server, about 12x faster than PyTorch on an RTX 3060, or inside Knyholos, which was not tested with the real model in this release); the graphics card for models inside Knyholos
+- **Files** - The folder for the finished files
+- **Script** - The language; the text per request; the list of characters (0 makes none); the speaker check; how the text model answers (temperature and the like). OpenAI and Gemini get no Top K, Min P and banned words, which they reject, and the reasoning models of OpenAI get none of these numbers
+- **Voices** - Whether descriptions are made from all lines or a few; the voice of the narrator in your words; the tries for each voice
+- **Recording** - How lines are spoken: by the direction of the line (default), also with the traits of the voice, or like the sample; the longest line; the seed; for Qwen models the group sizes. The **Faster decoder** needs Triton, which PyTorch on Windows does not have
+- **Checks and pauses** - The speech recognition; the silence between speakers (500 ms), when the same speaker goes on (250 ms) and at a scene break (1500 ms)
+- **Prompts** - The instructions and requests for the LLM, each with **Back to the default**
 
 ## Performance
 
@@ -420,7 +379,7 @@ Measured on the tested PC (RTX 3060 12 GB). The four books are short:
 
 The persona voices of a multi-voice book take 3 to 6 minutes more, the script and its review a few minutes.
 
-Settings: keep **Max Items/Batch** at 12 on a 12 GB card, keep **Compile Codec** off on Windows, and render with **Render Pending**, which renders in batches.
+Settings: keep **Most lines in a group** at 12 on a 12 GB card, and **Faster decoder** off on Windows.
 
 ## Script Format
 
@@ -446,14 +405,16 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 
 ## Output Files
 
-**Final Audiobook and previews** (folder `exports/`, listed in `exports/exports.json`):
+**The audiobook folder** (`audiobooks/` in the Knyholos folder, or the one that you choose in **Settings**, **Files**) gets a copy of every finished file and preview under the title of the book. The next file of its kind replaces the copy only while it is as Knyholos made it; any other file there stays, and the new one gets " (2)" in its name.
+
+**Finished files and previews** that Knyholos keeps itself (folder `exports/`, listed in `exports/exports.json`):
 - `exports/mp3/<name>.mp3` - Combined audiobook with natural pauses
 - `exports/m4b/<name>.m4b` - The same with chapters (see below)
 - `exports/audacity/<name>.zip` - One track per speaker (see below)
 
-There is one final and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared: after a change of these, export again too.
+There is one finished file and one preview of each kind at most. An export is a new file, which is decoded to its end before it takes the place of the last one: one that fails, is cancelled or runs into a full disk changes nothing. A partial preview never replaces a final. A final is offered for download only while it is the book as it is now: after a change of the lines, clips, pauses or speakers, export again. The title, chapters and cover of the M4B are not compared: after a change of these, export again too.
 
-The next export of its kind deletes the last one. To keep it, copy or rename it: Knyholos deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
+The next export of its kind deletes the last one. Knyholos deletes only files with the names that it gives (32 and 8 hex digits). When `exports.json` is gone, nobody can tell what the files are, so the next export renames them to `unlisted-...` and they stay. There is no size limit of 4 GB (tested with a book of 28 hours); an export fails when its encoding takes more than an hour.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -463,20 +424,21 @@ voicelines/
 └── ...
 ```
 
-Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Every render writes a file with a new `<take>` and the replaced one is deleted: `audio_path` of the chunk names the current file. Use the Audacity export below for clips in timeline order on per-speaker tracks.
+Each file is named after its line's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Every render writes a file with a new `<take>` and the replaced one is deleted: `audio_path` of the line names the current file. Use the Audacity export below for clips in timeline order on per-speaker tracks.
 
 **Runtime files in the Knyholos folder (gitignored):** (one app at a time works on them: a second start on the same folder ends with a message and changes nothing)
 - `character_guide.json` - whole-book character guide and the id of its book
 - `script_sources.json` - the book passage behind each script entry (used by the review), with the language and the `source_id` of the book that the script was made from
 - `review_result.json` - which script the last review wrote, and the ranges of it that it could not review
-- `text_check.json` - the last text check and your approvals (deleting it loses only the approvals)
-- `recognition_variants.json` - the hearings of codes that you accepted for the whole book
+- `voice_descriptions.json` - how each speaker should sound and what the sample says, as the LLM or you wrote it
+- `text_check.json` - the last comparison with the book and the differences that you left (deleting it loses only these answers)
+- `recognition_variants.json` - what you accepted as right in the whole book
 
 **Audacity Export (per-speaker tracks):**
 ```
 exports/audacity/<name>.zip
 ├── project.lof       # Open this in Audacity to import all tracks
-├── labels.txt        # Import via File > Import > Labels for chunk annotations
+├── labels.txt        # Import via File > Import > Labels: the words of each line
 ├── tracks.json       # Which speaker each track is
 ├── NARRATOR.flac     # Full-length track with only NARRATOR audio
 ├── ELENA.flac        # Full-length track with only ELENA audio
@@ -488,8 +450,8 @@ Characters that a file name cannot have become `_`, and speakers whose names wou
 
 **M4B Audiobook (chaptered):**
 - `exports/m4b/<name>.m4b` - AAC audiobook with embedded chapter markers
-- Chapters auto-detected from script headings, or per-chunk when toggled
-- A standard M4B for audiobook players (see the note under [Result Tab](#result-tab))
+- Chapters at the headings of the script, or at every line
+- A standard M4B for audiobook players (see the note under [Audiobook](#audiobook))
 
 ## API Reference
 
@@ -498,7 +460,8 @@ Knyholos exposes a REST API for programmatic access. The running app lists every
 ### Configuration
 ```bash
 # What this release offers: the languages, clone engines, voice types and TTS modes that the
-# settings and the voices accept, and the ready-made voices (preset_voices)
+# settings and the voices accept, the ready-made voices (preset_voices) and the smallest and largest value of each
+# number of the settings (limits)
 curl http://127.0.0.1:4200/api/capabilities
 
 # Get every setting, with its default when config.json does not have it (an empty prompt is the
@@ -546,6 +509,19 @@ curl -X POST http://127.0.0.1:4200/api/config/impact \
 # Knyholos cannot know is null, and "detail" says why. Loads no model
 curl http://127.0.0.1:4200/api/runtime
 
+# The models that the settings use, with their state, GPU memory and problem; the card, RAM and disk; and which models
+# each kind of work would close and open ("plans"). Opens nothing
+curl http://127.0.0.1:4200/api/models
+
+# Close an open model (text, voice, speech or inside) that no work uses; 409 with the reason otherwise
+curl -X POST http://127.0.0.1:4200/api/models/speech/close
+
+# The work that has not ended, and the last ended one of each kind, without their logs
+curl http://127.0.0.1:4200/api/jobs
+
+# What happened after entry 120: what you started, which models were opened and closed, and the log of the work
+curl "http://127.0.0.1:4200/api/activity?since=120"
+
 # GPU memory, RAM and free disk space
 curl http://127.0.0.1:4200/api/system/stats
 
@@ -559,7 +535,7 @@ curl -X POST http://127.0.0.1:4200/api/unload
 # features (one or more; nothing is said about the others): llm, qwen_design, drama3, qwen_base, qwen_custom, tinyasr,
 # export. It imports the packages, resolves the GPU, asks each server for the model of the settings, renders a short test
 # clip with each engine (the first one can download its model) and looks for the encoders of ffmpeg. The project keeps no
-# clip, and while a render or persona generation runs none is made
+# clip, and while lines are recorded or voices are made none is made
 curl "http://127.0.0.1:4200/api/readiness?features=drama3&features=export"
 
 # Only the packages, the GPU and ffmpeg: asks no server and loads no model
@@ -587,10 +563,17 @@ curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": true}'
 
-# A new script with one narrator and no LLM; the reviews and personas then answer 409
+# A new script with one narrator and no LLM; the reviews and the descriptions of voices then answer 409
 curl -X POST http://127.0.0.1:4200/api/generate_script \
   -H "Content-Type: application/json" \
   -d '{"source_id": "<from upload>", "only_failed": false, "single_speaker": true, "speaker_name": "Narrator"}'
+
+# The book as the text that the script is made from
+curl http://127.0.0.1:4200/api/book
+
+# The script while it is made: the characters and lines so far. "run" and "since" of the last reply leave out the lines
+# that you have
+curl "http://127.0.0.1:4200/api/script/live?run=&since=0"
 
 # What is left of the work on the lines ("stages"; null while a file cannot be used): script_language, whether the script
 # was made from another book than the current one (other_book), "review" of the script (none, partial or done), whether the lines have edits
@@ -627,6 +610,9 @@ curl -X POST http://127.0.0.1:4200/api/review_script_contextual \
 
 # Check review status
 curl http://127.0.0.1:4200/api/status/review
+
+# The lines that the last review gave another speaker, each with the label before
+curl http://127.0.0.1:4200/api/script/review_changes
 ```
 
 ### Voice Management
@@ -653,7 +639,35 @@ curl -X PUT http://127.0.0.1:4200/api/clone_voices/voice_id_here \
   -d '{"name": "Aunt May", "sample_text": "Good day."}'
 curl -X DELETE http://127.0.0.1:4200/api/clone_voices/voice_id_here
 
-# The Fix button of a persona voice whose best take did not match its text: choose the take (its index in
+# Write how each speaker should sound and what the sample says, with the LLM only. Speakers that have a description keep
+# it unless "again" is true; "speakers" names some, empty: all
+curl -X POST http://127.0.0.1:4200/api/voices/describe \
+  -H "Content-Type: application/json" \
+  -d '{"again": false, "speakers": []}'
+
+# Your own texts for a speaker
+curl -X PUT http://127.0.0.1:4200/api/voices/NARRATOR/description \
+  -H "Content-Type: application/json" \
+  -d '{"description": "A calm low voice.", "ref_text": "It was a quiet evening."}'
+
+# Make voices from the descriptions, with the voice model only. null: every speaker without a voice; a named speaker
+# that has a voice gets a version beside it ("version" in GET /api/voices)
+curl -X POST http://127.0.0.1:4200/api/voices/create \
+  -H "Content-Type: application/json" \
+  -d '{"speakers": null}'
+
+# Take that version as the voice, or drop it
+curl -X POST http://127.0.0.1:4200/api/voices/NARRATOR/version \
+  -H "Content-Type: application/json" \
+  -d '{"id": "<version id>"}'
+curl -X DELETE "http://127.0.0.1:4200/api/voices/NARRATOR/version?id=<version id>"
+
+# Keep a voice for other books
+curl -X POST http://127.0.0.1:4200/api/voices/NARRATOR/keep \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Calm narrator"}'
+
+# For a voice whose best take was heard differently from its text: choose the take (its index in
 # "ref_check" of the voice) and its text, "script" or "heard". "ref_audio" is that of the same "ref_check"
 curl -X POST http://127.0.0.1:4200/api/voices/<speaker>/ref_check \
   -H "Content-Type: application/json" \
@@ -661,9 +675,9 @@ curl -X POST http://127.0.0.1:4200/api/voices/<speaker>/ref_check \
 ```
 
 ### Chunk Management
-Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is fixed in the Editor or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; a new script or a review makes new lines, so differences that are left must be approved again. Scripts, reviews, personas and voice previews do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
+Rendering, merging and exporting, partial previews included, need a clean text check: every place where the lines do not have the words of the book is corrected in its line or approved with a note. Until then they answer 409, and `discrepancies` in the reply holds the first five. An approval ends when one of its lines changes, for moved text also when it moves on or a line beside it changes (undoing the change brings it back), and when the book changes; a new script or a review makes new lines, so differences that are left must be approved again. Scripts, reviews and voices do not wait for the check. An export whose lines change while it is starting stops and asks to be started again.
 
-The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the Editor was opened). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker or **Speaker is fine** clears a line; a retry (`only_failed` of `/api/generate_script`) asks the LLM again for those that are left.
+The parts of a script chunk that the LLM could not script keep their text as NARRATOR lines (`fallback_rows` in the text check; `fallback_lines` is their number, also before the script was divided into lines). Batch renders skip these lines (`skipped_fallback` in the reply), and rendering one of them, or a final merge or export, answers 409. A character as speaker, or `speaker_ok`, clears a line; a retry (`only_failed` of `/api/generate_script`) asks the LLM again for those that are left.
 
 Rendering lines whose speaker has no voice, or one that nothing renders, answers 409 before anything is rendered, and `route_errors` in the reply gives the reason for each such speaker. A line that fails later, for example because the Drama 3 server is not running, gets the status `error` and the reason in `error`.
 
@@ -683,6 +697,11 @@ curl http://127.0.0.1:4200/api/text_check
 curl -X POST http://127.0.0.1:4200/api/text_check/approve \
   -H "Content-Type: application/json" \
   -d '{"ids": ["<id>"], "note": "typo in the book"}'
+
+# Correct the line of one difference by the book
+curl -X POST http://127.0.0.1:4200/api/text_check/put_back \
+  -H "Content-Type: application/json" \
+  -d '{"id": "<id>"}'
 
 # Get all chunks. check_blocks: whether the check of a rendered line's clip keeps it out of a final (never while
 # tts.check_clips is off)
@@ -769,7 +788,7 @@ curl -X POST http://127.0.0.1:4200/api/chunks/<uid>/confirm_hearing \
 ```
 
 ### Projects
-A saved project holds the book, script, voices, rendered clips, exports and settings. Generate Script, the reviews, Generate Personas (not with `discovery_only` or `compile_only`, which design no voices), Convert to multi-voice, Open and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, a damaged `exports/exports.json` only the exports, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them, and `left_out` of the reply names them.
+A saved project holds the book, script, voices, rendered clips, exports and settings. A new script, the reviews, new descriptions of voices, a new voice for a speaker, persona generation (not with `discovery_only` or `compile_only`, which design no voices), the change to a multi-voice book, opening a project and uploading another book first save the working project as an `auto-...` revision (the 10 newest are kept). While a script or review run is going on, the lines and clips cannot be changed (409), since the run replaces them. While `config.json` or `voice_config.json` is damaged, everything that needs it is refused (409) and the file is left as it is: open a saved project, or fix the file. A damaged `text_check.json` stops only the text check, rendering and export, a damaged `exports/exports.json` only the exports, and a damaged `persona_lines.json` or `persona_progress.json` only persona generation; a project is saved without them, and `left_out` of the reply names them.
 
 ```bash
 # List saved projects
@@ -792,6 +811,8 @@ curl -OJ http://127.0.0.1:4200/api/script/export
 ```
 
 ### Persona Generation
+Descriptions and voices in one run, for scripts of your own. The page uses `/api/voices/describe` and `/api/voices/create` instead.
+
 ```bash
 # Generate personas (LLM + VoiceDesign, assigns clone voices automatically)
 curl -X POST http://127.0.0.1:4200/api/generate_personas
@@ -827,8 +848,13 @@ curl http://127.0.0.1:4200/api/status/persona
 curl -X POST http://127.0.0.1:4200/api/jobs/job_id_here/cancel
 ```
 
-### Voice Designer
+### Designed Voices
 ```bash
+# The same as a job: its outputs are the reply of the preview
+curl -X POST http://127.0.0.1:4200/api/voice_design/sample \
+  -H "Content-Type: application/json" \
+  -d '{"description": "A warm, deep male voice", "sample_text": "Hello world."}'
+
 # Preview a voice from text description
 curl -X POST http://127.0.0.1:4200/api/voice_design/preview \
   -H "Content-Type: application/json" \
@@ -836,7 +862,7 @@ curl -X POST http://127.0.0.1:4200/api/voice_design/preview \
 
 # Save a preview as a designed voice (preview_file: the file name in the preview's audio_url;
 # or copy_of: the id of a designed voice to copy)
-# (422 with the reason for a preview that clone voices cannot use, as for an upload or a voice in the Voices tab)
+# (422 with the reason for a preview that clone voices cannot use, as for an upload or a voice of the book)
 curl -X POST http://127.0.0.1:4200/api/voice_design/save \
   -H "Content-Type: application/json" \
   -d '{"name": "warm_narrator", "description": "A warm, deep male voice", "sample_text": "Hello world.", "preview_file": "preview_file_here.wav"}'
@@ -863,8 +889,17 @@ The endpoints of features that are not available in this release (`/api/lora/*`,
 curl http://127.0.0.1:4200/api/audiobook --output audiobook.mp3
 
 # All finals and previews: path, date, length, whether each is "current" (only a current final can be downloaded) and
-# why not ("outdated")
+# why not ("outdated"), and its copy in the audiobook folder
 curl http://127.0.0.1:4200/api/exports
+
+# One of them, also an outdated one, under the name of its copy: final or preview, and mp3, m4b or audacity
+curl -OJ http://127.0.0.1:4200/api/exports/preview/m4b/download
+
+# The title, author, narrator, year and description of the M4B; what is left out keeps its value
+curl http://127.0.0.1:4200/api/project/details
+curl -X PUT http://127.0.0.1:4200/api/project/details \
+  -H "Content-Type: application/json" \
+  -d '{"title": "My Book", "author": "Name"}'
 
 # The cover picture of the M4B: set it, or remove it
 curl -X POST http://127.0.0.1:4200/api/m4b_cover -F "file=@cover.jpg"
@@ -1010,7 +1045,7 @@ Tested: **Qwen4-35B-A3B** (Unsloth UD-Q4_K_M) with llama.cpp, thinking off, as t
 - **Llama 3.1/3.2**
 - **Mistral/Mixtral**
 
-**Thinking models** (DeepSeek-R1, GLM4-air, etc.) can interfere with JSON output. If you must use one, add `<think>` to the **Banned Tokens** field in Setup to disable thinking mode.
+**Thinking models** (DeepSeek-R1, GLM4-air, etc.) can interfere with JSON output. If you must use one, add `<think>` to **Banned words** in **Settings**, **Script** to turn it off.
 
 ## Troubleshooting
 
@@ -1025,18 +1060,18 @@ Tested: **Qwen4-35B-A3B** (Unsloth UD-Q4_K_M) with llama.cpp, thinking off, as t
 - If you hit rate limits, create a free [Hugging Face account](https://huggingface.co/join) and set `HF_TOKEN` to your access token
 - Downloads resume automatically if interrupted — just restart the app
 
-### TTS generation fails
-- Read the log of the render on the page, and the app's log
-- For clone voices with Drama 3, its server must run: `GET /api/readiness?features=drama3` says whether it does
+### Recording fails
+- The reason stands at the line and on the card of the work; **Show log** has more
+- For Drama 3, `GET /api/readiness?features=drama3` says whether its server works
 - Close other programs that use the GPU
-- A speaker without a usable voice is refused before the render, with the reason. For a clone voice, check the reference clip and its transcript
+- A speaker without a usable voice is refused before the recording, with the reason. For a recording of your own, check the clip and its words
 
-### Slow batch generation
-- Increase **Max Items/Batch** if VRAM allows
-- Render with **Render Pending**, not one line at a time
+### Recording is slow
+- Raise **Most lines in a group** if the GPU memory allows (Qwen voices only)
+- Record all lines together, not one at a time
 
 ### Out of memory errors
-- Reduce **Max Items/Batch**; a line that runs out of memory alone needs a shorter text or a lower **Max New Tokens**
+- Lower **Most lines in a group**; a line that runs out of memory alone needs a shorter text or a lower **Longest recording of a line**
 - Close other GPU-intensive applications
 
 ### An MP3 or M4B export fails
@@ -1044,7 +1079,7 @@ ffmpeg needs the encoders `libmp3lame` and `aac`. Conda's ffmpeg on Windows ofte
 
 ### Audio quality issues
 - Use a clear reference clip without background noise (up to 30 s for Drama 3)
-- Try different seeds for custom voices
+- Try another **Seed** for ready-made voices
 
 ### Mojibake characters in output
 - The system automatically fixes common encoding issues
@@ -1056,18 +1091,18 @@ LLM prompts are stored in plain-text files, one folder per book language (`promp
 
 - **`default_prompts.txt`** — Prompts for script generation (annotation)
 - **`review_prompts.txt`** — Prompts for script review (error correction)
-- **`persona_prompts.txt`** — Prompts for persona generation
+- **`persona_prompts.txt`** — Prompts for the descriptions of voices
 
 **How it works:**
-- **Language** in Setup (the book's language) chooses the folder. Each run's log names the file of every prompt it uses
+- The **Language of the book** chooses the folder. Each run's log names the file of every prompt it uses
 - `app/default_prompts.py`, `app/review_prompts.py` and `app/persona_prompts.py` read their respective files
 - Prompts hot-reload from disk on every request, so edits take effect immediately without restarting the app
-- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used. **Save Configuration** leaves a prompt empty when it equals the one shipped for any language, so only prompts you changed are stored. After editing a prompt file, reload the page (or click "Reset to Defaults") before you save: a prompt field that still shows the old text would be stored as your own
-- The "Reset to Defaults" button in the Web UI fetches the latest file defaults of the selected language via `/api/default_prompts`
+- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used. A prompt that equals the one shipped for any language is saved as empty, so only prompts you changed are stored
+- **Back to the default** in **Settings**, **Prompts** takes the prompt of the file again (`/api/default_prompts`)
 
 **To customize prompts:**
-1. **Temporary (per-session):** Edit generation prompts directly in the Setup tab's Prompt Customization section
-2. **Permanent (all sessions):** Edit the files in `prompts/<language>/` directly — changes are picked up on the next request
+1. **For your settings:** Edit them in **Settings**, **Prompts**
+2. **For everyone who uses this folder:** Edit the files in `prompts/<language>/` — changes are picked up on the next request
 
 ## Project Structure
 
@@ -1076,6 +1111,9 @@ knyholos-audiobook/
 ├── app/
 │   ├── app.py                     # FastAPI server
 │   ├── jobs.py                    # The background jobs: what runs, what may run beside it, how each one ended
+│   ├── activity.py                # What happened, for the log of the page
+│   ├── model_manager.py           # Which models a job opens and closes
+│   ├── local_models.py            # The servers of the models: their files, commands, start and stop
 │   ├── paths.py                   # The data root and the config file
 │   ├── config_store.py            # What this release offers; every setting with its default; reads, checks and writes config.json
 │   ├── utils.py                   # Shared utilities (atomic JSON writes, LLM requests)
@@ -1085,12 +1123,16 @@ knyholos-audiobook/
 │   ├── script_check.py            # Word-for-word checks of LLM replies
 │   ├── failed_parts.py            # The parts of a script that the LLM could not script, for their retry
 │   ├── script_stages.py           # What a script and its review were made from
+│   ├── script_live.py             # The script while it is made
 │   ├── review_script.py           # LLM script review (second pass)
+│   ├── review_changes.py          # Which lines the review gave another speaker
 │   ├── text_integrity.py          # Comparison of the whole book with the lines
 │   ├── speaker_checks.py          # Checks of the speakers against the dialogue marks of the book
 │   ├── speaker_names.py           # How the names of speakers are compared
-│   ├── generate_personas.py       # LLM persona generation + VoiceDesign voice assignment
+│   ├── generate_personas.py       # Descriptions of the voices by the LLM; persona generation
 │   ├── persona_stages.py          # The lines, checkpoint and status of persona generation
+│   ├── voice_descriptions.py      # How each speaker should sound and what the sample says
+│   ├── voice_maker.py             # Voices from the descriptions
 │   ├── voice_assets.py            # Reference clips and the two voice libraries
 │   ├── ref_check.py               # Reference clip trimming; what TinyASR hears in a clip
 │   ├── default_prompts.py         # Generation prompt loader (prompts/<language>/default_prompts.txt)
@@ -1099,6 +1141,7 @@ knyholos-audiobook/
 │   ├── project.py                 # Chunk management & batch generation
 │   ├── project_store.py           # Saved projects and automatic backups
 │   ├── exports.py                 # The finished files and their list
+│   ├── audiobook_folder.py        # The folder that gets a copy of each finished file
 │   ├── routing.py                 # Which engine renders a voice, for every render, check and signature
 │   ├── render_request.py          # What an engine gets for a line
 │   ├── tts.py                     # TTS engine
@@ -1112,7 +1155,7 @@ knyholos-audiobook/
 │   ├── spoken_forms.py            # How numbers, acronyms and abbreviations are spoken
 │   ├── tinyasr.py                 # TinyASR, the speech recognition of the clip checks (CPU)
 │   ├── tinyasr_wasm/              # Its WebAssembly module, the source of that and how to build it
-│   ├── server_process.py          # Local notebook: which process a server is, and how to stop only that one
+│   ├── server_process.py          # Which process a server is, and how to stop only that one
 │   ├── stage_plan.py              # Local notebook: the stages that a choice needs, and the memory and disk of each
 │   ├── stage_runner.py            # Local notebook: runs them through the API
 │   ├── train_lora.py              # LoRA training (not available in this release)
@@ -1128,7 +1171,7 @@ knyholos-audiobook/
 │   └── requirements.txt           # Python dependencies
 ├── builtin_lora/                  # Pre-trained LoRA voice presets (not available in this release)
 ├── dataset_builder/               # Dataset builder projects (not available in this release; gitignored)
-├── designed_voices/               # Saved Voice Designer outputs (gitignored)
+├── designed_voices/               # Designed voices (gitignored)
 ├── clone_voices/                  # Uploaded reference clips (gitignored)
 ├── lora_datasets/                 # LoRA training datasets (not available in this release; gitignored)
 ├── lora_models/                   # Trained LoRA adapters (not available in this release; gitignored)
@@ -1136,7 +1179,9 @@ knyholos-audiobook/
 ├── uploads/                       # Uploaded books (gitignored)
 ├── voicelines/                    # Rendered clips (gitignored)
 ├── exports/                       # Finished audiobooks and previews (gitignored)
+├── audiobooks/                    # Their copies under the title of the book, unless you chose another folder (gitignored)
 ├── prompts/                       # LLM prompts for script generation, review and personas, per language
+├── web/                           # The source of the page (Svelte)
 ├── qualification/                 # The checks of this release and their results
 ├── knyholos_local_steps_run.ipynb # Local single-GPU notebook (Windows)
 ├── knyholos_colab_run.ipynb       # Google Colab notebook

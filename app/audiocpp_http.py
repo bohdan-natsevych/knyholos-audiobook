@@ -7,12 +7,15 @@ import urllib.request
 from jobs import stop_if_dropped
 
 
-def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, output_path, no_answer_cls=None):
+def not_reachable(server_name, url):
+    return f"{server_name} server is not reachable at {url}: open it if you run it yourself, then start the work again"
+
+
+def post_speech(url, body, timeout, lock, error_cls, server_name, output_path, no_answer_cls=None):
     """POST body to {url}/v1/audio/speech while holding lock and write the returned WAV
     to output_path (None: throw it away). A request that the server refuses (HTTP 4xx) raises
     error_cls, every other failure no_answer_cls, since it says nothing about the request: the server is
-    not reachable, too slow or busy, or has an error of its own. server_name ("Drama 3") and start_step
-    ("Step 9") name the server and the notebook step that starts it."""
+    not reachable, too slow or busy, or has an error of its own. server_name is "Drama 3" or "Voice design"."""
     no_answer_cls = no_answer_cls or error_cls
     request = urllib.request.Request(f"{url}/v1/audio/speech", method="POST",
                                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -27,8 +30,7 @@ def post_speech(url, body, timeout, lock, error_cls, server_name, start_step, ou
             refused = 400 <= e.code < 500
             raise (error_cls if refused else no_answer_cls)(f"{server_name} server returned HTTP {e.code}: {detail[:300]}") from e
         except (urllib.error.URLError, ConnectionRefusedError) as e:
-            raise no_answer_cls(
-                f"{server_name} server is not reachable at {url}: start it (notebook {start_step})") from e
+            raise no_answer_cls(not_reachable(server_name, url)) from e
         except TimeoutError as e:
             raise no_answer_cls(f"{server_name} server did not answer within {timeout} s ({url})") from e
         except OSError as e:

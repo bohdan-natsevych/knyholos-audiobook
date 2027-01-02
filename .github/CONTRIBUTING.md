@@ -60,9 +60,9 @@ Quick mode tests config, upload, scripts CRUD, voice config, chunks, status poll
 
 If your PR modifies or adds API endpoints, add corresponding tests to `test_api.py`.
 
-## The New Page
+## The Page
 
-The source of the page at `/next/` is `web/` (Svelte, TypeScript); its build in `app/static/app` is committed, so running Knyholos needs no Node.js. After a change run `npm ci`, `npm run check`, `npm test` and `npm run build` in `web/`, and commit the build with its source: a unit test compares them. `npm run e2e` runs the built page against the app.
+The source of the page is `web/` (Svelte, TypeScript); its build in `app/static/app` is committed, so running Knyholos needs no Node.js. After a change run `npm ci`, `npm run check`, `npm test` and `npm run build` in `web/`, and commit the build with its source: a unit test compares them. `npm run e2e` runs the built page against the app, on Windows in the installed Edge and elsewhere in Chromium.
 
 ## Getting Started
 

@@ -26,8 +26,8 @@ body:
       label: Steps to reproduce
       description: How can we reproduce this?
       placeholder: |
-        1. Go to the Editor tab
-        2. Click "Render Pending"
+        1. Go to Recording
+        2. Press "Start recording"
         3. See the error in the log on the page
     validations:
       required: true

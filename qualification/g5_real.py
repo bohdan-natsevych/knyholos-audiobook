@@ -6,7 +6,7 @@ clips. The results go to WORK/g5_real.json.
   <python> -B qualification/g5_recovery.py --real WORK --books DIR --kernel PYTHON --models DIR
 
 DIR has the finished data roots as DIR/book<n>/knyholos; they are only read. PYTHON is that of the notebook's kernel,
-whose Step 9 helper starts the Drama 3 server."""
+whose start_tts() starts the Drama 3 server."""
 import argparse
 import json
 import os

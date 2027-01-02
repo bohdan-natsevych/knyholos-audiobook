@@ -506,7 +506,7 @@ class Runner:
             print(f"{state['narrator']} keeps the voice that it has, which is not the one of the choice.")
         if choice["narration"] == "multi" and choice["review"] != "none" and "review" not in names and state["review"] != "done":
             print("The script has no complete review, but a review would drop the edits and clips of the lines: "
-                  "Step 5 reviews it if you want that.")
+                  "\"Check the speakers\" on Script does it if you want that.")
 
     def _require_details(self, choice, stages):
         """Stop when the choice lacks something that one of the stages needs."""

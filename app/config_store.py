@@ -144,7 +144,7 @@ class TTSConfig(_Settings):
     clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_only"
     max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
     # CLAUDE CODE: The Drama 3 server's characters per generation pass (its text_chunk_size request option;
-    # the notebook's start_tts() sets 300); chunks are built so each line's input, direction included, fits
+    # local_models.py sets 300); chunks are built so each line's input, direction included, fits
     # one pass. Applies when chunks are rebuilt. Longer input is rendered in several passes: in example1.txt,
     # lines over 350 characters failed their clip check 8-11% of the time, against about 2% up to 300.
     drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)

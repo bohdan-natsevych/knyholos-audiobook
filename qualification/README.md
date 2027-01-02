@@ -7,7 +7,7 @@ Checks that the app does what this release says, on one PC. Results: [results/RE
 | `books/`, `expected/` | the test books and, for books 1 and 2, the words and speakers that a script must have |
 | `choices/`, `steps/`, `voices/` | what to make per book, the steps that read it (`choice.py` runs it), two supplied reference clips |
 | `harness.py`, `fake_hearing/` | apps on scratch data roots with fake model servers |
-| `notebook_run.py` | runs the cells of the local notebook on a copy of the committed tree |
+| `notebook_run.py` | runs the cells of the local notebook (Steps 1 to 4) and the stages of a choice on a copy of the committed tree |
 | `compare.py`, `correct_speakers.py` | the lines against the expected file; the corrections as a person makes them |
 | `make_books.py`, `test_*.py` | how the books were made; unit tests of the tools |
 

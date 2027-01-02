@@ -2888,7 +2888,7 @@ def test_unreachable_drama3_fails_the_line():
                 assert_status(post("/api/config", json={"models": {"speech": "self"}, "tts": {"drama3_url": url}}), 200)
                 job = ended_job(post(line_url(0, "/generate"), json=with_voices()), "failed")
             line = get("/api/chunks").json()[0]
-            if line["status"] != "error" or "start it" not in line["error"] or job["outputs"]["failed"] != 1:
+            if line["status"] != "error" or "start the work again" not in line["error"] or job["outputs"]["failed"] != 1:
                 raise TestFailure(f"The line does not say why it failed: {line}")
         finally:
             assert_status(post("/api/config", json=old), 200)

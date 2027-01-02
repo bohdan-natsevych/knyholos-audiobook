@@ -6966,7 +6966,7 @@ class Drama3ClientTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}", "drama-3")
-        with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 9"):
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*start the work again"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
 
     def test_slow_server_is_a_drama3_error(self):
@@ -7054,7 +7054,7 @@ class VoiceDesignClientTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         client = audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design")
-        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 7"):
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*start the work again"):
             client.design("Male.", "Текст.", "Russian", 1, self.out)
 
     def test_check_passes_when_the_server_answers(self):
@@ -7064,7 +7064,7 @@ class VoiceDesignClientTests(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 7"):
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*start the work again"):
             audiocpp_design.DesignClient(f"http://127.0.0.1:{port}", "voice-design").check()
 
     def test_reply_that_is_not_audio_is_an_error(self):
@@ -10452,8 +10452,8 @@ class RoutingTests(unittest.TestCase):
                     self.renders(pm, [0])[name]()
                 chunk = pm.load_chunks()[0]
                 self.assertEqual(chunk["status"], "error")
-                self.assertIn("start it", chunk["error"])
-                self.assertIn("start it", log.getvalue())
+                self.assertIn("start the work again", chunk["error"])
+                self.assertIn("start the work again", log.getvalue())
                 os.remove(pm.chunks_path)
 
     def test_engine_renders_each_line_by_its_route(self):
@@ -26432,9 +26432,9 @@ class NotebookTests(unittest.TestCase):
     def test_saving_the_settings_shows_them_first_and_waits_for_no_task(self):
         config_store.save(self.config_path, {"language": "English", "llm": {"api_key": "secret", "model_name": "mine"},
                                              "tts": {"pause_same_speaker_ms": 9, "clone_engine": "qwen"}})
-        self.running = "persona"
-        with self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Knyholos"):
-            self.call("save_settings")
+        for self.running in ("persona", "voices"):
+            with self.subTest(self.running), self.assertRaisesRegex(RuntimeError, "Nothing was saved: a task runs in Knyholos"):
+                self.call("save_settings")
         self.assertEqual(self.posted, [])
         self.running = None
         text = self.call("save_settings")
@@ -26733,7 +26733,7 @@ class NotebookTests(unittest.TestCase):
                 (["app models"], None, False, ["runtime", "unload"], False),
                 (["app models"], None, True, ["runtime", "unload"], True),
                 (["app models"], "bfloat16", False, ["runtime"], False),        # the stage uses this model
-                (["drama3"], None, False, ["runtime", "unload"], False),        # Step 9
+                (["drama3"], None, False, ["runtime", "unload"], False),        # a render
                 (["drama3"], "bfloat16", False, ["runtime"], True),             # the lines can have voices of both
                 ([], None, False, [], False)):
             with self.subTest(gpu=gpu, precision=precision, busy=busy):
@@ -26791,24 +26791,34 @@ class NotebookTests(unittest.TestCase):
             "tts": {"clone_engine": "drama3", "voice_design_url": "http://127.0.0.1:8036", "drama3_url": "http://127.0.0.1:8035"}}))
         self.assertIn("STOPPED: There is no choice to plan.", self.call("run_choice", None))
 
-    def test_the_voice_design_step_leaves_the_gpu_to_its_server(self):
-        [step] = [source for source in self.code if source.startswith("start_app()\nstop_tts()")]
+    def test_the_last_step_of_the_local_notebook_starts_no_server(self):
+        """Knyholos opens and closes the models itself."""
+        steps = {title[1]: self.cells[i + 1] for i, cell in enumerate(self.cells)
+                 if (title := re.match(r"## Step (\d+)\.", "".join(cell["source"])))}
+        self.assertEqual(list(steps), ["1", "2", "3", "4"])
         called = []
-        self.nb.update({name: lambda *args, name=name: called.append(name) for name in (
-            "start_app", "stop_tts", "stop_llm", "start_llm", "start_designer", "watch_task")})
-        exec(step, self.nb)
-        self.assertEqual(called, ["start_app", "stop_tts", "stop_llm", "start_designer", "watch_task"])
 
-    def test_the_step_that_makes_the_voices_waits_after_they_were_only_described(self):
-        ended = {"state": "succeeded", "error": None, "outputs": {}, "logs": []}
-        for stage, says_go_on in (("compiled", False), ("designed", True)):
-            polls = [{**ended, "running": False, "job_id": "described"}, {**ended, "running": True, "job_id": "voices"}]
-            self.nb["http_json"] = lambda url, *args, **kwargs: {"stage": stage} if url.endswith("/api/personas/status") else polls.pop(0)
-            with self.subTest(stage), mock.patch.object(self.nb["stage_runner"].Runner, "follow", return_value=ended):
-                text = self.call("watch_task", "persona", "Generate Personas", "Step 8")
-                self.assertEqual("stop this cell and go to Step 8" in text, says_go_on, text)
-                self.assertIn("Waiting for you to click Generate Personas", text)
-                self.assertTrue(text.endswith("Go to Step 8.\n"), text)
+        def noted(name):
+            return lambda *args, **kwargs: called.append(name)
+        self.nb.update({name: noted(name) for name in (
+            "start_app", "save_settings", "app_ready", "start_process", "start_llm", "start_tts", "start_designer", "stop_process")})
+        exec("".join(steps["4"]["source"]), self.nb)
+        self.assertEqual(called, ["app_ready"])
+
+    def test_the_files_of_the_three_models_are_downloaded_together(self):
+        got, rooms = [], []
+        self.nb.update(get_download=got.append, require_room=lambda stage, warn=False: rooms.append(stage["downloads"]))
+        self.files(f"llama.cpp/{local_models.LLAMA_CPP_BUILD}/llama-server.exe", f"Drama-3-GGUF/{local_models.DRAMA3_FILE}")
+        half = os.path.join(self.root, "models", "gguf", local_models.LLM_FILES[0] + ".part")
+        os.makedirs(os.path.dirname(half), exist_ok=True)
+        with open(half, "wb") as f:
+            f.truncate(10 * 10 ** 9)
+        text = self.call("download_models")
+        self.assertEqual((got, rooms), (["llm", "audio.cpp", "design"], [["llm", "audio.cpp", "design"]]))
+        self.assertIn("The three models: 30.3 GB to download (llm 25.2 GB, audio.cpp 0.9 GB, design 4.2 GB).", text)
+        self.nb["downloaded"] = lambda name: True
+        self.assertEqual(self.call("download_models"), "The three models are downloaded already.\n")
+        self.assertEqual(len(got), 3)
 
     def test_a_pc_with_little_memory_gets_one_warning(self):
         for ram, warnings in ((31.8, 1), (47.9, 0)):
@@ -26820,6 +26830,26 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(text.count("WARNING"), warnings, text)
             self.assertEqual("took up to 37.7 GB of RAM here" in text and "With 32 GB" in text, bool(warnings))
             self.assertTrue(text.endswith("Installed         : yes\n"), text)
+
+
+class CloudNotebookTests(unittest.TestCase):
+    """The notebooks for Colab and Kaggle, whose cells open the models."""
+
+    def test_they_open_the_models_themselves(self):
+        for name, sources in (("colab", ("qwen4", "ollama", "cloud")), ("kaggle", ("qwen4", "cloud"))):
+            with open(os.path.join(paths.REPO_DIR, f"knyholos_{name}_run.ipynb"), encoding="utf-8") as f:
+                code = ["".join(cell["source"]) for cell in json.load(f)["cells"] if cell["cell_type"] == "code"]
+            [function] = [node for node in ast.parse(code[0]).body
+                          if isinstance(node, ast.FunctionDef) and node.name == "notebook_settings"]
+            for source in sources:
+                with self.subTest(name, source=source):
+                    nb = {"LLM_SOURCE": source, "LLM_NAME": "m", "OLLAMA_MODEL": "o", "OLLAMA_GUIDE_CHARS": 50000, "LLM_PARALLEL": 2,
+                          "DRAMA3_TEXT_CHUNK_SIZE": 300,
+                          **dict.fromkeys(("LLM_URL", "DRAMA3_URL", "DESIGN_URL"), "http://127.0.0.1:1")}
+                    exec(compile(ast.Module([function], []), name, "exec"), nb)
+                    saved = config_store.AppConfig.model_validate(nb["notebook_settings"]()).models
+                    self.assertEqual((saved.text, saved.voice, saved.speech),
+                                     ("online" if source == "cloud" else "self", "self", "self"))
 
 
 class ReviewChangesTests(unittest.TestCase):
@@ -26968,6 +26998,10 @@ class PageBuildTests(ProjectAppCase):
             if name.endswith(".py") and not name.startswith("test_"):
                 with self.subTest(name), open(os.path.join(paths.APP_DIR, name), encoding="utf-8") as f:
                     self.assertEqual([text for text in old.findall(f.read())], [])
+        for name in ("knyholos_local_steps_run.ipynb", "knyholos_colab_run.ipynb", "knyholos_kaggle_run.ipynb", "README.md",
+                     "README_UA.md", "TODO.md", ".github/CONTRIBUTING.md", ".github/ISSUE_TEMPLATE/bug_report.yml"):
+            with self.subTest(name), open(os.path.join(paths.REPO_DIR, name), encoding="utf-8") as f:
+                self.assertEqual(old.findall(f.read()), [])
 
 
 if __name__ == "__main__":
