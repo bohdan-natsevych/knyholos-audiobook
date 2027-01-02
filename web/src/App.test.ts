@@ -115,11 +115,11 @@ describe('the frame', () => {
 
   it('names the settings and files that cannot be used, and puts waiting answers in', async () => {
     const api = open({
-      'GET /api/config': new Refused(409, { detail: 'x', problems: ['tts.check_retry_passes: 99', 'generation.temperature: 5'], config: {}, current_file: 'a', source_id: 'abc', uploaded_sha256: null }),
+      'GET /api/config': new Refused(409, { detail: 'x', problems: ['tts.check_retry_passes: Input should be less than or equal to 3 (value: 99)', 'generation.temperature: Input should be less than or equal to 2 (value: 5)'], config: {}, current_file: 'a', source_id: 'abc', uploaded_sha256: null }),
       'GET /api/project/status': status({ error: 'The voices file is damaged.', waiting_answers: 'kept' }),
       'POST /api/generate_script': { status: 'started', job_id: 'j' },
     })
-    await screen.findByText('2 settings cannot be used: tts.check_retry_passes: 99; generation.temperature: 5')
+    await screen.findByText('2 settings cannot be used: “Times to record a failed line again” is 99, “Temperature” is 5.')
     expect(screen.getByRole('button', { name: 'Open Settings' })).toBeDefined()
     expect(screen.getByRole('button', { name: 'Show saved versions' })).toBeDefined()
     await screen.findByText('The answers for the missing speakers are not in the lines yet.')
@@ -145,13 +145,10 @@ describe('the frame', () => {
     await expect.poll(() => link('Script').getAttribute('aria-current')).toBe('step')
   })
 
-  it('says how many speakers have a voice, and offers the old page', async () => {
+  it('says how many speakers have a voice', async () => {
     open({}, '#/recording')
     await screen.findByRole('heading', { name: 'Recording needs the voices' })
     await screen.findByText('0 of 2 speakers have a voice.')
     expect(screen.getByRole('button', { name: 'Go to Voices' })).toBeDefined()
-    await fireEvent.click(link('Settings'))
-    await screen.findByText('This screen is not built yet.')
-    expect(screen.getByRole('link', { name: 'Open the old page' }).getAttribute('href')).toBe('/')
   })
 })

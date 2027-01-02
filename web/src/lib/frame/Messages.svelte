@@ -3,6 +3,7 @@
   import { count } from '../logic/numbers'
   import { progressNote, screenOf, waits } from '../logic/work'
   import { SCREEN_NAMES } from '../logic/steps'
+  import { problemOf, problemText, settingOf } from '../settings/values'
   import { connection } from '../state/connection.svelte'
   import { jobs } from '../state/jobs.svelte'
   import { notices } from '../state/notices.svelte'
@@ -56,8 +57,8 @@
     {/if}
     {#if problems.length}
       <Notice
-        text="{count(problems.length, 'setting')} cannot be used: {problems.join('; ')}"
-        buttons={[{ text: 'Open Settings', press: () => route.go('settings') }]}
+        text="{count(problems.length, 'setting')} cannot be used: {problems.map(problemText).join(', ')}."
+        buttons={[{ text: 'Open Settings', press: () => route.go('settings', settingOf(problemOf(problems[0]!).key)?.section) }]}
       />
     {/if}
     {#if status.error}<Notice text={status.error} buttons={[versions]} />{/if}

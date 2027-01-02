@@ -17,10 +17,10 @@
   import Question from './lib/ui/Question.svelte'
   import Book from './screens/book/Book.svelte'
   import Audiobook from './screens/audiobook/Audiobook.svelte'
-  import OldPage from './screens/OldPage.svelte'
   import Recording from './screens/recording/Recording.svelte'
   import SavedVoices from './screens/saved-voices/SavedVoices.svelte'
   import Script from './screens/script/Script.svelte'
+  import Settings from './screens/settings/Settings.svelte'
   import Voices from './screens/voices/Voices.svelte'
 
   const f = $derived(facts())
@@ -76,7 +76,7 @@
           />
         {:else}<Audiobook />{/if}
       {:else}
-        <OldPage />
+        <Settings />
       {/if}
     </div>
     <LogPanel />

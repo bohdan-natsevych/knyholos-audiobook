@@ -1,13 +1,11 @@
 <!-- The finished files and previews, and the folder that they are put into. -->
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { send } from '../../lib/api/client'
   import { clipUrl } from '../../lib/logic/clips'
   import { FILE_OF, fileSize, fileTime } from '../../lib/logic/finals'
   import { count, num, when } from '../../lib/logic/numbers'
   import { files } from '../../lib/state/files.svelte'
   import { jobs } from '../../lib/state/jobs.svelte'
-  import { notices } from '../../lib/state/notices.svelte'
   import { player } from '../../lib/state/player.svelte'
   import { questions } from '../../lib/state/questions.svelte'
   import { settings } from '../../lib/state/settings.svelte'
@@ -35,14 +33,6 @@
     if (await settings.save({ files: { audiobook_folder: chosen } }, asked)) await files.refresh().catch(() => {})
   }
 
-  async function openFolder() {
-    try {
-      await send('POST', '/api/files/open_folder')
-    } catch (error) {
-      notices.failed(error)
-    }
-  }
-
   // The sound of a file that is gone stops.
   $effect(() => {
     const listed = files.list.map(file => clipUrl(file.entry.path))
@@ -60,7 +50,7 @@
       <Button kind="link" onclick={changeFolder}>Change</Button>
     {/if}
     <span class="space"></span>
-    {#if files.reply?.can_open_folder}<Button icon="folder" onclick={openFolder}>Open folder</Button>{/if}
+    {#if files.reply?.can_open_folder}<Button icon="folder" onclick={() => files.openFolder()}>Open folder</Button>{/if}
   </div>
   {#each files.list as { role, kind, entry } (role + kind)}
     <div class="file" data-file>

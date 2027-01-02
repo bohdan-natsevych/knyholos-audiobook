@@ -1,6 +1,7 @@
 // The exported files.
-import { get } from '../api/client'
+import { get, send } from '../api/client'
 import type { ExportEntry, ExportKind, ExportsReply } from '../api/types'
+import { notices } from './notices.svelte'
 import { schedule, working } from './schedule'
 
 export interface Listed {
@@ -30,6 +31,14 @@ class Files {
 
   async refresh(): Promise<void> {
     this.reply = await get<ExportsReply>('/api/exports')
+  }
+
+  async openFolder(): Promise<void> {
+    try {
+      await send('POST', '/api/files/open_folder')
+    } catch (error) {
+      notices.failed(error)
+    }
   }
 }
 

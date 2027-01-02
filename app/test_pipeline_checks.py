@@ -26954,6 +26954,29 @@ class PageBuildTests(ProjectAppCase):
                         self.assertNotRegex(f.read(), r"""(?:src|href)=["']https?:|url\(["']?https?:|@import""")
         self.assertGreaterEqual(read, 2)
 
+    def listed_settings(self):
+        """{key: the source of the setting behind it} of web/src/lib/settings/list.ts."""
+        with open(os.path.join(self.WEB, "src", "lib", "settings", "list.ts"), encoding="utf-8") as f:
+            _, *parts = re.split(r"\bkey: '([\w.]+)'", f.read())
+        self.assertEqual(len(set(parts[::2])), len(parts[::2]))
+        return dict(zip(parts[::2], parts[1::2]))
+
+    def test_every_setting_is_on_the_page(self):
+        """All but the mode of the speech, which has one value, and the address of a mode that there is not."""
+        config = config_store.AppConfig().model_dump()
+        known = [f"{section}.{name}" if isinstance(value, dict) else section
+                 for section, value in config.items() for name in (value if isinstance(value, dict) else [None])]
+        self.assertEqual(sorted(self.listed_settings()), sorted(set(known) - {"tts.mode", "tts.url"}))
+
+    def test_the_page_tells_the_limits_of_the_settings(self):
+        limits, told = config_store.limits(), 0
+        for key, words in self.listed_settings().items():
+            if key in limits and (found := re.search(r"help: '(-?\d+) to (-?\d+)\b", words)):
+                told += 1
+                with self.subTest(key):
+                    self.assertEqual(limits[key], {"min": int(found[1]), "max": int(found[2])})
+        self.assertGreater(told, 10)
+
     def test_the_page_is_served(self):
         reply = self.request("GET", "/next/")
         self.assertEqual((reply.status_code, reply.headers["cache-control"]), (200, "no-cache, no-store, must-revalidate"))

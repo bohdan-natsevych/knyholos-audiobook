@@ -164,6 +164,7 @@ export interface Capabilities {
   voice_types: string[]
   tts_modes: string[]
   preset_voices: string[]
+  limits: Record<string, { min?: number; max?: number }> // of the numbers in the settings, by "section.name"
 }
 
 // GET /api/project/status
