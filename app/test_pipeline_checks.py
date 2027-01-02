@@ -10526,9 +10526,16 @@ class RoutingTests(unittest.TestCase):
                         saves[0].start()
                         saves[0].join(0.3)
                     return config
-                with mock.patch.object(project, "TTSEngine", Engine), mock.patch.object(pm, "_load_config", load_config):
+
+                def taken(take=pm.engine_and_settings):
+                    """The engine; the save that waited for it has ended before the render goes on."""
+                    engine = take()
+                    saves[0].join(5)
+                    return engine
+                with mock.patch.object(project, "TTSEngine", Engine), mock.patch.object(pm, "_load_config", load_config), \
+                        mock.patch.object(pm, "engine_and_settings", taken):
                     self.renders(pm, [0])[name]()
-                saves[0].join(5)
+                self.assertFalse(saves[0].is_alive())
                 chunk = pm.load_chunks()[0]
                 self.assertEqual(([c["tts"]["clone_engine"] for c in used], chunk["status"], chunk["audio_path"]),
                                  (["drama3"] if name == "line" else [], "pending", None))
