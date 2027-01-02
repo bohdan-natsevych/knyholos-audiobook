@@ -741,6 +741,7 @@ BY_DESIGN = {       # requests that are about the project that is open, whicheve
     "POST /api/voice_design/preview": "the library", "POST /api/voice_design/save": "the library",
     "PUT /api/voice_design/{voice_id}": "the library", "DELETE /api/voice_design/{voice_id}": "the library",
     "POST /api/clone_voices/upload": "the library", "DELETE /api/clone_voices/{voice_id}": "the library",
+    "PUT /api/clone_voices/{voice_id}": "the library",
     "POST /api/unload": "the models", "POST /api/models/{model_id}/close": "the models",
     "POST /api/voices/describe": "the descriptions, after a backup when they are replaced",
     "PUT /api/voices/{speaker}/description": "the texts of a speaker of the open project",
@@ -798,6 +799,7 @@ def stale_tab(check, fakes, work):
         "DELETE /api/chunks/{uid}/confirm_hearing": (f"/api/chunks/{code}/confirm_hearing", seen, "line_gone"),
         "POST /api/chunks/accept": ("/api/chunks/accept", {"takes": {code: {"take": checked["clip_version"], "state": "failed"}},
                                                            "note": "fine"}, "line_gone"),
+        "DELETE /api/chunks/{uid}/accept": (f"/api/chunks/{code}/accept", {"take": checked["clip_version"]}, "line_gone"),
         "POST /api/chunks/restore": ("/api/chunks/restore", {"chunk": deleted["deleted"], "after_uid": deleted["after_uid"],
                                                              "before_uid": deleted["before_uid"]}, "line_gone"),
         "POST /api/speakers/relabel": ("/api/speakers/relabel", {

@@ -435,7 +435,8 @@ def stage(name, book, check, fakes, work):
     check("its lines are new and have no clip", (statuses(app), bool(orphans)), (Counter(pending=len(app.lines())), True))
     app.render()
 
-    # Cancel
+    # Cancel. A speaker check names the backup that it took in state.json when it begins.
+    noted = ["state.json"] if name == "review" else []
     before, fakes.mark = good(app), "Third."
     with held_at(fakes, "llm", skip=units - 2) as (arrived, go):
         job_id = start()
@@ -444,7 +445,7 @@ def stage(name, book, check, fakes, work):
         cancel(app, job_id)
         job = app.wait(job_id)
     check("cancel: the job is cancelled", job["state"], "cancelled")
-    check("cancel: files of the script, the lines, the voices and the clips that changed", changed(before, good(app))[:5], [])
+    check("cancel: files of the script, the lines, the voices and the clips that changed", changed(before, good(app))[:5], noted)
     end_check(check, "cancel", app, orphans)
 
     # Kill and resume. The checkpoint of the cancelled run has its mark: another one, to see whose answers are used.
@@ -456,7 +457,7 @@ def stage(name, book, check, fakes, work):
         app.kill()
     check("kill: the checkpoint is there with the work of the answered requests", saved() > 0, True)
     app.start()
-    check("kill: no job after the start, and nothing changed", (active_jobs(app), changed(before, good(app))[:5]), ([], []))
+    check("kill: no job after the start, and nothing else changed", (active_jobs(app), changed(before, good(app))[:5]), ([], noted))
     job, asked = run("Fourth.")
     check(f"resume: it succeeds, asks only for the 2 of {units} requests that were not answered, and writes the directions",
           (job["state"], asked, marks(app)), ("succeeded", 2, {"Fourth."}))
@@ -474,7 +475,7 @@ def stage(name, book, check, fakes, work):
             job = app.wait(job_id)
     check("long delay: the moment (the job failed and names chunks.json in use)",
           (job["state"], "chunks.json is in use" in "".join(job["logs"])), ("failed", True))
-    check("long delay: files of the script, the lines, the voices and the clips that changed", changed(before, good(app))[:5], [])
+    check("long delay: files of the script, the lines, the voices and the clips that changed", changed(before, good(app))[:5], noted)
     job, asked = run("Fifth.")
     check("long delay: the next run writes the script from its checkpoint, without the LLM",
           (job["state"], asked, marks(app)), ("succeeded", 0, {"Fifth."}))
@@ -611,9 +612,8 @@ def render(book, check, fakes, work):
           (job["state"], done == out["done"], done >= 3, statuses(app)["pending"]), ("cancelled", True, True, total - done))
     end_check(check, "cancel", app)
 
-    # Cancel of a fast batch, as "Record the rest" makes it: the group of lines that the engine has (tts.sub_batch_max_items) is
-    # rendered to its end, and no other is made.
-    group, since = app.get("/api/config")["tts"]["sub_batch_max_items"] or 16, len(fakes.asked)
+    # Cancel of a fast batch, as "Record the rest" makes it: Drama 3 renders the line in hand to its end, and no other is made.
+    since = len(fakes.asked)
     with held_at(fakes, "drama3", skip=2) as (arrived, go):
         job_id, asked = batch(app, pending(app), fast=True)
         held(check, "cancel of a fast batch", arrived, app, job_id)
@@ -621,27 +621,25 @@ def render(book, check, fakes, work):
         go.set()
         job = app.wait(job_id)
     out = counts(check, "cancel of a fast batch", job, asked)
-    check(f"cancel of a fast batch: cancelled; the {group} lines of the running group are done, the others stay pending",
+    check("cancel of a fast batch: cancelled; the line in hand is done too, the others stay pending",
           (job["state"], outcome(out), len(sent(fakes, "drama3", since)), statuses(app)["pending"]),
-          ("cancelled", {"done": group, "cancelled": len(asked) - group}, group, len(asked) - group))
+          ("cancelled", {"done": 3, "cancelled": len(asked) - 3}, 3, len(asked) - 3))
     end_check(check, "cancel of a fast batch", app)
 
-    # Kill in a fast batch, in the middle of a call of the engine
-    def killed(what, asked, skip, hit):
+    # Kill in a fast batch, in the middle of a call of the engine: Drama 3 renders line by line, and each is recorded at once.
+    def killed(what, asked, skip):
         with held_at(fakes, "drama3", skip=skip) as (arrived, go):
             job_id, _ = batch(app, asked, fast=True)
             held(check, what, arrived, app, job_id)
-            if skip:
-                until("the clips of the call", lambda: len(clips(app) - named(app)) >= 1 or statuses(app)["done"] >= hit)
+            until("the lines rendered before", lambda: statuses(app)["done"] >= total - len(asked) + skip)
             before = {line["uid"]: line["audio_path"] for line in app.json("chunks.json") if line["status"] == "done"}
-            unrecorded = clips(app) - {line.get("audio_path") for line in app.json("chunks.json")}
             app.kill()
-        check(f"{what}: the kill left clips that no line has yet", bool(unrecorded), bool(skip))
+        check(f"{what}: lines with a clip in chunks.json at the kill", len(before), total - len(asked) + skip)
         app.start()
         return before
 
     rest = pending(app)
-    before = killed("kill", rest, 5, total)
+    before = killed("kill", rest, 5)
     kept = {line["uid"]: line["audio_path"] for line in app.lines() if line["status"] == "done"}
     check("kill: every clip that was recorded is kept, and no line is generating",
           (all(kept.get(uid) == path for uid, path in before.items()), statuses(app)["generating"]), (True, 0))
@@ -650,7 +648,7 @@ def render(book, check, fakes, work):
 
     # Kill while all lines are rendered again: every line keeps a clip that is good.
     old = {line["uid"]: line["audio_path"] for line in app.lines()}
-    killed("kill while everything is recorded again", uids, 4, total)
+    killed("kill while everything is recorded again", uids, 4)
     lines = app.lines()
     check("kill while everything is recorded again: every line is still done, with its old or its new clip",
           (statuses(app), sum(line["audio_path"] == old[line["uid"]] for line in lines) > 0), (Counter(done=total), True))
@@ -720,7 +718,7 @@ def render(book, check, fakes, work):
 
 
 def older_render(app, check, fakes, asked):
-    """A fast batch renders a line, the user presses Gen on it, and the Gen ends before the batch writes its clips."""
+    """A fast batch has recorded a line, and the user records it once more while the batch goes on."""
     what, uid, since = "Gen during a batch", asked[0], len(fakes.asked)
     original, count = fakes._answer, []
     arrived, go, last = threading.Event(), threading.Event(), threading.Event()
@@ -752,9 +750,8 @@ def older_render(app, check, fakes, asked):
         fakes._answer = original
     job = app.wait(job_id)
     out = counts(check, what, job, asked)
-    check(f"{what}: the batch counts the line as changed meanwhile, by another render",
-          (job["state"], outcome(out), out["reasons"].get(uid), len(sent(fakes, "drama3", since))),
-          ("succeeded", {"done": len(asked) - 1, "invalidated": 1}, "another render gave the line a newer clip", len(asked) + 1))
+    check(f"{what}: the batch has recorded every line, and the line has one take more",
+          (job["state"], outcome(out), len(sent(fakes, "drama3", since))), ("succeeded", {"done": len(asked)}, len(asked) + 1))
     line = next(line for line in app.lines() if line["uid"] == uid)
     check(f"{what}: the line keeps the take of the Gen, and the clip of the batch is not kept",
           (line["status"], line["audio_path"] == newer, clips(app) == named(app)), ("done", True, True))
@@ -796,8 +793,8 @@ def stopped_retries(app, check, fakes):
             go.set()
             job = app.wait(job_id)
         out = counts(check, what, job, asked)
-        check(f"{what}: cancelled; the retry of the two lines that was running ends, and no other is made",
-              (job["state"], retried(since)), ("cancelled", texts))
+        check(f"{what}: cancelled; the retry of the first line, which was running, ends, and no other is made",
+              (job["state"], retried(since)), ("cancelled", texts[:1]))
         check(f"{what}: every line has a clip", (statuses(app)["done"], out["done"] + out["failed"]),
               (len(app.lines()), len(asked)))
         end_check(check, what, app)
